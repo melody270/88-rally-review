@@ -131,6 +131,32 @@ struct MediaSmoke {
         try check(zip(untouched, originalBottom).filter { abs(Int($0) - Int($1)) > 40 }.count < 30,
                   "default top-right scoreboard leaves the bottom-left corner clear")
 
+        var rallyBoard = Scoreboard()
+        rallyBoard.enabled = true
+        var firstBall = cuts[0]
+        firstBall.visualEnd = 2.8
+        let secondBall = cuts[1]
+        rallyBoard.setWinner(.left, for: firstBall, automatic: false)
+        rallyBoard.setWinner(.right, for: secondBall, automatic: false)
+        try check(rallyBoard.score(at: 2.79) == MatchScore() && rallyBoard.score(at: 2.95).left == 1,
+                  "the displayed score keeps the previous count until the ball ends")
+        rallyBoard.moveAward(for: firstBall, to: 3.0)
+        try check(rallyBoard.score(at: 2.95) == MatchScore() && rallyBoard.score(at: 3.05).left == 1,
+                  "moving the cue changes its display time")
+        let rallyOutput = directory.appendingPathComponent("rally-score-timing.mp4")
+        try await ClipExporter.export([firstBall, secondBall], source: source, to: rallyOutput, scoreboard: rallyBoard) { _ in }
+        let rallyAsset = AVURLAsset(url: rallyOutput)
+        let duringFirstBall = try await pixels(rallyAsset, at: 2.1)
+        let endOfFirstBall = try await pixels(rallyAsset, at: 2.75)
+        let duringSecondBall = try await pixels(rallyAsset, at: 3.6)
+        let endOfSecondBall = try await pixels(rallyAsset, at: 6.9)
+        try check(zip(duringFirstBall, endOfFirstBall).filter { abs(Int($0) - Int($1)) > 35 }.count > 12,
+                  "the first clip shows its own score update before cutting away")
+        try check(zip(endOfFirstBall, duringSecondBall).filter { abs(Int($0) - Int($1)) > 35 }.count < 12,
+                  "the second rally begins with the result of the previous rally")
+        try check(zip(duringSecondBall, endOfSecondBall).filter { abs(Int($0) - Int($1)) > 35 }.count > 12,
+                  "the final clip shows its own score update")
+
         var series = board
         series.format = .bestOfThree
         series.openingScore = MatchScore(left: 10, right: 9)

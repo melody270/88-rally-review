@@ -18,6 +18,15 @@ struct Rally: Identifiable, Equatable, Sendable {
     static let minimumLength = 0.15
     var duration: Double { end - start }
     var pointTime: Double { max(start, min(end, visualEnd ?? lastImpact.map { $0 + 0.18 } ?? end - 0.18)) }
+    var defaultScoreTime: Double {
+        let finish = visualEnd.map { $0 + 0.06 } ?? lastImpact.map { $0 + 0.50 } ?? end - 0.20
+        return scoreTime(withinClip: finish)
+    }
+    func scoreTime(withinClip time: Double) -> Double {
+        // Leave frames after the cue so an exported clip can show its own resulting score.
+        let tail = min(0.09, max(0, duration / 3))
+        return min(end - tail, max(start, time))
+    }
     var visualVerified: Bool { visualEnd != nil }
     var isAutomatic: Bool { impulseCount > 0 || visualVerified }
     var keepsTimingOnAnalysis: Bool { timingEdited || !isAutomatic }

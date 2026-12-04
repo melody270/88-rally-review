@@ -276,6 +276,34 @@ struct StudioSmoke {
               coverageModel.selection?.start == edit.start else {
             throw StateError("reanalyzing preserves manually edited clips")
         }
+        let middle = coverageModel.rallies[1]
+        let following = coverageModel.rallies[2]
+        coverageModel.select(middle)
+        coverageModel.markWinner(.left, for: middle)
+        let movedTime = middle.end - 0.25
+        coverageModel.moveRallyScore(middle, to: movedTime)
+        coverageModel.markWinner(.right, for: middle)
+        guard coverageModel.scoreboard.award(for: middle)?.time == movedTime,
+              coverageModel.scoreboard.award(for: middle)?.winner == .right else {
+            throw StateError("correcting the point winner preserves the adjusted cue")
+        }
+        coverageModel.deleteSelection()
+        guard coverageModel.selection?.id == following.id, coverageModel.position == following.start,
+              coverageModel.scoreboard.award(for: middle) == nil else {
+            throw StateError("deleting a middle clip continues at the next clip")
+        }
+        coverageModel.undoEdit()
+        guard coverageModel.selection?.id == middle.id, coverageModel.scoreboard.award(for: middle)?.time == movedTime else {
+            throw StateError("undo restores the deleted clip and its adjusted score cue")
+        }
+        coverageModel.seek(to: 2)
+        coverageModel.adjustScore(left: true, by: 1)
+        let movedCue = coverageModel.moveScoreChange(from: 2, to: 2.375)
+        guard coverageModel.scoreboard.cues.map(\.time) == [movedCue],
+              coverageModel.scoreboard.score(at: 2.1).left == 0,
+              coverageModel.scoreboard.score(at: 2.4).left == 1 else {
+            throw StateError("a standalone score cue can move to a new source time")
+        }
         try await checkGameReview(match)
         let trimModel = StudioModel()
         trimModel.requestImport(match)

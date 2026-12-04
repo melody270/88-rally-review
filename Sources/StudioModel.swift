@@ -247,13 +247,17 @@ final class StudioModel: ObservableObject {
         recordEdit {
             scoreboard.games.append(GameMark(start: start))
             scoreboard.games.sort { $0.start < $1.start }
+            for rally in rallies { scoreboard.updateReviewTime(for: rally) }
         }
         status = "已标记第 \(gameNumber(at: start)) 局起点。"
     }
 
     func removeGameMark(_ game: GameMark) {
         guard page == .markGames, game.start > 0, operation == nil else { return }
-        recordEdit { scoreboard.games.removeAll { $0.id == game.id } }
+        recordEdit {
+            scoreboard.games.removeAll { $0.id == game.id }
+            for rally in rallies { scoreboard.updateReviewTime(for: rally) }
+        }
         if reviewGameStart == game.id { reviewGameStart = 0 }
     }
 
@@ -640,10 +644,10 @@ final class StudioModel: ObservableObject {
         recordEdit { rallies[index].included.toggle() }
     }
 
-    func select(_ rally: Rally) {
+    func select(_ rally: Rally, at seconds: Double? = nil) {
         selectedID = rally.id
         reviewGameStart = scoreboard.gameID(at: rally.pointTime)
-        seek(to: rally.start)
+        seek(to: seconds ?? rally.start)
     }
 
     func adjacentRally(offset: Int) -> Rally? {
@@ -766,12 +770,15 @@ final class StudioModel: ObservableObject {
     }
 
     func deleteSelection() {
-        guard let selection else { return }
+        guard operation == nil, let selection else { return }
+        let next = adjacentRally(offset: 1)
+        let previous = adjacentRally(offset: -1)
         recordEdit {
             scoreboard.removeReview(for: selection)
             rallies.removeAll { $0.id == selection.id }
-            selectedID = visibleRallies.first?.id
+            selectedID = (next ?? previous)?.id
         }
+        if let next { seek(to: next.start) } else { pausePlayback() }
     }
 
     func showScoreboard(_ enabled: Bool) {
@@ -895,6 +902,19 @@ final class StudioModel: ObservableObject {
 
     func removeScore(_ cue: ScoreCue) {
         recordEdit { scoreboard.remove(cue) }
+    }
+
+    @discardableResult
+    func moveScoreChange(from time: Double, to requested: Double) -> Double {
+        guard operation == nil, requested.isFinite else { return time }
+        let target = self.time(min(duration, max(0, requested))).seconds
+        recordEdit { scoreboard.moveManualCue(from: time, to: target) }
+        return target
+    }
+
+    func moveRallyScore(_ rally: Rally, to seconds: Double) {
+        guard operation == nil, seconds.isFinite, let clip = rallies.first(where: { $0.id == rally.id }) else { return }
+        recordEdit { scoreboard.moveAward(for: clip, to: seconds) }
     }
 
     func markWinner(_ winner: MatchSide, for rally: Rally) {

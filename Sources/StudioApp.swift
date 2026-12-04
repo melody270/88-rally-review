@@ -327,8 +327,9 @@ private struct StudioView: View {
             if model.source != nil {
                 if model.page == .selectRanges || (model.showingEditor && model.editorPane == .scope) {
                     RangeTrimTimeline(model: model)
-                } else if model.showingEditor, model.editorPane == .rallies, let rally = model.selection {
-                    rallyTrimTimeline(rally)
+                } else if model.showingEditor {
+                    RallyEditTimeline(model: model)
+                        .id(model.source)
                 } else if model.showingEditor || model.page == .markGames {
                     timeline
                 }
@@ -360,22 +361,6 @@ private struct StudioView: View {
         .modifier(PanelStyle())
     }
 
-    private func rallyTrimTimeline(_ rally: Rally) -> some View {
-        let visible = AnalysisRange(start: max(0, rally.start - 3), end: min(model.duration, rally.end + 3))
-        let clips = model.rallies.filter { $0.id != rally.id && $0.start < visible.end && $0.end > visible.start }
-        return VStack(alignment: .leading, spacing: 5) {
-            Text("拖动回合两端的把手调整剪点")
-                .font(.caption).foregroundStyle(.secondary)
-            TrimTimeline(range: AnalysisRange(start: rally.start, end: rally.end), visible: visible,
-                         position: model.position, nearby: clips.map { AnalysisRange(start: $0.start, end: $0.end) },
-                         canEdit: model.operation == nil, minimumLength: Rally.minimumLength,
-                         fineTiming: true, nudge: model.frameStep, seek: model.seek) { bounds in
-                model.trimRally(rally.id, to: bounds)
-            }
-            .id(rally.id)
-        }
-    }
-
     private var timeline: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
@@ -387,19 +372,6 @@ private struct StudioView: View {
                         Rectangle().fill(accent)
                             .frame(width: 2, height: 15)
                             .offset(x: min(width - 2, width * game.start / length))
-                    }
-                } else if model.editorPane == .scoreboard {
-                    ForEach(Array(model.scoreboard.allChanges.enumerated()), id: \.offset) { _, cue in
-                        Rectangle().fill(accent)
-                            .frame(width: 2, height: 11)
-                            .offset(x: min(max(0, width - 2), width * cue.time / length))
-                    }
-                } else {
-                    ForEach(model.rallies) { rally in
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(rally.included ? accent.opacity(0.80) : line)
-                            .frame(width: max(2, width * rally.duration / length), height: 11)
-                            .offset(x: width * rally.start / length)
                     }
                 }
                 Rectangle().fill(.primary)
@@ -734,35 +706,12 @@ private struct StudioView: View {
                     Text("已确认 \(review.confirmed.left):\(review.confirmed.right) · \(review.pending.count) 段待确认")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                HStack(spacing: 10) {
-                    Text("检测灵敏度").font(.caption).foregroundStyle(.secondary)
-                    Slider(value: $model.sensitivity, in: 0...1)
-                        .accessibilityLabel("检测灵敏度")
-                    Text("\(Int(model.sensitivity * 100))%")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        .frame(width: 38, alignment: .trailing)
+                DisclosureGroup("检测与勾选") {
+                    rallyDetectionSettings
+                        .padding(.top, 6)
                 }
-                .help("录音较弱时可以提高灵敏度，球馆嘈杂时可以降低。")
+                .font(.caption)
                 .disabled(model.operation != nil)
-                HStack(spacing: 10) {
-                    Text("回合间隔").font(.caption).foregroundStyle(.secondary)
-                    Slider(value: $model.rallyGap, in: RallyDetector.rallyGaps, step: 0.1)
-                        .accessibilityLabel("回合间隔")
-                    Text(String(format: "%.1f 秒", model.rallyGap))
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        .fixedSize()
-                }
-                .help("同一回合被切碎时调长，两球被连在一起时调短，再点「开始自动剪辑」。")
-                .disabled(model.operation != nil)
-                if !model.rallies.isEmpty {
-                    HStack {
-                        Button(model.rallies.contains { !$0.included && !$0.excludedAsDuplicate } ? "全选全部局" : "取消全选") { model.selectAll() }
-                        Button("按模式勾选") { model.resetModeSelection() }
-                            .disabled(!model.rallies.contains(where: \.isAutomatic))
-                    }
-                    .controlSize(.small)
-                    .disabled(model.operation != nil)
-                }
             }
             .padding(14)
             Divider().overlay(line)
@@ -780,12 +729,18 @@ private struct StudioView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 5) {
-                        ForEach(Array(model.visibleRallies.enumerated()), id: \.element.id) { index, rally in
-                            row(rally, number: index + 1, needsReview: risky.contains(rally.id))
+                    ScrollViewReader { reader in
+                        LazyVStack(spacing: 5) {
+                            ForEach(Array(model.visibleRallies.enumerated()), id: \.element.id) { index, rally in
+                                row(rally, number: index + 1, needsReview: risky.contains(rally.id))
+                                    .id(rally.id)
+                            }
+                        }
+                        .padding(9)
+                        .onChange(of: model.selectedID) { _, id in
+                            if let id { reader.scrollTo(id) }
                         }
                     }
-                    .padding(9)
                 }
                 .disabled(model.operation != nil)
             }
@@ -797,6 +752,34 @@ private struct StudioView: View {
         }
         .frame(maxHeight: .infinity)
         .modifier(PanelStyle())
+    }
+
+    private var rallyDetectionSettings: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 10) {
+                Text("检测灵敏度")
+                Slider(value: $model.sensitivity, in: 0...1)
+                    .accessibilityLabel("检测灵敏度")
+                Text("\(Int(model.sensitivity * 100))%")
+                    .monospacedDigit().frame(width: 38, alignment: .trailing)
+            }
+            .help("录音较弱时可以提高灵敏度，球馆嘈杂时可以降低。")
+            HStack(spacing: 10) {
+                Text("回合间隔")
+                Slider(value: $model.rallyGap, in: RallyDetector.rallyGaps, step: 0.1)
+                    .accessibilityLabel("回合间隔")
+                Text(String(format: "%.1f 秒", model.rallyGap)).monospacedDigit().fixedSize()
+            }
+            .help("同一回合被切碎时调长，两球被连在一起时调短，再点「开始自动剪辑」。")
+            if !model.rallies.isEmpty {
+                HStack {
+                    Button(model.rallies.contains { !$0.included && !$0.excludedAsDuplicate } ? "全选全部局" : "取消全选") { model.selectAll() }
+                    Button("按模式勾选") { model.resetModeSelection() }
+                        .disabled(!model.rallies.contains(where: \.isAutomatic))
+                }
+                .controlSize(.small)
+            }
+        }
     }
 
     private func row(_ rally: Rally, number: Int, needsReview: Bool) -> some View {
@@ -1036,31 +1019,52 @@ private struct RallyLoadingView: View {
                 let phase = reduceMotion ? 0.25 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.4) / 2.4
                 Canvas { context, size in
                     let w = size.width, h = size.height
+                    let navy = Color(red: 0.16, green: 0.33, blue: 0.69)
+                    let blue = Color(red: 0.28, green: 0.54, blue: 0.94)
+                    let sky = Color(red: 0.51, green: 0.79, blue: 1)
+                    let ice = Color(red: 0.86, green: 0.94, blue: 1)
+                    context.fill(Path(roundedRect: CGRect(x: 1, y: 0, width: w - 2, height: h), cornerRadius: 20),
+                                 with: .color(ice.opacity(0.85)))
                     let corners = [CGPoint(x: 0.17*w, y: 0.48*h), CGPoint(x: 0.83*w, y: 0.48*h),
                                    CGPoint(x: 0.96*w, y: 0.82*h), CGPoint(x: 0.04*w, y: 0.82*h)]
                     var legs = Path()
                     for x in [0.15, 0.85] {
                         legs.move(to: CGPoint(x: x*w, y: 0.78*h))
-                        legs.addLine(to: CGPoint(x: x*w, y: 0.97*h))
+                        legs.addLine(to: CGPoint(x: x*w, y: 0.93*h))
                     }
-                    context.stroke(legs, with: .color(.secondary), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    context.stroke(legs, with: .color(navy), style: StrokeStyle(lineWidth: 5, lineCap: .round))
                     var table = Path()
                     table.addLines(corners)
                     table.closeSubpath()
-                    context.fill(table, with: .color(Color(red: 0.08, green: 0.40, blue: 0.36)))
-                    context.stroke(table, with: .color(.white.opacity(0.78)), lineWidth: 1.5)
+                    context.fill(table, with: .linearGradient(Gradient(colors: [sky, blue]),
+                                                               startPoint: CGPoint(x: 0, y: 0.46*h),
+                                                               endPoint: CGPoint(x: w, y: 0.9*h)))
+                    context.stroke(table, with: .color(navy), style: StrokeStyle(lineWidth: 2.8, lineJoin: .round))
                     var lines = Path()
-                    lines.move(to: CGPoint(x: 0.5*w, y: 0.33*h))
-                    lines.addLine(to: CGPoint(x: 0.5*w, y: 0.80*h))
                     lines.move(to: CGPoint(x: 0.106*w, y: 0.65*h))
                     lines.addLine(to: CGPoint(x: 0.894*w, y: 0.65*h))
-                    context.stroke(lines, with: .color(.white.opacity(0.70)), lineWidth: 1.2)
-                    let x = w * (0.12 + 0.76 * (1 - abs(2 * phase - 1)))
-                    let y = h * (0.68 - 0.53 * abs(sin(phase * 4 * .pi)))
-                    context.fill(Path(ellipseIn: CGRect(x: x - 6, y: 0.68*h, width: 12, height: 3)),
-                                 with: .color(.black.opacity(0.24)))
-                    context.fill(Path(ellipseIn: CGRect(x: x - 5, y: y - 5, width: 10, height: 10)),
-                                 with: .color(Color(red: 1, green: 0.86, blue: 0.46)))
+                    context.stroke(lines, with: .color(ice), lineWidth: 1.4)
+                    var net = Path()
+                    net.addLines([CGPoint(x: 0.5*w, y: 0.34*h), CGPoint(x: 0.5*w, y: 0.81*h)])
+                    context.stroke(net, with: .color(navy), style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                    let x = w * (0.13 + 0.74 * (1 - abs(2 * phase - 1)))
+                    let height = abs(sin(phase * 4 * .pi))
+                    let y = h * (0.64 - 0.47 * height)
+                    let ball = Path(ellipseIn: CGRect(x: x - 8, y: y - 8, width: 16, height: 16))
+                    context.fill(Path(ellipseIn: CGRect(x: x - 7, y: 0.74*h, width: 14, height: 4)),
+                                 with: .color(navy.opacity(0.28 - height * 0.15)))
+                    context.fill(ball, with: .linearGradient(Gradient(colors: [ice, sky]),
+                                                             startPoint: CGPoint(x: x - 5, y: y - 6),
+                                                             endPoint: CGPoint(x: x + 5, y: y + 8)))
+                    context.stroke(ball, with: .color(navy), lineWidth: 1.5)
+                    for dx in [-2.8, 2.8] {
+                        context.fill(Path(ellipseIn: CGRect(x: x + dx - 1, y: y - 1.5, width: 2, height: 2.5)),
+                                     with: .color(navy))
+                    }
+                    var smile = Path()
+                    smile.move(to: CGPoint(x: x - 1.7, y: y + 2))
+                    smile.addQuadCurve(to: CGPoint(x: x + 1.7, y: y + 2), control: CGPoint(x: x, y: y + 4.5))
+                    context.stroke(smile, with: .color(navy), style: StrokeStyle(lineWidth: 1, lineCap: .round))
                 }
             }
             .frame(width: 182, height: 84)
@@ -1315,6 +1319,341 @@ private struct CropGuide: View {
     }
 }
 
+private struct RallyEditTimeline: View {
+    @ObservedObject var model: StudioModel
+    @State private var zoomedRange: AnalysisRange?
+    @State private var activeScore: ScoreMarker.ID?
+    @State private var drag: EditDrag?
+
+    private struct ScoreMarker: Identifiable {
+        enum ID: Hashable { case rally(UUID), manual(Double) }
+        let id: ID
+        let time: Double
+        let label: String
+        let color: Color
+    }
+
+    private enum EditDrag {
+        case playhead
+        case trim(UUID, AnalysisRange)
+        case score(ScoreMarker.ID, Double)
+    }
+
+    private struct Rail {
+        let range: AnalysisRange
+        let width: CGFloat
+        let margin: CGFloat = 12
+        var usable: CGFloat { max(1, width - 2 * margin) }
+
+        func contains(_ time: Double) -> Bool { range.start <= time && time <= range.end }
+        func x(_ time: Double) -> CGFloat {
+            margin + usable * min(1, max(0, (time - range.start) / range.duration))
+        }
+        func time(at x: CGFloat) -> Double {
+            range.start + range.duration * min(1, max(0, (x - margin) / usable))
+        }
+        func offset(_ translation: CGFloat) -> Double { range.duration * translation / usable }
+    }
+
+    private var game: AnalysisRange { model.gameRange(model.reviewGame) }
+    private var window: AnalysisRange { zoomedRange ?? game }
+    private var markers: [ScoreMarker] {
+        let board = model.scoreboard
+        let points = board.awards.filter { !board.onlyConfirmedPoints || !$0.automatic }.map { award in
+            ScoreMarker(id: .rally(award.id), time: award.time,
+                        label: award.winner == .left ? board.leftName + "得分" : board.rightName + "得分",
+                        color: award.winner == .left ? accent : Color(red: 0.10, green: 0.54, blue: 0.62))
+        }
+        return points + board.cues.map { cue in
+            ScoreMarker(id: .manual(cue.time), time: cue.time, label: "比分 \(cue.score.left):\(cue.score.right)",
+                        color: Color(red: 0.43, green: 0.32, blue: 0.70))
+        }
+    }
+
+    var body: some View {
+        let markers = markers
+        let focusedID = activeScore ?? model.selectedID.map { ScoreMarker.ID.rally($0) }
+        let focusedMarker = markers.first { $0.id == focusedID }
+        VStack(spacing: 5) {
+            HStack(spacing: 5) {
+                Text("时间轴").font(.subheadline.weight(.semibold))
+                Text(preciseTime(window.start, digits: 1) + " – " + preciseTime(window.end, digits: 1))
+                    .foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                Spacer(minLength: 6)
+                Button { zoom(2) } label: { Image(systemName: "minus.magnifyingglass") }
+                    .accessibilityLabel("缩小时间轴")
+                    .disabled(window.duration >= model.duration)
+                Button { zoom(0.5) } label: { Image(systemName: "plus.magnifyingglass") }
+                    .accessibilityLabel("放大时间轴")
+                    .disabled(window.duration <= minimumSpan)
+                Button("本局") { zoomedRange = nil }
+                    .help("在时间轴显示整局")
+                Button("定位回合") {
+                    guard let clip = model.selection else { return }
+                    setWindow(span: clip.duration + 1.6, around: (clip.start + clip.end) / 2)
+                    if model.position < clip.start || model.position > clip.end { model.seek(to: clip.start) }
+                }
+                .disabled(model.selection == nil)
+            }
+            HStack(alignment: .top, spacing: 5) {
+                VStack(spacing: 0) {
+                    Text("回合").frame(height: 30)
+                    Text("比分").frame(height: 29)
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                .padding(.top, 20)
+                GeometryReader { geometry in
+                    let rail = Rail(range: window, width: geometry.size.width)
+                    track(rail, markers: markers, focusedID: focusedID)
+                }
+                .frame(height: 84)
+            }
+            HStack(spacing: 6) {
+                if let marker = focusedMarker {
+                    Text(marker.label + " · " + preciseTime(displayTime(marker)))
+                        .monospacedDigit().lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button { adjust(marker, to: marker.time - model.frameStep) } label: { Image(systemName: "minus") }
+                        .accessibilityLabel("比分提前一帧")
+                    Button { adjust(marker, to: marker.time + model.frameStep) } label: { Image(systemName: "plus") }
+                        .accessibilityLabel("比分推后一帧")
+                    Button("移到播放点") { adjust(marker, to: model.position) }
+                        .help("在当前播放位置显示这一分")
+                } else {
+                    Text("拖动两端调整回合，拖动菱形调整比分显示时间。")
+                        .foregroundStyle(.secondary).lineLimit(1)
+                    Spacer()
+                }
+            }
+            .frame(height: 20)
+        }
+        .font(.caption)
+        .controlSize(.small)
+        .disabled(model.operation != nil)
+        .onChange(of: model.position) { _, seconds in
+            guard drag == nil, let range = zoomedRange, seconds < range.start || seconds > range.end else { return }
+            setWindow(span: range.duration, around: seconds)
+        }
+        .onChange(of: model.selectedID) { _, id in
+            if let activeScore, activeScore != id.map({ .rally($0) }) { self.activeScore = nil }
+        }
+    }
+
+    private var minimumSpan: Double { min(model.duration, max(0.5, model.frameStep * 12)) }
+
+    private func zoom(_ factor: Double) {
+        let range = window
+        let center = (range.start...range.end).contains(model.position) ? model.position : (range.start + range.end) / 2
+        setWindow(span: range.duration * factor, around: center)
+    }
+
+    private func setWindow(span: Double, around center: Double) {
+        let length = min(model.duration, max(minimumSpan, span))
+        let start = max(0, min(model.duration - length, center - length / 2))
+        zoomedRange = AnalysisRange(start: start, end: start + length)
+    }
+
+    private func track(_ rail: Rail, markers: [ScoreMarker], focusedID: ScoreMarker.ID?) -> some View {
+        let numbers = Dictionary(uniqueKeysWithValues: model.visibleRallies.enumerated().map { ($0.element.id, $0.offset + 1) })
+        return ZStack(alignment: .topLeading) {
+            RoundedRectangle(cornerRadius: 6).fill(canvas)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("rallyTimeline"))
+                    .onChanged { value in
+                        drag = .playhead
+                        model.seek(to: rail.time(at: value.location.x))
+                    }
+                    .onEnded { value in
+                        model.seek(to: rail.time(at: value.location.x))
+                        drag = nil
+                    })
+                .accessibilityHidden(true)
+            ruler(rail)
+            ForEach(model.scoreboard.gameStarts.filter(rail.contains), id: \.self) { time in
+                Rectangle().fill(accent.opacity(0.30))
+                    .frame(width: 1, height: 60).position(x: rail.x(time), y: 51)
+                    .allowsHitTesting(false)
+            }
+            ForEach(model.rallies.filter { $0.start < rail.range.end && $0.end > rail.range.start }) { clip in
+                clipBand(clip, number: numbers[clip.id], rail: rail).zIndex(model.selectedID == clip.id ? 2 : 1)
+            }
+            ForEach(markers.filter { rail.contains(displayTime($0)) }) { marker in
+                scoreMarker(marker, rail: rail, focused: marker.id == focusedID)
+                    .zIndex(marker.id == focusedID ? 4 : 3)
+            }
+            if rail.contains(model.position) {
+                Rectangle().fill(Color.primary.opacity(0.85))
+                    .frame(width: 1.5, height: 65).position(x: rail.x(model.position), y: 50)
+                    .allowsHitTesting(false).accessibilityHidden(true).zIndex(5)
+            }
+        }
+        .coordinateSpace(name: "rallyTimeline")
+    }
+
+    private func ruler(_ rail: Rail) -> some View {
+        let divisions = max(2, min(7, Int(rail.usable / 75)))
+        return ZStack(alignment: .topLeading) {
+            ForEach(0...divisions, id: \.self) { index in
+                let seconds = rail.range.start + rail.range.duration * Double(index) / Double(divisions)
+                let x = rail.x(seconds)
+                Rectangle().fill(line).frame(width: 1, height: 65).position(x: x, y: 50)
+                Text(preciseTime(seconds, digits: rail.range.duration < 5 ? 2 : 0))
+                    .monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                    .position(x: max(28, min(rail.width - 28, x)), y: 10)
+            }
+            Rectangle().fill(line).frame(height: 1).position(x: rail.width / 2, y: 54)
+        }
+        .allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    private func clipBand(_ clip: Rally, number: Int?, rail: Rail) -> some View {
+        let bounds = clipBounds(clip)
+        let startX = rail.x(bounds.start), endX = rail.x(bounds.end)
+        let selected = model.selectedID == clip.id
+        return ZStack(alignment: .topLeading) {
+            Button { model.select(clip) } label: {
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(clip.included ? accent.opacity(selected ? 0.86 : 0.48) : Color.gray.opacity(0.35))
+                    .overlay { if selected { RoundedRectangle(cornerRadius: 3).strokeBorder(accent, lineWidth: 1) } }
+                    .overlay {
+                        if let number, endX - startX >= 30 {
+                            Text("\(number)").font(.caption.weight(.semibold)).monospacedDigit()
+                                .foregroundStyle(selected && clip.included ? Color.white : Color.primary)
+                                .allowsHitTesting(false)
+                        }
+                    }
+            }
+            .buttonStyle(.plain)
+            .frame(width: max(4, endX - startX), height: 20)
+            .position(x: (startX + endX) / 2, y: 37)
+            .accessibilityLabel("回合 \(preciseTime(bounds.start)) 至 \(preciseTime(bounds.end))")
+            if selected {
+                if rail.contains(bounds.start) { clipHandle(clip, start: true, at: startX, rail: rail) }
+                if rail.contains(bounds.end) { clipHandle(clip, start: false, at: endX, rail: rail) }
+            }
+        }
+    }
+
+    private func clipBounds(_ clip: Rally) -> AnalysisRange {
+        if case let .trim(id, range) = drag, id == clip.id { return range }
+        return AnalysisRange(start: clip.start, end: clip.end)
+    }
+
+    private func clipHandle(_ clip: Rally, start: Bool, at x: CGFloat, rail: Rail) -> some View {
+        let label = start ? "入点" : "出点"
+        return RoundedRectangle(cornerRadius: 3).fill(accent)
+            .overlay { Capsule().fill(.white).frame(width: 2, height: 12).allowsHitTesting(false) }
+            .frame(width: 12, height: 25)
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("rallyTimeline"))
+                .onChanged { value in
+                    let range = trimmedOnRail(clip, start: start, by: rail.offset(value.translation.width), rail: rail)
+                    drag = .trim(clip.id, range)
+                    model.seek(to: start ? range.start : range.end)
+                }
+                .onEnded { value in
+                    let range = trimmedOnRail(clip, start: start, by: rail.offset(value.translation.width), rail: rail)
+                    model.trimRally(clip.id, to: range)
+                    model.seek(to: start ? range.start : range.end)
+                    drag = nil
+                })
+            .position(x: x, y: 37)
+            .help("拖动调整" + label)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label + "把手")
+            .accessibilityValue(preciseTime(start ? clipBounds(clip).start : clipBounds(clip).end))
+            .accessibilityAdjustableAction { direction in
+                let range = trimmed(clip, start: start, by: direction == .increment ? model.frameStep : -model.frameStep)
+                model.trimRally(clip.id, to: range)
+                model.seek(to: start ? range.start : range.end)
+            }
+    }
+
+    private func trimmed(_ clip: Rally, start: Bool, by delta: Double) -> AnalysisRange {
+        let minimum = min(Rally.minimumLength, model.duration)
+        if start {
+            return AnalysisRange(start: max(0, min(clip.end - minimum, clip.start + delta)), end: clip.end)
+        }
+        return AnalysisRange(start: clip.start, end: min(model.duration, max(clip.start + minimum, clip.end + delta)))
+    }
+
+    private func trimmedOnRail(_ clip: Rally, start: Bool, by delta: Double, rail: Rail) -> AnalysisRange {
+        let edge = start ? clip.start : clip.end
+        let proposed = min(rail.range.end, max(rail.range.start, edge + delta))
+        return trimmed(clip, start: start, by: proposed - edge)
+    }
+
+    private func displayTime(_ marker: ScoreMarker) -> Double {
+        if case let .score(id, time) = drag, id == marker.id { return time }
+        return marker.time
+    }
+
+    private func scoreMarker(_ marker: ScoreMarker, rail: Rail, focused: Bool) -> some View {
+        Rectangle()
+            .fill(marker.color)
+            .overlay { Rectangle().strokeBorder(.white, lineWidth: focused ? 2 : 0.75) }
+            .frame(width: 12, height: 12)
+            .rotationEffect(.degrees(45))
+            .frame(width: 21, height: 25)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("rallyTimeline"))
+                .onChanged { value in
+                    let time = scoreTime(marker, near: rail.time(at: rail.x(marker.time) + value.translation.width))
+                    drag = .score(marker.id, time)
+                    focus(marker, at: time)
+                }
+                .onEnded { value in
+                    let time = scoreTime(marker, near: rail.time(at: rail.x(marker.time) + value.translation.width))
+                    if abs(value.translation.width) >= 1 { adjust(marker, to: time) }
+                    drag = nil
+                })
+            .position(x: rail.x(displayTime(marker)), y: 69)
+            .help(marker.label + " · " + preciseTime(marker.time) + "，拖动可调整")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(marker.label)
+            .accessibilityValue(preciseTime(displayTime(marker)))
+            .accessibilityAdjustableAction { direction in
+                adjust(marker, to: marker.time + (direction == .increment ? model.frameStep : -model.frameStep))
+            }
+    }
+
+    private func focus(_ marker: ScoreMarker, at time: Double) {
+        if case let .rally(id) = marker.id, let clip = model.rallies.first(where: { $0.id == id }) {
+            model.select(clip, at: time)
+        } else {
+            model.seek(to: time)
+        }
+        activeScore = marker.id
+    }
+
+    private func scoreTime(_ marker: ScoreMarker, near time: Double) -> Double {
+        if case let .rally(id) = marker.id, let clip = model.rallies.first(where: { $0.id == id }) {
+            return model.scoreboard.awardTime(for: clip, near: time)
+        }
+        return min(model.duration, max(0, time))
+    }
+
+    private func adjust(_ marker: ScoreMarker, to requested: Double) {
+        let time = scoreTime(marker, near: requested)
+        focus(marker, at: time)
+        switch marker.id {
+        case .rally(let id):
+            if let clip = model.rallies.first(where: { $0.id == id }) { model.moveRallyScore(clip, to: time) }
+        case .manual(let oldTime):
+            let newTime = model.moveScoreChange(from: oldTime, to: time)
+            activeScore = .manual(newTime)
+        }
+    }
+
+    private func preciseTime(_ time: Double, digits: Int = 3) -> String {
+        let scale = pow(10.0, Double(digits))
+        let rounded = (time * scale).rounded() / scale
+        let minutes = Int(rounded / 60)
+        let seconds = rounded - Double(minutes) * 60
+        let width = digits == 0 ? 2 : 3 + digits
+        return String(format: "%02d:%0*.*f", minutes, width, digits, seconds)
+    }
+}
+
 private struct RangeTrimTimeline: View {
     @ObservedObject var model: StudioModel
 
@@ -1345,16 +1684,14 @@ private struct TrimTimeline: View {
     var pendingStart: Double?
     let canEdit: Bool
     let minimumLength: Double
-    var fineTiming = false
-    var nudge = 0.2
     let seek: (Double) -> Void
     let commit: (AnalysisRange) -> Void
     @State private var drag: TrimDrag?
     private let handleWidth: CGFloat = 19
     private let trackHeight: CGFloat = 33
 
-    private var startLabel: String { fineTiming ? "入点" : "起点" }
-    private var endLabel: String { fineTiming ? "出点" : "终点" }
+    private let startLabel = "起点"
+    private let endLabel = "终点"
 
     var body: some View {
         let bounds = drag?.displayed ?? range
@@ -1404,9 +1741,9 @@ private struct TrimTimeline: View {
             }
             .frame(height: trackHeight)
             HStack {
-                Text("\(startLabel) \(formatTime(pendingStart ?? bounds.start, precise: fineTiming))")
+                Text("\(startLabel) \(formatTime(pendingStart ?? bounds.start))")
                 Spacer()
-                Text("\(endLabel) \(formatTime(pendingStart == nil ? bounds.end : position, precise: fineTiming))")
+                Text("\(endLabel) \(formatTime(pendingStart == nil ? bounds.end : position))")
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
@@ -1459,10 +1796,10 @@ private struct TrimTimeline: View {
             .help("拖动调整" + title)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(title)
-            .accessibilityValue(formatTime(edge == .start ? bounds.start : bounds.end, precise: fineTiming))
+            .accessibilityValue(formatTime(edge == .start ? bounds.start : bounds.end))
             .accessibilityAdjustableAction { direction in
                 guard canEdit else { return }
-                let delta = direction == .increment ? nudge : -nudge
+                let delta = direction == .increment ? 0.2 : -0.2
                 let result = adjusted(range, edge: edge, delta: delta)
                 commit(result)
                 seek(edge == .start ? result.start : result.end)

@@ -76,9 +76,10 @@ struct ScoreCue: Identifiable, Equatable, Sendable {
 
 struct PointAward: Equatable, Identifiable, Sendable {
     let id: UUID
-    let time: Double
+    var time: Double
     let winner: MatchSide
     let automatic: Bool
+    var timingEdited = false
 }
 
 struct GamePoints: Equatable, Sendable {
@@ -123,7 +124,7 @@ struct Scoreboard: Equatable, Sendable {
     }
 
     private struct ManualEntry: Equatable, Sendable {
-        let time: Double
+        var time: Double
         var changes: [ManualChange]
     }
 
@@ -175,8 +176,28 @@ struct Scoreboard: Equatable, Sendable {
         manualEntries.removeAll { $0.time == cue.time }
     }
 
+    @discardableResult
+    mutating func moveManualCue(from time: Double, to newTime: Double) -> Bool {
+        guard time != newTime, let index = manualEntries.firstIndex(where: { $0.time == time }) else { return false }
+        var entry = manualEntries.remove(at: index)
+        if let destination = manualEntries.firstIndex(where: { $0.time == newTime }) {
+            manualEntries[destination].changes.append(contentsOf: entry.changes)
+        } else {
+            entry.time = newTime
+            manualEntries.append(entry)
+            manualEntries.sort { $0.time < $1.time }
+        }
+        return true
+    }
+
     func award(for rally: Rally) -> PointAward? {
         awards.first { $0.id == rally.id }
+    }
+
+    func awardTime(for rally: Rally, near time: Double) -> Double {
+        let gameStart = gameID(at: rally.pointTime)
+        let nextGame = gameStarts.first { $0 > gameStart } ?? .infinity
+        return min(nextGame - 1.0 / 60_000, max(gameStart, rally.scoreTime(withinClip: time)))
     }
 
     func isNonPoint(_ rally: Rally) -> Bool {
@@ -189,11 +210,12 @@ struct Scoreboard: Equatable, Sendable {
     mutating func setWinner(_ winner: MatchSide, for rally: Rally, automatic: Bool) {
         if automatic && isNonPoint(rally) { return }
         setNonPoint(rally, ignored: false)
-        if let old = award(for: rally) {
-            if automatic && !old.automatic { return }
-            awards.removeAll { $0.id == old.id }
-        }
-        awards.append(PointAward(id: rally.id, time: rally.pointTime, winner: winner, automatic: automatic))
+        let old = award(for: rally)
+        if automatic && old?.automatic == false { return }
+        removeAward(rally.id)
+        let editedTime = old.flatMap { $0.timingEdited ? $0.time : nil }
+        let time = awardTime(for: rally, near: editedTime ?? rally.defaultScoreTime)
+        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, timingEdited: editedTime != nil))
     }
 
     mutating func removeAward(_ id: UUID) {
@@ -224,10 +246,18 @@ struct Scoreboard: Equatable, Sendable {
 
     mutating func updateReviewTime(for rally: Rally) {
         if let index = awards.firstIndex(where: { $0.id == rally.id }) {
-            let old = awards[index]
-            awards[index] = PointAward(id: old.id, time: rally.pointTime, winner: old.winner, automatic: old.automatic)
+            let proposed = awards[index].timingEdited ? awards[index].time : rally.defaultScoreTime
+            awards[index].time = awardTime(for: rally, near: proposed)
         }
         if nonPoints[rally.id] != nil { nonPoints[rally.id] = rally.pointTime }
+    }
+
+    mutating func moveAward(for rally: Rally, to time: Double) {
+        guard let index = awards.firstIndex(where: { $0.id == rally.id }) else { return }
+        let old = awards[index]
+        let time = awardTime(for: rally, near: time)
+        guard old.time != time else { return }
+        awards[index] = PointAward(id: old.id, time: time, winner: old.winner, automatic: false, timingEdited: true)
     }
 
     private var initialScore: MatchScore {
