@@ -7,6 +7,7 @@ struct MediaSmoke {
         try checkObliqueTable()
         try checkBestOfThree()
         try checkRallyGrouping()
+        try checkRallyWithReturn()
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         FileHandle.standardError.write(Data("Fixtures: \(directory.path)\n".utf8))
         let silent = directory.appendingPathComponent("silent.mov")
@@ -14,6 +15,7 @@ struct MediaSmoke {
         let source = directory.appendingPathComponent("match.mp4")
         let output = directory.appendingPathComponent("highlights.mp4")
         let pointVideo = directory.appendingPathComponent("point.mov")
+        let servesVideo = directory.appendingPathComponent("visual-serves.mov")
         let pointAudio = directory.appendingPathComponent("point.wav")
         let pointMatch = directory.appendingPathComponent("point-match.mp4")
         let shortAudio = directory.appendingPathComponent("short.wav")
@@ -21,6 +23,7 @@ struct MediaSmoke {
         let portrait = directory.appendingPathComponent("portrait.mov")
         try await makeVideo(silent)
         try await makeVideo(pointVideo, trackable: true)
+        try await makeVideo(servesVideo, trackable: true, visualServes: true)
         try await makeVideo(portrait, rotated: true)
         try makeAudio(audio)
         try makeAudio(pointAudio, hits: [0.64, 0.91, 1.20, 1.39])
@@ -180,6 +183,23 @@ struct MediaSmoke {
         try check(zip(cropCorner, scoredCropCorner).filter { abs(Int($0) - Int($1)) > 40 }.count > 160,
                   "scoreboard is placed relative to the cropped portrait frame")
         let table = testTable()
+        let visualOnly = try await PointDetector.findRallies(
+            servesVideo, duration: 12, ranges: [], audio: [], table: table
+        ) { _ in }
+        try check(visualOnly.count == 2 && visualOnly.allSatisfy { $0.visualVerified && $0.isAutomatic },
+                  "detect two toss-to-exit rallies from a video without audio (found \(visualOnly.count))")
+        try check((1.80...2.21).contains(visualOnly[0].start) && (3.45...4.05).contains(visualOnly[0].end),
+                  "cut before the first toss and after the visible exit")
+        let mergedAudio = Rally(start: 1.80, end: 7.35, score: 40, impulseCount: 4,
+                                lastImpact: 6.70, detectedImpacts: [2.72, 3.21, 6.12, 6.70])
+        let stray = Rally(start: 8, end: 9.6, score: 2, impulseCount: 1, lastImpact: 8.85, detectedImpacts: [8.85])
+        let combined = try await PointDetector.findRallies(servesVideo, duration: 12, ranges: [],
+                                                          audio: [mergedAudio, stray], table: table) { _ in }
+        try check(combined.count == 3 && combined.filter(\.visualVerified).count == 2 && combined.last == stray,
+                  "split a merged sound candidate at confirmed visual boundaries and keep uncovered sound")
+        let noServe = try await PointDetector.findRallies(pointVideo, duration: 12, ranges: [],
+                                                         audio: [], table: table) { _ in }
+        try check(noServe.isEmpty, "a crossing and exit without a visible toss do not confirm a full rally")
         let pointRally = Rally(start: 0.7, end: 1.7, score: 0, impulseCount: 0)
         let winner = try await PointDetector.scan(pointVideo, duration: 12, rallies: [pointRally],
                                                    table: table) { _ in }
@@ -327,6 +347,18 @@ struct MediaSmoke {
                   "padding the finished clip must not delay the point on the scoreboard")
     }
 
+    static func checkRallyWithReturn() throws {
+        let signals: [RallySignal] = [
+            RallySignal(time: 1, kind: .serve), RallySignal(time: 1.7, kind: .crossing),
+            RallySignal(time: 2.2, kind: .finish), RallySignal(time: 2.4, kind: .crossing),
+            RallySignal(time: 3.4, kind: .finish),
+        ]
+        let clips = PointDetector.combineRallies(signals: signals, audio: [],
+                                               scope: AnalysisRange(start: 0, end: 5))
+        try check(clips.count == 1 && clips[0].visualEnd == 3.4 && clips[0].end > 3.7,
+                  "a visible return keeps the exchange together past the apparent first finish")
+    }
+
     static func checkObliqueTable() throws {
         // Reproduce the narrow horizontal projection of the reported four-point outline.
         let corners = [
@@ -361,7 +393,8 @@ struct MediaSmoke {
                   "an oblique trace without a visible exit still needs review")
     }
 
-    static func makeVideo(_ url: URL, trackable: Bool = false, rotated: Bool = false) async throws {
+    static func makeVideo(_ url: URL, trackable: Bool = false, rotated: Bool = false,
+                          visualServes: Bool = false) async throws {
         let width = trackable ? 480 : 320
         let height = trackable ? 288 : 192
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
@@ -395,9 +428,13 @@ struct MediaSmoke {
                 let bytes = address.assumingMemoryBound(to: UInt8.self)
                 let stride = CVPixelBufferGetBytesPerRow(pixel)
                 let seconds = Double(frame) / 30
-                let moving = seconds >= 1 && seconds <= 1.64
-                let xTrack = 0.20 + (seconds - 1) * 1.12
-                let yTrack = 0.58 - abs(seconds - 1.4) * 0.50
+                let point = visualServes ? serveFixturePoint(at: seconds) :
+                    (seconds >= 1 && seconds <= 1.64
+                        ? CGPoint(x: 0.20 + (seconds - 1) * 1.12, y: 0.58 - abs(seconds - 1.4) * 0.50)
+                        : nil)
+                let moving = point != nil
+                let xTrack = point?.x ?? 0
+                let yTrack = point?.y ?? 0
                 let ballX = trackable ? Int(xTrack * Double(width)) : 14 + frame % 132
                 let ballY = trackable ? Int(yTrack * Double(height)) : 39 + Int(19 * sin(Double(frame) * 0.045))
                 for y in 0..<height {
@@ -438,6 +475,21 @@ struct MediaSmoke {
         input.markAsFinished()
         await writer.finishWriting()
         try check(writer.status == .completed, "finish fixture video")
+    }
+
+    private static func serveFixturePoint(at seconds: Double) -> CGPoint? {
+        let offset = seconds < 5 ? seconds - 2.2 : seconds - 5.6
+        let path: [(Double, CGFloat, CGFloat)] = [
+            (0.00, 0.145, 0.535), (0.17, 0.150, 0.480), (0.32, 0.160, 0.420),
+            (0.46, 0.170, 0.475), (0.55, 0.210, 0.515), (0.67, 0.310, 0.560),
+            (0.78, 0.460, 0.485), (0.94, 0.620, 0.550), (1.03, 0.690, 0.600),
+            (1.12, 0.765, 0.555), (1.35, 0.940, 0.440),
+        ]
+        for (a, b) in zip(path, path.dropFirst()) where a.0 <= offset && offset < b.0 {
+            let fraction = (offset - a.0) / (b.0 - a.0)
+            return CGPoint(x: a.1 + (b.1 - a.1) * fraction, y: a.2 + (b.2 - a.2) * fraction)
+        }
+        return nil
     }
 
     static func makeAudio(_ url: URL,

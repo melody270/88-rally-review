@@ -11,11 +11,15 @@ struct Rally: Identifiable, Equatable, Sendable {
     var included = true
     var lastImpact: Double?
     var timingEdited = false
+    var visualEnd: Double?
+    var detectedImpacts: [Double] = []
 
     static let minimumLength = 0.15
     var duration: Double { end - start }
-    var pointTime: Double { max(start, min(end, lastImpact.map { $0 + 0.18 } ?? end - 0.18)) }
-    var keepsTimingOnAnalysis: Bool { timingEdited || impulseCount == 0 }
+    var pointTime: Double { max(start, min(end, visualEnd ?? lastImpact.map { $0 + 0.18 } ?? end - 0.18)) }
+    var visualVerified: Bool { visualEnd != nil }
+    var isAutomatic: Bool { impulseCount > 0 || visualVerified }
+    var keepsTimingOnAnalysis: Bool { timingEdited || !isAutomatic }
 }
 
 struct AnalysisRange: Identifiable, Equatable, Sendable {
@@ -282,6 +286,7 @@ enum RallyDetector {
             rally.start += scope.start
             rally.end = min(scope.end, rally.end + scope.start)
             rally.lastImpact = rally.lastImpact.map { $0 + scope.start }
+            rally.detectedImpacts = rally.detectedImpacts.map { $0 + scope.start }
             return rally
         }
     }
@@ -330,28 +335,28 @@ enum RallyDetector {
         }
         if !current.isEmpty { groups.append(current) }
         let minimumImpulses = sensitivity >= 0.72 ? 2 : 3
-        let exchanges = groups.compactMap { group -> (first: Impulse, last: Impulse, count: Int)? in
-            guard let first = group.first, let last = group.last, first.time < duration else { return nil }
+        let exchanges = groups.compactMap { group -> [Impulse]? in
+            guard let first = group.first, first.time < duration else { return nil }
             // Isolated spikes need a higher threshold than an exchange with repeated impacts.
             guard group.count > 1 ||
                 (first.strength >= requiredRise + 5 && first.level >= minimumLevel + 6) else { return nil }
-            return (first, last, group.count)
+            return group
         }
         return exchanges.indices.map { index in
             let exchange = exchanges[index]
-            let first = exchange.first.time
-            let last = exchange.last.time
+            let first = exchange[0].time
+            let last = exchange[exchange.count - 1].time
             let span = last - first
             // Keep lead-in and follow-through, with neighboring clip boundaries in the quiet gap.
-            let before = index > 0 ? (exchanges[index - 1].last.time + first) / 2 + 0.04 : 0
-            let after = index + 1 < exchanges.count ? (last + exchanges[index + 1].first.time) / 2 - 0.04 : duration
+            let before = exchanges.prefix(index).last.flatMap(\.last).map { ($0.time + first) / 2 + 0.04 } ?? 0
+            let after = exchanges.suffix(from: index + 1).first.flatMap(\.first).map { (last + $0.time) / 2 - 0.04 } ?? duration
             let start = max(before, first - 1.15)
             let end = min(after, last + 1.0)
             let score = min(50, span * 5) + min(40, Double(exchange.count) * 2.6)
                 + min(10, Double(exchange.count - 1) / max(0.12, span) * 2)
             return Rally(start: start, end: end, score: score, impulseCount: exchange.count,
                          isHighlightCandidate: exchange.count >= minimumImpulses && span >= 0.35,
-                         lastImpact: last)
+                         lastImpact: last, detectedImpacts: exchange.map(\.time))
         }
     }
 }

@@ -16,6 +16,10 @@ enum ExportMode {
     case combined, separate
 }
 
+enum CalibrationAction {
+    case cutRallies, scorePoints
+}
+
 enum StudioPage: Int, CaseIterable {
     case importVideo = 1
     case selectRanges, cropFrame, editor
@@ -39,11 +43,13 @@ final class StudioModel: ObservableObject {
     @Published private(set) var scoreboard = Scoreboard()
     @Published private(set) var supplementsScore = false
     @Published private(set) var calibrationRequest: UUID?
+    private(set) var calibrationAction: CalibrationAction = .scorePoints
     @Published private(set) var pendingScoreExport: ExportMode?
     @Published private(set) var scoringTable: TableCorners?
     @Published var selectedID: UUID?
     @Published var sensitivity = 0.50
     @Published var rallyGap = RallyDetector.defaultRallyGap
+    @Published var useVideoForRallies = false
     @Published private(set) var operation: String?
     @Published private(set) var progress = 0.0
     @Published private(set) var status = ""
@@ -370,28 +376,46 @@ final class StudioModel: ObservableObject {
 
     func analyze() {
         guard showingEditor, let source, operation == nil, rangeStart == nil else { return }
+        if useVideoForRallies && scoringTable == nil {
+            requestCutCalibration()
+            return
+        }
         pausePlayback()
         let length = duration
         let setting = sensitivity
         let gap = rallyGap
         let ranges = analysisRanges
-        operation = "分析击球声"
+        let table = useVideoForRallies ? scoringTable : nil
+        operation = table == nil ? "分析击球声" : "分析画面与声音"
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let candidates = try await RallyDetector.analyze(
-                    source, duration: length, sensitivity: setting, ranges: ranges, rallyGap: gap
-                ) { [weak self] fraction in await self?.setProgress(fraction) }
+                let audio: [Rally]
+                do {
+                    audio = try await RallyDetector.analyze(
+                        source, duration: length, sensitivity: setting, ranges: ranges, rallyGap: gap
+                    ) { [weak self] fraction in await self?.setProgress(fraction * (table == nil ? 1 : 0.25)) }
+                } catch MediaError.noAudio where table != nil {
+                    audio = []
+                }
+                let candidates: [Rally]
+                if let table {
+                    candidates = try await PointDetector.findRallies(
+                        source, duration: length, ranges: ranges, audio: audio, table: table
+                    ) { [weak self] fraction in await self?.setProgress(0.25 + fraction * 0.75) }
+                } else {
+                    candidates = audio
+                }
                 try Task.checkCancellation()
-                await self?.applyAnalysis(candidates)
+                await self?.applyAnalysis(candidates, checkedVideo: table != nil)
             } catch {
                 await self?.endOperation(error)
             }
         }
     }
 
-    private func applyAnalysis(_ candidates: [Rally]) {
+    private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool) {
         let kept = rallies.filter(\.keepsTimingOnAnalysis)
         let fresh = candidates.filter { candidate in
             !kept.contains { $0.start <= candidate.pointTime && candidate.pointTime <= $0.end }
@@ -402,9 +426,16 @@ final class StudioModel: ObservableObject {
             applyModeSelection()
             editorPane = supplementsScore && !rallies.isEmpty ? .scoreboard : .rallies
         }
-        if candidates.isEmpty {
+        if checkedVideo {
+            if candidates.isEmpty {
+                status = "未检出完整轨迹或清晰击球声。可查看球台标记，或手动添加片段。"
+            } else {
+                let verified = fresh.count(where: \.visualVerified)
+                status = "画面确认 \(verified) 段，另有 \(fresh.count - verified) 段声音候选待核对。"
+            }
+        } else if candidates.isEmpty {
             status = "没有找到清晰的击球声。可以提高灵敏度，或手动添加片段。"
-        } else if clipMode == .highlights && !rallies.contains(where: { $0.impulseCount > 0 && $0.included }) {
+        } else if clipMode == .highlights && !rallies.contains(where: { $0.isAutomatic && $0.included }) {
             status = "只找到短回合。可切换到「每个回合」，或手动勾选。"
         } else {
             status = "找到 \(fresh.count) 段候选。可逐段预览，再拖动剪点、拆分或合并。"
@@ -430,15 +461,15 @@ final class StudioModel: ObservableObject {
 
     private func applyModeSelection() {
         if clipMode == .allRallies {
-            for index in rallies.indices where rallies[index].impulseCount > 0 {
+            for index in rallies.indices where rallies[index].isAutomatic {
                 rallies[index].included = true
             }
             return
         }
-        let top = Set(rallies.filter { $0.impulseCount > 0 && $0.isHighlightCandidate }.sorted {
+        let top = Set(rallies.filter { $0.isAutomatic && $0.isHighlightCandidate }.sorted {
             $0.score == $1.score ? $0.start < $1.start : $0.score > $1.score
         }.prefix(10).map(\.id))
-        for index in rallies.indices where rallies[index].impulseCount > 0 {
+        for index in rallies.indices where rallies[index].isAutomatic {
             rallies[index].included = top.contains(rallies[index].id)
         }
     }
@@ -606,7 +637,26 @@ final class StudioModel: ObservableObject {
               rallies.contains(where: {
                   !scoreboard.isNonPoint($0) && scoreboard.award(for: $0)?.automatic != false
               }) else { return }
+        calibrationAction = .scorePoints
         calibrationRequest = UUID()
+    }
+
+    func requestCutCalibration() {
+        guard showingEditor, source != nil, operation == nil, rangeStart == nil else { return }
+        pausePlayback()
+        calibrationAction = .cutRallies
+        calibrationRequest = UUID()
+    }
+
+    func completeCalibration(_ table: TableCorners) {
+        guard table.layout != nil else { return }
+        switch calibrationAction {
+        case .cutRallies:
+            scoringTable = table
+            analyze()
+        case .scorePoints:
+            detectWinners(table: table)
+        }
     }
 
     func setOpeningScore(left: Int, right: Int, leftGames: Int = 0, rightGames: Int = 0) {

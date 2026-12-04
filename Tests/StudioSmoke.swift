@@ -279,6 +279,25 @@ struct StudioSmoke {
         guard trimModel.analysisRanges == [adjusted, added], trimModel.focusedAnalysisRange == adjusted else {
             throw StateError("moving a handle changes only the focused range")
         }
+
+        let visualModel = StudioModel()
+        visualModel.requestImport(directory.appendingPathComponent("visual-serves.mov"))
+        try await waitForIdle(visualModel)
+        visualModel.openCrop()
+        visualModel.enterEditor()
+        visualModel.setClipMode(.allRallies)
+        visualModel.useVideoForRallies = true
+        visualModel.analyze()
+        guard visualModel.calibrationRequest != nil, visualModel.calibrationAction == .cutRallies,
+              visualModel.operation == nil else {
+            throw StateError("video analysis requests table calibration on its first run")
+        }
+        visualModel.completeCalibration(table)
+        try await waitForIdle(visualModel)
+        guard visualModel.includedCount == 2, visualModel.rallies.allSatisfy(\.visualVerified),
+              visualModel.scoringTable != nil else {
+            throw StateError("visual analysis starts after calibration and selects visually verified silent rallies")
+        }
         print("PASS: trim handles, multiple ranges, undo/redo, import steps, and clipping/scoring")
     }
 

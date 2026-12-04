@@ -125,9 +125,8 @@ private struct StudioView: View {
         .sheet(isPresented: $showingCalibration) {
             if let source = model.source {
                 TableCalibrationSheet(source: source, duration: model.duration, position: model.position,
-                                      previous: model.scoringTable) { table in
-                    model.detectWinners(table: table)
-                }
+                                      previous: model.scoringTable, action: model.calibrationAction,
+                                      start: model.completeCalibration)
             }
         }
     }
@@ -182,7 +181,7 @@ private struct StudioView: View {
             .disabled(model.operation != nil)
             if model.showingEditor {
                 Button {
-                    if model.rallies.contains(where: { $0.impulseCount > 0 }) {
+                    if model.rallies.contains(where: \.isAutomatic) {
                         confirmReanalysis = true
                     } else {
                         model.analyze()
@@ -494,6 +493,17 @@ private struct StudioView: View {
                      ? "默认勾选评分最高的最多 10 段。"
                      : "默认勾选全部候选，包括很短的回合。")
                     .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Toggle("结合画面识别回合", isOn: $model.useVideoForRallies)
+                        .font(.callout)
+                        .help("第一次需标记球台四角，用球的轨迹辅助识别发球和回合结束。")
+                    if model.useVideoForRallies && model.scoringTable != nil {
+                        Spacer()
+                        Button("重标球台") { model.requestCutCalibration() }
+                            .controlSize(.small)
+                    }
+                }
+                .disabled(model.operation != nil)
                 Toggle("给无比分录像补记分", isOn: Binding(
                     get: { model.supplementsScore }, set: { enabled in model.setSupplementScoring(enabled) }
                 ))
@@ -653,7 +663,7 @@ private struct StudioView: View {
                     HStack {
                         Button(model.includedCount == model.rallies.count ? "取消全选" : "全选") { model.selectAll() }
                         Button("按模式勾选") { model.resetModeSelection() }
-                            .disabled(!model.rallies.contains { $0.impulseCount > 0 })
+                            .disabled(!model.rallies.contains(where: \.isAutomatic))
                     }
                     .controlSize(.small)
                     .disabled(model.operation != nil)
@@ -709,8 +719,12 @@ private struct StudioView: View {
                         .font(.system(.callout, design: .monospaced))
                     if rally.timingEdited {
                         Text("已调整剪点").font(.caption2).foregroundStyle(.secondary)
-                    } else if rally.impulseCount == 0 {
+                    } else if rally.visualVerified {
+                        Text("画面已识别发球和结束").font(.caption2).foregroundStyle(accent)
+                    } else if !rally.isAutomatic {
                         Text("手动片段").font(.caption2).foregroundStyle(.secondary)
+                    } else if model.useVideoForRallies {
+                        Text("声音候选 · 待核对").font(.caption2).foregroundStyle(.secondary)
                     } else if !rally.isHighlightCandidate {
                         Text(rally.impulseCount == 1 ? "单次击球声 · 建议预览" : "短回合")
                             .font(.caption2).foregroundStyle(.secondary)
@@ -801,7 +815,7 @@ private struct StudioView: View {
         HStack(spacing: 12) {
             if let operation = model.operation {
                 Text(operation).font(.callout)
-                if operation == "分析击球声" || operation == "追踪回合末尾的球" || operation == "逐回合导出" {
+                if ["分析击球声", "分析画面与声音", "追踪回合末尾的球", "逐回合导出"].contains(operation) {
                     ProgressView(value: model.progress).frame(maxWidth: 180)
                 } else {
                     ProgressView().controlSize(.small)
@@ -1424,6 +1438,7 @@ private struct ScoreboardPane: View {
 private struct TableCalibrationSheet: View {
     let source: URL
     let duration: Double
+    let action: CalibrationAction
     let start: (TableCorners) -> Void
     @State private var position: Double
     @State private var corners: [CGPoint]
@@ -1433,9 +1448,11 @@ private struct TableCalibrationSheet: View {
     @State private var refresh = 0
     @Environment(\.dismiss) private var dismiss
 
-    init(source: URL, duration: Double, position: Double, previous: TableCorners?, start: @escaping (TableCorners) -> Void) {
+    init(source: URL, duration: Double, position: Double, previous: TableCorners?,
+         action: CalibrationAction, start: @escaping (TableCorners) -> Void) {
         self.source = source
         self.duration = duration
+        self.action = action
         self.start = start
         _position = State(initialValue: min(position, max(0, duration - 0.05)))
         _corners = State(initialValue: previous?.points ?? [])
@@ -1528,7 +1545,7 @@ private struct TableCalibrationSheet: View {
                 }
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("开始判分") {
+                Button(action == .cutRallies ? "开始分析画面" : "开始判分") {
                     start(table)
                     dismiss()
                 }
@@ -1540,7 +1557,7 @@ private struct TableCalibrationSheet: View {
                     .font(.caption).foregroundStyle(.orange)
             } else {
                 Text(layout == nil ? "适合固定机位和清晰白球。轨迹看不清的回合会留待确认。"
-                     : "白色虚线表示球网。若方向不对，请切换后再开始判分。")
+                     : "白色虚线表示球网。若方向不对，请切换后再继续。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
