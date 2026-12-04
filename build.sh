@@ -1,0 +1,21 @@
+#!/bin/bash
+set -euo pipefail
+
+project_dir="$(cd "$(dirname "$0")" && pwd)"
+build_dir="$project_dir/.build"
+app="$project_dir/../outputs/乒乓剪辑台.app"
+archive="$project_dir/../outputs/乒乓剪辑台-Mac.zip"
+
+mkdir -p "$build_dir/module-cache" "$app/Contents/MacOS"
+swiftc -swift-version 6 -target arm64-apple-macosx15.0 -O -parse-as-library \
+    -module-cache-path "$build_dir/module-cache" \
+    "$project_dir/Sources/FileDrop.swift" "$project_dir/Sources/Media.swift" \
+    "$project_dir/Sources/Scoreboard.swift" "$project_dir/Sources/PointDetector.swift" \
+    "$project_dir/Sources/StudioModel.swift" "$project_dir/Sources/StudioApp.swift" \
+    -o "$build_dir/RallyStudio"
+mv -f "$build_dir/RallyStudio" "$app/Contents/MacOS/RallyStudio"
+cp "$project_dir/Info.plist" "$app/Contents/Info.plist"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+ditto -c -k --keepParent "$app" "$archive"
+printf '%s\n' "$app" "$archive"

@@ -1,0 +1,475 @@
+import AVFoundation
+import Foundation
+
+struct Rally: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    var start: Double
+    var end: Double
+    let score: Double
+    let impulseCount: Int
+    var isHighlightCandidate = true
+    var included = true
+
+    var duration: Double { end - start }
+}
+
+struct AnalysisRange: Identifiable, Equatable, Sendable {
+    let start: Double
+    let end: Double
+
+    var id: Double { start }
+    var duration: Double { end - start }
+
+    static let minimumLength = 0.2
+
+    static func merged(_ ranges: [Self]) -> [Self] {
+        var result: [Self] = []
+        for range in ranges.sorted(by: { $0.start < $1.start }) {
+            if let last = result.last, range.start <= last.end {
+                result[result.count - 1] = Self(start: last.start, end: max(last.end, range.end))
+            } else {
+                result.append(range)
+            }
+        }
+        return result
+    }
+}
+
+enum MediaError: LocalizedError {
+    case noVideo, noAudio, cannotReadAudio, cannotTrackVideo, cannotExport, noSelection
+
+    var errorDescription: String? {
+        switch self {
+        case .noVideo: "没有读到可用的视频轨道。请试试其他 MP4 或 MOV 文件。"
+        case .noAudio: "这段录像没有音轨。仍然可以播放视频并手动添加片段。"
+        case .cannotReadAudio: "无法读取录像的音轨。可以尝试其他文件或手动添加片段。"
+        case .cannotTrackVideo: "无法读取这段录像的画面用于判分。"
+        case .cannotExport: "无法导出这段视频。请检查视频格式和可用磁盘空间。"
+        case .noSelection: "请先勾选要导出的片段。"
+        }
+    }
+}
+
+enum CropAspect: String, CaseIterable, Sendable {
+    case free = "自由"
+    case landscape = "16:9"
+    case portrait = "9:16"
+    case square = "1:1"
+
+    var ratio: CGFloat? {
+        switch self {
+        case .free: nil
+        case .landscape: 16.0 / 9.0
+        case .portrait: 9.0 / 16.0
+        case .square: 1
+        }
+    }
+}
+
+struct FrameCrop: Equatable, Sendable {
+    let rect: CGRect   // Normalized coordinates, measured from the top left of the upright image.
+    let aspect: CropAspect
+
+    static let fullRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    static let full = Self(rect: fullRect, aspect: .free)
+    var isFullFrame: Bool { rect == Self.fullRect }
+
+    func changingAspect(to aspect: CropAspect, in source: CGSize) -> Self {
+        guard let ratio = aspect.ratio else { return Self(rect: rect, aspect: .free) }
+        let normalizedRatio = ratio * source.height / source.width
+        let width = min(1, normalizedRatio)
+        let height = min(1, 1 / normalizedRatio)
+        let x = min(max(0, rect.midX - width / 2), 1 - width)
+        let y = min(max(0, rect.midY - height / 2), 1 - height)
+        return Self(rect: CGRect(x: x, y: y, width: width, height: height), aspect: aspect)
+    }
+}
+
+struct VideoGeometry: Sendable {
+    let naturalSize: CGSize
+    let orientation: CGAffineTransform
+    let frameRate: Float
+
+    var uprightBounds: CGRect {
+        CGRect(origin: .zero, size: naturalSize).applying(orientation).standardized
+    }
+
+    func renderSize(for crop: FrameCrop) -> CGSize {
+        let size = uprightBounds.size
+        if crop.isFullFrame {
+            return CGSize(width: ceil(size.width / 2) * 2, height: ceil(size.height / 2) * 2)
+        }
+        return CGSize(width: max(2, floor(size.width * crop.rect.width / 2 + 0.000001) * 2),
+                      height: max(2, floor(size.height * crop.rect.height / 2 + 0.000001) * 2))
+    }
+
+    func composition(trackID: CMPersistentTrackID, crop: FrameCrop, duration: CMTime) -> AVMutableVideoComposition {
+        let bounds = uprightBounds
+        var transform = orientation
+        transform.tx -= bounds.minX + crop.rect.minX * bounds.width
+        transform.ty -= bounds.minY + crop.rect.minY * bounds.height
+
+        let layer = AVMutableVideoCompositionLayerInstruction()
+        layer.trackID = trackID
+        layer.setTransform(transform, at: .zero)
+        let instruction = AVMutableVideoCompositionInstruction()
+        instruction.timeRange = CMTimeRange(start: .zero, duration: duration)
+        instruction.layerInstructions = [layer]
+
+        let composition = AVMutableVideoComposition()
+        composition.renderSize = renderSize(for: crop)
+        let fps = frameRate.isFinite && frameRate > 0 ? min(120, Double(frameRate)) : 30
+        composition.frameDuration = CMTime(seconds: 1 / fps, preferredTimescale: 60_000)
+        composition.instructions = [instruction]
+        return composition
+    }
+}
+
+struct VideoInfo: Sendable {
+    let duration: CMTime
+    let trackID: CMPersistentTrackID
+    let geometry: VideoGeometry
+
+    static func load(_ url: URL) async throws -> Self {
+        let asset = AVURLAsset(url: url)
+        let duration = try await asset.load(.duration)
+        guard duration.seconds.isFinite, duration.seconds > 0,
+              let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw MediaError.noVideo
+        }
+        let (size, transform, rate) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate)
+        let geometry = VideoGeometry(naturalSize: size, orientation: transform, frameRate: rate)
+        let upright = geometry.uprightBounds.size
+        guard upright.width.isFinite, upright.height.isFinite,
+              upright.width > 0, upright.height > 0 else { throw MediaError.noVideo }
+        return Self(duration: duration, trackID: track.trackID, geometry: geometry)
+    }
+}
+
+func videoDuration(_ url: URL) async throws -> Double {
+    try await VideoInfo.load(url).duration.seconds
+}
+
+enum RallyDetector {
+    static let sampleRate = 16_000.0
+    static let windowSamples = 128
+    static let windowSeconds = Double(windowSamples) / sampleRate
+
+    static func analyze(
+        _ url: URL,
+        duration: Double,
+        sensitivity: Double,
+        ranges: [AnalysisRange] = [],
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> [Rally] {
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
+            throw MediaError.noAudio
+        }
+        let scopes = ranges.isEmpty ? [AnalysisRange(start: 0, end: duration)] : AnalysisRange.merged(ranges)
+        let total = scopes.reduce(0) { $0 + $1.duration }
+        var elapsed = 0.0
+        var result: [Rally] = []
+        for scope in scopes {
+            try Task.checkCancellation()
+            let before = elapsed
+            let local = try await scan(asset, track: track, scope: scope, sensitivity: sensitivity) { fraction in
+                await progress((before + fraction * scope.duration) / total)
+            }
+            result += local
+            elapsed += scope.duration
+            await progress(min(1, elapsed / total))
+        }
+        return result
+    }
+
+    /// Read only the requested source interval and keep a small energy envelope in memory.
+    private static func scan(
+        _ asset: AVURLAsset,
+        track: AVAssetTrack,
+        scope: AnalysisRange,
+        sensitivity: Double,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> [Rally] {
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = CMTimeRange(
+            start: CMTime(seconds: scope.start, preferredTimescale: 60_000),
+            end: CMTime(seconds: scope.end, preferredTimescale: 60_000)
+        )
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ])
+        guard reader.canAdd(output) else { throw MediaError.cannotReadAudio }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? MediaError.cannotReadAudio }
+        defer { if reader.status == .reading { reader.cancelReading() } }
+
+        var envelope: [Float] = []
+        var scratch: [Int16] = []
+        var sampleIndex = 0
+        var sum: Float = 0
+        var previous: Float = 0
+        var high: Float = 0
+        var lastReport = -1.0
+        let maximumSamples = Int((scope.duration * sampleRate).rounded(.up))
+
+        while let buffer = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            guard let block = buffer.dataBuffer else { continue }
+            let count = CMBlockBufferGetDataLength(block) / MemoryLayout<Int16>.size
+            guard count > 0 else { continue }
+            if scratch.count < count { scratch = Array(repeating: 0, count: count) }
+            let status = scratch.withUnsafeMutableBytes { bytes in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count * 2,
+                                           destination: bytes.baseAddress!)
+            }
+            guard status == kCMBlockBufferNoErr else { throw MediaError.cannotReadAudio }
+            let timestamp = buffer.presentationTimeStamp.seconds - scope.start
+            let offset = timestamp.isFinite ? Int((timestamp * sampleRate).rounded()) : sampleIndex
+            let skip = min(count, max(0, -offset))
+            if skip < count {
+                // Fill gaps in the audio so timestamps remain relative to the source video.
+                let expectedIndex = min(maximumSamples, max(0, offset))
+                if expectedIndex - sampleIndex > windowSamples * 2 {
+                    let firstWindow = expectedIndex / windowSamples
+                    if firstWindow > envelope.count {
+                        envelope.append(contentsOf: repeatElement(-120, count: firstWindow - envelope.count))
+                    }
+                    sampleIndex = firstWindow * windowSamples
+                    sum = 0
+                    previous = 0
+                    high = 0
+                }
+            }
+            let stop = skip + max(0, min(count - skip, maximumSamples - sampleIndex))
+            for raw in scratch[skip..<stop] {
+                let value = Float(raw) / 32_768
+                high = 0.70 * (high + value - previous)
+                previous = value
+                sum += high * high
+                sampleIndex += 1
+                if sampleIndex.isMultiple(of: windowSamples) {
+                    envelope.append(10 * log10(max(1e-12, sum / Float(windowSamples))))
+                    sum = 0
+                }
+            }
+            let fraction = min(0.96, Double(sampleIndex) / sampleRate / scope.duration * 0.96)
+            if fraction - lastReport >= 0.025 {
+                await progress(fraction)
+                lastReport = fraction
+            }
+        }
+        try Task.checkCancellation()
+        guard reader.status == .completed else { throw reader.error ?? MediaError.cannotReadAudio }
+        return candidates(envelope, duration: scope.duration, sensitivity: sensitivity).map { candidate in
+            var rally = candidate
+            rally.start += scope.start
+            rally.end = min(scope.end, rally.end + scope.start)
+            return rally
+        }
+    }
+
+    static func candidates(_ envelope: [Float], duration: Double, sensitivity: Double) -> [Rally] {
+        guard envelope.count > 5 else { return [] }
+        let sensitivity = min(1, max(0, sensitivity))
+        let blockSize = 250
+        let baseline: [Float] = stride(from: 0, to: envelope.count, by: blockSize).map { start in
+            let block = envelope[start..<min(start + blockSize, envelope.count)].sorted()
+            return block[block.count / 2]
+        }
+        typealias Impulse = (time: Double, strength: Float, level: Float)
+        var impulses: [Impulse] = []
+        let requiredRise = Float(13 - sensitivity * 7)
+        let minimumLevel = Float(-50 - sensitivity * 13)
+        for index in 3..<(envelope.count - 2) {
+            let level = envelope[index]
+            let background = baseline[index / blockSize]
+            let recent = min(envelope[index - 2], envelope[index - 3])
+            guard level >= minimumLevel,
+                  level - background >= requiredRise,
+                  level - recent >= requiredRise - 2,
+                  level >= envelope[index - 1],
+                  level > envelope[index + 1],
+                  level >= envelope[index + 2] else { continue }
+            let time = (Double(index) + 0.5) * windowSeconds
+            let strength = level - background
+            if let last = impulses.last, time - last.time < 0.12 {
+                if strength > last.strength { impulses[impulses.count - 1] = (time, strength, level) }
+            } else {
+                impulses.append((time, strength, level))
+            }
+        }
+
+        var groups: [[Impulse]] = []
+        var current: [Impulse] = []
+        for impulse in impulses {
+            if let last = current.last, impulse.time - last.time > 0.95 + sensitivity * 0.5 {
+                groups.append(current)
+                current = []
+            }
+            current.append(impulse)
+        }
+        if !current.isEmpty { groups.append(current) }
+        let minimumImpulses = sensitivity >= 0.72 ? 2 : 3
+        return groups.compactMap { group in
+            guard let first = group.first, let last = group.last, first.time < duration else { return nil }
+            // Isolated spikes need a higher threshold than an exchange with repeated impacts.
+            guard group.count > 1 ||
+                (first.strength >= requiredRise + 5 && first.level >= minimumLevel + 6) else { return nil }
+            let span = last.time - first.time
+            let highlight = group.count >= minimumImpulses && span >= 0.35
+            let start = max(0, first.time - (highlight ? 0.55 : 0.66))
+            let end = min(duration, last.time + (highlight ? 0.42 : 0.52))
+            let score = min(50, span * 5) + min(40, Double(group.count) * 2.6)
+                + min(10, Double(group.count - 1) / max(0.12, span) * 2)
+            return Rally(start: start, end: end, score: score, impulseCount: group.count,
+                         isHighlightCandidate: highlight)
+        }
+    }
+}
+
+enum ClipExporter {
+    static func exportSeparate(
+        _ rallies: [Rally],
+        source: URL,
+        to parent: URL,
+        scoreboard: Scoreboard,
+        crop: FrameCrop = .full,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> URL {
+        let selected = rallies.filter(\.included).sorted {
+            $0.start == $1.start ? $0.end < $1.end : $0.start < $1.start
+        }
+        guard !selected.isEmpty else { throw MediaError.noSelection }
+        let fileManager = FileManager.default
+        let stage = parent.appendingPathComponent(".rally-parts-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: stage, withIntermediateDirectories: false)
+        defer {
+            if fileManager.fileExists(atPath: stage.path) { try? fileManager.removeItem(at: stage) }
+        }
+        let digits = max(3, String(selected.count).count)
+        for (index, rally) in selected.enumerated() {
+            try Task.checkCancellation()
+            let number = String(format: "%0*d", digits, index + 1)
+            let part = stage.appendingPathComponent("回合-\(number).mp4")
+            try await export([rally], source: source, to: part, scoreboard: scoreboard, crop: crop) { _ in }
+            await progress(Double(index + 1) / Double(selected.count))
+        }
+
+        try Task.checkCancellation()
+        let name = source.deletingPathExtension().lastPathComponent + "-逐回合"
+        for index in 1...9999 {
+            let folder = parent.appendingPathComponent(index == 1 ? name : "\(name)-\(index)", isDirectory: true)
+            do {
+                try fileManager.moveItem(at: stage, to: folder)
+                return folder
+            } catch CocoaError.fileWriteFileExists {
+                continue
+            }
+        }
+        throw MediaError.cannotExport
+    }
+
+    static func merged(_ rallies: [Rally], within available: CMTimeRange) -> [CMTimeRange] {
+        let ordered = rallies.filter(\.included).sorted { $0.start < $1.start }
+        var ranges: [CMTimeRange] = []
+        for rally in ordered {
+            let range = CMTimeRange(
+                start: CMTime(seconds: rally.start, preferredTimescale: 60_000),
+                end: CMTime(seconds: rally.end, preferredTimescale: 60_000)
+            ).intersection(available)
+            guard range.isValid, range.duration.seconds > 0 else { continue }
+            if let last = ranges.last, range.start <= last.end {
+                ranges[ranges.count - 1] = last.union(range)
+            } else {
+                ranges.append(range)
+            }
+        }
+        return ranges
+    }
+
+    static func export(
+        _ rallies: [Rally],
+        source: URL,
+        to destination: URL,
+        scoreboard: Scoreboard = Scoreboard(),
+        crop: FrameCrop = .full,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws {
+        let asset = AVURLAsset(url: source)
+        defer { withExtendedLifetime(asset) {} }
+        guard let video = try await asset.loadTracks(withMediaType: .video).first else {
+            throw MediaError.noVideo
+        }
+        let audio = try await asset.loadTracks(withMediaType: .audio).first
+        let videoRange = try await video.load(.timeRange)
+        let ranges = merged(rallies, within: videoRange)
+        guard !ranges.isEmpty else { throw MediaError.noSelection }
+
+        let composition = AVMutableComposition()
+        guard let videoTrack = composition.addMutableTrack(
+            withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid
+        ) else { throw MediaError.cannotExport }
+        let orientation = try await video.load(.preferredTransform)
+        videoTrack.preferredTransform = orientation
+        let audioTrack = audio.flatMap { _ in
+            composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        }
+        let audioRange = try await audio?.load(.timeRange)
+        var cursor = CMTime.zero
+        for range in ranges {
+            try Task.checkCancellation()
+            try videoTrack.insertTimeRange(range, of: video, at: cursor)
+            if let audio, let audioTrack, let audioRange {
+                let audible = range.intersection(audioRange)
+                if audible.isValid, audible.duration.seconds > 0 {
+                    let offset = cursor + audible.start - range.start
+                    if offset > audioTrack.timeRange.end {
+                        audioTrack.insertEmptyTimeRange(
+                            CMTimeRange(start: audioTrack.timeRange.end, end: offset)
+                        )
+                    }
+                    try audioTrack.insertTimeRange(audible, of: audio, at: offset)
+                }
+            }
+            cursor = cursor + range.duration
+        }
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality),
+              session.supportedFileTypes.contains(.mp4) else { throw MediaError.cannotExport }
+        session.shouldOptimizeForNetworkUse = true
+        if scoreboard.enabled || !crop.isFullFrame {
+            let (size, rate) = try await video.load(.naturalSize, .nominalFrameRate)
+            guard size.width > 0, size.height > 0 else { throw MediaError.cannotExport }
+            let geometry = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: rate)
+            let rendered = geometry.composition(
+                trackID: videoTrack.trackID, crop: crop, duration: cursor
+            )
+            if scoreboard.enabled {
+                ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, duration: cursor, to: rendered)
+            }
+            session.videoComposition = rendered
+        }
+
+        // Stage alongside the destination so a canceled or failed export cannot overwrite an existing file.
+        let fileManager = FileManager.default
+        let temporary = destination.deletingLastPathComponent()
+            .appendingPathComponent(".rally-edit-\(UUID().uuidString).mp4")
+        defer {
+            if fileManager.fileExists(atPath: temporary.path) { try? fileManager.removeItem(at: temporary) }
+        }
+        try await session.export(to: temporary, as: .mp4)
+        try Task.checkCancellation()
+        if fileManager.fileExists(atPath: destination.path) {
+            _ = try fileManager.replaceItemAt(destination, withItemAt: temporary)
+        } else {
+            try fileManager.moveItem(at: temporary, to: destination)
+        }
+        await progress(1)
+    }
+}
