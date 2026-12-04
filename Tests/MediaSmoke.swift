@@ -1,0 +1,431 @@
+import AVFoundation
+import Foundation
+
+@main
+struct MediaSmoke {
+    static func main() async throws {
+        try checkObliqueTable()
+        let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        FileHandle.standardError.write(Data("Fixtures: \(directory.path)\n".utf8))
+        let silent = directory.appendingPathComponent("silent.mov")
+        let audio = directory.appendingPathComponent("audio.wav")
+        let source = directory.appendingPathComponent("match.mp4")
+        let output = directory.appendingPathComponent("highlights.mp4")
+        let pointVideo = directory.appendingPathComponent("point.mov")
+        let pointAudio = directory.appendingPathComponent("point.wav")
+        let pointMatch = directory.appendingPathComponent("point-match.mp4")
+        let shortAudio = directory.appendingPathComponent("short.wav")
+        let shortMatch = directory.appendingPathComponent("short-match.mp4")
+        let portrait = directory.appendingPathComponent("portrait.mov")
+        try await makeVideo(silent)
+        try await makeVideo(pointVideo, trackable: true)
+        try await makeVideo(portrait, rotated: true)
+        try makeAudio(audio)
+        try makeAudio(pointAudio, hits: [0.64, 0.91, 1.20, 1.39])
+        try makeAudio(shortAudio, hits: [1.15, 3.0, 3.27, 5.0, 5.42, 5.88, 6.36, 10.2])
+        try await mux(video: silent, audio: audio, to: source)
+        try await mux(video: pointVideo, audio: pointAudio, to: pointMatch)
+        try await mux(video: silent, audio: shortAudio, to: shortMatch)
+
+        let rallies = try await RallyDetector.analyze(source, duration: 12, sensitivity: 0.5) { _ in }
+        try check(rallies.count == 2, "expected two detected rallies, got \(rallies.count)")
+        try check(rallies[0].start < 1.2 && rallies[0].end > 3.2, "first rally boundary")
+        try check(rallies[1].start < 6.1 && rallies[1].end > 8.9, "second rally boundary")
+        try check(rallies[1].score > rallies[0].score, "longer rally should rank higher")
+
+        let selected = AnalysisRange(start: 5.85, end: 8.1)
+        let scoped = try await RallyDetector.analyze(source, duration: 12, sensitivity: 0.5,
+                                                     ranges: [selected]) { _ in }
+        try check(scoped.count == 1 && scoped[0].start >= selected.start && scoped[0].end <= selected.end,
+                  "a selected interval must exclude other rallies and clamp clip boundaries")
+        let first = AnalysisRange(start: 1.0, end: 2.85)
+        let multiple = try await RallyDetector.analyze(source, duration: 12, sensitivity: 0.5,
+                                                       ranges: [selected, first]) { _ in }
+        try check(multiple.count == 2 && multiple[0].start >= first.start &&
+                  multiple[0].end <= first.end && multiple[1].start >= selected.start,
+                  "disjoint intervals retain source timestamps")
+        let quiet = try await RallyDetector.analyze(source, duration: 12, sensitivity: 0.5,
+                                                    ranges: [AnalysisRange(start: 4, end: 5.5)]) { _ in }
+        try check(quiet.isEmpty, "audio from outside an empty selection must not create candidates")
+
+        let excluded = Rally(start: 4, end: 5, score: 0, impulseCount: 0, included: false)
+        let overlap = Rally(start: 2, end: 4, score: 0, impulseCount: 0)
+        try await ClipExporter.export(rallies + [excluded, overlap], source: source, to: output) { _ in }
+        let result = AVURLAsset(url: output)
+        let actual = try await result.load(.duration).seconds
+        let expected = 4 - rallies[0].start + rallies[1].duration
+        try check(abs(actual - expected) < 0.15, "expected about \(expected) seconds, got \(actual)")
+        let audioTracks = try await trackCount(output, type: .audio)
+        try check(audioTracks == 1, "export keeps audio")
+        let videoTracks = try await trackCount(output, type: .video)
+        try check(videoTracks == 1, "export keeps video")
+
+        do {
+            _ = try await RallyDetector.analyze(silent, duration: 12, sensitivity: 0.5) { _ in }
+            throw TestFailure("expected a missing-audio error")
+        } catch MediaError.noAudio {}
+        let manual = directory.appendingPathComponent("manual.mp4")
+        try await ClipExporter.export([overlap], source: silent, to: manual) { _ in }
+        let manualDuration = try await AVURLAsset(url: manual).load(.duration).seconds
+        try check(abs(manualDuration - 2) < 0.1, "manual export works on silent video")
+
+        // Verify overwriting an existing export works only after a new file is rendered.
+        try await ClipExporter.export([overlap], source: silent, to: output) { _ in }
+        let replacementDuration = try await AVURLAsset(url: output).load(.duration).seconds
+        try check(abs(replacementDuration - 2) < 0.1, "replacement should contain the new cut")
+
+        let scored = directory.appendingPathComponent("scoreboard.mp4")
+        var board = Scoreboard()
+        board.enabled = true
+        board.leftName = "选手甲"
+        board.rightName = "选手乙"
+        guard let graphic = ScoreboardRendering.image(left: board.leftName, right: board.rightName, score: MatchScore()),
+              let topRow = graphic.cropping(to: CGRect(x: 40, y: 25, width: 1, height: 1)),
+              let bottomRow = graphic.cropping(to: CGRect(x: 40, y: 120, width: 1, height: 1)) else {
+            throw TestFailure("scoreboard artwork rows")
+        }
+        let topAlpha = try pixels(topRow)[3]
+        let bottomAlpha = try pixels(bottomRow)[3]
+        try check(topAlpha == 255 && bottomAlpha == 255, "both name rows have a complete opaque plate")
+        board.set(MatchScore(left: 1, right: 0), at: 2)
+        board.set(MatchScore(left: 2, right: 0), at: 5)
+        board.set(MatchScore(left: 2, right: 1), at: 7.5)
+        let cuts = [Rally(start: 0.5, end: 3.5, score: 0, impulseCount: 0),
+                    Rally(start: 6, end: 10, score: 0, impulseCount: 0)]
+        try await ClipExporter.export(cuts, source: source, to: scored, scoreboard: board) { _ in }
+        let scoredAsset = AVURLAsset(url: scored)
+        let cues = board.timeline(for: ClipExporter.merged(cuts, within: CMTimeRange(
+            start: .zero, duration: CMTime(value: 12, timescale: 1)
+        )))
+        try check(cues == [
+            ScoreCue(time: 0, score: MatchScore()),
+            ScoreCue(time: 1.5, score: MatchScore(left: 1, right: 0)),
+            ScoreCue(time: 3, score: MatchScore(left: 2, right: 0)),
+            ScoreCue(time: 4.5, score: MatchScore(left: 2, right: 1)),
+        ], "score changes must move to the right timestamps after cuts")
+        var opening = Scoreboard()
+        opening.openingScore = MatchScore(left: 6, right: 4)
+        let openingCue = opening.timeline(for: [CMTimeRange(
+            start: CMTime(value: 6, timescale: 1), duration: CMTime(value: 1, timescale: 1)
+        )]).first
+        try check(openingCue?.score == MatchScore(left: 6, right: 4),
+                  "a clip cut from mid-match must carry the entered opening score")
+        let head = try await pixels(scoredAsset, at: 0.5)
+        let afterPoint = try await pixels(scoredAsset, at: 2)
+        let afterCut = try await pixels(scoredAsset, at: 3.5)
+        let original = try await pixels(AVURLAsset(url: source), at: 1)
+        try check(zip(head, original).filter { abs(Int($0) - Int($1)) > 40 }.count > 500,
+                  "the final video contains the visible scoreboard")
+        try check(zip(head, afterPoint).filter { abs(Int($0) - Int($1)) > 35 }.count > 12,
+                  "the exported score changes during a clip")
+        try check(zip(afterPoint, afterCut).filter { abs(Int($0) - Int($1)) > 35 }.count > 12,
+                  "the exported score follows cuts")
+        let untouched = try await pixels(scoredAsset, at: 0.5, placement: .bottomLeft)
+        let originalBottom = try await pixels(AVURLAsset(url: source), at: 1, placement: .bottomLeft)
+        try check(zip(untouched, originalBottom).filter { abs(Int($0) - Int($1)) > 40 }.count < 30,
+                  "default top-right scoreboard leaves the bottom-left corner clear")
+
+        let portraitOutput = directory.appendingPathComponent("portrait-with-score.mp4")
+        try await ClipExporter.export([cuts[0]], source: portrait, to: portraitOutput, scoreboard: board) { _ in }
+        let portraitAsset = AVURLAsset(url: portraitOutput)
+        let portraitFrame = try await frame(portraitAsset, at: 0.5)
+        try check(portraitFrame.height > portraitFrame.width, "scoreboard export preserves portrait orientation")
+        let portraitScore = try await pixels(portraitAsset, at: 0.5, placement: .topRight)
+        let portraitOriginal = try await pixels(AVURLAsset(url: portrait), at: 1, placement: .topRight)
+        try check(zip(portraitScore, portraitOriginal).filter { abs(Int($0) - Int($1)) > 40 }.count > 180,
+                  "the default scoreboard is inside the top right of the portrait image")
+
+        let sourceFrame = try await frame(AVURLAsset(url: source), at: 1)
+        let sourceRegion = CGRect(x: 48, y: 28, width: 176, height: 96)
+        let landscapeCrop = FrameCrop(rect: CGRect(
+            x: sourceRegion.minX / CGFloat(sourceFrame.width), y: sourceRegion.minY / CGFloat(sourceFrame.height),
+            width: sourceRegion.width / CGFloat(sourceFrame.width), height: sourceRegion.height / CGFloat(sourceFrame.height)
+        ), aspect: .free)
+        let cropped = directory.appendingPathComponent("cropped.mp4")
+        try await ClipExporter.export(cuts, source: source, to: cropped, crop: landscapeCrop) { _ in }
+        try verifyCrop(try await frame(AVURLAsset(url: cropped), at: 0.5), matches: sourceFrame, region: sourceRegion)
+        let croppedDuration = try await videoDuration(cropped)
+        let croppedAudio = try await trackCount(cropped, type: .audio)
+        try check(abs(croppedDuration - 7) < 0.1 && croppedAudio == 1, "crop keeps the cut duration and audio")
+
+        let rotatedSource = try await frame(AVURLAsset(url: portrait), at: 1)
+        let rotatedRegion = CGRect(x: 32, y: 48, width: 144, height: 144)
+        let portraitCrop = FrameCrop(rect: CGRect(
+            x: rotatedRegion.minX / CGFloat(rotatedSource.width), y: rotatedRegion.minY / CGFloat(rotatedSource.height),
+            width: rotatedRegion.width / CGFloat(rotatedSource.width), height: rotatedRegion.height / CGFloat(rotatedSource.height)
+        ), aspect: .square)
+        let croppedPortrait = directory.appendingPathComponent("cropped-portrait.mp4")
+        let scoredCrop = directory.appendingPathComponent("cropped-portrait-with-score.mp4")
+        try await ClipExporter.export([cuts[0]], source: portrait, to: croppedPortrait, crop: portraitCrop) { _ in }
+        try await ClipExporter.export(
+            [cuts[0]], source: portrait, to: scoredCrop, scoreboard: board, crop: portraitCrop
+        ) { _ in }
+        let rotatedCropAsset = AVURLAsset(url: croppedPortrait)
+        try verifyCrop(try await frame(rotatedCropAsset, at: 0.5), matches: rotatedSource, region: rotatedRegion)
+        let cropCorner = try await pixels(rotatedCropAsset, at: 0.5, placement: .topRight)
+        let scoredCropCorner = try await pixels(AVURLAsset(url: scoredCrop), at: 0.5, placement: .topRight)
+        try check(zip(cropCorner, scoredCropCorner).filter { abs(Int($0) - Int($1)) > 40 }.count > 160,
+                  "scoreboard is placed relative to the cropped portrait frame")
+        let table = testTable()
+        let pointRally = Rally(start: 0.7, end: 1.7, score: 0, impulseCount: 0)
+        let winner = try await PointDetector.scan(pointVideo, duration: 12, rallies: [pointRally],
+                                                   table: table) { _ in }
+        try check(winner[pointRally.id] == .left, "the visible unreturned ball from the left must award the left side")
+        let unknown = try await PointDetector.scan(silent, duration: 12, rallies: [pointRally],
+                                                    table: table) { _ in }
+        try check(unknown.isEmpty, "a clip without a clear unreturned white ball must stay unscored")
+        let detectedRallies = try await RallyDetector.analyze(pointMatch, duration: 12, sensitivity: 0.5) { _ in }
+        let detectedPoints = try await PointDetector.scan(pointMatch, duration: 12, rallies: detectedRallies,
+                                                           table: table) { _ in }
+        try check(detectedRallies.count == 1 && detectedPoints.values.first == .left,
+                  "detect a rally and score the visible winner directly from a raw clip")
+
+        var coverage = try await RallyDetector.analyze(shortMatch, duration: 12, sensitivity: 0.5) { _ in }
+        try check(coverage.map(\.impulseCount) == [1, 2, 4, 1], "retain one-hit and two-hit clips")
+        try check(coverage.filter(\.isHighlightCandidate).count == 1, "short hits should not fill the highlight shortlist")
+        coverage[1].included = false
+        let existing = directory.appendingPathComponent("short-match-逐回合", isDirectory: true)
+        try FileManager.default.createDirectory(at: existing, withIntermediateDirectories: false)
+        let marker = existing.appendingPathComponent("existing.txt")
+        try Data("preserve".utf8).write(to: marker)
+        let exports = try await ClipExporter.exportSeparate(
+            coverage.reversed(), source: shortMatch, to: directory, scoreboard: Scoreboard(), crop: landscapeCrop
+        ) { _ in }
+        try check(exports.lastPathComponent == "short-match-逐回合-2", "never overwrite a previous folder")
+        let markerData = try Data(contentsOf: marker)
+        try check(markerData == Data("preserve".utf8), "previous export content remains untouched")
+        let names = try FileManager.default.contentsOfDirectory(atPath: exports.path).sorted()
+        try check(names == ["回合-001.mp4", "回合-002.mp4", "回合-003.mp4"], "only checked clips get separate files")
+        for (name, rally) in zip(names, coverage.filter(\.included)) {
+            let part = try await VideoInfo.load(exports.appendingPathComponent(name))
+            try check(abs(part.duration.seconds - rally.duration) < 0.15, "separate clips keep source order and duration")
+            try check(part.geometry.uprightBounds.size == sourceRegion.size, "each separate export applies the crop")
+        }
+        print("PASS: all rallies, scoreboard rendering, and cropped separate/combined exports")
+    }
+
+    static func check(_ condition: Bool, _ message: String) throws {
+        if !condition { throw TestFailure(message) }
+    }
+
+    static func trackCount(_ url: URL, type: AVMediaType) async throws -> Int {
+        try await AVURLAsset(url: url).loadTracks(withMediaType: type).count
+    }
+
+    static func frame(_ asset: AVURLAsset, at time: Double) async throws -> CGImage {
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        return try await generator.image(at: CMTime(seconds: time, preferredTimescale: 60_000)).image
+    }
+
+    static func verifyCrop(_ actual: CGImage, matches source: CGImage, region: CGRect) throws {
+        try check(CGSize(width: actual.width, height: actual.height) == region.size, "output crop dimensions")
+        guard let expected = source.cropping(to: region) else { throw TestFailure("expected crop region") }
+        let actualBytes = try pixels(actual)
+        let expectedBytes = try pixels(expected)
+        let different = zip(actualBytes, expectedBytes).filter { abs(Int($0) - Int($1)) > 32 }.count
+        try check(different < actualBytes.count / 60,
+                  "cropped pixels match the selected source region (\(different) different channels)")
+    }
+
+    static func pixels(_ asset: AVURLAsset, at time: Double,
+                       placement: ScoreboardPosition = .topRight) async throws -> [UInt8] {
+        let frame = try await frame(asset, at: time)
+        let region = placement.rect(in: CGSize(width: frame.width, height: frame.height)).integral
+        guard let area = frame.cropping(to: region) else {
+            throw TestFailure("scoreboard pixel region")
+        }
+        return try pixels(area)
+    }
+
+    static func pixels(_ area: CGImage) throws -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: area.width * area.height * 4)
+        try bytes.withUnsafeMutableBytes { raw in
+            guard let context = CGContext(data: raw.baseAddress, width: area.width, height: area.height,
+                bitsPerComponent: 8, bytesPerRow: area.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw TestFailure("pixel decoder") }
+            context.draw(area, in: CGRect(x: 0, y: 0, width: area.width, height: area.height))
+        }
+        return bytes
+    }
+
+    static func testTable() -> TableCorners {
+        TableCorners(points: [
+            CGPoint(x: 0.22, y: 0.44), CGPoint(x: 0.77, y: 0.44),
+            CGPoint(x: 0.77, y: 0.66), CGPoint(x: 0.22, y: 0.66),
+        ])
+    }
+
+    static func checkObliqueTable() throws {
+        // Reproduce the narrow horizontal projection of the reported four-point outline.
+        let corners = [
+            CGPoint(x: 0.473, y: 0.554), CGPoint(x: 0.612, y: 0.587),
+            CGPoint(x: 0.432, y: 0.736), CGPoint(x: 0.229, y: 0.669),
+        ]
+        let aspect: CGFloat = 16.0 / 9
+        let table = TableCorners(points: corners, frameAspect: aspect)
+        guard let layout = table.layout else { throw TestFailure("oblique table must allow scoring") }
+        try check(layout.ends == .firstAndThird, "find the two player ends in the oblique view")
+        let left = CGPoint(x: 0.3305, y: 0.7025)
+        let right = CGPoint(x: 0.5425, y: 0.5705)
+        try check(layout.side(at: left) == .left && layout.side(at: right) == .right, "classify across the net")
+        let reversed = TableCorners(points: Array(corners.reversed()), frameAspect: aspect)
+        try check(reversed.layout?.side(at: left) == .left, "clockwise or counterclockwise marking gives the same end")
+        let crossed = TableCorners(points: [corners[0], corners[2], corners[1], corners[3]], frameAspect: aspect)
+        try check(crossed.layout == nil, "crossed edges must be corrected before scoring")
+        let flipped = TableCorners(points: corners, frameAspect: aspect, ends: layout.ends.other)
+        try check(flipped.layout?.ends == .secondAndFourth, "manual net direction overrides the guess")
+
+        let trace = (0...26).map { i -> BallSample in
+            let fraction = CGFloat(i) / 20
+            let lift = min(0.052, 0.28 * abs(fraction - 0.70))
+            return BallSample(time: 1 + Double(i) / 30, point: CGPoint(
+                x: left.x + (right.x - left.x) * fraction,
+                y: left.y + (right.y - left.y) * fraction - lift
+            ))
+        }
+        try check(PointDetector.winner(in: trace, table: layout, rallyEnd: 1.72) == .left,
+                  "an oblique crossing, bounce and exit scores for the left player")
+        try check(PointDetector.winner(in: Array(trace.prefix(18)), table: layout, rallyEnd: 1.72) == nil,
+                  "an oblique trace without a visible exit still needs review")
+    }
+
+    static func makeVideo(_ url: URL, trackable: Bool = false, rotated: Bool = false) async throws {
+        let width = trackable ? 480 : 320
+        let height = trackable ? 288 : 192
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
+        ])
+        if rotated {
+            input.transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: CGFloat(height), ty: 0)
+        }
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+        ])
+        writer.add(input)
+        guard writer.startWriting() else {
+            throw TestFailure("start fixture video: \(String(describing: writer.error))")
+        }
+        writer.startSession(atSourceTime: .zero)
+        guard let pool = adaptor.pixelBufferPool else { throw TestFailure("fixture pixel buffer pool") }
+        for frame in 0..<360 {
+            while !input.isReadyForMoreMediaData {
+                try check(writer.status == .writing, "fixture video writer stopped")
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            var pixel: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixel)
+            guard let pixel else { throw TestFailure("fixture pixel buffer") }
+            CVPixelBufferLockBaseAddress(pixel, [])
+            if let address = CVPixelBufferGetBaseAddress(pixel) {
+                let bytes = address.assumingMemoryBound(to: UInt8.self)
+                let stride = CVPixelBufferGetBytesPerRow(pixel)
+                let seconds = Double(frame) / 30
+                let moving = seconds >= 1 && seconds <= 1.64
+                let xTrack = 0.20 + (seconds - 1) * 1.12
+                let yTrack = 0.58 - abs(seconds - 1.4) * 0.50
+                let ballX = trackable ? Int(xTrack * Double(width)) : 14 + frame % 132
+                let ballY = trackable ? Int(yTrack * Double(height)) : 39 + Int(19 * sin(Double(frame) * 0.045))
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let color: (UInt8, UInt8, UInt8)
+                        let artX = trackable ? x : x / 2
+                        let artY = trackable ? y : y / 2
+                        let distance = (artX - ballX) * (artX - ballX) + (artY - ballY) * (artY - ballY)
+                        if trackable {
+                            if moving && distance <= 5 {
+                                color = (255, 255, 255)
+                            } else if x > 106 && x < 369 && y > 126 && y < 190 {
+                                color = (120, 95, 25)
+                            } else {
+                                color = (66, 82, 69)
+                            }
+                        } else if distance <= 22 {
+                            color = (30, 151, 255)
+                        } else if artX == 79 || artX == 80 || artY == 24 || artY == 71 {
+                            color = (255, 248, 230)
+                        } else if artY > 24 && artY < 71 {
+                            color = (199, 139, 39)
+                        } else {
+                            color = (135, 176, 93)
+                        }
+                        let index = y * stride + x * 4
+                        bytes[index] = color.0
+                        bytes[index + 1] = color.1
+                        bytes[index + 2] = color.2
+                        bytes[index + 3] = 255
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pixel, [])
+            try check(adaptor.append(pixel, withPresentationTime: CMTime(value: Int64(frame), timescale: 30)),
+                      "append fixture frame")
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        try check(writer.status == .completed, "finish fixture video")
+    }
+
+    static func makeAudio(_ url: URL,
+                          hits: [Double] = [1.20, 1.68, 2.15, 2.62, 3.18, 6.10, 6.50, 7.05, 7.52, 8.0, 8.50, 8.88]) throws {
+        let sampleRate = 16_000
+        var samples = [Int16](repeating: 0, count: sampleRate * 12)
+        for hit in hits {
+            let start = Int(hit * Double(sampleRate))
+            for index in 0..<108 {
+                let decay = exp(-Double(index) / 25)
+                samples[start + index] = Int16(20_000 * decay * sin(Double(index) * 1.27))
+            }
+        }
+
+        var wav = Data()
+        func append<T: FixedWidthInteger>(_ value: T) {
+            var littleEndian = value.littleEndian
+            withUnsafeBytes(of: &littleEndian) { wav.append(contentsOf: $0) }
+        }
+        wav.append(contentsOf: "RIFF".utf8)
+        append(UInt32(36 + samples.count * 2))
+        wav.append(contentsOf: "WAVEfmt ".utf8)
+        append(UInt32(16))
+        append(UInt16(1))
+        append(UInt16(1))
+        append(UInt32(sampleRate))
+        append(UInt32(sampleRate * 2))
+        append(UInt16(2))
+        append(UInt16(16))
+        wav.append(contentsOf: "data".utf8)
+        append(UInt32(samples.count * 2))
+        for sample in samples { append(sample) }
+        try wav.write(to: url)
+    }
+
+    static func mux(video: URL, audio: URL, to result: URL) async throws {
+        let composition = AVMutableComposition()
+        let length = CMTimeRange(start: .zero, duration: CMTime(value: 12, timescale: 1))
+        let videoAsset = AVURLAsset(url: video)
+        let audioAsset = AVURLAsset(url: audio)
+        defer { withExtendedLifetime((videoAsset, audioAsset)) {} }
+        for (asset, type) in [(videoAsset, AVMediaType.video), (audioAsset, AVMediaType.audio)] {
+            guard let input = try await asset.loadTracks(withMediaType: type).first,
+                  let output = composition.addMutableTrack(withMediaType: type,
+                                                           preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw TestFailure("fixture track")
+            }
+            try output.insertTimeRange(length, of: input, at: .zero)
+        }
+        guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
+            throw TestFailure("fixture exporter")
+        }
+        try await exporter.export(to: result, as: .mp4)
+    }
+}
+
+private struct TestFailure: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
+}

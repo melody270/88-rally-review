@@ -1,0 +1,270 @@
+import AVFoundation
+import Foundation
+
+@main @MainActor
+struct StudioSmoke {
+    static func main() async throws {
+        let model = StudioModel()
+        let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let match = directory.appendingPathComponent("match.mp4")
+        let urlProvider = NSItemProvider(object: match as NSURL)
+        let bytesProvider = NSItemProvider(item: match.dataRepresentation as NSData, typeIdentifier: FileDrop.type)
+        let droppedURL = try await FileDrop.resolve(urlProvider)
+        let droppedBytes = try await FileDrop.resolve(bytesProvider)
+        guard droppedURL == match, droppedBytes == match else { throw StateError("file URL drag data") }
+        guard !model.showingEditor else { throw StateError("initial import page") }
+        model.requestImport(droppedURL)
+        try await waitForIdle(model)
+        guard model.page == .selectRanges, model.canContinueToCrop, abs(model.duration - 12) < 0.1 else {
+            throw StateError("import opens range selection and loads duration")
+        }
+        model.analyze()
+        guard model.operation == nil, model.rallies.isEmpty else { throw StateError("cannot analyze before confirming ranges") }
+        for _ in 0..<120 where !model.playbackReady && model.playbackFailure == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        guard model.playbackReady else { throw StateError(model.playbackFailure ?? "preview did not load") }
+
+        model.seek(to: 5.5)
+        model.markRangeStart()
+        model.openCrop()
+        guard model.page == .selectRanges, !model.canContinueToCrop else {
+            throw StateError("uncompleted range must stay on the selection page")
+        }
+        model.seek(to: 8.2)
+        model.finishRange()
+        model.seek(to: 7.5)
+        model.markRangeStart()
+        model.seek(to: 9.4)
+        model.finishRange()
+        guard model.analysisRanges == [AnalysisRange(start: 5.5, end: 9.4)] else {
+            throw StateError("overlapping analysis scopes merge")
+        }
+        model.returnToImport()
+        model.continueEditing()
+        guard model.page == .selectRanges, model.analysisRanges.count == 1 else {
+            throw StateError("return and resume keep the range selection")
+        }
+        model.openCrop()
+        model.analyze()
+        let portraitCrop = model.crop.changingAspect(to: .portrait, in: model.sourceSize)
+        guard model.page == .cropFrame, model.rallies.isEmpty, model.operation == nil,
+              model.canEnterEditor, model.analysisRanges.count == 1 else {
+            throw StateError("crop step follows selection and analysis waits for confirmation")
+        }
+        model.setCrop(portraitCrop)
+        model.undoEdit()
+        guard model.crop == .full else { throw StateError("undo restores original frame") }
+        model.redoEdit()
+        model.goBack()
+        guard model.page == .selectRanges, model.crop == portraitCrop,
+              model.player.currentItem?.videoComposition == nil else {
+            throw StateError("going back preserves crop and plays the original frame")
+        }
+        model.openCrop()
+        model.enterEditor()
+        guard model.showingEditor, model.analysisRanges.count == 1, model.rallies.isEmpty,
+              model.player.currentItem?.videoComposition?.renderSize == CGSize(width: 108, height: 192) else {
+            throw StateError("confirmed ranges are preserved entering the editor without auto-starting")
+        }
+        model.analyze()
+        try await waitForIdle(model)
+        guard model.editorPane == .rallies, model.rallies.count == 1, model.rallies[0].start >= 5.5 else {
+            throw StateError("editor must use the chosen scope")
+        }
+        model.useFullVideo()
+        model.analyze()
+        try await waitForIdle(model)
+        guard model.rallies.count == 2, model.includedCount == 2 else {
+            throw StateError("auto analysis through editor")
+        }
+        model.goBack()
+        guard model.page == .cropFrame, model.player.currentItem?.videoComposition == nil else {
+            throw StateError("returning to crop shows the original frame")
+        }
+        model.setCrop(.full)
+        model.enterEditor()
+        guard model.rallies.count == 2, model.player.currentItem?.videoComposition == nil else {
+            throw StateError("reframing does not discard detected rallies")
+        }
+        model.undoEdit()
+        guard model.crop == portraitCrop, model.player.currentItem?.videoComposition != nil else {
+            throw StateError("undo updates the editor playback crop")
+        }
+
+        model.seek(to: 4.25)
+        model.addManual()
+        model.setBoundary(start: false, to: 5.5)
+        guard let manual = model.selection, manual.impulseCount == 0,
+              abs(manual.duration - 1.25) < 0.01 else { throw StateError("manual trim") }
+        model.toggle(manual.id)
+        guard model.rallies.count == 3, model.includedCount == 2 else { throw StateError("export selection") }
+        model.undoEdit()
+        guard model.includedCount == 3 else { throw StateError("undo restores inclusion") }
+        model.redoEdit()
+        guard model.includedCount == 2 else { throw StateError("redo restores edited inclusion") }
+        model.deleteSelection()
+        model.undoEdit()
+        guard model.selection?.id == manual.id, model.rallies.count == 3 else {
+            throw StateError("undo restores removed clip")
+        }
+        model.showScoreboard(true)
+        model.setScoreboardNames(left: "小明", right: "小李")
+        model.adjustScore(left: true, by: 1)
+        guard model.liveScore.left == 1 else { throw StateError("live scoring") }
+        model.undoEdit()
+        guard model.liveScore.left == 0, model.scoreboard.enabled, model.scoreboard.leftName == "小明" else {
+            throw StateError("undo last point without clearing names")
+        }
+        model.redoEdit()
+        guard model.liveScore.left == 1 else { throw StateError("redo point") }
+        let marked = model.rallies[0]
+        model.markWinner(.right, for: marked)
+        guard model.scoreboard.award(for: marked)?.winner == .right else { throw StateError("record point winner") }
+        model.undoEdit()
+        guard model.scoreboard.award(for: marked) == nil else { throw StateError("undo winner") }
+        model.redoEdit()
+        guard model.scoreboard.award(for: marked)?.winner == .right else { throw StateError("redo winner") }
+        guard model.scoreboard.position == .topRight else { throw StateError("broadcast placement defaults to top-right") }
+        model.setScoreboardPosition(.bottomLeft)
+        guard model.scoreboard.position == .bottomLeft else { throw StateError("position changes") }
+        model.undoEdit()
+        guard model.scoreboard.position == .topRight else { throw StateError("undo restores position") }
+        model.returnToImport()
+        guard !model.showingEditor, model.source == match, model.rallies.count == 3 else {
+            throw StateError("return must keep the current edit")
+        }
+        model.continueEditing()
+        guard model.showingEditor, model.selection?.id == manual.id, model.includedCount == 2 else {
+            throw StateError("resume keeps trim and export selection")
+        }
+        model.returnToImport()
+        model.requestImport(match)
+        guard model.showingEditor, model.rallies.count == 3 else {
+            throw StateError("reopening the same source must resume")
+        }
+        let anotherVideo = directory.appendingPathComponent("silent.mov")
+        model.requestImport(anotherVideo)
+        guard model.pendingReplacement == anotherVideo, model.source == match else {
+            throw StateError("a new source requires confirmation before clearing clips")
+        }
+        model.dismissReplacement()
+        guard model.pendingReplacement == nil, model.rallies.count == 3 else {
+            throw StateError("dismissing replacement keeps edit")
+        }
+        model.requestImport(anotherVideo)
+        model.replaceVideo(with: anotherVideo)
+        try await waitForIdle(model)
+        guard model.page == .selectRanges, model.source == anotherVideo, model.rallies.isEmpty, model.crop == .full else {
+            throw StateError("confirmed replacement starts at range selection")
+        }
+        let rawMatch = directory.appendingPathComponent("point-match.mp4")
+        model.requestImport(rawMatch)
+        try await waitForIdle(model)
+        model.openCrop()
+        model.enterEditor()
+        model.setSupplementScoring(true)
+        model.setOpeningScore(left: 6, right: 4)
+        model.analyze()
+        try await waitForIdle(model)
+        guard model.supplementsScore, model.scoreboard.enabled, model.editorPane == .scoreboard,
+              model.calibrationRequest != nil, model.unconfirmedScores == 1 else {
+            throw StateError("raw-video mode enters scoring setup after analysis")
+        }
+        model.requestExport(.combined)
+        guard model.pendingScoreExport == .combined else { throw StateError("incomplete score prompts before export") }
+        model.reviewScoresBeforeExport()
+        guard model.pendingScoreExport == nil, model.editorPane == .scoreboard else {
+            throw StateError("review prompt returns to scoreboard")
+        }
+        let table = TableCorners(points: [
+            CGPoint(x: 0.22, y: 0.44), CGPoint(x: 0.77, y: 0.44),
+            CGPoint(x: 0.77, y: 0.66), CGPoint(x: 0.22, y: 0.66),
+        ])
+        model.detectWinners(table: table)
+        try await waitForIdle(model)
+        guard let detected = model.scoreboard.awards.first, detected.automatic,
+              detected.winner == .left, model.scoreboard.enabled,
+              model.scoreboard.score(at: 0) == MatchScore(left: 6, right: 4),
+              model.scoreboard.score(at: 10) == MatchScore(left: 7, right: 4),
+              model.unconfirmedScores == 0 else {
+            throw StateError("automatic scoring populates the scoreboard from the raw video")
+        }
+        model.undoEdit()
+        guard model.scoreboard.awards.isEmpty, model.unconfirmedScores == 1,
+              let rawRally = model.rallies.first else { throw StateError("undo automatic scoring") }
+        model.setNonPoint(rawRally, ignored: true)
+        model.detectWinners(table: table)
+        guard model.unconfirmedScores == 0, model.scoreboard.awards.isEmpty, model.operation == nil else {
+            throw StateError("ignored practice or false-positive clip does not change score or block export")
+        }
+        model.setNonPoint(rawRally, ignored: false)
+        model.markWinner(.right, for: rawRally)
+        guard model.scoreboard.score(at: 10) == MatchScore(left: 6, right: 5),
+              model.unconfirmedScores == 0 else { throw StateError("manual review can correct a point") }
+
+        let coverageModel = StudioModel()
+        coverageModel.requestImport(directory.appendingPathComponent("short-match.mp4"))
+        try await waitForIdle(coverageModel)
+        coverageModel.openCrop()
+        coverageModel.enterEditor()
+        coverageModel.analyze()
+        try await waitForIdle(coverageModel)
+        guard coverageModel.clipMode == .highlights, coverageModel.rallies.count == 4,
+              coverageModel.includedCount == 1 else { throw StateError("highlight defaults") }
+        let originalIDs = coverageModel.rallies.map(\.id)
+        coverageModel.setClipMode(.allRallies)
+        guard coverageModel.rallies.map(\.id) == originalIDs, coverageModel.includedCount == 4 else {
+            throw StateError("all-rallies mode includes short points without replacing clips")
+        }
+        coverageModel.undoEdit()
+        guard coverageModel.clipMode == .highlights, coverageModel.includedCount == 1 else {
+            throw StateError("undo restores clip mode and selection")
+        }
+        coverageModel.redoEdit()
+        guard coverageModel.clipMode == .allRallies, coverageModel.includedCount == 4 else {
+            throw StateError("redo restores all-rallies mode")
+        }
+        let trimModel = StudioModel()
+        trimModel.requestImport(match)
+        try await waitForIdle(trimModel)
+        trimModel.trimRange(AnalysisRange(start: 1, end: 12), replacing: nil)
+        let fromLeft = AnalysisRange(start: 1, end: 12)
+        guard trimModel.focusedAnalysisRange == fromLeft else { throw StateError("first handle commits a selection") }
+        let shortened = AnalysisRange(start: 1, end: 5)
+        trimModel.trimRange(shortened, replacing: fromLeft)
+        guard trimModel.analysisRanges == [shortened] else { throw StateError("other handle updates the same range") }
+        trimModel.undoEdit()
+        guard trimModel.focusedAnalysisRange == fromLeft else { throw StateError("undo restores the handle position") }
+        trimModel.redoEdit()
+        trimModel.seek(to: 8)
+        trimModel.addRangeNearPlayhead()
+        let added = AnalysisRange(start: 8, end: 9)
+        guard trimModel.analysisRanges == [shortened, added], trimModel.focusedAnalysisRange == added else {
+            throw StateError("new range keeps the prior selection")
+        }
+        trimModel.focusRange(shortened)
+        let adjusted = AnalysisRange(start: 2, end: 5)
+        trimModel.trimRange(adjusted, replacing: shortened)
+        guard trimModel.analysisRanges == [adjusted, added], trimModel.focusedAnalysisRange == adjusted else {
+            throw StateError("moving a handle changes only the focused range")
+        }
+        print("PASS: trim handles, multiple ranges, undo/redo, import steps, and clipping/scoring")
+    }
+
+    static func waitForIdle(_ model: StudioModel) async throws {
+        for _ in 0..<200 {
+            if model.operation == nil {
+                if let error = model.errorMessage { throw StateError(error) }
+                return
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        throw StateError("editor timed out")
+    }
+}
+
+private struct StateError: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
+}
