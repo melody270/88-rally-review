@@ -28,9 +28,9 @@ struct MatchScore: Equatable, Sendable {
         return nil
     }
 
-    mutating func adjustPoint(for side: MatchSide, by delta: Int, format: MatchFormat) {
+    mutating func adjustPoint(for side: MatchSide, by delta: Int, format: MatchFormat, markedGames: Bool = false) {
         let previousWinner = format.showsGames ? gameWinner : nil
-        if delta > 0 && format.showsGames {
+        if delta > 0 && format.showsGames && !markedGames {
             guard matchWinner == nil else { return }
             if previousWinner != nil { resetPoints(format: format) }
         }
@@ -39,6 +39,14 @@ struct MatchScore: Equatable, Sendable {
         case .right: right = min(999, max(0, right + delta))
         }
         guard format.showsGames else { return }
+        if markedGames {
+            let winner = gameWinner
+            if previousWinner != winner {
+                if let previousWinner { changeGames(for: previousWinner, by: -1) }
+                if let winner { changeGames(for: winner, by: 1) }
+            }
+            return
+        }
         if delta > 0, let winner = gameWinner {
             changeGames(for: winner, by: 1)
         } else if delta < 0, let winner = previousWinner, gameWinner != winner {
@@ -73,16 +81,27 @@ struct PointAward: Equatable, Identifiable, Sendable {
     let automatic: Bool
 }
 
+struct GamePoints: Equatable, Sendable {
+    var left = 0
+    var right = 0
+}
+
+struct GameMark: Identifiable, Equatable, Sendable {
+    let start: Double
+    var expected: GamePoints?
+    var id: Double { start }
+}
+
 enum ScoreboardPosition: String, CaseIterable, Hashable, Sendable {
     case bottomLeft = "左下", bottomRight = "右下", topLeft = "左上", topRight = "右上"
 
     static let defaultPosition: Self = .topRight
 
-    func rect(in video: CGSize, format: MatchFormat = .singleGame) -> CGRect {
+    func rect(in video: CGSize, format: MatchFormat = .singleGame, sizeFactor: CGFloat = Scoreboard.defaultSize) -> CGRect {
         guard video.width > 0, video.height > 0 else { return .zero }
         let style = ScoreboardRendering.artboard(for: format)
         let referenceWidth: CGFloat = video.width >= video.height ? 1_140 : 870
-        let scale = min(video.width / referenceWidth, video.height / 640)
+        let scale = min(video.width / referenceWidth, video.height / 640) * sizeFactor
         let width = style.width * scale, height = style.height * scale
         let xInset = video.width * 0.035, yInset = video.height * 0.052
         let x = self == .topRight || self == .bottomRight ? video.width - width - xInset : xInset
@@ -95,9 +114,9 @@ struct Scoreboard: Equatable, Sendable {
     private enum ManualChange: Equatable, Sendable {
         case point(MatchSide, Int), resetPoints
 
-        func apply(to score: inout MatchScore, format: MatchFormat) {
+        func apply(to score: inout MatchScore, format: MatchFormat, markedGames: Bool) {
             switch self {
-            case let .point(side, delta): score.adjustPoint(for: side, by: delta, format: format)
+            case let .point(side, delta): score.adjustPoint(for: side, by: delta, format: format, markedGames: markedGames)
             case .resetPoints: score.resetPoints(format: format)
             }
         }
@@ -114,9 +133,17 @@ struct Scoreboard: Equatable, Sendable {
     var format: MatchFormat = .singleGame
     var openingScore = MatchScore()
     var position: ScoreboardPosition = .defaultPosition
+    static let defaultSize: CGFloat = 0.80
+    static let sizes: ClosedRange<CGFloat> = 0.45...1.20
+    var sizeFactor = defaultSize
+    var games = [GameMark(start: 0)]
+    var onlyConfirmedPoints = false
     private var manualEntries: [ManualEntry] = []
     private(set) var awards: [PointAward] = []
     private var nonPoints: [UUID: Double] = [:]
+
+    var gameStarts: [Double] { games.dropFirst().map(\.start) }
+    func gameID(at time: Double) -> Double { games.last { $0.start <= time }?.id ?? 0 }
 
     func score(at time: Double) -> MatchScore {
         allChanges.last { $0.time <= time }?.score ?? initialScore
@@ -134,7 +161,7 @@ struct Scoreboard: Equatable, Sendable {
         let second = max(0, (time * 60).rounded(.down) / 60)
         let before = score(at: second)
         var after = before
-        change.apply(to: &after, format: format)
+        change.apply(to: &after, format: format, markedGames: games.count > 1)
         guard before != after else { return }
         if let index = manualEntries.firstIndex(where: { $0.time == second }) {
             manualEntries[index].changes.append(change)
@@ -149,15 +176,15 @@ struct Scoreboard: Equatable, Sendable {
     }
 
     func award(for rally: Rally) -> PointAward? {
-        awards.first { $0.id == rally.id } ??
-            awards.first { abs($0.time - rally.pointTime) < 0.28 }
+        awards.first { $0.id == rally.id }
     }
 
     func isNonPoint(_ rally: Rally) -> Bool {
-        nonPoints[rally.id] != nil || nonPoints.values.contains { abs($0 - rally.pointTime) < 0.28 }
+        nonPoints[rally.id] != nil
     }
 
     func isReviewed(_ rally: Rally) -> Bool { isNonPoint(rally) || award(for: rally) != nil }
+    func isConfirmed(_ rally: Rally) -> Bool { isNonPoint(rally) || award(for: rally)?.automatic == false }
 
     mutating func setWinner(_ winner: MatchSide, for rally: Rally, automatic: Bool) {
         if automatic && isNonPoint(rally) { return }
@@ -183,15 +210,24 @@ struct Scoreboard: Equatable, Sendable {
             if let award = award(for: rally) { removeAward(award.id) }
             nonPoints[rally.id] = rally.pointTime
         } else {
-            nonPoints = nonPoints.filter { $0.key != rally.id && abs($0.value - rally.pointTime) >= 0.28 }
+            nonPoints.removeValue(forKey: rally.id)
         }
     }
 
     mutating func applyInferred(_ points: [UUID: MatchSide], to rallies: [Rally]) {
-        awards.removeAll { $0.automatic }
+        let ids = Set(rallies.map(\.id))
+        awards.removeAll { $0.automatic && ids.contains($0.id) }
         for rally in rallies {
             if let winner = points[rally.id] { setWinner(winner, for: rally, automatic: true) }
         }
+    }
+
+    mutating func updateReviewTime(for rally: Rally) {
+        if let index = awards.firstIndex(where: { $0.id == rally.id }) {
+            let old = awards[index]
+            awards[index] = PointAward(id: old.id, time: rally.pointTime, winner: old.winner, automatic: old.automatic)
+        }
+        if nonPoints[rally.id] != nil { nonPoints[rally.id] = rally.pointTime }
     }
 
     private var initialScore: MatchScore {
@@ -202,22 +238,29 @@ struct Scoreboard: Equatable, Sendable {
     var cues: [ScoreCue] { buildTimeline().manual }
 
     private func buildTimeline() -> (all: [ScoreCue], manual: [ScoreCue]) {
-        var points = awards.sorted { $0.time < $1.time }[...]
+        var points = awards.filter { !onlyConfirmedPoints || !$0.automatic }.sorted { $0.time < $1.time }[...]
         var changes = manualEntries[...]
+        var games = gameStarts[...]
+        let markedGames = !games.isEmpty
         var score = initialScore
         var all: [ScoreCue] = []
         var manual: [ScoreCue] = []
-        while !points.isEmpty || !changes.isEmpty {
+        while !points.isEmpty || !changes.isEmpty || !games.isEmpty {
             let pointTime = points.first?.time ?? .infinity
             let changeTime = changes.first?.time ?? .infinity
-            if pointTime <= changeTime, let point = points.popFirst() {
+            if let gameTime = games.first, gameTime <= min(pointTime, changeTime) {
+                games.removeFirst()
+                score.left = 0
+                score.right = 0
+                all.append(ScoreCue(time: gameTime, score: score))
+            } else if pointTime <= changeTime, let point = points.popFirst() {
                 let before = score
-                score.adjustPoint(for: point.winner, by: 1, format: format)
+                score.adjustPoint(for: point.winner, by: 1, format: format, markedGames: markedGames)
                 if score != before {
                     all.append(ScoreCue(time: point.time, score: score))
                 }
             } else if let change = changes.popFirst() {
-                for action in change.changes { action.apply(to: &score, format: format) }
+                for action in change.changes { action.apply(to: &score, format: format, markedGames: markedGames) }
                 let cue = ScoreCue(time: change.time, score: score)
                 manual.append(cue)
                 all.append(cue)
@@ -266,7 +309,7 @@ enum ScoreboardRendering {
         overlay.addSublayer(video)
 
         let cues = board.timeline(for: ranges)
-        let placement = board.position.rect(in: size, format: board.format)
+        let placement = board.position.rect(in: size, format: board.format, sizeFactor: board.sizeFactor)
         let frame = CGRect(x: placement.minX, y: size.height - placement.maxY,
                            width: placement.width, height: placement.height)
         let pixelScale = min(4, max(2, ceil(frame.width / artboard(for: board.format).width)))

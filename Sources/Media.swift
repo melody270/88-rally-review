@@ -2,7 +2,7 @@ import AVFoundation
 import Foundation
 
 struct Rally: Identifiable, Equatable, Sendable {
-    let id = UUID()
+    var id = UUID()
     var start: Double
     var end: Double
     let score: Double
@@ -13,6 +13,7 @@ struct Rally: Identifiable, Equatable, Sendable {
     var timingEdited = false
     var visualEnd: Double?
     var detectedImpacts: [Double] = []
+    var excludedAsDuplicate = false
 
     static let minimumLength = 0.15
     var duration: Double { end - start }
@@ -60,13 +61,15 @@ enum MediaError: LocalizedError {
 }
 
 enum CropAspect: String, CaseIterable, Sendable {
+    case original = "原比例"
     case free = "自由"
     case landscape = "16:9"
     case portrait = "9:16"
     case square = "1:1"
 
-    var ratio: CGFloat? {
+    func ratio(in source: CGSize) -> CGFloat? {
         switch self {
+        case .original: source.width / source.height
         case .free: nil
         case .landscape: 16.0 / 9.0
         case .portrait: 9.0 / 16.0
@@ -80,11 +83,11 @@ struct FrameCrop: Equatable, Sendable {
     let aspect: CropAspect
 
     static let fullRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-    static let full = Self(rect: fullRect, aspect: .free)
+    static let full = Self(rect: fullRect, aspect: .original)
     var isFullFrame: Bool { rect == Self.fullRect }
 
     func changingAspect(to aspect: CropAspect, in source: CGSize) -> Self {
-        guard let ratio = aspect.ratio else { return Self(rect: rect, aspect: .free) }
+        guard let ratio = aspect.ratio(in: source) else { return Self(rect: rect, aspect: .free) }
         let normalizedRatio = ratio * source.height / source.width
         let width = min(1, normalizedRatio)
         let height = min(1, 1 / normalizedRatio)
@@ -159,6 +162,14 @@ func videoDuration(_ url: URL) async throws -> Double {
     try await VideoInfo.load(url).duration.seconds
 }
 
+func analysisScopes(duration: Double, ranges: [AnalysisRange], gameStarts: [Double]) -> [AnalysisRange] {
+    let ranges = ranges.isEmpty ? [AnalysisRange(start: 0, end: duration)] : AnalysisRange.merged(ranges)
+    return ranges.flatMap { range in
+        let cuts = [range.start] + gameStarts.filter { range.start < $0 && $0 < range.end } + [range.end]
+        return zip(cuts, cuts.dropFirst()).map { AnalysisRange(start: $0, end: $1) }
+    }
+}
+
 enum RallyDetector {
     static let sampleRate = 16_000.0
     static let windowSamples = 128
@@ -172,13 +183,14 @@ enum RallyDetector {
         sensitivity: Double,
         ranges: [AnalysisRange] = [],
         rallyGap: Double = defaultRallyGap,
+        gameStarts: [Double] = [],
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
         let asset = AVURLAsset(url: url)
         guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
             throw MediaError.noAudio
         }
-        let scopes = ranges.isEmpty ? [AnalysisRange(start: 0, end: duration)] : AnalysisRange.merged(ranges)
+        let scopes = analysisScopes(duration: duration, ranges: ranges, gameStarts: gameStarts)
         let total = scopes.reduce(0) { $0 + $1.duration }
         var elapsed = 0.0
         var result: [Rally] = []

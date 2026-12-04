@@ -188,6 +188,7 @@ enum PointDetector {
         ranges: [AnalysisRange],
         audio: [Rally],
         table: TableCorners,
+        gameStarts: [Double] = [],
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
         guard let layout = table.layout else { return audio }
@@ -196,7 +197,7 @@ enum PointDetector {
         let (size, orientation) = try await video.load(.naturalSize, .preferredTransform)
         guard size.width > 0, size.height > 0 else { throw MediaError.cannotTrackVideo }
         let transform = DisplayTransform(source: size, rotation: orientation)
-        let scopes = ranges.isEmpty ? [AnalysisRange(start: 0, end: duration)] : AnalysisRange.merged(ranges)
+        let scopes = analysisScopes(duration: duration, ranges: ranges, gameStarts: gameStarts)
         let total = scopes.reduce(0) { $0 + $1.duration }
         var elapsed = 0.0
         var result: [Rally] = []

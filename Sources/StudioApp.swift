@@ -49,6 +49,7 @@ private struct StudioView: View {
     @State private var confirmReanalysis = false
     @State private var dropTargeted = false
     @State private var showingCalibration = false
+    @State private var showingGameAudit = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -67,6 +68,8 @@ private struct StudioView: View {
                             selectionSidebar.frame(width: 330)
                         case .cropFrame:
                             cropSidebar.frame(width: 330)
+                        case .markGames:
+                            gameMarkerSidebar.frame(width: 330)
                         case .editor, .importVideo:
                             editorSidebar.frame(width: 330)
                         }
@@ -200,14 +203,14 @@ private struct StudioView: View {
                 .buttonStyle(.borderedProminent)
                 .fixedSize(horizontal: true, vertical: false)
                 .disabled(model.includedCount == 0 || model.operation != nil)
-                .alert("还有 \(model.unconfirmedScores) 个回合待确认", isPresented: Binding(
+                .alert("还有回合需要核对", isPresented: Binding(
                     get: { model.pendingScoreExport != nil },
                     set: { if !$0 { model.dismissScoreExport() } }
                 ), presenting: model.pendingScoreExport) { mode in
                     Button("先核对比分", role: .cancel) { model.reviewScoresBeforeExport() }
                     Button("按已记分导出") { model.chooseExportDestination(mode) }
                 } message: { _ in
-                    Text("先核对得分方，或将发球练习、误检等片段标为「不计分」，避免成片比分少计。")
+                    Text(model.exportReviewNotice ?? "请核对当前回合。")
                 }
             }
         }
@@ -220,7 +223,8 @@ private struct StudioView: View {
         switch model.page {
         case .importVideo, .selectRanges: "返回导入"
         case .cropFrame: "返回选段"
-        case .editor: "返回裁剪"
+        case .markGames: "返回裁剪"
+        case .editor: "返回分局"
         }
     }
 
@@ -228,6 +232,7 @@ private struct StudioView: View {
         switch model.resumePage {
         case .importVideo, .selectRanges: "继续选段"
         case .cropFrame: "继续裁剪"
+        case .markGames: "继续分局"
         case .editor: "继续剪辑"
         }
     }
@@ -312,6 +317,11 @@ private struct StudioView: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay {
+                if let operation = model.operation, isRallyAnalysis(operation) {
+                    RallyLoadingView(title: operation, progress: model.progress)
+                }
+            }
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(line).allowsHitTesting(false) }
             .frame(maxHeight: .infinity)
             if model.source != nil {
@@ -319,7 +329,7 @@ private struct StudioView: View {
                     RangeTrimTimeline(model: model)
                 } else if model.showingEditor, model.editorPane == .rallies, let rally = model.selection {
                     rallyTrimTimeline(rally)
-                } else if model.showingEditor {
+                } else if model.showingEditor || model.page == .markGames {
                     timeline
                 }
                 HStack {
@@ -372,7 +382,13 @@ private struct StudioView: View {
             let length = max(0.001, model.duration)
             ZStack(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 4).fill(canvas)
-                if model.editorPane == .scoreboard {
+                if model.page == .markGames {
+                    ForEach(model.scoreboard.games) { game in
+                        Rectangle().fill(accent)
+                            .frame(width: 2, height: 15)
+                            .offset(x: min(width - 2, width * game.start / length))
+                    }
+                } else if model.editorPane == .scoreboard {
                     ForEach(Array(model.scoreboard.allChanges.enumerated()), id: \.offset) { _, cue in
                         Rectangle().fill(accent)
                             .frame(width: 2, height: 11)
@@ -460,20 +476,74 @@ private struct StudioView: View {
                 Text(model.rangeStart != nil ? "请返回选段，设好终点或取消这次选段。"
                      : model.analysisRanges.isEmpty ? "应用到整段录像" : "应用到已选的 \(model.analysisRanges.count) 个片段")
                     .font(.caption).foregroundStyle(.secondary)
-                Button { model.enterEditor() } label: {
+                Button { model.openGameSetup() } label: {
                     HStack {
-                        Text(model.crop.isFullFrame ? "保留原画面，进入剪辑" : "确认裁剪，进入剪辑")
+                        Text(model.crop.isFullFrame ? "保留原画面，去分局" : "确认裁剪，去分局")
                         Spacer(minLength: 8)
                         Image(systemName: "arrow.right").accessibilityHidden(true)
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(!model.canEnterEditor)
+                .disabled(!model.canOpenGames)
             }
             .padding(12)
             .modifier(PanelStyle())
         }
+    }
+
+    private var gameMarkerSidebar: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("标记每局的起点").font(.title3.weight(.semibold))
+            Text("在原录像中找到下一局开打的位置，再添加局起点。只有一局时可以直接继续。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Picker("赛制", selection: Binding(
+                get: { model.scoreboard.format }, set: { model.setMatchFormat($0) }
+            )) {
+                ForEach(MatchFormat.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            Button {
+                model.addGameMark()
+            } label: {
+                Label("在播放位置标记新一局", systemImage: "flag")
+            }
+            .disabled(!model.canMarkGame)
+            ScrollView {
+                VStack(spacing: 7) {
+                    ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
+                        let range = model.gameRange(game)
+                        HStack {
+                            Button {
+                                model.seek(to: game.start)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("第 \(index + 1) 局").font(.callout.weight(.semibold))
+                                    Text("\(formatTime(range.start)) – \(formatTime(range.end))")
+                                        .monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            if index > 0 {
+                                Button { model.removeGameMark(game) } label: { Image(systemName: "xmark.circle") }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("移除第 \(index + 1) 局起点")
+                            }
+                        }
+                        .padding(9)
+                        .background(canvas, in: RoundedRectangle(cornerRadius: 7))
+                    }
+                }
+            }
+            Button("确认 \(model.scoreboard.games.count) 局，进入剪辑") { model.enterEditor() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(!model.canEnterEditor)
+        }
+        .padding(14)
+        .modifier(PanelStyle())
     }
 
     private var editorSidebar: some View {
@@ -632,12 +702,37 @@ private struct StudioView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let review = model.clipMode == .allRallies ? model.audit(for: model.reviewGame) : nil
+        let risky = Set((review?.duplicates ?? []).map(\.id) + (review?.crossingBoundary ?? []).map(\.id))
+        return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("回合").font(.headline)
                     Spacer()
-                    Text("\(model.rallies.count) 段").font(.caption).foregroundStyle(.secondary)
+                    Text("\(model.visibleRallies.count) 段").font(.caption).foregroundStyle(.secondary)
+                }
+                if let review {
+                    HStack {
+                        Picker("复盘局", selection: Binding(
+                            get: { model.reviewGame.id }, set: { model.showReviewGame($0) }
+                        )) {
+                            ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
+                                Text("第 \(index + 1) 局").tag(game.id)
+                            }
+                        }
+                        .labelsHidden()
+                        Button("自动判本局") { model.requestTableCalibration(game: model.reviewGame) }
+                            .disabled(review.pending.isEmpty)
+                        Button("核对本局") { showingGameAudit.toggle() }
+                            .popover(isPresented: $showingGameAudit) {
+                                GameAuditPanel(model: model, game: model.reviewGame) { showingGameAudit = false }
+                                    .id(model.reviewGame.id)
+                            }
+                    }
+                    .controlSize(.small)
+                    .disabled(model.operation != nil)
+                    Text("已确认 \(review.confirmed.left):\(review.confirmed.right) · \(review.pending.count) 段待确认")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 HStack(spacing: 10) {
                     Text("检测灵敏度").font(.caption).foregroundStyle(.secondary)
@@ -661,7 +756,7 @@ private struct StudioView: View {
                 .disabled(model.operation != nil)
                 if !model.rallies.isEmpty {
                     HStack {
-                        Button(model.includedCount == model.rallies.count ? "取消全选" : "全选") { model.selectAll() }
+                        Button(model.rallies.contains { !$0.included && !$0.excludedAsDuplicate } ? "全选全部局" : "取消全选") { model.selectAll() }
                         Button("按模式勾选") { model.resetModeSelection() }
                             .disabled(!model.rallies.contains(where: \.isAutomatic))
                     }
@@ -671,7 +766,7 @@ private struct StudioView: View {
             }
             .padding(14)
             Divider().overlay(line)
-            if model.rallies.isEmpty {
+            if model.visibleRallies.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "list.bullet.rectangle")
                         .font(.system(size: 29, weight: .light)).foregroundStyle(.tertiary)
@@ -686,15 +781,15 @@ private struct StudioView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 5) {
-                        ForEach(Array(model.rallies.enumerated()), id: \.element.id) { index, rally in
-                            row(rally, number: index + 1)
+                        ForEach(Array(model.visibleRallies.enumerated()), id: \.element.id) { index, rally in
+                            row(rally, number: index + 1, needsReview: risky.contains(rally.id))
                         }
                     }
                     .padding(9)
                 }
                 .disabled(model.operation != nil)
             }
-            if let rally = model.selection {
+            if let rally = model.selection, model.visibleRallies.contains(where: { $0.id == rally.id }) {
                 Divider().overlay(line)
                 editor(rally)
                     .disabled(model.operation != nil)
@@ -704,7 +799,7 @@ private struct StudioView: View {
         .modifier(PanelStyle())
     }
 
-    private func row(_ rally: Rally, number: Int) -> some View {
+    private func row(_ rally: Rally, number: Int, needsReview: Bool) -> some View {
         HStack(spacing: 8) {
             Button { model.toggle(rally.id) } label: {
                 Image(systemName: rally.included ? "checkmark.square.fill" : "square")
@@ -712,12 +807,15 @@ private struct StudioView: View {
                     .frame(width: 22, height: 28)
             }
             .buttonStyle(.plain)
+            .disabled(rally.excludedAsDuplicate)
             .accessibilityLabel(rally.included ? "从成片移除" : "加入成片")
             Button { model.select(rally) } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("\(number). \(formatTime(rally.start))  –  \(formatTime(rally.end))")
                         .font(.system(.callout, design: .monospaced))
-                    if rally.timingEdited {
+                    if rally.excludedAsDuplicate {
+                        Text("已排除重复").font(.caption2).foregroundStyle(.secondary)
+                    } else if rally.timingEdited {
                         Text("已调整剪点").font(.caption2).foregroundStyle(.secondary)
                     } else if rally.visualVerified {
                         Text("画面已识别发球和结束").font(.caption2).foregroundStyle(accent)
@@ -730,6 +828,20 @@ private struct StudioView: View {
                             .font(.caption2).foregroundStyle(.secondary)
                     } else {
                         Text("推荐分 \(Int(rally.score.rounded()))").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    if needsReview {
+                        Text("疑似重叠或跨局").font(.caption2).foregroundStyle(.orange)
+                    }
+                    if model.clipMode == .allRallies && !rally.excludedAsDuplicate {
+                        if let award = model.scoreboard.award(for: rally) {
+                            let name = award.winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName
+                            Text(award.automatic ? "建议 \(name) 得分" : "\(name) 得分")
+                                .font(.caption2).foregroundStyle(award.automatic ? Color.secondary : accent)
+                                .lineLimit(1)
+                        } else {
+                            Text(model.scoreboard.isNonPoint(rally) ? "不计分" : "得分待确认")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -777,10 +889,13 @@ private struct StudioView: View {
                 Button("从播放点拆分") { model.splitSelection() }
                     .disabled(!model.canSplitSelection)
                 Button("合并下一段") { model.mergeSelectionWithNext() }
-                    .disabled(next == nil)
+                    .disabled(!model.canMergeSelection)
                     .help("将两段合成一个回合，保留后一段的判分。")
             }
             .controlSize(.small)
+            if model.clipMode == .allRallies {
+                RallyScoreActions(model: model, rally: rally)
+            }
         }
         .padding(14)
     }
@@ -811,13 +926,17 @@ private struct StudioView: View {
         if let rally = model.selection { model.seek(to: start ? rally.start : rally.end) }
     }
 
+    private func isRallyAnalysis(_ operation: String) -> Bool {
+        operation == "分析击球声" || operation == "分析画面与声音" || operation == "追踪回合末尾的球"
+    }
+
     private var footer: some View {
         HStack(spacing: 12) {
             if let operation = model.operation {
                 Text(operation).font(.callout)
-                if ["分析击球声", "分析画面与声音", "追踪回合末尾的球", "逐回合导出"].contains(operation) {
+                if operation == "逐回合导出" {
                     ProgressView(value: model.progress).frame(maxWidth: 180)
-                } else {
+                } else if !isRallyAnalysis(operation) {
                     ProgressView().controlSize(.small)
                 }
                 Button("取消") { model.cancel() }.controlSize(.small)
@@ -833,7 +952,7 @@ private struct StudioView: View {
                 }
             }
             Spacer()
-            if model.page == .selectRanges || model.page == .cropFrame {
+            if model.page == .selectRanges || model.page == .cropFrame || model.page == .markGames {
                 Text(model.analysisRanges.isEmpty
                      ? "全片 · \(formatTime(model.duration))"
                      : "已选 \(model.analysisRanges.count) 个片段 · \(formatTime(model.analysisDuration))")
@@ -900,8 +1019,188 @@ private struct StudioStepStrip: View {
         case .importVideo: "选择视频"
         case .selectRanges: "选择片段"
         case .cropFrame: "裁剪视野"
-        case .editor: "分析与剪辑"
+        case .markGames: "标记分局"
+        case .editor: "剪辑与核对"
         }
+    }
+}
+
+private struct RallyLoadingView: View {
+    let title: String
+    let progress: Double
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: 12) {
+            TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { timeline in
+                let phase = reduceMotion ? 0.25 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.4) / 2.4
+                Canvas { context, size in
+                    let w = size.width, h = size.height
+                    let corners = [CGPoint(x: 0.17*w, y: 0.48*h), CGPoint(x: 0.83*w, y: 0.48*h),
+                                   CGPoint(x: 0.96*w, y: 0.82*h), CGPoint(x: 0.04*w, y: 0.82*h)]
+                    var legs = Path()
+                    for x in [0.15, 0.85] {
+                        legs.move(to: CGPoint(x: x*w, y: 0.78*h))
+                        legs.addLine(to: CGPoint(x: x*w, y: 0.97*h))
+                    }
+                    context.stroke(legs, with: .color(.secondary), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    var table = Path()
+                    table.addLines(corners)
+                    table.closeSubpath()
+                    context.fill(table, with: .color(Color(red: 0.08, green: 0.40, blue: 0.36)))
+                    context.stroke(table, with: .color(.white.opacity(0.78)), lineWidth: 1.5)
+                    var lines = Path()
+                    lines.move(to: CGPoint(x: 0.5*w, y: 0.33*h))
+                    lines.addLine(to: CGPoint(x: 0.5*w, y: 0.80*h))
+                    lines.move(to: CGPoint(x: 0.106*w, y: 0.65*h))
+                    lines.addLine(to: CGPoint(x: 0.894*w, y: 0.65*h))
+                    context.stroke(lines, with: .color(.white.opacity(0.70)), lineWidth: 1.2)
+                    let x = w * (0.12 + 0.76 * (1 - abs(2 * phase - 1)))
+                    let y = h * (0.68 - 0.53 * abs(sin(phase * 4 * .pi)))
+                    context.fill(Path(ellipseIn: CGRect(x: x - 6, y: 0.68*h, width: 12, height: 3)),
+                                 with: .color(.black.opacity(0.24)))
+                    context.fill(Path(ellipseIn: CGRect(x: x - 5, y: y - 5, width: 10, height: 10)),
+                                 with: .color(Color(red: 1, green: 0.86, blue: 0.46)))
+                }
+            }
+            .frame(width: 182, height: 84)
+            .accessibilityHidden(true)
+            Text(title).font(.headline)
+            ProgressView(value: progress).frame(width: 182)
+            Text("\(Int(progress * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+        .padding(20)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black.opacity(0.29), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct RallyScoreActions: View {
+    @ObservedObject var model: StudioModel
+    let rally: Rally
+
+    var body: some View {
+        let award = model.scoreboard.award(for: rally)
+        let ignored = model.scoreboard.isNonPoint(rally)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                if let award {
+                    let name = award.winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName
+                    Text(award.automatic ? "建议 \(name) 得分" : "已确认 \(name) 得分")
+                        .lineLimit(1)
+                    if award.automatic {
+                        Button("接受") { model.markWinner(award.winner, for: rally) }
+                    } else {
+                        Button("撤销判分") { model.removeAward(award) }
+                    }
+                } else {
+                    Text(ignored ? "此回合不计分" : "得分待确认")
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                scoreButton(model.scoreboard.leftName, side: .left, award: award)
+                scoreButton(model.scoreboard.rightName, side: .right, award: award)
+                Spacer(minLength: 2)
+                Button(ignored ? "恢复计分" : "不计分") { model.setNonPoint(rally, ignored: !ignored) }
+            }
+        }
+        .controlSize(.small)
+    }
+
+    private func scoreButton(_ name: String, side: MatchSide, award: PointAward?) -> some View {
+        Button { model.markWinner(side, for: rally) } label: { Text(name + "得分").lineLimit(1) }
+            .disabled(award?.winner == side && award?.automatic == false)
+    }
+}
+
+private struct GameAuditPanel: View {
+    @ObservedObject var model: StudioModel
+    let game: GameMark
+    let dismiss: () -> Void
+    @State private var left = ""
+    @State private var right = ""
+
+    var body: some View {
+        let game = model.scoreboard.games.first { $0.id == self.game.id } ?? self.game
+        let audit = model.audit(for: game)
+        let expected = game.expected
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("第 \(model.gameNumber(at: game.start)) 局核对").font(.headline)
+                Text("已确认 \(audit.confirmed.left):\(audit.confirmed.right) · \(audit.pending.count) 段待确认")
+                    .font(.callout.monospacedDigit())
+                if let first = audit.pending.first {
+                    Button("去第一个待确认回合") { model.select(first); dismiss() }
+                }
+                HStack {
+                    TextField("\(model.scoreboard.leftName)局末分", text: $left)
+                    TextField("\(model.scoreboard.rightName)局末分", text: $right)
+                    Button("对照") {
+                        if let a = Int(left), let b = Int(right) {
+                            model.setGameExpected(GamePoints(left: a, right: b), for: game)
+                        }
+                    }
+                    .disabled(!(Int(left).map { (0...999).contains($0) } ?? false) ||
+                              !(Int(right).map { (0...999).contains($0) } ?? false))
+                }
+                if let expected {
+                    Text(expected == audit.confirmed ? "已确认得分与局末比分一致。" : "左方\(difference(expected.left - audit.confirmed.left))，右方\(difference(expected.right - audit.confirmed.right))。")
+                        .font(.caption)
+                        .foregroundStyle(expected == audit.confirmed ? Color.secondary : Color.orange)
+                    Button("清除局末比分") {
+                        model.setGameExpected(nil, for: game)
+                        left = ""
+                        right = ""
+                    }.controlSize(.small)
+                } else {
+                    Text("可填入现场的局末比分，对照两位选手已确认的得分。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !audit.duplicates.isEmpty {
+                    Divider()
+                    Text("疑似重复的片段").font(.subheadline.weight(.semibold))
+                    ForEach(audit.duplicates) { rally in
+                        HStack {
+                            Button(formatTime(rally.start) + " – " + formatTime(rally.end)) { model.select(rally); dismiss() }
+                            Spacer()
+                            Button("标为重复") { model.excludeDuplicate(rally) }
+                        }
+                    }
+                }
+                if !audit.crossingBoundary.isEmpty {
+                    Divider()
+                    Text("跨局的片段").font(.subheadline.weight(.semibold))
+                    ForEach(audit.crossingBoundary) { rally in
+                        Button(formatTime(rally.start) + " – " + formatTime(rally.end)) { model.select(rally); dismiss() }
+                    }
+                }
+                if !audit.gaps.isEmpty {
+                    Divider()
+                    Text("可以回看的长空档").font(.subheadline.weight(.semibold))
+                    ForEach(audit.gaps) { gap in
+                        Button(formatTime(gap.start) + " – " + formatTime(gap.end)) {
+                            model.playPreview(from: gap.start, to: gap.end)
+                            dismiss()
+                        }
+                        .disabled(!model.playbackReady)
+                    }
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: 360, height: 350)
+        .onAppear {
+            left = game.expected.map { String($0.left) } ?? ""
+            right = game.expected.map { String($0.right) } ?? ""
+        }
+    }
+
+    private func difference(_ gap: Int) -> String {
+        if gap > 0 { return "还差 \(gap) 分" }
+        if gap < 0 { return "多记 \(-gap) 分" }
+        return "一致"
     }
 }
 
@@ -1000,7 +1299,7 @@ private struct CropGuide: View {
         var width = rect.width + (corner.isLeft ? -dx : dx)
         var height = rect.height + (corner.isTop ? -dy : dy)
         let minimum = 0.12
-        if let ratio = crop.aspect.ratio {
+        if let ratio = crop.aspect.ratio(in: size) {
             let limit = min(maxWidth * size.width, maxHeight * size.height * ratio)
             let proposed = (width * size.width + height * size.height / ratio) / (1 + 1 / (ratio * ratio))
             let projected = min(limit, max(limit * minimum, proposed))
@@ -1228,6 +1527,12 @@ private struct ScoreboardPane: View {
                         ForEach(ScoreboardPosition.allCases, id: \.self) { placement in
                             Text(placement.rawValue).tag(placement)
                         }
+                    }
+                    .controlSize(.small)
+                    Stepper(value: Binding(get: { model.scoreboard.sizeFactor }, set: { model.setScoreboardSize($0) }),
+                            in: Scoreboard.sizes, step: 0.05) {
+                        Text("记分牌大小 \(Int((model.scoreboard.sizeFactor * 100).rounded()))%")
+                            .monospacedDigit()
                     }
                     .controlSize(.small)
                 }
@@ -1613,6 +1918,7 @@ private final class PlaybackScoreOverlay: NSView {
     private var image: NSImage?
     private var lastDrawRect = CGRect.zero
     private var placement: ScoreboardPosition = .defaultPosition
+    private var sizeFactor = Scoreboard.defaultSize
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -1628,6 +1934,7 @@ private final class PlaybackScoreOverlay: NSView {
         }
         isHidden = board == nil
         guard let board else { return }
+        sizeFactor = board.sizeFactor
         if placement != board.position {
             placement = board.position
             needsDisplay = true
@@ -1650,7 +1957,7 @@ private final class PlaybackScoreOverlay: NSView {
     private var displayedScoreRect: CGRect {
         guard let playerView else { return .zero }
         let video = convert(playerView.videoBounds, from: playerView)
-        return placement.rect(in: video.size, format: artwork?.format ?? .singleGame)
+        return placement.rect(in: video.size, format: artwork?.format ?? .singleGame, sizeFactor: sizeFactor)
             .offsetBy(dx: video.minX, dy: video.minY)
     }
 

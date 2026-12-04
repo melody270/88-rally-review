@@ -49,7 +49,7 @@ struct StudioSmoke {
         model.analyze()
         let portraitCrop = model.crop.changingAspect(to: .portrait, in: model.sourceSize)
         guard model.page == .cropFrame, model.rallies.isEmpty, model.operation == nil,
-              model.canEnterEditor, model.analysisRanges.count == 1 else {
+              model.canOpenGames, model.analysisRanges.count == 1 else {
             throw StateError("crop step follows selection and analysis waits for confirmation")
         }
         model.setCrop(portraitCrop)
@@ -62,6 +62,7 @@ struct StudioSmoke {
             throw StateError("going back preserves crop and plays the original frame")
         }
         model.openCrop()
+        model.openGameSetup()
         model.enterEditor()
         guard model.showingEditor, model.analysisRanges.count == 1, model.rallies.isEmpty,
               model.player.currentItem?.videoComposition?.renderSize == CGSize(width: 108, height: 192) else {
@@ -79,10 +80,13 @@ struct StudioSmoke {
             throw StateError("auto analysis through editor")
         }
         model.goBack()
+        guard model.page == .markGames else { throw StateError("returning from editing opens game setup") }
+        model.goBack()
         guard model.page == .cropFrame, model.player.currentItem?.videoComposition == nil else {
             throw StateError("returning to crop shows the original frame")
         }
         model.setCrop(.full)
+        model.openGameSetup()
         model.enterEditor()
         guard model.rallies.count == 2, model.player.currentItem?.videoComposition == nil else {
             throw StateError("reframing does not discard detected rallies")
@@ -162,6 +166,7 @@ struct StudioSmoke {
         model.requestImport(rawMatch)
         try await waitForIdle(model)
         model.openCrop()
+        model.openGameSetup()
         model.enterEditor()
         model.setSupplementScoring(true)
         model.setOpeningScore(left: 6, right: 4)
@@ -203,10 +208,26 @@ struct StudioSmoke {
         guard model.scoreboard.score(at: 10) == MatchScore(left: 6, right: 5),
               model.unconfirmedScores == 0 else { throw StateError("manual review can correct a point") }
 
+        if let award = model.scoreboard.award(for: rawRally) { model.removeAward(award) }
+        model.setClipMode(.allRallies)
+        model.requestTableCalibration(game: model.reviewGame)
+        try await waitForIdle(model)
+        guard let suggestion = model.scoreboard.award(for: rawRally), suggestion.automatic,
+              model.audit(for: model.reviewGame).pending.map(\.id) == [rawRally.id],
+              model.scoreboard.score(at: 10) == MatchScore(left: 6, right: 4), model.editorPane == .rallies else {
+            throw StateError("a detected winner stays in game review without changing the confirmed score")
+        }
+        model.markWinner(suggestion.winner, for: rawRally)
+        guard model.audit(for: model.reviewGame).pending.isEmpty,
+              model.scoreboard.score(at: 10) == MatchScore(left: 7, right: 4) else {
+            throw StateError("accepting an automatic suggestion adds its point to the scoreboard")
+        }
+
         let coverageModel = StudioModel()
         coverageModel.requestImport(directory.appendingPathComponent("short-match.mp4"))
         try await waitForIdle(coverageModel)
         coverageModel.openCrop()
+        coverageModel.openGameSetup()
         coverageModel.enterEditor()
         coverageModel.analyze()
         try await waitForIdle(coverageModel)
@@ -255,6 +276,7 @@ struct StudioSmoke {
               coverageModel.selection?.start == edit.start else {
             throw StateError("reanalyzing preserves manually edited clips")
         }
+        try await checkGameReview(match)
         let trimModel = StudioModel()
         trimModel.requestImport(match)
         try await waitForIdle(trimModel)
@@ -284,6 +306,7 @@ struct StudioSmoke {
         visualModel.requestImport(directory.appendingPathComponent("visual-serves.mov"))
         try await waitForIdle(visualModel)
         visualModel.openCrop()
+        visualModel.openGameSetup()
         visualModel.enterEditor()
         visualModel.setClipMode(.allRallies)
         visualModel.useVideoForRallies = true
@@ -299,6 +322,60 @@ struct StudioSmoke {
             throw StateError("visual analysis starts after calibration and selects visually verified silent rallies")
         }
         print("PASS: trim handles, multiple ranges, undo/redo, import steps, and clipping/scoring")
+    }
+
+    static func checkGameReview(_ source: URL) async throws {
+        let model = StudioModel()
+        model.requestImport(source)
+        try await waitForIdle(model)
+        model.openCrop()
+        model.openGameSetup()
+        model.seek(to: 5)
+        model.addGameMark()
+        model.setMatchFormat(.bestOfThree)
+        model.enterEditor()
+        model.setClipMode(.allRallies)
+        model.analyze()
+        try await waitForIdle(model)
+        let games = model.scoreboard.games
+        guard games.count == 2, let first = model.rallies(in: games[0]).first,
+              let second = model.rallies(in: games[1]).first, first.end <= 5, second.start >= 5 else {
+            throw StateError("analysis divides the recorded games by their marked start")
+        }
+        model.showReviewGame(games[1].id)
+        guard model.visibleRallies.map(\.id) == [second.id] else { throw StateError("game-specific clip list") }
+        model.markWinner(.left, for: first)
+        model.markWinner(.right, for: second)
+        guard model.audit(for: games[0]).confirmed == GamePoints(left: 1),
+              model.audit(for: games[1]).confirmed == GamePoints(right: 1) else {
+            throw StateError("each game counts confirmed points independently")
+        }
+        model.setGameExpected(GamePoints(right: 2), for: games[1])
+        guard model.exportReviewNotice?.contains("局末比分") == true else {
+            throw StateError("a missing point relative to the recorded score is flagged")
+        }
+        model.setGameExpected(GamePoints(right: 1), for: games[1])
+        model.seek(to: second.start)
+        model.addManual()
+        guard let duplicate = model.selection, duplicate.id != second.id else { throw StateError("manual clip") }
+        model.trimRally(duplicate.id, to: AnalysisRange(start: second.start, end: second.end))
+        guard model.audit(for: games[1]).duplicates.count == 2 else { throw StateError("repeat is flagged") }
+        model.excludeDuplicate(duplicate)
+        model.selectAll()
+        model.resetModeSelection()
+        guard model.selection?.included == false, model.audit(for: games[1]).duplicates.isEmpty else {
+            throw StateError("excluded repeat stays excluded after bulk actions")
+        }
+        model.select(second)
+        model.trimRally(second.id, to: AnalysisRange(start: 4.8, end: second.end))
+        guard model.audit(for: games[1]).crossingBoundary.map(\.id) == [second.id] else {
+            throw StateError("a manual trim crossing the game boundary is flagged")
+        }
+        model.undoEdit()
+        model.deleteSelection()
+        guard model.audit(for: games[1]).confirmed == GamePoints(), model.scoreboard.award(for: second) == nil else {
+            throw StateError("deleting a scored clip also removes its score")
+        }
     }
 
     static func waitForIdle(_ model: StudioModel) async throws {

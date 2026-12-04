@@ -6,6 +6,7 @@ struct MediaSmoke {
     static func main() async throws {
         try checkObliqueTable()
         try checkBestOfThree()
+        try checkMarkedGames()
         try checkRallyGrouping()
         try checkRallyWithReturn()
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -329,6 +330,39 @@ struct MediaSmoke {
         board.format = .bestOfThree
         if let correction = board.cues.last { board.remove(correction) }
         try check(board.score(at: 7).matchWinner == .left, "removing a correction restores the match result")
+    }
+
+    static func checkMarkedGames() throws {
+        let size = CGSize(width: 1920, height: 1080)
+        try check(FrameCrop.full.aspect == .original && CropAspect.original.ratio(in: size) == 16.0 / 9.0,
+                  "default crop holds the source proportions")
+        let small = ScoreboardPosition.topRight.rect(in: size, sizeFactor: 0.5)
+        let large = ScoreboardPosition.topRight.rect(in: size, sizeFactor: 1)
+        try check(small.width == large.width / 2 && abs(small.maxX - large.maxX) < 0.01 && small.minY == large.minY,
+                  "scoreboard scaling holds the top-right inset")
+        let scopes = analysisScopes(duration: 30, ranges: [AnalysisRange(start: 3, end: 28)], gameStarts: [10, 20])
+        try check(scopes == [AnalysisRange(start: 3, end: 10), AnalysisRange(start: 10, end: 20),
+                             AnalysisRange(start: 20, end: 28)], "analysis follows scopes and game boundaries")
+
+        var board = Scoreboard()
+        board.format = .bestOfThree
+        board.onlyConfirmedPoints = true
+        board.openingScore = MatchScore(left: 10, right: 8)
+        board.games.append(GameMark(start: 5))
+        let winningPoint = Rally(start: 2, end: 4, score: 0, impulseCount: 0)
+        let overlapping = Rally(start: 2.3, end: 4.1, score: 0, impulseCount: 0)
+        let nextGame = Rally(start: 6, end: 8, score: 0, impulseCount: 0)
+        board.applyInferred([winningPoint.id: .left, nextGame.id: .right], to: [winningPoint, nextGame])
+        try check(board.score(at: 4).left == 10 && board.award(for: overlapping) == nil,
+                  "suggestions do not change the score or transfer to overlapping clips")
+        board.setWinner(.left, for: winningPoint, automatic: false)
+        board.applyInferred([winningPoint.id: .right], to: [winningPoint])
+        try check(board.score(at: 4) == MatchScore(left: 11, right: 8, leftGames: 1),
+                  "rerunning one game keeps its manual decisions")
+        try check(board.score(at: 5) == MatchScore(leftGames: 1) && board.award(for: nextGame)?.automatic == true,
+                  "marked game resets points and preserves the match lead and other suggestions")
+        board.setWinner(.right, for: nextGame, automatic: false)
+        try check(board.score(at: 8) == MatchScore(right: 1, leftGames: 1), "second game counts its own points")
     }
 
     static func checkRallyGrouping() throws {
