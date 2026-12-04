@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 
-struct Rally: Identifiable, Equatable, Sendable {
+struct Rally: Identifiable, Equatable, Codable, Sendable {
     var id = UUID()
     var start: Double
     var end: Double
@@ -32,7 +32,7 @@ struct Rally: Identifiable, Equatable, Sendable {
     var keepsTimingOnAnalysis: Bool { timingEdited || !isAutomatic }
 }
 
-struct AnalysisRange: Identifiable, Equatable, Sendable {
+struct AnalysisRange: Identifiable, Equatable, Codable, Sendable {
     let start: Double
     let end: Double
 
@@ -69,7 +69,7 @@ enum MediaError: LocalizedError {
     }
 }
 
-enum CropAspect: String, CaseIterable, Sendable {
+enum CropAspect: String, CaseIterable, Codable, Sendable {
     case original = "原比例"
     case free = "自由"
     case landscape = "16:9"
@@ -87,7 +87,7 @@ enum CropAspect: String, CaseIterable, Sendable {
     }
 }
 
-struct FrameCrop: Equatable, Sendable {
+struct FrameCrop: Equatable, Codable, Sendable {
     let rect: CGRect   // Normalized coordinates, measured from the top left of the upright image.
     let aspect: CropAspect
 

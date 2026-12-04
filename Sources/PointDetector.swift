@@ -2,20 +2,20 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 
-enum MatchSide: Sendable, Hashable {
+enum MatchSide: String, Codable, Sendable, Hashable {
     case left, right
 
     var opposite: Self { self == .left ? .right : .left }
 }
 
-enum TableEnds: Sendable {
+enum TableEnds: String, Codable, Sendable {
     case firstAndThird, secondAndFourth
 
     var firstEdge: Int { self == .firstAndThird ? 0 : 1 }
     var other: Self { self == .firstAndThird ? .secondAndFourth : .firstAndThird }
 }
 
-struct TableCorners: Sendable {
+struct TableCorners: Codable, Sendable {
     // Consecutive corners along the table outline, in upright video coordinates.
     let points: [CGPoint]
     var frameAspect: CGFloat = 1

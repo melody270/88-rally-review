@@ -3,11 +3,11 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-enum EditorPane: Hashable {
+enum EditorPane: String, Hashable, Codable {
     case scope, rallies, scoreboard
 }
 
-enum ClipMode: String, Hashable {
+enum ClipMode: String, Hashable, Codable {
     case highlights = "精彩球"
     case allRallies = "每个回合"
 }
@@ -20,9 +20,13 @@ enum CalibrationAction {
     case cutRallies, scorePoints
 }
 
-enum StudioPage: Int, CaseIterable {
+enum StudioPage: Int, CaseIterable, Codable {
     case importVideo = 1
     case selectRanges, cropFrame, markGames, editor
+}
+
+extension UTType {
+    static let rallyProject = UTType(exportedAs: "local.rallystudio.project", conformingTo: .json)
 }
 
 struct GameAudit {
@@ -48,7 +52,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var analysisRanges: [AnalysisRange] = []
     @Published private(set) var rangeStart: Double?
     @Published private(set) var focusedRangeStart: Double?
-    @Published private(set) var scoreboard = Scoreboard()
+    @Published private(set) var scoreboard = Scoreboard(format: .bestOfThree)
     @Published private(set) var supplementsScore = false
     @Published private(set) var calibrationRequest: UUID?
     private(set) var calibrationAction: CalibrationAction = .scorePoints
@@ -56,6 +60,8 @@ final class StudioModel: ObservableObject {
     @Published private(set) var scoringTable: TableCorners?
     @Published var selectedID: UUID?
     @Published private(set) var reviewGameStart: Double = 0
+    @Published var timelineWindow: AnalysisRange?
+    @Published private(set) var projectURL: URL?
     @Published var sensitivity = 0.50
     @Published var rallyGap = RallyDetector.defaultRallyGap
     @Published var useVideoForRallies = false
@@ -80,6 +86,12 @@ final class StudioModel: ObservableObject {
     private var job: Task<Void, Never>?
     private var videoInfo: VideoInfo?
     private var scoringGame: Double?
+    private var sourceBookmark: Data?
+    private var autosaveTask: Task<Void, Never>?
+    private var lastSavedProject: Data?
+    private var attemptedRecovery = false
+    private var savedSeek: Double?
+    private let recoveryURL: URL
 
     var selection: Rally? { rallies.first { $0.id == selectedID } }
     var canSplitSelection: Bool {
@@ -152,7 +164,10 @@ final class StudioModel: ObservableObject {
         return ClipExporter.merged(rallies, within: timeline).reduce(0) { $0 + $1.duration.seconds }
     }
 
-    init() {
+    init(recoveryURL: URL? = nil) {
+        self.recoveryURL = recoveryURL ?? URL.applicationSupportDirectory
+            .appending(path: Bundle.main.bundleIdentifier ?? "local.rallystudio.editor")
+            .appending(path: "LastReview.rallyproject")
         let token = player.addPeriodicTimeObserver(
             forInterval: CMTime(value: 1, timescale: 30), queue: .main
         ) { [weak self] time in
@@ -330,7 +345,7 @@ final class StudioModel: ObservableObject {
         if source?.standardizedFileURL == url.standardizedFileURL {
             continueEditing()
         } else if !rallies.isEmpty || !analysisRanges.isEmpty || rangeStart != nil ||
-                    crop != .full || scoreboard != Scoreboard() {
+                    crop != .full || scoreboard != Scoreboard(format: .bestOfThree) || projectURL != nil {
             pendingReplacement = url
         } else {
             importVideo(url)
@@ -344,7 +359,7 @@ final class StudioModel: ObservableObject {
         importVideo(url)
     }
 
-    private func importVideo(_ url: URL) {
+    private func importVideo(_ url: URL, project: Project? = nil, file: URL? = nil) {
         guard operation == nil else { return }
         pausePlayback()
         operation = "读取录像"
@@ -354,7 +369,13 @@ final class StudioModel: ObservableObject {
             do {
                 let info = try await VideoInfo.load(url)
                 try Task.checkCancellation()
+                if let project, !project.isValid(duration: info.duration.seconds) {
+                    throw ProjectError.invalid
+                }
                 source = url
+                sourceBookmark = try? url.bookmarkData(options: .minimalBookmark)
+                projectURL = file
+                lastSavedProject = nil
                 videoInfo = info
                 duration = info.duration.seconds
                 crop = .full
@@ -362,7 +383,8 @@ final class StudioModel: ObservableObject {
                 analysisRanges = []
                 rangeStart = nil
                 focusedRangeStart = nil
-                scoreboard = Scoreboard()
+                scoreboard = Scoreboard(format: .bestOfThree)
+                timelineWindow = nil
                 reviewGameStart = 0
                 supplementsScore = false
                 calibrationRequest = nil
@@ -374,10 +396,25 @@ final class StudioModel: ObservableObject {
                 selectedID = nil
                 exportedFile = nil
                 position = 0
+                savedSeek = project?.position
                 preparePlayback(url)
                 resumePage = .selectRanges
                 page = .selectRanges
                 status = "拖动时间轴两端的把手来选段。"
+                if let project {
+                    page = project.page == .importVideo ? project.resumePage : project.page
+                    resumePage = project.resumePage
+                    reviewGameStart = project.reviewGame
+                    restore(project.edit)
+                    useVideoForRallies = project.useVideo
+                    scoringTable = project.table
+                    sensitivity = project.sensitivity
+                    rallyGap = project.rallyGap
+                    timelineWindow = project.timelineWindow
+                    updatePlaybackCrop()
+                    seek(to: project.position)
+                    status = "已继续上次的复盘。"
+                }
             } catch {
                 finish(error)
             }
@@ -402,6 +439,10 @@ final class StudioModel: ObservableObject {
                 guard let self, self.playbackID == id else { return }
                 self.playbackReady = ready
                 self.playbackFailure = failure
+                if ready, let seconds = self.savedSeek {
+                    self.savedSeek = nil
+                    self.seek(to: seconds)
+                }
             }
         }
         player.replaceCurrentItem(with: item)
@@ -647,7 +688,12 @@ final class StudioModel: ObservableObject {
     func select(_ rally: Rally, at seconds: Double? = nil) {
         selectedID = rally.id
         reviewGameStart = scoreboard.gameID(at: rally.pointTime)
-        seek(to: seconds ?? rally.start)
+        let target = seconds ?? rally.start
+        if let window = timelineWindow, target < window.start || target > window.end {
+            let start = max(0, min(duration - window.duration, target - window.duration / 2))
+            timelineWindow = AnalysisRange(start: start, end: start + window.duration)
+        }
+        seek(to: target)
     }
 
     func adjacentRally(offset: Int) -> Rally? {
@@ -661,6 +707,21 @@ final class StudioModel: ObservableObject {
         pausePlayback()
         position = min(duration, max(0, seconds))
         player.seek(to: time(position), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    func rally(at seconds: Double) -> Rally? {
+        if let selection, selection.start <= seconds, seconds <= selection.end { return selection }
+        return rallies.first { $0.start <= seconds && seconds <= $0.end }
+    }
+
+    func scrubTimeline(to seconds: Double) {
+        if let rally = rally(at: seconds) {
+            select(rally, at: seconds)
+        } else {
+            selectedID = nil
+            if clipMode == .allRallies && timelineWindow != nil { reviewGameStart = scoreboard.gameID(at: seconds) }
+            seek(to: seconds)
+        }
     }
 
     func preview(_ rally: Rally) {
@@ -842,8 +903,8 @@ final class StudioModel: ObservableObject {
     func setOpeningScore(left: Int, right: Int, leftGames: Int = 0, rightGames: Int = 0) {
         recordEdit {
             scoreboard.openingScore = MatchScore(left: min(999, max(0, left)), right: min(999, max(0, right)),
-                                                 leftGames: min(1, max(0, leftGames)),
-                                                 rightGames: min(1, max(0, rightGames)))
+                                                 leftGames: min(scoreboard.format.winsRequired - 1, max(0, leftGames)),
+                                                 rightGames: min(scoreboard.format.winsRequired - 1, max(0, rightGames)))
         }
     }
 
@@ -887,7 +948,14 @@ final class StudioModel: ObservableObject {
     }
 
     func setMatchFormat(_ format: MatchFormat) {
-        recordEdit { scoreboard.format = format }
+        guard scoreboard.format != format else { return }
+        recordEdit {
+            scoreboard.format = format
+            if format.showsGames {
+                scoreboard.openingScore.leftGames = min(format.winsRequired - 1, scoreboard.openingScore.leftGames)
+                scoreboard.openingScore.rightGames = min(format.winsRequired - 1, scoreboard.openingScore.rightGames)
+            }
+        }
     }
 
     func adjustScore(left: Bool, by delta: Int) {
@@ -923,6 +991,24 @@ final class StudioModel: ObservableObject {
             restoreDuplicate(rally)
             scoreboard.enabled = true
             scoreboard.setWinner(winner, for: rally, automatic: false)
+        }
+    }
+
+    func scoreAtPlayhead(_ side: MatchSide) {
+        guard showingEditor, operation == nil else { return }
+        let seconds = position
+        pausePlayback()
+        let clip = rally(at: seconds)
+        if let clip { select(clip, at: seconds) }
+        recordEdit {
+            scoreboard.enabled = true
+            if let clip {
+                restoreDuplicate(clip)
+                scoreboard.setWinner(side, for: clip, automatic: false)
+                scoreboard.moveAward(for: clip, to: seconds)
+            } else {
+                scoreboard.adjustPoint(for: side, by: 1, at: seconds)
+            }
         }
     }
 
@@ -998,7 +1084,7 @@ final class StudioModel: ObservableObject {
         status = "已重做上一步。"
     }
 
-    private struct EditSnapshot: Equatable {
+    private struct EditSnapshot: Equatable, Codable {
         let rallies: [Rally]
         let selectedID: UUID?
         let ranges: [AnalysisRange]
@@ -1009,6 +1095,152 @@ final class StudioModel: ObservableObject {
         let pane: EditorPane
         let mode: ClipMode
         let supplementsScore: Bool
+    }
+
+    private enum ProjectError: LocalizedError {
+        case invalid, missingVideo(String)
+        var errorDescription: String? {
+            switch self {
+            case .invalid: "项目格式不兼容，或里面的剪点已超出原录像范围。"
+            case .missingVideo(let name): "找不到原录像「\(name)」。把录像放回原位置，再打开项目。"
+            }
+        }
+    }
+
+    private struct Project: Codable {
+        let schema: Int
+        let source: URL
+        let bookmark: Data?
+        let edit: EditSnapshot
+        let page: StudioPage
+        let resumePage: StudioPage
+        let position: Double
+        let reviewGame: Double
+        let table: TableCorners?
+        let useVideo: Bool
+        let sensitivity: Double
+        let rallyGap: Double
+        let timelineWindow: AnalysisRange?
+        let savedFile: URL?
+
+        func isValid(duration: Double) -> Bool {
+            func valid(_ start: Double, _ end: Double) -> Bool { start >= 0 && end > start && end <= duration + 0.001 }
+            let marks = edit.scoreboard.games.map(\.start)
+            let box = edit.crop.rect
+            return schema == 1 && source.isFileURL && marks.first == 0 && marks == marks.sorted() &&
+                Set(marks).count == marks.count && marks.allSatisfy { $0 >= 0 && $0 < duration } &&
+                position >= 0 && position <= duration + 0.001 && box.width > 0 && box.height > 0 &&
+                box.minX >= 0 && box.minY >= 0 && box.maxX <= 1.000001 && box.maxY <= 1.000001 &&
+                edit.rallies.allSatisfy { valid($0.start, $0.end) } &&
+                Set(edit.rallies.map(\.id)).count == edit.rallies.count &&
+                edit.ranges.allSatisfy { valid($0.start, $0.end) }
+        }
+
+        func locateSource() throws -> URL {
+            var stale = false
+            if let bookmark, let url = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
+                                                relativeTo: nil, bookmarkDataIsStale: &stale),
+               url.isFileURL, FileManager.default.fileExists(atPath: url.path) { return url }
+            guard source.isFileURL, FileManager.default.fileExists(atPath: source.path) else {
+                throw ProjectError.missingVideo(source.lastPathComponent)
+            }
+            return source
+        }
+    }
+
+    private func projectData(savedFile: URL?) throws -> Data {
+        guard let source else { throw ProjectError.invalid }
+        let snapshot = Project(schema: 1, source: source, bookmark: sourceBookmark, edit: editSnapshot,
+                               page: page, resumePage: resumePage, position: position, reviewGame: reviewGameStart,
+                               table: scoringTable, useVideo: useVideoForRallies, sensitivity: sensitivity,
+                               rallyGap: rallyGap, timelineWindow: timelineWindow, savedFile: savedFile)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(snapshot)
+    }
+
+    func saveProject(to file: URL) throws {
+        try projectData(savedFile: file).write(to: file, options: .atomic)
+        projectURL = file
+        status = "已保存项目「\(file.lastPathComponent)」。"
+    }
+
+    func chooseProjectDestination(saveAs: Bool = false) {
+        guard let source, operation == nil else { return }
+        if let projectURL, !saveAs {
+            do { try saveProject(to: projectURL) } catch { finish(error) }
+            return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.rallyProject]
+        panel.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + ".rallyproject"
+        panel.canCreateDirectories = true
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                do { try self.saveProject(to: url) } catch { self.finish(error) }
+            }
+        }
+    }
+
+    func chooseProjectToOpen() {
+        guard operation == nil else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.rallyProject]
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in self?.openProject(url) }
+        }
+    }
+
+    func openProject(_ file: URL, recovering: Bool = false) {
+        guard operation == nil else { return }
+        if !recovering, source != nil, projectURL?.standardizedFileURL == file.standardizedFileURL {
+            continueEditing()
+            return
+        }
+        do {
+            let project = try JSONDecoder().decode(Project.self, from: Data(contentsOf: file))
+            guard project.schema == 1 else { throw ProjectError.invalid }
+            let source = try project.locateSource()
+            if self.source != nil { saveRecovery() }
+            importVideo(source, project: project, file: recovering ? project.savedFile : file)
+        } catch { finish(error) }
+    }
+
+    func resumeLastProject() {
+        guard !attemptedRecovery else { return }
+        attemptedRecovery = true
+        guard source == nil, operation == nil, FileManager.default.fileExists(atPath: recoveryURL.path) else { return }
+        openProject(recoveryURL, recovering: true)
+    }
+
+    func scheduleRecovery() {
+        guard source != nil, autosaveTask == nil else { return }
+        autosaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self else { return }
+            self.autosaveTask = nil
+            self.saveRecovery()
+        }
+    }
+
+    func saveRecovery() {
+        guard source != nil, operation != "读取录像" else { return }
+        do {
+            let data = try projectData(savedFile: projectURL)
+            guard data != lastSavedProject else { return }
+            let recovery = recoveryURL
+            try FileManager.default.createDirectory(at: recovery.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: recovery, options: .atomic)
+            if let projectURL { try data.write(to: projectURL, options: .atomic) }
+            lastSavedProject = data
+        } catch {
+            if status != "自动保存失败。可以用「保存项目…」另存一份。" {
+                status = "自动保存失败。可以用「保存项目…」另存一份。"
+            }
+        }
     }
 
     private var editSnapshot: EditSnapshot {
@@ -1142,7 +1374,7 @@ final class StudioModel: ObservableObject {
 
     func cancel() { job?.cancel() }
 
-    private func pausePlayback() {
+    func pausePlayback() {
         player.pause()
         previewEnd = nil
         previewRequest = nil
@@ -1153,6 +1385,10 @@ final class StudioModel: ObservableObject {
         position = min(duration, max(0, seconds))
         if let end = previewEnd, seconds >= end - 0.015 {
             seek(to: end)
+        } else if isPlaying && previewEnd == nil && showingEditor && editorPane != .scope,
+                  let clip = rally(at: position), clip.id != selectedID {
+            selectedID = clip.id
+            reviewGameStart = scoreboard.gameID(at: clip.pointTime)
         }
     }
 

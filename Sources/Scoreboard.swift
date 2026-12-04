@@ -3,22 +3,35 @@ import CoreText
 import Foundation
 import QuartzCore
 
-enum MatchFormat: String, CaseIterable, Sendable {
+enum MatchFormat: String, CaseIterable, Codable, Sendable {
     case singleGame = "单局"
     case bestOfThree = "三局两胜"
 
-    var showsGames: Bool { self == .bestOfThree }
+    case bestOfFive = "五局三胜"
+    case bestOfSeven = "七局四胜"
+
+    var winsRequired: Int {
+        switch self {
+        case .singleGame: 1
+        case .bestOfThree: 2
+        case .bestOfFive: 3
+        case .bestOfSeven: 4
+        }
+    }
+
+    var showsGames: Bool { self != .singleGame }
 }
 
-struct MatchScore: Equatable, Sendable {
+struct MatchScore: Equatable, Codable, Sendable {
     var left = 0
     var right = 0
     var leftGames = 0
     var rightGames = 0
 
-    var matchWinner: MatchSide? {
-        if leftGames == 2 { return .left }
-        if rightGames == 2 { return .right }
+    func matchWinner(in format: MatchFormat) -> MatchSide? {
+        guard format.showsGames else { return nil }
+        if leftGames >= format.winsRequired { return .left }
+        if rightGames >= format.winsRequired { return .right }
         return nil
     }
 
@@ -31,7 +44,7 @@ struct MatchScore: Equatable, Sendable {
     mutating func adjustPoint(for side: MatchSide, by delta: Int, format: MatchFormat, markedGames: Bool = false) {
         let previousWinner = format.showsGames ? gameWinner : nil
         if delta > 0 && format.showsGames && !markedGames {
-            guard matchWinner == nil else { return }
+            guard matchWinner(in: format) == nil else { return }
             if previousWinner != nil { resetPoints(format: format) }
         }
         switch side {
@@ -55,7 +68,7 @@ struct MatchScore: Equatable, Sendable {
     }
 
     mutating func resetPoints(format: MatchFormat) {
-        guard !format.showsGames || matchWinner == nil else { return }
+        guard !format.showsGames || matchWinner(in: format) == nil else { return }
         left = 0
         right = 0
     }
@@ -74,7 +87,7 @@ struct ScoreCue: Identifiable, Equatable, Sendable {
     var id: Double { time }
 }
 
-struct PointAward: Equatable, Identifiable, Sendable {
+struct PointAward: Equatable, Identifiable, Codable, Sendable {
     let id: UUID
     var time: Double
     let winner: MatchSide
@@ -82,18 +95,18 @@ struct PointAward: Equatable, Identifiable, Sendable {
     var timingEdited = false
 }
 
-struct GamePoints: Equatable, Sendable {
+struct GamePoints: Equatable, Codable, Sendable {
     var left = 0
     var right = 0
 }
 
-struct GameMark: Identifiable, Equatable, Sendable {
+struct GameMark: Identifiable, Equatable, Codable, Sendable {
     let start: Double
     var expected: GamePoints?
     var id: Double { start }
 }
 
-enum ScoreboardPosition: String, CaseIterable, Hashable, Sendable {
+enum ScoreboardPosition: String, CaseIterable, Hashable, Codable, Sendable {
     case bottomLeft = "左下", bottomRight = "右下", topLeft = "左上", topRight = "右上"
 
     static let defaultPosition: Self = .topRight
@@ -111,8 +124,8 @@ enum ScoreboardPosition: String, CaseIterable, Hashable, Sendable {
     }
 }
 
-struct Scoreboard: Equatable, Sendable {
-    private enum ManualChange: Equatable, Sendable {
+struct Scoreboard: Equatable, Codable, Sendable {
+    private enum ManualChange: Equatable, Codable, Sendable {
         case point(MatchSide, Int), resetPoints
 
         func apply(to score: inout MatchScore, format: MatchFormat, markedGames: Bool) {
@@ -123,7 +136,7 @@ struct Scoreboard: Equatable, Sendable {
         }
     }
 
-    private struct ManualEntry: Equatable, Sendable {
+    private struct ManualEntry: Equatable, Codable, Sendable {
         var time: Double
         var changes: [ManualChange]
     }
@@ -142,6 +155,8 @@ struct Scoreboard: Equatable, Sendable {
     private var manualEntries: [ManualEntry] = []
     private(set) var awards: [PointAward] = []
     private var nonPoints: [UUID: Double] = [:]
+
+    init(format: MatchFormat = .singleGame) { self.format = format }
 
     var gameStarts: [Double] { games.dropFirst().map(\.start) }
     func gameID(at time: Double) -> Double { games.last { $0.start <= time }?.id ?? 0 }
@@ -342,10 +357,14 @@ enum ScoreboardRendering {
         let placement = board.position.rect(in: size, format: board.format, sizeFactor: board.sizeFactor)
         let frame = CGRect(x: placement.minX, y: size.height - placement.maxY,
                            width: placement.width, height: placement.height)
+        let badge = CALayer()
+        badge.frame = frame
+        badge.masksToBounds = true
+        overlay.addSublayer(badge)
         let pixelScale = min(4, max(2, ceil(frame.width / artboard(for: board.format).width)))
         for (index, cue) in cues.enumerated() {
             let score = CALayer()
-            score.frame = frame
+            score.frame = badge.bounds
             score.contents = image(left: board.leftName, right: board.rightName, score: cue.score,
                                    format: board.format, pixelScale: pixelScale)
             score.contentsScale = pixelScale
@@ -359,8 +378,17 @@ enum ScoreboardRendering {
                 animation.toValue = 1
                 animation.isRemovedOnCompletion = false
                 score.add(animation, forKey: "score")
+                if index > 0 {
+                    let slide = CABasicAnimation(keyPath: "transform.translation.x")
+                    slide.beginTime = animation.beginTime
+                    slide.duration = min(0.12, animation.duration / 3)
+                    slide.fromValue = frame.width * 0.28
+                    slide.toValue = 0
+                    slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    score.add(slide, forKey: "slideIn")
+                }
             }
-            overlay.addSublayer(score)
+            badge.addSublayer(score)
         }
 
         composition.animationTool = AVVideoCompositionCoreAnimationTool(

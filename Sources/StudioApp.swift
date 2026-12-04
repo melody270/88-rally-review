@@ -19,15 +19,34 @@ struct RallyStudioApp: App {
                 .frame(minWidth: 900, minHeight: 600)
                 .preferredColorScheme(.light)
                 .onOpenURL { url in
-                    model.requestImport(url)
+                    if url.pathExtension.lowercased() == "rallyproject" {
+                        model.openProject(url)
+                    } else {
+                        model.requestImport(url)
+                    }
                 }
+                .task { model.resumeLastProject() }
+                .onReceive(model.objectWillChange) { _ in model.scheduleRecovery() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    model.saveRecovery()
+                }
+                .onDisappear { model.saveRecovery() }
         }
         .defaultSize(width: 1120, height: 720)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("导入录像…") { importer = true }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .disabled(model.operation != nil)
+                Button("打开项目…") { model.chooseProjectToOpen() }
                     .keyboardShortcut("o")
                     .disabled(model.operation != nil)
+                Button("保存项目…") { model.chooseProjectDestination() }
+                    .keyboardShortcut("s")
+                    .disabled(model.source == nil || model.operation != nil)
+                Button("项目另存为…") { model.chooseProjectDestination(saveAs: true) }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                    .disabled(model.source == nil || model.operation != nil)
                 Button("返回导入页") { model.returnToImport() }
                     .disabled(model.page == .importVideo || model.operation != nil)
             }
@@ -142,7 +161,8 @@ private struct StudioView: View {
         Task {
             do {
                 let file = try await FileDrop.resolve(provider)
-                model.requestImport(file)
+                if file.pathExtension.lowercased() == "rallyproject" { model.openProject(file) }
+                else { model.requestImport(file) }
             } catch {
                 model.errorMessage = error.localizedDescription
             }
@@ -178,6 +198,15 @@ private struct StudioView: View {
                 .labelStyle(.iconOnly)
             }
             Spacer()
+            Menu {
+                Button("打开项目…") { model.chooseProjectToOpen() }
+                Button("保存项目…") { model.chooseProjectDestination() }
+                    .disabled(model.source == nil)
+                Button("另存为…") { model.chooseProjectDestination(saveAs: true) }
+                    .disabled(model.source == nil)
+            } label: { Label("项目", systemImage: "doc") }
+            .fixedSize()
+            .disabled(model.operation != nil)
             Button { importer = true } label: {
                 Label(model.page == .importVideo ? "导入录像" : "更换录像", systemImage: "folder")
             }
@@ -343,7 +372,10 @@ private struct StudioView: View {
                     Text(formatTime(model.position))
                         .monospacedDigit()
                         .frame(minWidth: 72, alignment: .leading)
-                    Slider(value: Binding(get: { model.position }, set: { seconds in model.seek(to: seconds) }),
+                    Slider(value: Binding(get: { model.position }, set: { seconds in
+                        if model.showingEditor && model.editorPane != .scope { model.scrubTimeline(to: seconds) }
+                        else { model.seek(to: seconds) }
+                    }),
                            in: 0...max(0.001, model.duration))
                         .accessibilityLabel("播放位置")
                     Text(formatTime(model.duration))
@@ -866,19 +898,24 @@ private struct StudioView: View {
                     .help("删除片段")
                     .accessibilityLabel("删除片段")
             }
-            boundary("入点", seconds: rally.start, start: true)
-            boundary("出点", seconds: rally.end, start: false)
-            HStack {
-                Button("从播放点拆分") { model.splitSelection() }
-                    .disabled(!model.canSplitSelection)
-                Button("合并下一段") { model.mergeSelectionWithNext() }
-                    .disabled(!model.canMergeSelection)
-                    .help("将两段合成一个回合，保留后一段的判分。")
-            }
-            .controlSize(.small)
+            Text(formatTime(rally.start, precise: true) + " – " + formatTime(rally.end, precise: true))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
             if model.clipMode == .allRallies {
                 RallyScoreActions(model: model, rally: rally)
             }
+            DisclosureGroup("剪点微调") {
+                VStack(alignment: .leading, spacing: 7) {
+                    boundary("入点", seconds: rally.start, start: true)
+                    boundary("出点", seconds: rally.end, start: false)
+                    HStack {
+                        Button("从播放点拆分") { model.splitSelection() }.disabled(!model.canSplitSelection)
+                        Button("合并下一段") { model.mergeSelectionWithNext() }.disabled(!model.canMergeSelection)
+                    }
+                }
+                .padding(.top, 5)
+            }
+            .font(.caption)
         }
         .padding(14)
     }
@@ -1048,11 +1085,10 @@ private struct RallyLoadingView: View {
                     net.addLines([CGPoint(x: 0.5*w, y: 0.34*h), CGPoint(x: 0.5*w, y: 0.81*h)])
                     context.stroke(net, with: .color(navy), style: StrokeStyle(lineWidth: 4, lineCap: .round))
                     let x = w * (0.13 + 0.74 * (1 - abs(2 * phase - 1)))
-                    let height = abs(sin(phase * 4 * .pi))
-                    let y = h * (0.64 - 0.47 * height)
+                    let y = 0.52 * h
                     let ball = Path(ellipseIn: CGRect(x: x - 8, y: y - 8, width: 16, height: 16))
                     context.fill(Path(ellipseIn: CGRect(x: x - 7, y: 0.74*h, width: 14, height: 4)),
-                                 with: .color(navy.opacity(0.28 - height * 0.15)))
+                                 with: .color(navy.opacity(0.22)))
                     context.fill(ball, with: .linearGradient(Gradient(colors: [ice, sky]),
                                                              startPoint: CGPoint(x: x - 5, y: y - 6),
                                                              endPoint: CGPoint(x: x + 5, y: y + 8)))
@@ -1321,7 +1357,8 @@ private struct CropGuide: View {
 
 private struct RallyEditTimeline: View {
     @ObservedObject var model: StudioModel
-    @State private var zoomedRange: AnalysisRange?
+    @FocusState private var timelineFocused: Bool
+    @State private var pinchStart: Double?
     @State private var activeScore: ScoreMarker.ID?
     @State private var drag: EditDrag?
 
@@ -1356,7 +1393,7 @@ private struct RallyEditTimeline: View {
     }
 
     private var game: AnalysisRange { model.gameRange(model.reviewGame) }
-    private var window: AnalysisRange { zoomedRange ?? game }
+    private var window: AnalysisRange { model.timelineWindow ?? game }
     private var markers: [ScoreMarker] {
         let board = model.scoreboard
         let points = board.awards.filter { !board.onlyConfirmedPoints || !$0.automatic }.map { award in
@@ -1380,13 +1417,13 @@ private struct RallyEditTimeline: View {
                 Text(preciseTime(window.start, digits: 1) + " – " + preciseTime(window.end, digits: 1))
                     .foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
                 Spacer(minLength: 6)
-                Button { zoom(2) } label: { Image(systemName: "minus.magnifyingglass") }
-                    .accessibilityLabel("缩小时间轴")
-                    .disabled(window.duration >= model.duration)
-                Button { zoom(0.5) } label: { Image(systemName: "plus.magnifyingglass") }
-                    .accessibilityLabel("放大时间轴")
-                    .disabled(window.duration <= minimumSpan)
-                Button("本局") { zoomedRange = nil }
+                Image(systemName: "minus.magnifyingglass").accessibilityHidden(true)
+                Slider(value: Binding(get: { zoomAmount }, set: { amount in zoom(to: amount) }), in: 0...1)
+                    .frame(minWidth: 55, idealWidth: 90, maxWidth: 120)
+                    .accessibilityLabel("时间轴缩放")
+                    .help("滑动缩放，也可以在时间轴上捏合")
+                Image(systemName: "plus.magnifyingglass").accessibilityHidden(true)
+                Button("本局") { model.timelineWindow = nil }
                     .help("在时间轴显示整局")
                 Button("定位回合") {
                     guard let clip = model.selection else { return }
@@ -1405,8 +1442,33 @@ private struct RallyEditTimeline: View {
                 GeometryReader { geometry in
                     let rail = Rail(range: window, width: geometry.size.width)
                     track(rail, markers: markers, focusedID: focusedID)
+                        .background(TimelineScrollMonitor { delta in
+                            guard model.operation == nil, drag == nil else { return }
+                            pan(by: rail.offset(delta))
+                        })
+                        .simultaneousGesture(MagnifyGesture().onChanged { gesture in
+                            guard drag == nil else { return }
+                            if pinchStart == nil { pinchStart = window.duration }
+                            let span = (pinchStart ?? window.duration) / Double(gesture.magnification)
+                            setWindow(span: span, around: zoomAnchor)
+                        }.onEnded { _ in pinchStart = nil })
                 }
                 .frame(height: 84)
+            }
+            HStack(spacing: 6) {
+                Text("平移").foregroundStyle(.secondary)
+                Slider(value: Binding(get: { window.start }, set: { start in
+                    model.pausePlayback()
+                    setWindow(span: window.duration, around: start + window.duration / 2)
+                }), in: 0...max(0.001, model.duration - window.duration))
+                    .accessibilityLabel("左右滑动时间轴")
+                    .disabled(window.duration >= model.duration)
+                Menu("播放点记分") {
+                    Button(model.scoreboard.leftName + "得分") { model.scoreAtPlayhead(.left) }
+                    Button(model.scoreboard.rightName + "得分") { model.scoreAtPlayhead(.right) }
+                }
+                .fixedSize()
+                .help("在竖线所在时间记分")
             }
             HStack(spacing: 6) {
                 if let marker = focusedMarker {
@@ -1429,9 +1491,14 @@ private struct RallyEditTimeline: View {
         }
         .font(.caption)
         .controlSize(.small)
+        .focusable()
+        .focused($timelineFocused)
+        .focusEffectDisabled()
+        .onKeyPress(.delete) { deleteFocusedRally() }
+        .onKeyPress(.deleteForward) { deleteFocusedRally() }
         .disabled(model.operation != nil)
         .onChange(of: model.position) { _, seconds in
-            guard drag == nil, let range = zoomedRange, seconds < range.start || seconds > range.end else { return }
+            guard drag == nil, let range = model.timelineWindow, seconds < range.start || seconds > range.end else { return }
             setWindow(span: range.duration, around: seconds)
         }
         .onChange(of: model.selectedID) { _, id in
@@ -1441,16 +1508,37 @@ private struct RallyEditTimeline: View {
 
     private var minimumSpan: Double { min(model.duration, max(0.5, model.frameStep * 12)) }
 
-    private func zoom(_ factor: Double) {
+    private var zoomAmount: Double {
+        guard model.duration > minimumSpan, window.duration > 0 else { return 0 }
+        return min(1, max(0, log(model.duration / window.duration) / log(model.duration / minimumSpan)))
+    }
+
+    private var zoomAnchor: Double {
         let range = window
-        let center = (range.start...range.end).contains(model.position) ? model.position : (range.start + range.end) / 2
-        setWindow(span: range.duration * factor, around: center)
+        return (range.start...range.end).contains(model.position) ? model.position : (range.start + range.end) / 2
+    }
+
+    private func zoom(to fraction: Double) {
+        let length = model.duration * pow(minimumSpan / model.duration, fraction)
+        setWindow(span: length, around: zoomAnchor)
+    }
+
+    private func pan(by seconds: Double) {
+        model.pausePlayback()
+        setWindow(span: window.duration, around: (window.start + window.end) / 2 + seconds)
+    }
+
+    private func deleteFocusedRally() -> KeyPress.Result {
+        guard model.selection != nil, model.operation == nil else { return .ignored }
+        model.deleteSelection()
+        return .handled
     }
 
     private func setWindow(span: Double, around center: Double) {
         let length = min(model.duration, max(minimumSpan, span))
         let start = max(0, min(model.duration - length, center - length / 2))
-        zoomedRange = AnalysisRange(start: start, end: start + length)
+        let range = AnalysisRange(start: start, end: start + length)
+        if model.timelineWindow != range { model.timelineWindow = range }
     }
 
     private func track(_ rail: Rail, markers: [ScoreMarker], focusedID: ScoreMarker.ID?) -> some View {
@@ -1460,11 +1548,12 @@ private struct RallyEditTimeline: View {
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("rallyTimeline"))
                     .onChanged { value in
+                        timelineFocused = true
                         drag = .playhead
-                        model.seek(to: rail.time(at: value.location.x))
+                        model.scrubTimeline(to: rail.time(at: value.location.x))
                     }
                     .onEnded { value in
-                        model.seek(to: rail.time(at: value.location.x))
+                        model.scrubTimeline(to: rail.time(at: value.location.x))
                         drag = nil
                     })
                 .accessibilityHidden(true)
@@ -1511,7 +1600,10 @@ private struct RallyEditTimeline: View {
         let startX = rail.x(bounds.start), endX = rail.x(bounds.end)
         let selected = model.selectedID == clip.id
         return ZStack(alignment: .topLeading) {
-            Button { model.select(clip) } label: {
+            Button {
+                timelineFocused = true
+                model.select(clip)
+            } label: {
                 RoundedRectangle(cornerRadius: 3)
                     .fill(clip.included ? accent.opacity(selected ? 0.86 : 0.48) : Color.gray.opacity(0.35))
                     .overlay { if selected { RoundedRectangle(cornerRadius: 3).strokeBorder(accent, lineWidth: 1) } }
@@ -1546,6 +1638,7 @@ private struct RallyEditTimeline: View {
             .frame(width: 12, height: 25)
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("rallyTimeline"))
                 .onChanged { value in
+                    timelineFocused = true
                     let range = trimmedOnRail(clip, start: start, by: rail.offset(value.translation.width), rail: rail)
                     drag = .trim(clip.id, range)
                     model.seek(to: start ? range.start : range.end)
@@ -1617,6 +1710,7 @@ private struct RallyEditTimeline: View {
     }
 
     private func focus(_ marker: ScoreMarker, at time: Double) {
+        timelineFocused = true
         if case let .rally(id) = marker.id, let clip = model.rallies.first(where: { $0.id == id }) {
             model.select(clip, at: time)
         } else {
@@ -1651,6 +1745,37 @@ private struct RallyEditTimeline: View {
         let seconds = rounded - Double(minutes) * 60
         let width = digits == 0 ? 2 : 3 + digits
         return String(format: "%02d:%0*.*f", minutes, width, digits, seconds)
+    }
+}
+
+private struct TimelineScrollMonitor: NSViewRepresentable {
+    let pan: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> ScrollView { ScrollView() }
+    func updateNSView(_ view: ScrollView, context: Context) { view.pan = pan }
+
+    final class ScrollView: NSView {
+        var pan: ((CGFloat) -> Void)?
+        private var monitor: Any?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self, self.window === event.window,
+                      self.bounds.contains(self.convert(event.locationInWindow, from: nil)) else { return event }
+                let horizontal = event.scrollingDeltaX
+                let vertical = event.scrollingDeltaY
+                if abs(horizontal) > abs(vertical) { self.pan?(-horizontal) }
+                else if event.modifierFlags.contains(.shift) { self.pan?(-vertical) }
+                else { return event }
+                return nil
+            }
+        }
     }
 }
 
@@ -1920,7 +2045,7 @@ private struct ScoreboardPane: View {
                 .font(.caption)
                 counter(model.scoreboard.leftName, score: score, left: true, format: format)
                 counter(model.scoreboard.rightName, score: score, left: false, format: format)
-                if let winner = score.matchWinner {
+                if let winner = score.matchWinner(in: format) {
                     Text("\(winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName)获胜")
                         .font(.caption.weight(.semibold)).foregroundStyle(accent)
                 }
@@ -1928,7 +2053,7 @@ private struct ScoreboardPane: View {
                     Text("当前时间 \(formatTime(model.position))").monospacedDigit().foregroundStyle(.secondary)
                     Spacer()
                     Button(format.showsGames ? "本局分归零" : "比分归零") { model.resetScore() }
-                        .disabled(score.matchWinner != nil || (score.left == 0 && score.right == 0))
+                        .disabled(score.matchWinner(in: format) != nil || (score.left == 0 && score.right == 0))
                 }
                 .font(.caption)
             }
@@ -2048,7 +2173,7 @@ private struct ScoreboardPane: View {
                 .disabled(points == 0)
                 .accessibilityLabel("\(name)减一分")
             Button("+1") { model.adjustScore(left: left, by: 1) }
-                .disabled(score.matchWinner != nil || points == 999)
+                .disabled(score.matchWinner(in: format) != nil || points == 999)
                 .accessibilityLabel("\(name)加一分")
         }
     }
@@ -2252,8 +2377,7 @@ private final class PlaybackScoreOverlay: NSView {
 
     private weak var playerView: AVPlayerView?
     private var artwork: Artwork?
-    private var image: NSImage?
-    private var lastDrawRect = CGRect.zero
+    private let badge = NSView()
     private var placement: ScoreboardPosition = .defaultPosition
     private var sizeFactor = Scoreboard.defaultSize
 
@@ -2267,28 +2391,37 @@ private final class PlaybackScoreOverlay: NSView {
             frame = host.bounds
             autoresizingMask = [.width, .height]
             host.addSubview(self)
-            needsDisplay = true
+            if badge.superview == nil {
+                badge.layer = CALayer()
+                badge.wantsLayer = true
+                badge.layer?.masksToBounds = true
+                addSubview(badge)
+            }
         }
         isHidden = board == nil
         guard let board else { return }
         sizeFactor = board.sizeFactor
-        if placement != board.position {
-            placement = board.position
-            needsDisplay = true
-        }
+        placement = board.position
         let next = Artwork(left: board.leftName, right: board.rightName, score: score, format: board.format)
         if artwork != next {
+            if let artwork, artwork.score != score, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                let animation = CATransition()
+                animation.type = .push
+                animation.subtype = .fromRight
+                animation.duration = 0.16
+                animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                badge.layer?.add(animation, forKey: "scoreChange")
+            }
             artwork = next
-            image = ScoreboardRendering.image(left: next.left, right: next.right, score: next.score, format: next.format)
-                .map { NSImage(cgImage: $0, size: ScoreboardRendering.artboard(for: next.format)) }
+            badge.layer?.contents = ScoreboardRendering.image(left: next.left, right: next.right,
+                                                              score: next.score, format: next.format)
             setAccessibilityElement(true)
             setAccessibilityRole(.image)
             let leftGames = next.format.showsGames ? "\(score.leftGames) 局，" : ""
             let rightGames = next.format.showsGames ? "\(score.rightGames) 局，" : ""
             setAccessibilityLabel("记分牌，\(next.left) \(leftGames)\(score.left) 分，\(next.right) \(rightGames)\(score.right) 分")
-            needsDisplay = true
         }
-        if displayedScoreRect != lastDrawRect { needsDisplay = true }
+        badge.frame = displayedScoreRect
     }
 
     private var displayedScoreRect: CGRect {
@@ -2300,14 +2433,7 @@ private final class PlaybackScoreOverlay: NSView {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let rect = displayedScoreRect
-        lastDrawRect = rect
-        guard !rect.isEmpty else { return }
-        image?.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        badge.frame = displayedScoreRect
     }
 }
 

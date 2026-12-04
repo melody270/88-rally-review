@@ -305,6 +305,7 @@ struct StudioSmoke {
             throw StateError("a standalone score cue can move to a new source time")
         }
         try await checkGameReview(match)
+        try await checkProjectLifecycle(match, in: directory)
         let trimModel = StudioModel()
         trimModel.requestImport(match)
         try await waitForIdle(trimModel)
@@ -350,6 +351,59 @@ struct StudioSmoke {
             throw StateError("visual analysis starts after calibration and selects visually verified silent rallies")
         }
         print("PASS: trim handles, multiple ranges, undo/redo, import steps, and clipping/scoring")
+    }
+
+    static func checkProjectLifecycle(_ source: URL, in directory: URL) async throws {
+        let recovery = directory.appendingPathComponent("auto-recovery.rallyproject")
+        let model = StudioModel(recoveryURL: recovery)
+        model.requestImport(source)
+        try await waitForIdle(model)
+        guard model.scoreboard.format == .bestOfThree else { throw StateError("default match is best of three") }
+        model.openCrop()
+        model.setCrop(model.crop.changingAspect(to: .square, in: model.sourceSize))
+        model.openGameSetup()
+        model.seek(to: 5)
+        model.addGameMark()
+        model.setMatchFormat(.bestOfSeven)
+        model.enterEditor()
+        model.setClipMode(.allRallies)
+        model.analyze()
+        try await waitForIdle(model)
+        model.showReviewGame(5)
+        guard let rally = model.selection else { throw StateError("second game rally") }
+        let bounds = AnalysisRange(start: rally.start + 0.1, end: rally.end - 0.1)
+        model.trimRally(rally.id, to: bounds)
+        model.timelineWindow = AnalysisRange(start: 5.2, end: 10.4)
+        let cue = bounds.end - 0.35
+        model.scrubTimeline(to: cue)
+        model.scoreAtPlayhead(.right)
+        guard model.selection?.id == rally.id,
+              model.scoreboard.award(for: rally)?.time == cue,
+              model.scoreboard.score(at: cue - 0.01).right == 0,
+              model.scoreboard.score(at: cue + 0.01).right == 1 else {
+            throw StateError("playhead scoring updates the selected rally at its cue")
+        }
+        let destination = directory.appendingPathComponent("roundtrip.rallyproject")
+        try model.saveProject(to: destination)
+        let reopened = StudioModel()
+        reopened.openProject(destination)
+        try await waitForIdle(reopened)
+        guard reopened.page == .editor, reopened.reviewGame.id == 5, reopened.projectURL == destination,
+              reopened.rallies == model.rallies, reopened.scoreboard == model.scoreboard,
+              reopened.crop == model.crop, reopened.selection?.id == rally.id,
+              reopened.timelineWindow == model.timelineWindow, abs(reopened.position - cue) < 0.1 else {
+            throw StateError("opening a saved project restores crop, games, clips, scores, selection and timeline")
+        }
+        model.seek(to: cue + 0.15)
+        model.returnToImport()
+        model.saveRecovery()
+        let nextSession = StudioModel(recoveryURL: recovery)
+        nextSession.resumeLastProject()
+        try await waitForIdle(nextSession)
+        guard nextSession.page == .editor, nextSession.projectURL == destination,
+              nextSession.selection?.id == rally.id, abs(nextSession.position - (cue + 0.15)) < 0.1 else {
+            throw StateError("the last auto-saved session resumes at the edited time after reopening")
+        }
     }
 
     static func checkGameReview(_ source: URL) async throws {

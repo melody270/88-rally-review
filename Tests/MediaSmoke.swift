@@ -6,6 +6,7 @@ struct MediaSmoke {
     static func main() async throws {
         try checkObliqueTable()
         try checkBestOfThree()
+        try checkLongerSeries()
         try checkMarkedGames()
         try checkRallyGrouping()
         try checkRallyWithReturn()
@@ -355,7 +356,20 @@ struct MediaSmoke {
                   "the same events can be reviewed with single-game scoring")
         board.format = .bestOfThree
         if let correction = board.cues.last { board.remove(correction) }
-        try check(board.score(at: 7).matchWinner == .left, "removing a correction restores the match result")
+        try check(board.score(at: 7).matchWinner(in: .bestOfThree) == .left, "removing a correction restores the match result")
+    }
+
+    static func checkLongerSeries() throws {
+        for format in [MatchFormat.bestOfFive, .bestOfSeven] {
+            var score = MatchScore(left: 10, right: 9, leftGames: format.winsRequired - 2)
+            score.adjustPoint(for: .left, by: 1, format: format)
+            try check(score.matchWinner(in: format) == nil, "longer matches continue before the required wins")
+            for _ in 0..<11 { score.adjustPoint(for: .left, by: 1, format: format) }
+            try check(score.matchWinner(in: format) == .left && score.leftGames == format.winsRequired,
+                      "the match ends when the format's game threshold is reached")
+            score.adjustPoint(for: .right, by: 1, format: format)
+            try check(score.right == 0, "a completed match keeps its final score")
+        }
     }
 
     static func checkMarkedGames() throws {
