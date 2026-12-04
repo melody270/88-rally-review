@@ -9,8 +9,13 @@ struct Rally: Identifiable, Equatable, Sendable {
     let impulseCount: Int
     var isHighlightCandidate = true
     var included = true
+    var lastImpact: Double?
+    var timingEdited = false
 
+    static let minimumLength = 0.15
     var duration: Double { end - start }
+    var pointTime: Double { max(start, min(end, lastImpact.map { $0 + 0.18 } ?? end - 0.18)) }
+    var keepsTimingOnAnalysis: Bool { timingEdited || impulseCount == 0 }
 }
 
 struct AnalysisRange: Identifiable, Equatable, Sendable {
@@ -154,12 +159,15 @@ enum RallyDetector {
     static let sampleRate = 16_000.0
     static let windowSamples = 128
     static let windowSeconds = Double(windowSamples) / sampleRate
+    static let defaultRallyGap = 1.7
+    static let rallyGaps = 1.0...3.0
 
     static func analyze(
         _ url: URL,
         duration: Double,
         sensitivity: Double,
         ranges: [AnalysisRange] = [],
+        rallyGap: Double = defaultRallyGap,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
         let asset = AVURLAsset(url: url)
@@ -173,7 +181,8 @@ enum RallyDetector {
         for scope in scopes {
             try Task.checkCancellation()
             let before = elapsed
-            let local = try await scan(asset, track: track, scope: scope, sensitivity: sensitivity) { fraction in
+            let local = try await scan(asset, track: track, scope: scope,
+                                       sensitivity: sensitivity, rallyGap: rallyGap) { fraction in
                 await progress((before + fraction * scope.duration) / total)
             }
             result += local
@@ -189,6 +198,7 @@ enum RallyDetector {
         track: AVAssetTrack,
         scope: AnalysisRange,
         sensitivity: Double,
+        rallyGap: Double,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
         let reader = try AVAssetReader(asset: asset)
@@ -267,17 +277,20 @@ enum RallyDetector {
         }
         try Task.checkCancellation()
         guard reader.status == .completed else { throw reader.error ?? MediaError.cannotReadAudio }
-        return candidates(envelope, duration: scope.duration, sensitivity: sensitivity).map { candidate in
+        return candidates(envelope, duration: scope.duration, sensitivity: sensitivity, rallyGap: rallyGap).map { candidate in
             var rally = candidate
             rally.start += scope.start
             rally.end = min(scope.end, rally.end + scope.start)
+            rally.lastImpact = rally.lastImpact.map { $0 + scope.start }
             return rally
         }
     }
 
-    static func candidates(_ envelope: [Float], duration: Double, sensitivity: Double) -> [Rally] {
+    static func candidates(_ envelope: [Float], duration: Double, sensitivity: Double,
+                           rallyGap: Double = defaultRallyGap) -> [Rally] {
         guard envelope.count > 5 else { return [] }
         let sensitivity = min(1, max(0, sensitivity))
+        let gap = min(rallyGaps.upperBound, max(rallyGaps.lowerBound, rallyGap))
         let blockSize = 250
         let baseline: [Float] = stride(from: 0, to: envelope.count, by: blockSize).map { start in
             let block = envelope[start..<min(start + blockSize, envelope.count)].sorted()
@@ -309,7 +322,7 @@ enum RallyDetector {
         var groups: [[Impulse]] = []
         var current: [Impulse] = []
         for impulse in impulses {
-            if let last = current.last, impulse.time - last.time > 0.95 + sensitivity * 0.5 {
+            if let last = current.last, impulse.time - last.time > gap {
                 groups.append(current)
                 current = []
             }
@@ -317,19 +330,28 @@ enum RallyDetector {
         }
         if !current.isEmpty { groups.append(current) }
         let minimumImpulses = sensitivity >= 0.72 ? 2 : 3
-        return groups.compactMap { group in
+        let exchanges = groups.compactMap { group -> (first: Impulse, last: Impulse, count: Int)? in
             guard let first = group.first, let last = group.last, first.time < duration else { return nil }
             // Isolated spikes need a higher threshold than an exchange with repeated impacts.
             guard group.count > 1 ||
                 (first.strength >= requiredRise + 5 && first.level >= minimumLevel + 6) else { return nil }
-            let span = last.time - first.time
-            let highlight = group.count >= minimumImpulses && span >= 0.35
-            let start = max(0, first.time - (highlight ? 0.55 : 0.66))
-            let end = min(duration, last.time + (highlight ? 0.42 : 0.52))
-            let score = min(50, span * 5) + min(40, Double(group.count) * 2.6)
-                + min(10, Double(group.count - 1) / max(0.12, span) * 2)
-            return Rally(start: start, end: end, score: score, impulseCount: group.count,
-                         isHighlightCandidate: highlight)
+            return (first, last, group.count)
+        }
+        return exchanges.indices.map { index in
+            let exchange = exchanges[index]
+            let first = exchange.first.time
+            let last = exchange.last.time
+            let span = last - first
+            // Keep lead-in and follow-through, with neighboring clip boundaries in the quiet gap.
+            let before = index > 0 ? (exchanges[index - 1].last.time + first) / 2 + 0.04 : 0
+            let after = index + 1 < exchanges.count ? (last + exchanges[index + 1].first.time) / 2 - 0.04 : duration
+            let start = max(before, first - 1.15)
+            let end = min(after, last + 1.0)
+            let score = min(50, span * 5) + min(40, Double(exchange.count) * 2.6)
+                + min(10, Double(exchange.count - 1) / max(0.12, span) * 2)
+            return Rally(start: start, end: end, score: score, impulseCount: exchange.count,
+                         isHighlightCandidate: exchange.count >= minimumImpulses && span >= 0.35,
+                         lastImpact: last)
         }
     }
 }

@@ -117,7 +117,7 @@ private struct StudioView: View {
             Button("重新分析") { model.analyze() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("手动添加的片段会保留。")
+            Text("手动添加、调整过剪点、拆分或合并的片段会保留。")
         }
         .onChange(of: model.calibrationRequest) { _, request in
             if request != nil { showingCalibration = true }
@@ -318,6 +318,8 @@ private struct StudioView: View {
             if model.source != nil {
                 if model.page == .selectRanges || (model.showingEditor && model.editorPane == .scope) {
                     RangeTrimTimeline(model: model)
+                } else if model.showingEditor, model.editorPane == .rallies, let rally = model.selection {
+                    rallyTrimTimeline(rally)
                 } else if model.showingEditor {
                     timeline
                 }
@@ -347,6 +349,22 @@ private struct StudioView: View {
         }
         .padding(14)
         .modifier(PanelStyle())
+    }
+
+    private func rallyTrimTimeline(_ rally: Rally) -> some View {
+        let visible = AnalysisRange(start: max(0, rally.start - 3), end: min(model.duration, rally.end + 3))
+        let clips = model.rallies.filter { $0.id != rally.id && $0.start < visible.end && $0.end > visible.start }
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("拖动回合两端的把手调整剪点")
+                .font(.caption).foregroundStyle(.secondary)
+            TrimTimeline(range: AnalysisRange(start: rally.start, end: rally.end), visible: visible,
+                         position: model.position, nearby: clips.map { AnalysisRange(start: $0.start, end: $0.end) },
+                         canEdit: model.operation == nil, minimumLength: Rally.minimumLength,
+                         fineTiming: true, nudge: model.frameStep, seek: model.seek) { bounds in
+                model.trimRally(rally.id, to: bounds)
+            }
+            .id(rally.id)
+        }
     }
 
     private var timeline: some View {
@@ -621,6 +639,16 @@ private struct StudioView: View {
                 }
                 .help("录音较弱时可以提高灵敏度，球馆嘈杂时可以降低。")
                 .disabled(model.operation != nil)
+                HStack(spacing: 10) {
+                    Text("回合间隔").font(.caption).foregroundStyle(.secondary)
+                    Slider(value: $model.rallyGap, in: RallyDetector.rallyGaps, step: 0.1)
+                        .accessibilityLabel("回合间隔")
+                    Text(String(format: "%.1f 秒", model.rallyGap))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+                .help("同一回合被切碎时调长，两球被连在一起时调短，再点「开始自动剪辑」。")
+                .disabled(model.operation != nil)
                 if !model.rallies.isEmpty {
                     HStack {
                         Button(model.includedCount == model.rallies.count ? "取消全选" : "全选") { model.selectAll() }
@@ -648,7 +676,9 @@ private struct StudioView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 5) {
-                        ForEach(model.rallies) { rally in row(rally) }
+                        ForEach(Array(model.rallies.enumerated()), id: \.element.id) { index, rally in
+                            row(rally, number: index + 1)
+                        }
                     }
                     .padding(9)
                 }
@@ -664,7 +694,7 @@ private struct StudioView: View {
         .modifier(PanelStyle())
     }
 
-    private func row(_ rally: Rally) -> some View {
+    private func row(_ rally: Rally, number: Int) -> some View {
         HStack(spacing: 8) {
             Button { model.toggle(rally.id) } label: {
                 Image(systemName: rally.included ? "checkmark.square.fill" : "square")
@@ -675,9 +705,11 @@ private struct StudioView: View {
             .accessibilityLabel(rally.included ? "从成片移除" : "加入成片")
             Button { model.select(rally) } label: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(formatTime(rally.start))  –  \(formatTime(rally.end))")
+                    Text("\(number). \(formatTime(rally.start))  –  \(formatTime(rally.end))")
                         .font(.system(.callout, design: .monospaced))
-                    if rally.impulseCount == 0 {
+                    if rally.timingEdited {
+                        Text("已调整剪点").font(.caption2).foregroundStyle(.secondary)
+                    } else if rally.impulseCount == 0 {
                         Text("手动片段").font(.caption2).foregroundStyle(.secondary)
                     } else if !rally.isHighlightCandidate {
                         Text(rally.impulseCount == 1 ? "单次击球声 · 建议预览" : "短回合")
@@ -703,9 +735,22 @@ private struct StudioView: View {
     }
 
     private func editor(_ rally: Rally) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let previous = model.adjacentRally(offset: -1)
+        let next = model.adjacentRally(offset: 1)
+        return VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("调整剪点").font(.subheadline.weight(.semibold))
+                Button {
+                    if let previous { model.select(previous) }
+                } label: { Image(systemName: "chevron.left") }
+                    .disabled(previous == nil)
+                    .accessibilityLabel("上一段")
+                Button("预览整段") { model.preview(rally) }
+                    .disabled(!model.playbackReady)
+                Button {
+                    if let next { model.select(next) }
+                } label: { Image(systemName: "chevron.right") }
+                    .disabled(next == nil)
+                    .accessibilityLabel("下一段")
                 Spacer()
                 Button { model.deleteSelection() } label: { Image(systemName: "trash") }
                     .buttonStyle(.borderless)
@@ -714,6 +759,14 @@ private struct StudioView: View {
             }
             boundary("入点", seconds: rally.start, start: true)
             boundary("出点", seconds: rally.end, start: false)
+            HStack {
+                Button("从播放点拆分") { model.splitSelection() }
+                    .disabled(!model.canSplitSelection)
+                Button("合并下一段") { model.mergeSelectionWithNext() }
+                    .disabled(next == nil)
+                    .help("将两段合成一个回合，保留后一段的判分。")
+            }
+            .controlSize(.small)
         }
         .padding(14)
     }
@@ -721,20 +774,27 @@ private struct StudioView: View {
     private func boundary(_ label: String, seconds: Double, start: Bool) -> some View {
         HStack {
             Text(label).foregroundStyle(.secondary)
-            Text(formatTime(seconds)).monospacedDigit()
+            Text(formatTime(seconds, precise: true)).monospacedDigit()
             Spacer()
-            Button { model.setBoundary(start: start, to: seconds - 0.2) } label: {
+            Button { nudgeBoundary(start: start, to: seconds - model.frameStep) } label: {
                 Image(systemName: "minus")
             }
-            .help("提前 0.2 秒")
-            Button { model.setBoundary(start: start, to: seconds + 0.2) } label: {
+            .help("提前一帧")
+            .accessibilityLabel("\(label)提前一帧")
+            Button { nudgeBoundary(start: start, to: seconds + model.frameStep) } label: {
                 Image(systemName: "plus")
             }
-            .help("推后 0.2 秒")
+            .help("推后一帧")
+            .accessibilityLabel("\(label)推后一帧")
             Button("设为播放位置") { model.setBoundary(start: start, to: model.position) }
         }
         .controlSize(.small)
         .font(.caption)
+    }
+
+    private func nudgeBoundary(start: Bool, to seconds: Double) {
+        model.setBoundary(start: start, to: seconds)
+        if let rally = model.selection { model.seek(to: start ? rally.start : rally.end) }
     }
 
     private var footer: some View {
@@ -943,30 +1003,55 @@ private struct CropGuide: View {
 }
 
 private struct RangeTrimTimeline: View {
+    @ObservedObject var model: StudioModel
+
+    var body: some View {
+        let focused = model.focusedAnalysisRange
+        let whole = AnalysisRange(start: 0, end: model.duration)
+        TrimTimeline(range: focused ?? whole, visible: whole, position: model.position,
+                     nearby: model.analysisRanges.filter { $0.id != focused?.id },
+                     pendingStart: model.rangeStart, canEdit: model.canDragRange,
+                     minimumLength: AnalysisRange.minimumLength, seek: model.seek) { result in
+            model.trimRange(result, replacing: focused)
+        }
+    }
+}
+
+private struct TrimTimeline: View {
     private enum Edge { case start, end }
 
     private struct TrimDrag {
         let original: AnalysisRange
-        let previous: AnalysisRange?
         var displayed: AnalysisRange
     }
 
-    @ObservedObject var model: StudioModel
+    let range: AnalysisRange
+    let visible: AnalysisRange
+    let position: Double
+    let nearby: [AnalysisRange]
+    var pendingStart: Double?
+    let canEdit: Bool
+    let minimumLength: Double
+    var fineTiming = false
+    var nudge = 0.2
+    let seek: (Double) -> Void
+    let commit: (AnalysisRange) -> Void
     @State private var drag: TrimDrag?
     private let handleWidth: CGFloat = 19
     private let trackHeight: CGFloat = 33
 
-    private var current: AnalysisRange {
-        model.focusedAnalysisRange ?? AnalysisRange(start: 0, end: model.duration)
-    }
+    private var startLabel: String { fineTiming ? "入点" : "起点" }
+    private var endLabel: String { fineTiming ? "出点" : "终点" }
 
     var body: some View {
-        let bounds = drag?.displayed ?? current
+        let bounds = drag?.displayed ?? range
         VStack(spacing: 4) {
             GeometryReader { geometry in
                 let available = max(1, geometry.size.width - 2 * handleWidth)
-                let length = max(0.001, model.duration)
-                let x: (Double) -> CGFloat = { handleWidth + $0 / length * available }
+                let length = max(0.001, visible.duration)
+                let x: (Double) -> CGFloat = {
+                    handleWidth + min(1, max(0, ($0 - visible.start) / length)) * available
+                }
                 let startX = x(bounds.start)
                 let endX = x(bounds.end)
                 ZStack(alignment: .topLeading) {
@@ -974,13 +1059,13 @@ private struct RangeTrimTimeline: View {
                         .frame(width: available, height: trackHeight)
                         .position(x: handleWidth + available / 2, y: trackHeight / 2)
                         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("trimRail"))
-                            .onChanged { model.seek(to: Double(($0.location.x - handleWidth) / available) * length) })
+                            .onChanged { seek(visible.start + Double(($0.location.x - handleWidth) / available) * length) })
                         .accessibilityHidden(true)
-                    ForEach(model.analysisRanges.filter { $0.id != model.focusedAnalysisRange?.id }) { range in
+                    ForEach(Array(nearby.enumerated()), id: \.offset) { _, range in
                         band(x(range.start), x(range.end), fill: accent.opacity(0.23))
                     }
-                    if let start = model.rangeStart {
-                        band(x(start), x(max(start, model.position)), fill: accent.opacity(0.36))
+                    if let start = pendingStart {
+                        band(x(start), x(max(start, position)), fill: accent.opacity(0.36))
                     } else {
                         band(startX, endX, fill: accent.opacity(0.20))
                         ForEach([1.0, trackHeight - 1], id: \.self) { y in
@@ -993,10 +1078,10 @@ private struct RangeTrimTimeline: View {
                     }
                     Rectangle().fill(Color.primary)
                         .frame(width: 2, height: trackHeight - 6)
-                        .position(x: x(model.position), y: trackHeight / 2)
+                        .position(x: x(position), y: trackHeight / 2)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
-                    if model.rangeStart == nil {
+                    if pendingStart == nil {
                         handle(.start, center: startX - handleWidth / 2, available: available, bounds: bounds)
                         handle(.end, center: endX + handleWidth / 2, available: available, bounds: bounds)
                     }
@@ -1006,9 +1091,9 @@ private struct RangeTrimTimeline: View {
             }
             .frame(height: trackHeight)
             HStack {
-                Text("起点 \(formatTime(model.rangeStart ?? bounds.start))")
+                Text("\(startLabel) \(formatTime(pendingStart ?? bounds.start, precise: fineTiming))")
                 Spacer()
-                Text("终点 \(formatTime(model.rangeStart == nil ? bounds.end : model.position))")
+                Text("\(endLabel) \(formatTime(pendingStart == nil ? bounds.end : position, precise: fineTiming))")
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
@@ -1025,7 +1110,7 @@ private struct RangeTrimTimeline: View {
     }
 
     private func handle(_ edge: Edge, center: CGFloat, available: CGFloat, bounds: AnalysisRange) -> some View {
-        let title = edge == .start ? "起点把手" : "终点把手"
+        let title = (edge == .start ? startLabel : endLabel) + "把手"
         return RoundedRectangle(cornerRadius: 4)
             .fill(accent)
             .overlay {
@@ -1041,43 +1126,43 @@ private struct RangeTrimTimeline: View {
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("trimRail"))
                 .onChanged { value in
-                    guard model.canDragRange else { return }
-                    var session = drag ?? TrimDrag(original: current, previous: model.focusedAnalysisRange, displayed: current)
+                    guard canEdit else { return }
+                    var session = drag ?? TrimDrag(original: range, displayed: range)
                     session.displayed = adjusted(session.original, edge: edge,
-                                                 delta: Double(value.translation.width / available) * model.duration)
+                                                 delta: Double(value.translation.width / available) * visible.duration)
                     drag = session
-                    model.seek(to: edge == .start ? session.displayed.start : session.displayed.end)
+                    seek(edge == .start ? session.displayed.start : session.displayed.end)
                 }
                 .onEnded { value in
                     guard let session = drag else { return }
                     drag = nil
                     let result = adjusted(session.original, edge: edge,
-                                          delta: Double(value.translation.width / available) * model.duration)
-                    model.trimRange(result, replacing: session.previous)
-                    model.seek(to: edge == .start ? result.start : result.end)
+                                          delta: Double(value.translation.width / available) * visible.duration)
+                    commit(result)
+                    seek(edge == .start ? result.start : result.end)
                 })
             .position(x: center, y: trackHeight / 2)
-            .disabled(!model.canDragRange)
+            .disabled(!canEdit)
             .help("拖动调整" + title)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(title)
-            .accessibilityValue(formatTime(edge == .start ? bounds.start : bounds.end))
+            .accessibilityValue(formatTime(edge == .start ? bounds.start : bounds.end, precise: fineTiming))
             .accessibilityAdjustableAction { direction in
-                guard model.canDragRange else { return }
-                let delta = direction == .increment ? 0.2 : -0.2
-                let result = adjusted(current, edge: edge, delta: delta)
-                model.trimRange(result, replacing: model.focusedAnalysisRange)
-                model.seek(to: edge == .start ? result.start : result.end)
+                guard canEdit else { return }
+                let delta = direction == .increment ? nudge : -nudge
+                let result = adjusted(range, edge: edge, delta: delta)
+                commit(result)
+                seek(edge == .start ? result.start : result.end)
             }
     }
 
     private func adjusted(_ range: AnalysisRange, edge: Edge, delta: Double) -> AnalysisRange {
-        let minimum = AnalysisRange.minimumLength
+        let minimum = min(minimumLength, visible.duration)
         switch edge {
         case .start:
-            return AnalysisRange(start: max(0, min(range.end - minimum, range.start + delta)), end: range.end)
+            return AnalysisRange(start: max(visible.start, min(range.end - minimum, range.start + delta)), end: range.end)
         case .end:
-            return AnalysisRange(start: range.start, end: min(model.duration, max(range.start + minimum, range.end + delta)))
+            return AnalysisRange(start: range.start, end: min(visible.end, max(range.start + minimum, range.end + delta)))
         }
     }
 }
@@ -1573,12 +1658,14 @@ private struct PanelStyle: ViewModifier {
     }
 }
 
-private func formatTime(_ value: Double) -> String {
-    let tenths = Int(max(0, value) * 10)
-    let seconds = tenths / 10
+private func formatTime(_ value: Double, precise: Bool = false) -> String {
+    let units = precise ? 100 : 10
+    let elapsed = Int(max(0, value) * Double(units))
+    let seconds = elapsed / units
     let hours = seconds / 3600
+    let fraction = String(format: precise ? "%02d" : "%d", elapsed % units)
     if hours > 0 {
-        return String(format: "%d:%02d:%02d.%d", hours, (seconds / 60) % 60, seconds % 60, tenths % 10)
+        return String(format: "%d:%02d:%02d.%@", hours, (seconds / 60) % 60, seconds % 60, fraction)
     }
-    return String(format: "%02d:%02d.%d", seconds / 60, seconds % 60, tenths % 10)
+    return String(format: "%02d:%02d.%@", seconds / 60, seconds % 60, fraction)
 }

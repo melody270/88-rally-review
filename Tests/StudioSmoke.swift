@@ -225,6 +225,36 @@ struct StudioSmoke {
         guard coverageModel.clipMode == .allRallies, coverageModel.includedCount == 4 else {
             throw StateError("redo restores all-rallies mode")
         }
+        let firstClip = coverageModel.rallies[0]
+        let secondClip = coverageModel.rallies[1]
+        coverageModel.select(firstClip)
+        let edit = AnalysisRange(start: firstClip.start + 0.10, end: firstClip.end + 0.12)
+        coverageModel.trimRally(firstClip.id, to: edit)
+        guard coverageModel.selection?.start == edit.start, coverageModel.selection?.end == edit.end else {
+            throw StateError("dragging the rally handles changes both cut boundaries")
+        }
+        let splitTime = (edit.start + edit.end) / 2
+        coverageModel.seek(to: splitTime)
+        coverageModel.splitSelection()
+        guard coverageModel.rallies.count == 5,
+              coverageModel.rallies[0].end == splitTime, coverageModel.rallies[1].start == splitTime else {
+            throw StateError("split a selected rally at the playhead")
+        }
+        coverageModel.undoEdit()
+        guard coverageModel.selection?.id == firstClip.id, coverageModel.rallies.count == 4 else {
+            throw StateError("undo restores the unsplit rally")
+        }
+        coverageModel.mergeSelectionWithNext()
+        guard coverageModel.rallies.count == 3, coverageModel.selection?.id == secondClip.id,
+              coverageModel.selection?.start == edit.start, coverageModel.selection?.end == secondClip.end else {
+            throw StateError("join both parts of a rally and remove the duplicate clip")
+        }
+        coverageModel.analyze()
+        try await waitForIdle(coverageModel)
+        guard coverageModel.rallies.count == 3, coverageModel.selection?.id == secondClip.id,
+              coverageModel.selection?.start == edit.start else {
+            throw StateError("reanalyzing preserves manually edited clips")
+        }
         let trimModel = StudioModel()
         trimModel.requestImport(match)
         try await waitForIdle(trimModel)

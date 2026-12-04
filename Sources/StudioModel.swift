@@ -43,6 +43,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var scoringTable: TableCorners?
     @Published var selectedID: UUID?
     @Published var sensitivity = 0.50
+    @Published var rallyGap = RallyDetector.defaultRallyGap
     @Published private(set) var operation: String?
     @Published private(set) var progress = 0.0
     @Published private(set) var status = ""
@@ -65,6 +66,14 @@ final class StudioModel: ObservableObject {
     private var videoInfo: VideoInfo?
 
     var selection: Rally? { rallies.first { $0.id == selectedID } }
+    var canSplitSelection: Bool {
+        guard let selection, operation == nil else { return false }
+        return position - selection.start >= Rally.minimumLength && selection.end - position >= Rally.minimumLength
+    }
+    var frameStep: Double {
+        let rate = Double(videoInfo?.geometry.frameRate ?? 30)
+        return rate.isFinite && rate > 0 ? 1 / rate : 1 / 30
+    }
     var includedCount: Int { rallies.filter(\.included).count }
     var showingEditor: Bool { page == .editor }
     var canContinueToCrop: Bool {
@@ -364,6 +373,7 @@ final class StudioModel: ObservableObject {
         pausePlayback()
         let length = duration
         let setting = sensitivity
+        let gap = rallyGap
         let ranges = analysisRanges
         operation = "分析击球声"
         progress = 0
@@ -371,7 +381,7 @@ final class StudioModel: ObservableObject {
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let candidates = try await RallyDetector.analyze(
-                    source, duration: length, sensitivity: setting, ranges: ranges
+                    source, duration: length, sensitivity: setting, ranges: ranges, rallyGap: gap
                 ) { [weak self] fraction in await self?.setProgress(fraction) }
                 try Task.checkCancellation()
                 await self?.applyAnalysis(candidates)
@@ -382,14 +392,12 @@ final class StudioModel: ObservableObject {
     }
 
     private func applyAnalysis(_ candidates: [Rally]) {
-        var result = rallies.filter { $0.impulseCount == 0 }
-        for candidate in candidates where !result.contains(where: {
-            $0.impulseCount == 0 && $0.start < candidate.end && candidate.start < $0.end
-        }) {
-            result.append(candidate)
+        let kept = rallies.filter(\.keepsTimingOnAnalysis)
+        let fresh = candidates.filter { candidate in
+            !kept.contains { $0.start <= candidate.pointTime && candidate.pointTime <= $0.end }
         }
         recordEdit {
-            rallies = result.sorted { $0.start < $1.start }
+            rallies = (kept + fresh).sorted { $0.start < $1.start }
             if selection == nil { selectedID = rallies.first?.id }
             applyModeSelection()
             editorPane = supplementsScore && !rallies.isEmpty ? .scoreboard : .rallies
@@ -399,7 +407,7 @@ final class StudioModel: ObservableObject {
         } else if clipMode == .highlights && !rallies.contains(where: { $0.impulseCount > 0 && $0.included }) {
             status = "只找到短回合。可切换到「每个回合」，或手动勾选。"
         } else {
-            status = "找到 \(candidates.count) 段候选。请预览片段，确认回合完整。"
+            status = "找到 \(fresh.count) 段候选。可逐段预览，再拖动剪点、拆分或合并。"
         }
         endOperation()
         if supplementsScore && showingEditor && !rallies.isEmpty {
@@ -452,6 +460,12 @@ final class StudioModel: ObservableObject {
         seek(to: rally.start)
     }
 
+    func adjacentRally(offset: Int) -> Rally? {
+        guard let index = rallies.firstIndex(where: { $0.id == selectedID }),
+              rallies.indices.contains(index + offset) else { return nil }
+        return rallies[index + offset]
+    }
+
     func seek(to seconds: Double) {
         pausePlayback()
         position = min(duration, max(0, seconds))
@@ -494,20 +508,64 @@ final class StudioModel: ObservableObject {
             selectedID = rally.id
             editorPane = .rallies
         }
-        status = "已添加手动片段。拖动播放位置，可将它设为入点或出点。"
+        status = "已添加手动片段。拖动两个把手调整入点和出点。"
     }
 
     func setBoundary(start: Bool, to seconds: Double) {
-        guard let index = rallies.firstIndex(where: { $0.id == selectedID }), seconds.isFinite else { return }
-        let minimum = min(0.15, duration)
+        guard let rally = selection, seconds.isFinite else { return }
+        let minimum = min(Rally.minimumLength, duration)
+        let from = start ? max(0, min(seconds, rally.end - minimum)) : rally.start
+        let to = start ? rally.end : min(duration, max(seconds, rally.start + minimum))
+        trimRally(rally.id, to: AnalysisRange(start: from, end: to))
+    }
+
+    func trimRally(_ id: UUID, to bounds: AnalysisRange) {
+        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == id }),
+              bounds.start >= 0, bounds.end <= duration,
+              bounds.duration >= min(Rally.minimumLength, duration) - 0.000001,
+              bounds.start != rallies[index].start || bounds.end != rallies[index].end else { return }
         recordEdit {
-            if start {
-                rallies[index].start = max(0, min(seconds, rallies[index].end - minimum))
-            } else {
-                rallies[index].end = min(duration, max(seconds, rallies[index].start + minimum))
-            }
+            rallies[index].start = bounds.start
+            rallies[index].end = bounds.end
+            rallies[index].timingEdited = true
             rallies.sort { $0.start < $1.start }
         }
+    }
+
+    func splitSelection() {
+        guard let rally = selection, canSplitSelection else { return }
+        let cut = position
+        let pointIsInFirst = rally.pointTime <= cut
+        var original = rally
+        original.timingEdited = true
+        if pointIsInFirst { original.end = cut } else { original.start = cut }
+        let added = Rally(start: pointIsInFirst ? cut : rally.start,
+                          end: pointIsInFirst ? rally.end : cut,
+                          score: 0, impulseCount: 0, included: rally.included, timingEdited: true)
+        recordEdit {
+            rallies.removeAll { $0.id == rally.id }
+            rallies.append(contentsOf: [original, added])
+            rallies.sort { $0.start < $1.start }
+            selectedID = pointIsInFirst ? added.id : original.id
+        }
+        status = "已在播放位置拆成两段。"
+    }
+
+    func mergeSelectionWithNext() {
+        guard operation == nil, let current = selection, var next = adjacentRally(offset: 1) else { return }
+        let nextID = next.id
+        next.start = current.start
+        next.end = max(current.end, next.end)
+        next.included = current.included || next.included
+        next.timingEdited = true
+        recordEdit {
+            scoreboard.removeReview(for: current)
+            rallies.removeAll { $0.id == current.id || $0.id == nextID }
+            rallies.append(next)
+            rallies.sort { $0.start < $1.start }
+            selectedID = nextID
+        }
+        status = "已和下一段合成一个回合。"
     }
 
     func deleteSelection() {

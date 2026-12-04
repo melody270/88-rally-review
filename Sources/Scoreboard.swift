@@ -150,11 +150,11 @@ struct Scoreboard: Equatable, Sendable {
 
     func award(for rally: Rally) -> PointAward? {
         awards.first { $0.id == rally.id } ??
-            awards.first { abs($0.time - pointTime(for: rally)) < 0.28 }
+            awards.first { abs($0.time - rally.pointTime) < 0.28 }
     }
 
     func isNonPoint(_ rally: Rally) -> Bool {
-        nonPoints[rally.id] != nil || nonPoints.values.contains { abs($0 - pointTime(for: rally)) < 0.28 }
+        nonPoints[rally.id] != nil || nonPoints.values.contains { abs($0 - rally.pointTime) < 0.28 }
     }
 
     func isReviewed(_ rally: Rally) -> Bool { isNonPoint(rally) || award(for: rally) != nil }
@@ -166,19 +166,24 @@ struct Scoreboard: Equatable, Sendable {
             if automatic && !old.automatic { return }
             awards.removeAll { $0.id == old.id }
         }
-        awards.append(PointAward(id: rally.id, time: pointTime(for: rally), winner: winner, automatic: automatic))
+        awards.append(PointAward(id: rally.id, time: rally.pointTime, winner: winner, automatic: automatic))
     }
 
     mutating func removeAward(_ id: UUID) {
         awards.removeAll { $0.id == id }
     }
 
+    mutating func removeReview(for rally: Rally) {
+        removeAward(rally.id)
+        nonPoints.removeValue(forKey: rally.id)
+    }
+
     mutating func setNonPoint(_ rally: Rally, ignored: Bool) {
         if ignored {
             if let award = award(for: rally) { removeAward(award.id) }
-            nonPoints[rally.id] = pointTime(for: rally)
+            nonPoints[rally.id] = rally.pointTime
         } else {
-            nonPoints = nonPoints.filter { $0.key != rally.id && abs($0.value - pointTime(for: rally)) >= 0.28 }
+            nonPoints = nonPoints.filter { $0.key != rally.id && abs($0.value - rally.pointTime) >= 0.28 }
         }
     }
 
@@ -219,10 +224,6 @@ struct Scoreboard: Equatable, Sendable {
             }
         }
         return (all, manual)
-    }
-
-    private func pointTime(for rally: Rally) -> Double {
-        max(rally.start, rally.end - 0.18)
     }
 
     /// Rebase source timestamps onto the exported movie and carry in the score at every cut.

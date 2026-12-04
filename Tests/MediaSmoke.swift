@@ -6,6 +6,7 @@ struct MediaSmoke {
     static func main() async throws {
         try checkObliqueTable()
         try checkBestOfThree()
+        try checkRallyGrouping()
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         FileHandle.standardError.write(Data("Fixtures: \(directory.path)\n".utf8))
         let silent = directory.appendingPathComponent("silent.mov")
@@ -54,7 +55,7 @@ struct MediaSmoke {
         try await ClipExporter.export(rallies + [excluded, overlap], source: source, to: output) { _ in }
         let result = AVURLAsset(url: output)
         let actual = try await result.load(.duration).seconds
-        let expected = 4 - rallies[0].start + rallies[1].duration
+        let expected = max(4, rallies[0].end) - rallies[0].start + rallies[1].duration
         try check(abs(actual - expected) < 0.15, "expected about \(expected) seconds, got \(actual)")
         let audioTracks = try await trackCount(output, type: .audio)
         try check(audioTracks == 1, "export keeps audio")
@@ -308,6 +309,22 @@ struct MediaSmoke {
         board.format = .bestOfThree
         if let correction = board.cues.last { board.remove(correction) }
         try check(board.score(at: 7).matchWinner == .left, "removing a correction restores the match result")
+    }
+
+    static func checkRallyGrouping() throws {
+        let duration = 7.0
+        var envelope = Array(repeating: Float(-86), count: Int(duration / RallyDetector.windowSeconds))
+        for hit in [0.8, 1.24, 2.68, 3.08, 5.24, 5.62] {
+            envelope[Int(hit / RallyDetector.windowSeconds)] = -18
+        }
+        let normal = RallyDetector.candidates(envelope, duration: duration, sensitivity: 0.5)
+        try check(normal.map(\.impulseCount) == [4, 2], "one quiet interval must not split the exchange")
+        let close = RallyDetector.candidates(envelope, duration: duration, sensitivity: 0.5, rallyGap: 1.1)
+        try check(close.map(\.impulseCount) == [2, 2, 2], "shorter adjustable gaps split close exchanges")
+        try check(normal[0].start == 0 && normal[0].end > 4 && normal[0].end < normal[1].start,
+                  "lead-in and follow-through keep clips complete without crossing into the next exchange")
+        try check(normal[0].pointTime > 3.1 && normal[0].pointTime < 3.4,
+                  "padding the finished clip must not delay the point on the scoreboard")
     }
 
     static func checkObliqueTable() throws {

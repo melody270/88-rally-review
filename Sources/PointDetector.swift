@@ -162,12 +162,13 @@ enum PointDetector {
         var inferred: [UUID: MatchSide] = [:]
         for (index, rally) in rallies.enumerated() {
             try Task.checkCancellation()
-            let start = max(rally.start, rally.end - 3.2)
-            let end = min(duration, rally.end + 0.45)
+            let scoringTime = rally.lastImpact == nil ? rally.end : rally.pointTime
+            let start = max(rally.start, scoringTime - 3.2)
+            let end = min(duration, scoringTime + 0.52)
             if end - start >= 0.38 {
                 let traces = try readTrajectories(asset, track: video, start: start, end: end,
                                                   search: layout.searchBounds, transform: transform)
-                let possible = Set(traces.compactMap { winner(in: $0, table: layout, rallyEnd: rally.end) })
+                let possible = Set(traces.compactMap { winner(in: $0, table: layout, rallyEnd: scoringTime) })
                 if possible.count == 1 { inferred[rally.id] = possible.first }
             }
             await progress(Double(index + 1) / Double(rallies.count))
