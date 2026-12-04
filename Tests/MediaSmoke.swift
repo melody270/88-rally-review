@@ -5,6 +5,7 @@ import Foundation
 struct MediaSmoke {
     static func main() async throws {
         try checkObliqueTable()
+        try checkBestOfThree()
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         FileHandle.standardError.write(Data("Fixtures: \(directory.path)\n".utf8))
         let silent = directory.appendingPathComponent("silent.mov")
@@ -87,9 +88,9 @@ struct MediaSmoke {
         let topAlpha = try pixels(topRow)[3]
         let bottomAlpha = try pixels(bottomRow)[3]
         try check(topAlpha == 255 && bottomAlpha == 255, "both name rows have a complete opaque plate")
-        board.set(MatchScore(left: 1, right: 0), at: 2)
-        board.set(MatchScore(left: 2, right: 0), at: 5)
-        board.set(MatchScore(left: 2, right: 1), at: 7.5)
+        board.adjustPoint(for: .left, by: 1, at: 2)
+        board.adjustPoint(for: .left, by: 1, at: 5)
+        board.adjustPoint(for: .right, by: 1, at: 7.5)
         let cuts = [Rally(start: 0.5, end: 3.5, score: 0, impulseCount: 0),
                     Rally(start: 6, end: 10, score: 0, impulseCount: 0)]
         try await ClipExporter.export(cuts, source: source, to: scored, scoreboard: board) { _ in }
@@ -124,6 +125,17 @@ struct MediaSmoke {
         let originalBottom = try await pixels(AVURLAsset(url: source), at: 1, placement: .bottomLeft)
         try check(zip(untouched, originalBottom).filter { abs(Int($0) - Int($1)) > 40 }.count < 30,
                   "default top-right scoreboard leaves the bottom-left corner clear")
+
+        var series = board
+        series.format = .bestOfThree
+        series.openingScore = MatchScore(left: 10, right: 9)
+        let seriesOutput = directory.appendingPathComponent("series-with-score.mp4")
+        try await ClipExporter.export(cuts, source: source, to: seriesOutput, scoreboard: series) { _ in }
+        let seriesAsset = AVURLAsset(url: seriesOutput)
+        let beforeGame = try await pixels(seriesAsset, at: 0.5, format: .bestOfThree, gamesColumnOnly: true)
+        let afterGame = try await pixels(seriesAsset, at: 2, format: .bestOfThree, gamesColumnOnly: true)
+        try check(zip(beforeGame, afterGame).filter { abs(Int($0) - Int($1)) > 35 }.count > 7,
+                  "the exported games column changes when a game is won")
 
         let portraitOutput = directory.appendingPathComponent("portrait-with-score.mp4")
         try await ClipExporter.export([cuts[0]], source: portrait, to: portraitOutput, scoreboard: board) { _ in }
@@ -230,11 +242,15 @@ struct MediaSmoke {
                   "cropped pixels match the selected source region (\(different) different channels)")
     }
 
-    static func pixels(_ asset: AVURLAsset, at time: Double,
-                       placement: ScoreboardPosition = .topRight) async throws -> [UInt8] {
+    static func pixels(_ asset: AVURLAsset, at time: Double, placement: ScoreboardPosition = .topRight,
+                       format: MatchFormat = .singleGame, gamesColumnOnly: Bool = false) async throws -> [UInt8] {
         let frame = try await frame(asset, at: time)
-        let region = placement.rect(in: CGSize(width: frame.width, height: frame.height)).integral
-        guard let area = frame.cropping(to: region) else {
+        var region = placement.rect(in: CGSize(width: frame.width, height: frame.height), format: format)
+        if gamesColumnOnly {
+            region = CGRect(x: region.minX + region.width * 204 / 320, y: region.minY,
+                            width: region.width * 51 / 320, height: region.height)
+        }
+        guard let area = frame.cropping(to: region.integral) else {
             throw TestFailure("scoreboard pixel region")
         }
         return try pixels(area)
@@ -256,6 +272,42 @@ struct MediaSmoke {
             CGPoint(x: 0.22, y: 0.44), CGPoint(x: 0.77, y: 0.44),
             CGPoint(x: 0.77, y: 0.66), CGPoint(x: 0.22, y: 0.66),
         ])
+    }
+
+    static func checkBestOfThree() throws {
+        var board = Scoreboard()
+        board.format = .bestOfThree
+        board.openingScore = MatchScore(left: 10, right: 10)
+        board.adjustPoint(for: .left, by: 1, at: 1)
+        try check(board.score(at: 1) == MatchScore(left: 11, right: 10), "deuce must be won by two")
+        let lastPoint = Rally(start: 1.4, end: 2.18, score: 0, impulseCount: 0)
+        board.setWinner(.left, for: lastPoint, automatic: true)
+        try check(board.score(at: 2.1) == MatchScore(left: 12, right: 10, leftGames: 1),
+                  "automatic points close a game and retain its final point score")
+        for _ in 0..<11 { board.adjustPoint(for: .right, by: 1, at: 3) }
+        try check(board.score(at: 3) == MatchScore(left: 0, right: 11, leftGames: 1, rightGames: 1),
+                  "the next point starts a new game and a repeat timestamp keeps all edits")
+        board.resetPoints(at: 4)
+        try check(board.score(at: 4) == MatchScore(leftGames: 1, rightGames: 1),
+                  "clearing points keeps games won")
+        for _ in 0..<11 { board.adjustPoint(for: .left, by: 1, at: 5) }
+        board.adjustPoint(for: .right, by: 1, at: 6)
+        try check(board.score(at: 6) == MatchScore(left: 11, leftGames: 2, rightGames: 1),
+                  "best of three stops at two games won and keeps the final score")
+        board.adjustPoint(for: .left, by: -1, at: 7)
+        try check(board.score(at: 7) == MatchScore(left: 10, leftGames: 1, rightGames: 1),
+                  "correcting the clinching point reopens the last game")
+        let afterCut = board.timeline(for: [
+            CMTimeRange(start: CMTime(seconds: 5.5, preferredTimescale: 600), duration: CMTime(value: 1, timescale: 1))
+        ]).first
+        try check(afterCut?.score == MatchScore(left: 11, leftGames: 2, rightGames: 1),
+                  "an export cut carries in both points and games")
+        board.format = .singleGame
+        try check(board.score(at: 3) == MatchScore(left: 12, right: 21),
+                  "the same events can be reviewed with single-game scoring")
+        board.format = .bestOfThree
+        if let correction = board.cues.last { board.remove(correction) }
+        try check(board.score(at: 7).matchWinner == .left, "removing a correction restores the match result")
     }
 
     static func checkObliqueTable() throws {

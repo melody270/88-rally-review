@@ -1088,14 +1088,40 @@ private struct ScoreboardPane: View {
     @State private var rightName = ""
     @State private var openingLeft = 0
     @State private var openingRight = 0
+    @State private var openingLeftGames = 0
+    @State private var openingRightGames = 0
 
     var body: some View {
+        let score = model.liveScore
+        let format = model.scoreboard.format
+        let manualScores = model.scoreboard.cues
+        ScrollView {
+            scorePanel(score: score, format: format, manualScores: manualScores)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .modifier(PanelStyle())
+        .disabled(model.operation != nil)
+        .onAppear { syncNames(); syncOpeningScore() }
+        .onChange(of: model.scoreboard.leftName) { _, _ in syncNames() }
+        .onChange(of: model.scoreboard.rightName) { _, _ in syncNames() }
+        .onChange(of: model.scoreboard.openingScore) { _, _ in syncOpeningScore() }
+    }
+
+    private func scorePanel(score: MatchScore, format: MatchFormat, manualScores: [ScoreCue]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 11) {
                 Toggle("在预览和成片中显示记分牌", isOn: Binding(
                     get: { model.scoreboard.enabled }, set: { model.showScoreboard($0) }
                 ))
                 .font(.subheadline.weight(.semibold))
+                Picker("赛制", selection: Binding(
+                    get: { model.scoreboard.format }, set: { model.setMatchFormat($0) }
+                )) {
+                    ForEach(MatchFormat.allCases, id: \.self) { format in
+                        Text(format.rawValue).tag(format)
+                    }
+                }
+                .pickerStyle(.segmented)
                 if model.scoreboard.enabled {
                     Picker("画面位置", selection: Binding(
                         get: { model.scoreboard.position }, set: { placement in model.setScoreboardPosition(placement) }
@@ -1135,20 +1161,33 @@ private struct ScoreboardPane: View {
                                 .accessibilityLabel("左方起始分")
                             TextField("右方起始分", value: $openingRight, format: .number)
                                 .accessibilityLabel("右方起始分")
-                            Button("应用") { applyOpeningScore() }
                         }
-                        .onSubmit { applyOpeningScore() }
+                        if format.showsGames {
+                            HStack {
+                                Text("已赢局数")
+                                TextField("左方已赢局数", value: $openingLeftGames, format: .number)
+                                    .accessibilityLabel("左方已赢局数")
+                                TextField("右方已赢局数", value: $openingRightGames, format: .number)
+                                    .accessibilityLabel("右方已赢局数")
+                            }
+                        }
+                        Button("应用起始比分") { applyOpeningScore() }
                     }
                     .padding(.top, 5)
+                    .onSubmit { applyOpeningScore() }
                 }
                 .font(.caption)
-                counter(model.scoreboard.leftName, score: model.liveScore.left, left: true)
-                counter(model.scoreboard.rightName, score: model.liveScore.right, left: false)
+                counter(model.scoreboard.leftName, score: score, left: true, format: format)
+                counter(model.scoreboard.rightName, score: score, left: false, format: format)
+                if let winner = score.matchWinner {
+                    Text("\(winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName)获胜")
+                        .font(.caption.weight(.semibold)).foregroundStyle(accent)
+                }
                 HStack {
                     Text("当前时间 \(formatTime(model.position))").monospacedDigit().foregroundStyle(.secondary)
                     Spacer()
-                    Button("比分归零") { model.resetScore() }
-                        .disabled(model.liveScore == MatchScore())
+                    Button(format.showsGames ? "本局分归零" : "比分归零") { model.resetScore() }
+                        .disabled(score.matchWinner != nil || (score.left == 0 && score.right == 0))
                 }
                 .font(.caption)
             }
@@ -1163,65 +1202,58 @@ private struct ScoreboardPane: View {
                         Text("\(remaining) 待确认").font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if model.rallies.isEmpty && model.scoreboard.cues.isEmpty && model.scoreboard.awards.isEmpty {
+                if model.rallies.isEmpty && manualScores.isEmpty && model.scoreboard.awards.isEmpty {
                     Text("先用「开始自动剪辑」找出回合。").font(.callout).foregroundStyle(.secondary)
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 6) {
-                            ForEach(model.rallies) { rally in
-                                pointRow(rally)
-                            }
-                            ForEach(model.scoreboard.cues) { cue in
-                                HStack {
-                                    Button { model.seek(to: cue.time) } label: {
-                                        HStack {
-                                            Text(formatTime(cue.time))
-                                            Spacer()
-                                            Text("手动比分 \(cue.score.left) : \(cue.score.right)")
+                    LazyVStack(spacing: 6) {
+                        ForEach(model.rallies) { rally in
+                            pointRow(rally)
+                        }
+                        ForEach(manualScores) { cue in
+                            HStack {
+                                Button { model.seek(to: cue.time) } label: {
+                                    HStack {
+                                        Text(formatTime(cue.time))
+                                        Spacer()
+                                        if format.showsGames {
+                                            Text("局 \(cue.score.leftGames):\(cue.score.rightGames)")
                                         }
-                                        .font(.system(.callout, design: .monospaced))
-                                        .contentShape(Rectangle())
+                                        Text("分 \(cue.score.left):\(cue.score.right)")
                                     }
-                                    .buttonStyle(.plain)
-                                    Button { model.removeScore(cue) } label: { Image(systemName: "xmark.circle") }
-                                        .buttonStyle(.borderless)
-                                        .accessibilityLabel("移除此比分记录")
+                                    .font(.system(.callout, design: .monospaced))
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(8)
-                                .background(canvas, in: RoundedRectangle(cornerRadius: 6))
+                                .buttonStyle(.plain)
+                                Button { model.removeScore(cue) } label: { Image(systemName: "xmark.circle") }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("移除此比分记录")
                             }
-                            ForEach(model.scoreboard.awards.filter { point in
-                                !model.rallies.contains { model.scoreboard.award(for: $0)?.id == point.id }
-                            }) { point in
-                                HStack {
-                                    Button {
-                                        model.seek(to: point.time)
-                                    } label: {
-                                        Text("\(formatTime(point.time)) · \(point.winner == .left ? "左方" : "右方")得分")
-                                            .font(.caption)
-                                    }.buttonStyle(.plain)
-                                    Spacer()
-                                    Button { model.removeAward(point) } label: { Image(systemName: "xmark.circle") }
-                                        .buttonStyle(.borderless)
-                                        .accessibilityLabel("移除此得分")
-                                }
-                                .padding(8)
-                                .background(canvas, in: RoundedRectangle(cornerRadius: 6))
+                            .padding(8)
+                            .background(canvas, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        ForEach(model.scoreboard.awards.filter { point in
+                            !model.rallies.contains { model.scoreboard.award(for: $0)?.id == point.id }
+                        }) { point in
+                            HStack {
+                                Button {
+                                    model.seek(to: point.time)
+                                } label: {
+                                    Text("\(formatTime(point.time)) · \(point.winner == .left ? "左方" : "右方")得分")
+                                        .font(.caption)
+                                }.buttonStyle(.plain)
+                                Spacer()
+                                Button { model.removeAward(point) } label: { Image(systemName: "xmark.circle") }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("移除此得分")
                             }
+                            .padding(8)
+                            .background(canvas, in: RoundedRectangle(cornerRadius: 6))
                         }
                     }
                 }
             }
             .padding(14)
-            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .modifier(PanelStyle())
-        .disabled(model.operation != nil)
-        .onAppear { syncNames(); syncOpeningScore() }
-        .onChange(of: model.scoreboard.leftName) { _, _ in syncNames() }
-        .onChange(of: model.scoreboard.rightName) { _, _ in syncNames() }
-        .onChange(of: model.scoreboard.openingScore) { _, _ in syncOpeningScore() }
     }
 
     private func pointRow(_ rally: Rally) -> some View {
@@ -1259,15 +1291,23 @@ private struct ScoreboardPane: View {
         .background(canvas, in: RoundedRectangle(cornerRadius: 6))
     }
 
-    private func counter(_ name: String, score: Int, left: Bool) -> some View {
-        HStack {
+    private func counter(_ name: String, score: MatchScore, left: Bool, format: MatchFormat) -> some View {
+        let points = left ? score.left : score.right
+        let games = left ? score.leftGames : score.rightGames
+        return HStack {
             Text(name).lineLimit(1)
             Spacer()
-            Text(String(score)).font(.headline.monospacedDigit())
+            if format.showsGames {
+                Text("\(games) 局").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                Text("\(points) 分").font(.headline.monospacedDigit())
+            } else {
+                Text(String(points)).font(.headline.monospacedDigit())
+            }
             Button("−1") { model.adjustScore(left: left, by: -1) }
-                .disabled(score == 0)
+                .disabled(points == 0)
                 .accessibilityLabel("\(name)减一分")
             Button("+1") { model.adjustScore(left: left, by: 1) }
+                .disabled(score.matchWinner != nil || points == 999)
                 .accessibilityLabel("\(name)加一分")
         }
     }
@@ -1285,10 +1325,13 @@ private struct ScoreboardPane: View {
     private func syncOpeningScore() {
         openingLeft = model.scoreboard.openingScore.left
         openingRight = model.scoreboard.openingScore.right
+        openingLeftGames = model.scoreboard.openingScore.leftGames
+        openingRightGames = model.scoreboard.openingScore.rightGames
     }
 
     private func applyOpeningScore() {
-        model.setOpeningScore(left: openingLeft, right: openingRight)
+        model.setOpeningScore(left: openingLeft, right: openingRight,
+                              leftGames: openingLeftGames, rightGames: openingRightGames)
         syncOpeningScore()
     }
 }
@@ -1460,6 +1503,7 @@ private final class PlaybackScoreOverlay: NSView {
         let left: String
         let right: String
         let score: MatchScore
+        let format: MatchFormat
     }
 
     private weak var playerView: AVPlayerView?
@@ -1486,14 +1530,16 @@ private final class PlaybackScoreOverlay: NSView {
             placement = board.position
             needsDisplay = true
         }
-        let next = Artwork(left: board.leftName, right: board.rightName, score: score)
+        let next = Artwork(left: board.leftName, right: board.rightName, score: score, format: board.format)
         if artwork != next {
             artwork = next
-            image = ScoreboardRendering.image(left: next.left, right: next.right, score: next.score)
-                .map { NSImage(cgImage: $0, size: ScoreboardRendering.artboard) }
+            image = ScoreboardRendering.image(left: next.left, right: next.right, score: next.score, format: next.format)
+                .map { NSImage(cgImage: $0, size: ScoreboardRendering.artboard(for: next.format)) }
             setAccessibilityElement(true)
             setAccessibilityRole(.image)
-            setAccessibilityLabel("记分牌，\(next.left) \(score.left)，\(next.right) \(score.right)")
+            let leftGames = next.format.showsGames ? "\(score.leftGames) 局，" : ""
+            let rightGames = next.format.showsGames ? "\(score.rightGames) 局，" : ""
+            setAccessibilityLabel("记分牌，\(next.left) \(leftGames)\(score.left) 分，\(next.right) \(rightGames)\(score.right) 分")
             needsDisplay = true
         }
         if displayedScoreRect != lastDrawRect { needsDisplay = true }
@@ -1502,7 +1548,8 @@ private final class PlaybackScoreOverlay: NSView {
     private var displayedScoreRect: CGRect {
         guard let playerView else { return .zero }
         let video = convert(playerView.videoBounds, from: playerView)
-        return placement.rect(in: video.size).offsetBy(dx: video.minX, dy: video.minY)
+        return placement.rect(in: video.size, format: artwork?.format ?? .singleGame)
+            .offsetBy(dx: video.minX, dy: video.minY)
     }
 
     override func setFrameSize(_ newSize: NSSize) {

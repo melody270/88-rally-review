@@ -551,9 +551,11 @@ final class StudioModel: ObservableObject {
         calibrationRequest = UUID()
     }
 
-    func setOpeningScore(left: Int, right: Int) {
+    func setOpeningScore(left: Int, right: Int, leftGames: Int = 0, rightGames: Int = 0) {
         recordEdit {
-            scoreboard.openingScore = MatchScore(left: min(999, max(0, left)), right: min(999, max(0, right)))
+            scoreboard.openingScore = MatchScore(left: min(999, max(0, left)), right: min(999, max(0, right)),
+                                                 leftGames: min(1, max(0, leftGames)),
+                                                 rightGames: min(1, max(0, rightGames)))
         }
     }
 
@@ -574,20 +576,18 @@ final class StudioModel: ObservableObject {
         recordEdit { scoreboard.position = placement }
     }
 
+    func setMatchFormat(_ format: MatchFormat) {
+        recordEdit { scoreboard.format = format }
+    }
+
     func adjustScore(left: Bool, by delta: Int) {
-        var value = liveScore
-        if left {
-            value.left = min(999, max(0, value.left + delta))
-        } else {
-            value.right = min(999, max(0, value.right + delta))
-        }
         player.pause()
-        recordEdit { scoreboard.set(value, at: position) }
+        recordEdit { scoreboard.adjustPoint(for: left ? .left : .right, by: delta, at: position) }
     }
 
     func resetScore() {
         player.pause()
-        recordEdit { scoreboard.set(MatchScore(), at: position) }
+        recordEdit { scoreboard.resetPoints(at: position) }
     }
 
     func removeScore(_ cue: ScoreCue) {

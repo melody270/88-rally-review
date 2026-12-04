@@ -3,9 +3,61 @@ import CoreText
 import Foundation
 import QuartzCore
 
+enum MatchFormat: String, CaseIterable, Sendable {
+    case singleGame = "单局"
+    case bestOfThree = "三局两胜"
+
+    var showsGames: Bool { self == .bestOfThree }
+}
+
 struct MatchScore: Equatable, Sendable {
     var left = 0
     var right = 0
+    var leftGames = 0
+    var rightGames = 0
+
+    var matchWinner: MatchSide? {
+        if leftGames == 2 { return .left }
+        if rightGames == 2 { return .right }
+        return nil
+    }
+
+    private var gameWinner: MatchSide? {
+        if left >= 11 && left - right >= 2 { return .left }
+        if right >= 11 && right - left >= 2 { return .right }
+        return nil
+    }
+
+    mutating func adjustPoint(for side: MatchSide, by delta: Int, format: MatchFormat) {
+        let previousWinner = format.showsGames ? gameWinner : nil
+        if delta > 0 && format.showsGames {
+            guard matchWinner == nil else { return }
+            if previousWinner != nil { resetPoints(format: format) }
+        }
+        switch side {
+        case .left: left = min(999, max(0, left + delta))
+        case .right: right = min(999, max(0, right + delta))
+        }
+        guard format.showsGames else { return }
+        if delta > 0, let winner = gameWinner {
+            changeGames(for: winner, by: 1)
+        } else if delta < 0, let winner = previousWinner, gameWinner != winner {
+            changeGames(for: winner, by: -1)
+        }
+    }
+
+    mutating func resetPoints(format: MatchFormat) {
+        guard !format.showsGames || matchWinner == nil else { return }
+        left = 0
+        right = 0
+    }
+
+    private mutating func changeGames(for side: MatchSide, by delta: Int) {
+        switch side {
+        case .left: leftGames = max(0, leftGames + delta)
+        case .right: rightGames = max(0, rightGames + delta)
+        }
+    }
 }
 
 struct ScoreCue: Identifiable, Equatable, Sendable {
@@ -26,9 +78,9 @@ enum ScoreboardPosition: String, CaseIterable, Hashable, Sendable {
 
     static let defaultPosition: Self = .topRight
 
-    func rect(in video: CGSize) -> CGRect {
+    func rect(in video: CGSize, format: MatchFormat = .singleGame) -> CGRect {
         guard video.width > 0, video.height > 0 else { return .zero }
-        let style = ScoreboardRendering.artboard
+        let style = ScoreboardRendering.artboard(for: format)
         let referenceWidth: CGFloat = video.width >= video.height ? 1_140 : 870
         let scale = min(video.width / referenceWidth, video.height / 640)
         let width = style.width * scale, height = style.height * scale
@@ -40,29 +92,60 @@ enum ScoreboardPosition: String, CaseIterable, Hashable, Sendable {
 }
 
 struct Scoreboard: Equatable, Sendable {
+    private enum ManualChange: Equatable, Sendable {
+        case point(MatchSide, Int), resetPoints
+
+        func apply(to score: inout MatchScore, format: MatchFormat) {
+            switch self {
+            case let .point(side, delta): score.adjustPoint(for: side, by: delta, format: format)
+            case .resetPoints: score.resetPoints(format: format)
+            }
+        }
+    }
+
+    private struct ManualEntry: Equatable, Sendable {
+        let time: Double
+        var changes: [ManualChange]
+    }
+
     var enabled = false
     var leftName = "选手 A"
     var rightName = "选手 B"
+    var format: MatchFormat = .singleGame
     var openingScore = MatchScore()
     var position: ScoreboardPosition = .defaultPosition
-    private(set) var cues: [ScoreCue] = []
+    private var manualEntries: [ManualEntry] = []
     private(set) var awards: [PointAward] = []
     private var nonPoints: [UUID: Double] = [:]
 
     func score(at time: Double) -> MatchScore {
-        allChanges.last { $0.time <= time }?.score ?? openingScore
+        allChanges.last { $0.time <= time }?.score ?? initialScore
     }
 
-    mutating func set(_ score: MatchScore, at time: Double) {
+    mutating func adjustPoint(for side: MatchSide, by delta: Int, at time: Double) {
+        addManualChange(.point(side, delta), at: time)
+    }
+
+    mutating func resetPoints(at time: Double) {
+        addManualChange(.resetPoints, at: time)
+    }
+
+    private mutating func addManualChange(_ change: ManualChange, at time: Double) {
         let second = max(0, (time * 60).rounded(.down) / 60)
-        if self.score(at: second) == score { return }
-        cues.removeAll { $0.time == second }
-        cues.append(ScoreCue(time: second, score: score))
-        cues.sort { $0.time < $1.time }
+        let before = score(at: second)
+        var after = before
+        change.apply(to: &after, format: format)
+        guard before != after else { return }
+        if let index = manualEntries.firstIndex(where: { $0.time == second }) {
+            manualEntries[index].changes.append(change)
+        } else {
+            manualEntries.append(ManualEntry(time: second, changes: [change]))
+            manualEntries.sort { $0.time < $1.time }
+        }
     }
 
     mutating func remove(_ cue: ScoreCue) {
-        cues.removeAll { $0.id == cue.id }
+        manualEntries.removeAll { $0.time == cue.time }
     }
 
     func award(for rally: Rally) -> PointAward? {
@@ -106,28 +189,36 @@ struct Scoreboard: Equatable, Sendable {
         }
     }
 
-    var allChanges: [ScoreCue] {
-        if awards.isEmpty { return cues }
-        let orderedPoints = awards.sorted { $0.time < $1.time }
-        var points = orderedPoints[...]
-        var changes = cues[...]
-        var score = openingScore
-        var result: [ScoreCue] = []
+    private var initialScore: MatchScore {
+        format.showsGames ? openingScore : MatchScore(left: openingScore.left, right: openingScore.right)
+    }
+
+    var allChanges: [ScoreCue] { buildTimeline().all }
+    var cues: [ScoreCue] { buildTimeline().manual }
+
+    private func buildTimeline() -> (all: [ScoreCue], manual: [ScoreCue]) {
+        var points = awards.sorted { $0.time < $1.time }[...]
+        var changes = manualEntries[...]
+        var score = initialScore
+        var all: [ScoreCue] = []
+        var manual: [ScoreCue] = []
         while !points.isEmpty || !changes.isEmpty {
             let pointTime = points.first?.time ?? .infinity
             let changeTime = changes.first?.time ?? .infinity
             if pointTime <= changeTime, let point = points.popFirst() {
-                switch point.winner {
-                case .left: score.left += 1
-                case .right: score.right += 1
+                let before = score
+                score.adjustPoint(for: point.winner, by: 1, format: format)
+                if score != before {
+                    all.append(ScoreCue(time: point.time, score: score))
                 }
-                result.append(ScoreCue(time: point.time, score: score))
             } else if let change = changes.popFirst() {
-                score = change.score
-                result.append(change)
+                for action in change.changes { action.apply(to: &score, format: format) }
+                let cue = ScoreCue(time: change.time, score: score)
+                manual.append(cue)
+                all.append(cue)
             }
         }
-        return result
+        return (all, manual)
     }
 
     private func pointTime(for rally: Rally) -> Double {
@@ -142,7 +233,7 @@ struct Scoreboard: Equatable, Sendable {
         for range in ranges {
             let start = range.start.seconds
             let end = range.end.seconds
-            let startCue = ScoreCue(time: outputStart, score: changes.last { $0.time <= start }?.score ?? openingScore)
+            let startCue = ScoreCue(time: outputStart, score: changes.last { $0.time <= start }?.score ?? initialScore)
             if result.last?.score != startCue.score { result.append(startCue) }
             for cue in changes where cue.time > start && cue.time < end {
                 let rebased = ScoreCue(time: outputStart + cue.time - start, score: cue.score)
@@ -156,7 +247,9 @@ struct Scoreboard: Equatable, Sendable {
 }
 
 enum ScoreboardRendering {
-    static let artboard = CGSize(width: 276, height: 76)
+    static func artboard(for format: MatchFormat) -> CGSize {
+        format.showsGames ? CGSize(width: 320, height: 96) : CGSize(width: 276, height: 76)
+    }
 
     static func addOverlay(
         _ board: Scoreboard,
@@ -172,14 +265,15 @@ enum ScoreboardRendering {
         overlay.addSublayer(video)
 
         let cues = board.timeline(for: ranges)
-        let placement = board.position.rect(in: size)
+        let placement = board.position.rect(in: size, format: board.format)
         let frame = CGRect(x: placement.minX, y: size.height - placement.maxY,
                            width: placement.width, height: placement.height)
-        let pixelScale = min(4, max(2, ceil(frame.width / artboard.width)))
+        let pixelScale = min(4, max(2, ceil(frame.width / artboard(for: board.format).width)))
         for (index, cue) in cues.enumerated() {
             let score = CALayer()
             score.frame = frame
-            score.contents = image(left: board.leftName, right: board.rightName, score: cue.score, pixelScale: pixelScale)
+            score.contents = image(left: board.leftName, right: board.rightName, score: cue.score,
+                                   format: board.format, pixelScale: pixelScale)
             score.contentsScale = pixelScale
             if cues.count > 1 {
                 score.opacity = 0
@@ -200,8 +294,9 @@ enum ScoreboardRendering {
         )
     }
 
-    static func image(left: String, right: String, score: MatchScore, pixelScale: CGFloat = 2) -> CGImage? {
-        let size = artboard
+    static func image(left: String, right: String, score: MatchScore, format: MatchFormat = .singleGame,
+                      pixelScale: CGFloat = 2) -> CGImage? {
+        let size = artboard(for: format)
         let width = Int(ceil(size.width * pixelScale))
         let height = Int(ceil(size.height * pixelScale))
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -223,13 +318,17 @@ enum ScoreboardRendering {
         context.addPath(panel)
         context.clip()
 
-        let rowHeight = size.height / 2
+        let rowHeight: CGFloat = 38
         let scoreWidth: CGFloat = 65
+        let gamesWidth: CGFloat = format.showsGames ? 51 : 0
         let scoreX = size.width - scoreWidth
+        let gamesX = scoreX - gamesWidth
         let nameFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 21, nil)
         let digitsFont = CTFontCreateWithName("Menlo-Bold" as CFString, 28, nil)
-        let rows = [(left, score.left, score.right), (right, score.right, score.left)]
-        for (index, (name, points, opponent)) in rows.enumerated() {
+        let gamesFont = CTFontCreateWithName("Menlo-Bold" as CFString, 22, nil)
+        let rows = [(left, score.left, score.right, score.leftGames),
+                    (right, score.right, score.left, score.rightGames)]
+        for (index, (name, points, opponent, games)) in rows.enumerated() {
             let y = CGFloat(1 - index) * rowHeight
             let row = CGRect(x: 0, y: y, width: size.width, height: rowHeight)
             context.setFillColor(index == 0 ? color(26, 18, 43) : color(19, 15, 33))
@@ -256,9 +355,28 @@ enum ScoreboardRendering {
                 context.fill(tile)
             }
 
-            draw(name, font: nameFont, in: CGRect(x: 24, y: y, width: scoreX - 35, height: rowHeight),
+            if format.showsGames {
+                let gamesTile = CGRect(x: gamesX, y: y, width: gamesWidth, height: rowHeight)
+                context.setFillColor(games == 2 ? color(101, 56, 149) : color(37, 27, 58))
+                context.fill(gamesTile)
+                draw(String(games), font: gamesFont, in: gamesTile, centered: true, context: context)
+            }
+            draw(name, font: nameFont, in: CGRect(x: 24, y: y, width: gamesX - 35, height: rowHeight),
                  centered: false, context: context)
             draw(String(points), font: digitsFont, in: tile, centered: true, context: context)
+        }
+        if format.showsGames {
+            let headerY = rowHeight * 2
+            let headerHeight = size.height - headerY
+            let headerFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 13, nil)
+            context.setFillColor(color(36, 26, 56))
+            context.fill(CGRect(x: 0, y: headerY, width: size.width, height: headerHeight))
+            draw("三局两胜", font: headerFont, in: CGRect(x: 12, y: headerY, width: gamesX - 20, height: headerHeight),
+                 centered: false, context: context)
+            draw("局", font: headerFont, in: CGRect(x: gamesX, y: headerY, width: gamesWidth, height: headerHeight),
+                 centered: true, context: context)
+            draw("分", font: headerFont, in: CGRect(x: scoreX, y: headerY, width: scoreWidth, height: headerHeight),
+                 centered: true, context: context)
         }
         context.setFillColor(CGColor(gray: 1, alpha: 0.15))
         context.fill(CGRect(x: 0, y: rowHeight - 0.5, width: size.width, height: 1))
