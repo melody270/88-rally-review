@@ -14,7 +14,7 @@ struct RallyStudioApp: App {
     @State private var importer = false
 
     var body: some Scene {
-        WindowGroup("乒乓剪辑台", id: "studio") {
+        WindowGroup("88复盘台", id: "studio") {
             StudioView(model: model, importer: $importer)
                 .frame(minWidth: 900, minHeight: 600)
                 .preferredColorScheme(.light)
@@ -163,7 +163,7 @@ private struct StudioView: View {
                 .frame(width: 40, height: 40)
                 .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
                 .accessibilityHidden(true)
-            Text("乒乓剪辑台").font(.system(size: 19, weight: .semibold))
+            Text("88复盘台").font(.system(size: 19, weight: .semibold))
             if model.page != .importVideo {
                 HStack(spacing: 4) {
                     Button { model.undoEdit() } label: { Label("撤销", systemImage: "arrow.uturn.backward") }

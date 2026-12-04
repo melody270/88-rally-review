@@ -3,8 +3,8 @@ set -euo pipefail
 
 project_dir="$(cd "$(dirname "$0")" && pwd)"
 build_dir="$project_dir/.build"
-app="$project_dir/../outputs/乒乓剪辑台.app"
-archive="$project_dir/../outputs/乒乓剪辑台-Mac.zip"
+app="$project_dir/../outputs/88复盘台.app"
+archive="$project_dir/../outputs/88复盘台-Mac.zip"
 
 mkdir -p "$build_dir/module-cache" "$app/Contents/MacOS"
 swiftc -swift-version 6 -target arm64-apple-macosx15.0 -O -parse-as-library \
