@@ -13,7 +13,7 @@ enum ClipMode: String, Hashable, Codable {
 }
 
 enum ExportMode {
-    case combined, separate, original, highQualityBoard
+    case combined, separate, original, highQualityBoard, analysisVideo
 }
 
 struct ScoreExportReview {
@@ -1681,11 +1681,11 @@ final class StudioModel: ObservableObject {
         let panel = NSSavePanel()
         panel.allowedContentTypes = exportMode == .original ? [.quickTimeMovie] : [.mpeg4Movie]
         let suffix = selection.count == 1 ? "回合" : "\(selection.count)个回合"
-        panel.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + "-\(suffix)" + (exportMode == .original ? "-原画.mov" : exportMode == .highQualityBoard ? "-高清记分牌.mp4" : ".mp4")
+        panel.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + "-\(suffix)" + (exportMode == .original ? "-原画.mov" : exportMode == .analysisVideo ? "-赛后分析.mp4" : exportMode == .highQualityBoard ? "-高清记分牌.mp4" : ".mp4")
         panel.canCreateDirectories = true
         panel.begin { [weak self] response in
             guard response == .OK, let destination = panel.url else { return }
-            Task { @MainActor in self?.export(selection, to: destination, separate: false, original: exportMode == .original, highQualityBoard: exportMode == .highQualityBoard) }
+            Task { @MainActor in self?.export(selection, to: destination, separate: false, original: exportMode == .original, highQualityBoard: exportMode == .highQualityBoard || exportMode == .analysisVideo, analysis: exportMode == .analysisVideo) }
         }
     }
 
@@ -1703,7 +1703,7 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private func export(_ selection: [Rally], to destination: URL, separate: Bool, original: Bool = false, highQualityBoard: Bool = false) {
+    private func export(_ selection: [Rally], to destination: URL, separate: Bool, original: Bool = false, highQualityBoard: Bool = false, analysis: Bool = false) {
         guard let source, operation == nil else { return }
         guard destination.standardizedFileURL.resolvingSymlinksInPath() !=
                 source.standardizedFileURL.resolvingSymlinksInPath() else {
@@ -1711,6 +1711,8 @@ final class StudioModel: ObservableObject {
             return
         }
         let board = scoreboard
+        let card = analysis ? MatchAnalysis(board: board, rallies: selection, game: nil).videoCard(board: board) : nil
+        if analysis && card == nil { errorMessage = "生成分析片尾失败"; return }
         let turns = board.serviceSpans(for: rallies)
         let crop = crop
         player.pause()
@@ -1730,7 +1732,7 @@ final class StudioModel: ObservableObject {
                     )
                 } else {
                     try await ClipExporter.export(
-                        selection, source: source, to: destination, scoreboard: board, crop: crop, service: turns, original: original, highQualityBoard: highQualityBoard, progress: progress
+                        selection, source: source, to: destination, scoreboard: board, crop: crop, service: turns, original: original, highQualityBoard: highQualityBoard, analysisCard: card, progress: progress
                     )
                     result = destination
                 }

@@ -291,6 +291,8 @@ private struct StudioView: View {
                     Divider()
                     Button("已勾选片段合成一个 MP4…") { model.requestExport(.combined) }
                         .disabled(model.includedCount == 0)
+                    Button("高清分享 · 记分牌＋赛后分析…") { model.requestExport(.analysisVideo) }
+                        .disabled(model.includedCount == 0)
                     Button("高清记分牌 · 全幅 HEVC 小体积…") { model.requestExport(.highQualityBoard) }
                         .disabled(model.includedCount == 0)
                     Button("原画剪辑 MOV（保留码流，无记分牌和裁剪）…") { model.requestExport(.original) }

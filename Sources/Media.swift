@@ -523,6 +523,7 @@ enum ClipExporter {
         service: [Scoreboard.ServiceSpan]? = nil,
         original: Bool = false,
         highQualityBoard: Bool = false,
+        analysisCard: CGImage? = nil,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -563,6 +564,15 @@ enum ClipExporter {
             }
             cursor = cursor + range.duration
         }
+        let gameplayEnd = cursor
+        if analysisCard != nil, let last = ranges.last {
+            let tail = CMTimeMinimum(last.duration, CMTime(seconds: 1, preferredTimescale: 600))
+            let range = CMTimeRange(start: last.end - tail, duration: tail)
+            try videoTrack.insertTimeRange(range, of: video, at: cursor)
+            let readingTime = CMTime(seconds: 12, preferredTimescale: 600)
+            videoTrack.scaleTimeRange(CMTimeRange(start: cursor, duration: tail), toDuration: readingTime)
+            cursor = cursor + readingTime
+        }
         let fileType: AVFileType = original ? .mov : .mp4
         let preset = highQualityBoard ? AVAssetExportPresetHEVCHighestQuality :
             (original ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality)
@@ -577,7 +587,7 @@ enum ClipExporter {
                 trackID: videoTrack.trackID, crop: highQualityBoard ? .full : crop, duration: cursor
             )
             if scoreboard.enabled || highQualityBoard {
-                ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies), duration: cursor, to: rendered)
+                ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies), duration: gameplayEnd, analysisCard: analysisCard, to: rendered)
             }
             session.videoComposition = rendered
         }

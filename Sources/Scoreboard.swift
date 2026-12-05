@@ -575,6 +575,7 @@ enum ScoreboardRendering {
         ranges: [CMTimeRange],
         service: [Scoreboard.ServiceSpan] = [],
         duration: CMTime,
+        analysisCard: CGImage? = nil,
         to composition: AVMutableVideoComposition
     ) {
         let size = composition.renderSize
@@ -614,6 +615,24 @@ enum ScoreboardRendering {
                 }
             }
             badge.addSublayer(score)
+        }
+
+        if let analysisCard {
+            let card = CALayer()
+            card.frame = overlay.bounds
+            card.backgroundColor = CGColor(gray: 1, alpha: 1)
+            card.contents = analysisCard
+            card.contentsGravity = .resizeAspect
+            card.opacity = 0
+            let show = CABasicAnimation(keyPath: "opacity")
+            show.beginTime = AVCoreAnimationBeginTimeAtZero + duration.seconds
+            show.duration = 12
+            show.fromValue = 1
+            show.toValue = 1
+            show.fillMode = .forwards
+            show.isRemovedOnCompletion = false
+            card.add(show, forKey: "analysis")
+            overlay.addSublayer(card)
         }
 
         composition.animationTool = AVVideoCompositionCoreAnimationTool(
