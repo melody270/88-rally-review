@@ -111,6 +111,23 @@ struct TableLayout: Sendable {
         axis.cross(scaled(end - start)) >= max(0.008, length * 0.018) / frameAspect
     }
 
+    fileprivate var playerBounds: [CGRect] {
+        let left = Self.midpoint(points[leftEdge], points[(leftEdge + 1) % 4])
+        let right = Self.midpoint(points[rightEdge], points[(rightEdge + 1) % 4])
+        let horizontal = points.map(\.x)
+        let span = (horizontal.max() ?? 0) - (horizontal.min() ?? 0)
+        guard right.x - left.x >= span * 0.45, span >= 0.15 else { return [] }
+        let nearOnLeft = left.y > right.y
+        return [(left, -CGFloat(1), nearOnLeft), (right, CGFloat(1), !nearOnLeft)].map { end, sign, isNear in
+            let width = span * (isNear ? 0.51 : 0.57)
+            let height = span * frameAspect * (isNear ? 0.71 : 0.48)
+            let center = CGPoint(x: end.x + sign * span * (isNear ? 0.41 : 0.20),
+                                 y: end.y - height * 0.05)
+            return CGRect(x: center.x - width / 2, y: center.y - height / 2,
+                          width: width, height: height)
+        }
+    }
+
     private func scaled(_ point: CGPoint) -> CGPoint {
         CGPoint(x: point.x, y: point.y / frameAspect)
     }
@@ -141,6 +158,71 @@ struct RallySignal: Sendable {
     let time: Double
     let kind: Kind
     var fromSide: MatchSide?
+}
+
+private struct PlayerMotion {
+    static let interval = 1.0 / 12
+    let time: Double
+    let near: Double
+    let far: Double
+}
+
+private struct PlayerActivity {
+    struct Sample {
+        let time: Double
+        let strength: Double
+    }
+
+    let samples: [Sample]
+    let bouts: [AnalysisRange]
+
+    init(_ movement: [PlayerMotion]) {
+        samples = movement.indices.map { index in
+            let time = movement[index].time
+            let nearby = movement[max(0, index - 3)...min(movement.count - 1, index + 3)]
+                .filter { abs($0.time - time) <= 0.31 }
+            return Sample(time: time, strength: min((nearby.map(\.near).max() ?? 0) / 0.16,
+                                                     (nearby.map(\.far).max() ?? 0) / 0.07))
+        }
+        var result: [AnalysisRange] = []
+        var start: Double?
+        var previous = 0.0
+        for sample in samples where sample.strength >= 1 {
+            if let first = start, sample.time - previous >= 0.66 {
+                if previous - first >= 0.72 { result.append(AnalysisRange(start: first, end: previous)) }
+                start = nil
+            }
+            if start == nil { start = sample.time }
+            previous = sample.time
+        }
+        if let start, previous - start >= 0.72 {
+            result.append(AnalysisRange(start: start, end: previous))
+        }
+        bouts = result
+    }
+
+    func strength(at time: Double) -> Double? {
+        let local = samples[samples.firstIndex(atOrAfter: time - 0.30, by: \.time)...]
+            .prefix { $0.time <= time + 0.30 }
+        guard local.count >= 5 else { return nil }
+        return local.map(\.strength).max()
+    }
+}
+
+private extension Array {
+    func firstIndex(atOrAfter time: Double, by key: KeyPath<Element, Double>) -> Int {
+        var lower = startIndex
+        var upper = endIndex
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if self[middle][keyPath: key] < time {
+                lower = middle + 1
+            } else {
+                upper = middle
+            }
+        }
+        return lower
+    }
 }
 
 enum PointDetector {
@@ -188,6 +270,7 @@ enum PointDetector {
         duration: Double,
         ranges: [AnalysisRange],
         audio: [Rally],
+        softImpacts: [Double] = [],
         table: TableCorners,
         gameStarts: [Double] = [],
         rallyGap: Double = RallyDetector.defaultRallyGap,
@@ -203,17 +286,20 @@ enum PointDetector {
         let total = scopes.reduce(0) { $0 + $1.duration }
         var elapsed = 0.0
         var result: [Rally] = []
+        let playerBounds = softImpacts.isEmpty ? [] : layout.playerBounds
         for scope in scopes {
             var signals: [RallySignal] = []
+            var movement: [PlayerMotion] = []
             var start = scope.start
             while start < scope.end {
                 try Task.checkCancellation()
                 let end = min(scope.end, start + 16)
                 // Read across the batch boundary so launches and exits there are still visible.
-                let traces = try readTrajectories(asset, track: video, start: max(scope.start, start - 1.6),
-                                                  end: min(scope.end, end + 1.6), search: layout.searchBounds,
-                                                  transform: transform)
-                for trace in traces {
+                let batch = try readVideo(asset, track: video, start: max(scope.start, start - 1.6),
+                                          end: min(scope.end, end + 1.6), search: layout.searchBounds,
+                                          transform: transform, players: playerBounds)
+                movement += batch.movement.filter { start <= $0.time && $0.time < end }
+                for trace in batch.traces {
                     let detected = rallySignals(in: trace, table: layout)
                     signals.append(contentsOf: detected.filter { start <= $0.time && $0.time < end })
                 }
@@ -222,7 +308,11 @@ enum PointDetector {
                 start = end
             }
             let sound = audio.filter { scope.start <= $0.start && $0.end <= scope.end }
-            result += combineRallies(signals: signals, audio: sound, scope: scope, rallyGap: rallyGap)
+            let activity = PlayerActivity(movement)
+            let localImpacts = softImpacts[softImpacts.firstIndex(atOrAfter: scope.start, by: \.self)...]
+                .prefix { $0 < scope.end }
+            result += combineRallies(signals: signals, audio: sound, scope: scope, rallyGap: rallyGap,
+                                    activity: activity, softImpacts: localImpacts)
         }
         return result
     }
@@ -272,19 +362,26 @@ enum PointDetector {
 
     static func combineRallies(signals: [RallySignal], audio: [Rally], scope: AnalysisRange,
                                rallyGap: Double = RallyDetector.defaultRallyGap) -> [Rally] {
+        combineRallies(signals: signals, audio: audio, scope: scope, rallyGap: rallyGap,
+                     activity: PlayerActivity([]), softImpacts: [])
+    }
+
+    private static func combineRallies(signals: [RallySignal], audio: [Rally], scope: AnalysisRange,
+                                      rallyGap: Double, activity: PlayerActivity,
+                                      softImpacts: ArraySlice<Double>) -> [Rally] {
         let ordered = signals.sorted { $0.time < $1.time }
         let serves = distinctTimes(ordered, kind: .serve, separation: 0.24)
         let crossings = distinctTimes(ordered, kind: .crossing, separation: 0.12)
         let finishes = distinctTimes(ordered, kind: .finish, separation: 0.16)
         let impacts = audio.flatMap(\.detectedImpacts)
-        let activity = (crossings + impacts).sorted()
+        let ballActivity = (crossings + impacts).sorted()
         var verified: [Rally] = []
         for (index, serve) in serves.enumerated() {
             let nextServe = index + 1 < serves.count ? serves[index + 1] : scope.end
             guard let finish = finishes.first(where: { end in
                 guard end >= serve + 0.30, end < nextServe,
                       !crossings.contains(where: { end + 0.06 < $0 && $0 < min(nextServe, end + 0.48) }) else { return false }
-                let evidence = [serve] + activity.filter { serve < $0 && $0 < end } + [end]
+                let evidence = [serve] + ballActivity.filter { serve < $0 && $0 < end } + [end]
                 return crossings.contains { serve < $0 && $0 < end } &&
                     zip(evidence, evidence.dropFirst()).allSatisfy { $1 - $0 <= 1.95 }
             }) else { continue }
@@ -320,25 +417,123 @@ enum PointDetector {
         }
         let candidates = (verified + soundOnly).sorted { $0.start < $1.start }
         var rallies: [Rally] = []
-        var previousWasBridged = false
+        var bridgedStarts: Set<Double> = []
+        var shortenedBridges: Set<Double> = []
         for candidate in candidates {
-            if let previous = rallies.last, !previousWasBridged, !previous.visualVerified, !candidate.visualVerified,
-               previous.impulseCount >= 2, candidate.impulseCount == 1,
+            if let previous = rallies.last, !bridgedStarts.contains(previous.start),
+               !previous.visualVerified, !candidate.visualVerified,
+               min(previous.impulseCount, candidate.impulseCount) == 1,
                let lastHit = previous.lastImpact, let firstHit = candidate.detectedImpacts.first,
-               firstHit - lastHit <= rallyGap + 0.45, firstHit > lastHit,
+               firstHit - lastHit <= rallyGap + 0.50, firstHit > lastHit,
                !ordered.contains(where: { $0.kind != .crossing && lastHit < $0.time && $0.time <= firstHit }) {
-                // Keep an isolated late sound with the exchange unless the picture supports a new point.
-                rallies[rallies.count - 1] = Rally(start: previous.start, end: candidate.end,
-                    score: previous.score + candidate.score, impulseCount: previous.impulseCount + 1,
-                    isHighlightCandidate: previous.isHighlightCandidate || firstHit - previous.start >= 1.2,
-                    lastImpact: candidate.lastImpact, detectedImpacts: previous.detectedImpacts + candidate.detectedImpacts)
-                previousWasBridged = true
-            } else {
-                rallies.append(candidate)
-                previousWasBridged = false
+                let gap = firstHit - lastHit
+                let lateImpact = previous.impulseCount >= 2 && gap <= rallyGap + 0.45
+                let earlyMotion = (activity.strength(at: lastHit) ?? 0) >= 1
+                let lateMotion = (activity.strength(at: firstHit) ?? 0) >= 1
+                let pairOfHits = candidate.detectedImpacts.dropFirst().first.map { $0 - firstHit <= 0.45 } ?? false
+                let softBridge = softImpacts.contains { lastHit + 0.25 < $0 && $0 < firstHit - 0.25 }
+                let matchedMotion = earlyMotion && (lateMotion || pairOfHits) &&
+                    (candidate.impulseCount >= 2 || softBridge) && gap <= 2.2
+                if lateImpact || matchedMotion {
+                    rallies[rallies.count - 1] = Rally(start: previous.start, end: candidate.end,
+                        score: previous.score + candidate.score, impulseCount: previous.impulseCount + candidate.impulseCount,
+                        isHighlightCandidate: previous.isHighlightCandidate || candidate.isHighlightCandidate ||
+                            firstHit - previous.start >= 1.2,
+                        lastImpact: candidate.lastImpact, detectedImpacts: previous.detectedImpacts + candidate.detectedImpacts)
+                    bridgedStarts.insert(previous.start)
+                    if lateImpact { shortenedBridges.insert(previous.start) }
+                    continue
+                }
             }
+            rallies.append(candidate)
         }
-        return rallies
+        guard activity.bouts.count >= 2 else { return rallies }
+        return refineWithPlayerActivity(rallies, in: scope, activity: activity, softImpacts: softImpacts,
+                                        signals: ordered, bridgedStarts: bridgedStarts, shortenedBridges: shortenedBridges)
+    }
+
+    private static func refineWithPlayerActivity(
+        _ rallies: [Rally], in scope: AnalysisRange, activity: PlayerActivity, softImpacts: ArraySlice<Double>,
+        signals: [RallySignal], bridgedStarts: Set<Double>, shortenedBridges: Set<Double>
+    ) -> [Rally] {
+        let soft = Array(softImpacts)
+        func impacts(from start: Double, to end: Double) -> ArraySlice<Double> {
+            soft[soft.firstIndex(atOrAfter: start, by: \.self)...].prefix { $0 <= end }
+        }
+        var refined: [Rally] = rallies.enumerated().compactMap { index, original -> Rally? in
+            guard !original.visualVerified, !original.detectedImpacts.isEmpty else { return original }
+            let hits = original.detectedImpacts
+            let visualEvidence = signals.contains { original.start <= $0.time && $0.time < original.end }
+            if !visualEvidence, hits.count <= 3,
+               hits.allSatisfy({ impact in activity.strength(at: impact).map { $0 < 0.9 } ?? false }) {
+                return nil
+            }
+            var best: AnalysisRange?
+            var mostHits = 0
+            for bout in activity.bouts where bout.start <= original.end && bout.end >= original.start {
+                let count = hits.count { bout.start - 0.38 <= $0 && $0 <= bout.end + 0.38 }
+                if count > mostHits || (count > 0 && count == mostHits && bout.duration > (best?.duration ?? 0)) {
+                    best = bout
+                    mostHits = count
+                }
+            }
+            guard let best else { return original }
+            let nearby = impacts(from: best.start - 0.45, to: best.end + 0.55)
+            guard let first = hits.first, let last = hits.last else { return original }
+            let lower = index > 0 ? (rallies[index - 1].end + original.start) / 2 : scope.start
+            let upper = index + 1 < rallies.count ? (original.end + rallies[index + 1].start) / 2 : scope.end
+            var updated = original
+            if nearby.count >= 2, (0.25...1.55).contains(original.start - best.start),
+               best.start <= first, first - best.start <= 2.75 {
+                updated.start = min(original.start, max(lower, best.start - 0.62))
+            }
+            if !bridgedStarts.contains(original.start), hits.count > 1,
+               original.end - best.end > 2, hits.count(where: { $0 > best.end + 0.8 }) == 1,
+               nearby.count >= 2, let lastSoft = nearby.last {
+                let suggestedEnd = max(best.end, lastSoft) + 0.55
+                if !signals.contains(where: { suggestedEnd < $0.time && $0.time <= original.end }) {
+                    updated.end = min(original.end, suggestedEnd)
+                }
+            }
+            if let lastSoft = nearby.last, best.end + 0.55 > original.end,
+               best.end - original.end < 1.3, lastSoft > original.end - 0.55 {
+                updated.end = max(updated.end, min(upper, best.end + 0.65, lastSoft + 0.78))
+            }
+            if shortenedBridges.contains(original.start) {
+                updated.end = min(updated.end, last + 0.55)
+            }
+            guard updated.end - updated.start >= Rally.minimumLength else { return original }
+            let retainedHits = hits.filter { $0 <= updated.end }
+            guard retainedHits.count < hits.count else { return updated }
+            guard let lastRetained = retainedHits.last else { return original }
+            return Rally(start: updated.start, end: updated.end,
+                         score: min(original.score, updated.duration * 5 + Double(retainedHits.count) * 2.6),
+                         impulseCount: retainedHits.count, isHighlightCandidate: original.isHighlightCandidate && retainedHits.count >= 2,
+                         lastImpact: lastRetained, detectedImpacts: retainedHits)
+        }
+
+        // A quiet exchange may be absent from the first scan. Require two timed sounds at
+        // an active table, and leave the new candidate unverified for point-by-point review.
+        for bout in activity.bouts {
+            let hits = impacts(from: bout.start - 0.25, to: bout.end + 0.32)
+            guard let first = hits.first, let last = hits.last, last - first >= 0.40,
+                  zip(hits, hits.dropFirst()).contains(where: { (0.25...1.8).contains($1 - $0) }),
+                  !rallies.contains(where: { min($0.end, bout.end + 0.48) - max($0.start, bout.start - 0.48) > 0.17 })
+            else { continue }
+            let start = max(scope.start, bout.start - 0.87)
+            let end = min(scope.end, bout.end + 0.67)
+            let lower = refined.filter { $0.end <= first }.map(\.end).max() ?? scope.start
+            let upper = refined.filter { $0.start >= last }.map(\.start).min() ?? scope.end
+            let safeStart = max(lower, start)
+            let safeEnd = min(upper, end)
+            guard safeStart <= first, last <= safeEnd, safeEnd - safeStart >= Rally.minimumLength,
+                  !refined.contains(where: { $0.start < safeEnd && safeStart < $0.end }) else { continue }
+            refined.append(Rally(start: safeStart, end: safeEnd,
+                                 score: min(90, (last - first) * 5 + Double(hits.count) * 2.6),
+                                 impulseCount: hits.count, isHighlightCandidate: hits.count >= 3,
+                                 lastImpact: last, detectedImpacts: Array(hits)))
+        }
+        return refined.sorted { $0.start < $1.start }
     }
 
     private static func lossStage(in signals: [RallySignal], from serve: Double, to finish: Double) -> LossStage? {
@@ -412,6 +607,14 @@ enum PointDetector {
         _ asset: AVURLAsset, track: AVAssetTrack, start: Double, end: Double,
         search: CGRect, transform: DisplayTransform
     ) throws -> [[BallSample]] {
+        try readVideo(asset, track: track, start: start, end: end,
+                      search: search, transform: transform).traces
+    }
+
+    private static func readVideo(
+        _ asset: AVURLAsset, track: AVAssetTrack, start: Double, end: Double,
+        search: CGRect, transform: DisplayTransform, players: [CGRect] = []
+    ) throws -> (traces: [[BallSample]], movement: [PlayerMotion]) {
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(
             start: CMTime(seconds: start, preferredTimescale: 60_000),
@@ -430,6 +633,15 @@ enum PointDetector {
         var lastTime = -1.0
         var tracks = BallTracks()
         let sourceBounds = transform.sourceBounds(for: search)
+        let playerBounds = players.map { transform.sourceBounds(for: $0) }
+        let measureMovement = playerBounds.count == 2 && zip(players, playerBounds).allSatisfy { original, clipped in
+            !clipped.isEmpty && clipped.width * clipped.height >= original.width * original.height * 0.70
+        }
+        let nearIndex = players.count == 2 && players[0].height < players[1].height ? 1 : 0
+        let background = transform.sourceBounds(for: CGRect(x: 0.08, y: 0.04, width: 0.84, height: 0.16))
+        var motionFrame: GrayFrame?
+        var motionTick = -1
+        var movement: [PlayerMotion] = []
         while let frame = output.copyNextSampleBuffer() {
             try Task.checkCancellation()
             let time = frame.presentationTimeStamp.seconds
@@ -440,12 +652,26 @@ enum PointDetector {
                                            sourceBounds: sourceBounds)
                 tracks.add(spots, at: time)
             }
+            let tick = Int((time / PlayerMotion.interval).rounded())
+            if measureMovement && tick != motionTick {
+                if let motionFrame, tick == motionTick + 1,
+                   gray.width == motionFrame.width, gray.height == motionFrame.height {
+                    let jitter = gray.changedFraction(from: motionFrame, in: background)
+                    if jitter < 0.09 {
+                        let near = gray.changedFraction(from: motionFrame, in: playerBounds[nearIndex])
+                        let far = gray.changedFraction(from: motionFrame, in: playerBounds[1 - nearIndex])
+                        movement.append(PlayerMotion(time: time, near: near, far: far))
+                    }
+                }
+                motionFrame = gray
+                motionTick = tick
+            }
             previous = gray
             lastTime = time
         }
         try Task.checkCancellation()
         guard reader.status == .completed else { throw reader.error ?? MediaError.cannotTrackVideo }
-        return tracks.finished + tracks.active.filter { $0.count >= 11 }
+        return (tracks.finished + tracks.active.filter { $0.count >= 11 }, movement)
     }
 }
 
@@ -502,6 +728,27 @@ private struct GrayFrame {
             }
         }
         (width, height, luma) = (w, h, samples)
+    }
+
+    func changedFraction(from before: Self, in bounds: CGRect) -> Double {
+        guard !bounds.isEmpty else { return 1 }
+        let xStart = max(1, Int(bounds.minX * Double(width)))
+        let xEnd = min(width - 1, Int(bounds.maxX * Double(width)))
+        let yStart = max(1, Int(bounds.minY * Double(height)))
+        let yEnd = min(height - 1, Int(bounds.maxY * Double(height)))
+        guard xStart < xEnd, yStart < yEnd else { return 1 }
+        var total = 0
+        var changed = 0
+        for y in stride(from: yStart, to: yEnd, by: 3) {
+            for x in stride(from: xStart, to: xEnd, by: 3) {
+                let i = y * width + x
+                let current = Int(luma[i - 1]) + 2 * Int(luma[i]) + Int(luma[i + 1])
+                let earlier = Int(before.luma[i - 1]) + 2 * Int(before.luma[i]) + Int(before.luma[i + 1])
+                if abs(current - earlier) > 4 * 20 { changed += 1 }
+                total += 1
+            }
+        }
+        return Double(changed) / Double(total)
     }
 
     func movingDots(comparedWith before: Self, transform: DisplayTransform, search: CGRect,

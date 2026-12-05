@@ -199,6 +199,11 @@ enum RallyDetector {
     static let defaultRallyGap = 1.7
     static let rallyGaps = 1.0...3.0
 
+    struct AudioEvidence: Sendable {
+        var rallies: [Rally] = []
+        var softImpacts: [Double] = []
+    }
+
     static func analyze(
         _ url: URL,
         duration: Double,
@@ -208,6 +213,19 @@ enum RallyDetector {
         gameStarts: [Double] = [],
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
+        try await analyzeEvidence(url, duration: duration, sensitivity: sensitivity, ranges: ranges,
+                                  rallyGap: rallyGap, gameStarts: gameStarts, progress: progress).rallies
+    }
+
+    static func analyzeEvidence(
+        _ url: URL,
+        duration: Double,
+        sensitivity: Double,
+        ranges: [AnalysisRange] = [],
+        rallyGap: Double = defaultRallyGap,
+        gameStarts: [Double] = [],
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> AudioEvidence {
         let asset = AVURLAsset(url: url)
         guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
             throw MediaError.noAudio
@@ -215,7 +233,7 @@ enum RallyDetector {
         let scopes = analysisScopes(duration: duration, ranges: ranges, gameStarts: gameStarts)
         let total = scopes.reduce(0) { $0 + $1.duration }
         var elapsed = 0.0
-        var result: [Rally] = []
+        var result = AudioEvidence()
         for scope in scopes {
             try Task.checkCancellation()
             let before = elapsed
@@ -223,7 +241,8 @@ enum RallyDetector {
                                        sensitivity: sensitivity, rallyGap: rallyGap) { fraction in
                 await progress((before + fraction * scope.duration) / total)
             }
-            result += local
+            result.rallies += local.rallies
+            result.softImpacts += local.softImpacts
             elapsed += scope.duration
             await progress(min(1, elapsed / total))
         }
@@ -238,7 +257,7 @@ enum RallyDetector {
         sensitivity: Double,
         rallyGap: Double,
         progress: @escaping @Sendable (Double) async -> Void
-    ) async throws -> [Rally] {
+    ) async throws -> AudioEvidence {
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(
             start: CMTime(seconds: scope.start, preferredTimescale: 60_000),
@@ -315,7 +334,8 @@ enum RallyDetector {
         }
         try Task.checkCancellation()
         guard reader.status == .completed else { throw reader.error ?? MediaError.cannotReadAudio }
-        return candidates(envelope, duration: scope.duration, sensitivity: sensitivity, rallyGap: rallyGap).map { candidate in
+        let evidence = candidateEvidence(envelope, duration: scope.duration, sensitivity: sensitivity, rallyGap: rallyGap)
+        let rallies = evidence.rallies.map { candidate in
             var rally = candidate
             rally.start += scope.start
             rally.end = min(scope.end, rally.end + scope.start)
@@ -323,11 +343,17 @@ enum RallyDetector {
             rally.detectedImpacts = rally.detectedImpacts.map { $0 + scope.start }
             return rally
         }
+        return AudioEvidence(rallies: rallies, softImpacts: evidence.softImpacts.map { $0 + scope.start })
     }
 
     static func candidates(_ envelope: [Float], duration: Double, sensitivity: Double,
                            rallyGap: Double = defaultRallyGap) -> [Rally] {
-        guard envelope.count > 5 else { return [] }
+        candidateEvidence(envelope, duration: duration, sensitivity: sensitivity, rallyGap: rallyGap).rallies
+    }
+
+    private static func candidateEvidence(_ envelope: [Float], duration: Double, sensitivity: Double,
+                                          rallyGap: Double) -> AudioEvidence {
+        guard envelope.count > 5 else { return AudioEvidence() }
         let sensitivity = min(1, max(0, sensitivity))
         let gap = min(rallyGaps.upperBound, max(rallyGaps.lowerBound, rallyGap))
         let blockSize = 250
@@ -337,24 +363,32 @@ enum RallyDetector {
         }
         typealias Impulse = (time: Double, strength: Float, level: Float)
         var impulses: [Impulse] = []
+        var soft: [Impulse] = []
         let requiredRise = Float(13 - sensitivity * 7)
         let minimumLevel = Float(-50 - sensitivity * 13)
+        func appendPeak(_ peak: Impulse, to series: inout [Impulse]) {
+            if let last = series.last, peak.time - last.time < 0.12 {
+                if peak.strength > last.strength { series[series.count - 1] = peak }
+            } else {
+                series.append(peak)
+            }
+        }
         for index in 3..<(envelope.count - 2) {
             let level = envelope[index]
             let background = baseline[index / blockSize]
             let recent = min(envelope[index - 2], envelope[index - 3])
-            guard level >= minimumLevel,
-                  level - background >= requiredRise,
-                  level - recent >= requiredRise - 2,
+            let strength = level - background
+            guard level >= minimumLevel - 9.5,
+                  strength >= requiredRise - 2.2,
+                  level - recent >= requiredRise - 4.2,
                   level >= envelope[index - 1],
                   level > envelope[index + 1],
                   level >= envelope[index + 2] else { continue }
             let time = (Double(index) + 0.5) * windowSeconds
-            let strength = level - background
-            if let last = impulses.last, time - last.time < 0.12 {
-                if strength > last.strength { impulses[impulses.count - 1] = (time, strength, level) }
-            } else {
-                impulses.append((time, strength, level))
+            let peak = (time, strength, level)
+            appendPeak(peak, to: &soft)
+            if level >= minimumLevel, strength >= requiredRise, level - recent >= requiredRise - 2 {
+                appendPeak(peak, to: &impulses)
             }
         }
 
@@ -376,7 +410,7 @@ enum RallyDetector {
                 (first.strength >= requiredRise + 5 && first.level >= minimumLevel + 6) else { return nil }
             return group
         }
-        return exchanges.indices.map { index in
+        let rallies = exchanges.indices.map { index in
             let exchange = exchanges[index]
             let first = exchange[0].time
             let last = exchange[exchange.count - 1].time
@@ -392,6 +426,7 @@ enum RallyDetector {
                          isHighlightCandidate: exchange.count >= minimumImpulses && span >= 0.35,
                          lastImpact: last, detectedImpacts: exchange.map(\.time))
         }
+        return AudioEvidence(rallies: rallies, softImpacts: soft.map(\.time))
     }
 }
 

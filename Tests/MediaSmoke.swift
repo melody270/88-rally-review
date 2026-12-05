@@ -19,6 +19,7 @@ struct MediaSmoke {
         let output = directory.appendingPathComponent("highlights.mp4")
         let pointVideo = directory.appendingPathComponent("point.mov")
         let servesVideo = directory.appendingPathComponent("visual-serves.mov")
+        let playersVideo = directory.appendingPathComponent("table-activity.mov")
         let pointAudio = directory.appendingPathComponent("point.wav")
         let pointMatch = directory.appendingPathComponent("point-match.mp4")
         let shortAudio = directory.appendingPathComponent("short.wav")
@@ -27,6 +28,7 @@ struct MediaSmoke {
         try await makeVideo(silent)
         try await makeVideo(pointVideo, trackable: true)
         try await makeVideo(servesVideo, trackable: true, visualServes: true)
+        try await makeVideo(playersVideo, trackable: true, playerMovement: true)
         try await makeVideo(portrait, rotated: true)
         try makeAudio(audio)
         try makeAudio(pointAudio, hits: [0.64, 0.91, 1.20, 1.39])
@@ -212,6 +214,7 @@ struct MediaSmoke {
         try check(zip(cropCorner, scoredCropCorner).filter { abs(Int($0) - Int($1)) > 40 }.count > 160,
                   "scoreboard is placed relative to the cropped portrait frame")
         let table = testTable()
+        try await checkPlayerActivity(playersVideo)
         let visualOnly = try await PointDetector.findRallies(
             servesVideo, duration: 12, ranges: [], audio: [], table: table
         ) { _ in }
@@ -491,8 +494,25 @@ struct MediaSmoke {
                   "an oblique trace without a visible exit still needs review")
     }
 
+    static func checkPlayerActivity(_ source: URL) async throws {
+        let table = TableCorners(points: [
+            CGPoint(x: 0.473, y: 0.554), CGPoint(x: 0.612, y: 0.587),
+            CGPoint(x: 0.432, y: 0.736), CGPoint(x: 0.229, y: 0.669),
+        ], frameAspect: 5.0 / 3)
+        let isolated = Rally(start: 4.8, end: 6.6, score: 3, impulseCount: 1,
+                             lastImpact: 5.7, detectedImpacts: [5.7])
+        let candidates = try await PointDetector.findRallies(
+            source, duration: 12, ranges: [], audio: [isolated],
+            softImpacts: [2.4, 3.0, 3.6, 5.7, 7.6], table: table
+        ) { _ in }
+        try check(candidates.count == 1 && candidates[0].start < 2.4 && candidates[0].end > 3.6,
+                  "recover quiet timed impacts with players moving and exclude the isolated sound during a pause")
+        try check(!candidates[0].visualVerified && !candidates[0].isBoundaryConfirmed,
+                  "player movement does not confirm the ball trajectory or score")
+    }
+
     static func makeVideo(_ url: URL, trackable: Bool = false, rotated: Bool = false,
-                          visualServes: Bool = false) async throws {
+                          visualServes: Bool = false, playerMovement: Bool = false) async throws {
         let width = trackable ? 480 : 320
         let height = trackable ? 288 : 192
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
@@ -535,6 +555,8 @@ struct MediaSmoke {
                 let yTrack = point?.y ?? 0
                 let ballX = trackable ? Int(xTrack * Double(width)) : 14 + frame % 132
                 let ballY = trackable ? Int(yTrack * Double(height)) : 39 + Int(19 * sin(Double(frame) * 0.045))
+                let movePlayers = playerMovement && ((2...4.1).contains(seconds) || (7...9.1).contains(seconds))
+                let playerShift = movePlayers && (frame / 3).isMultiple(of: 2) ? 26 : 0
                 for y in 0..<height {
                     for x in 0..<width {
                         let color: (UInt8, UInt8, UInt8)
@@ -542,7 +564,11 @@ struct MediaSmoke {
                         let artY = trackable ? y : y / 2
                         let distance = (artX - ballX) * (artX - ballX) + (artY - ballY) * (artY - ballY)
                         if trackable {
-                            if moving && distance <= 5 {
+                            if playerMovement && y > 117 && y < 235 &&
+                                ((x > 38 + playerShift && x < 77 + playerShift) ||
+                                 (x > 284 + playerShift && x < 324 + playerShift)) {
+                                color = (150, 144, 147)
+                            } else if !playerMovement && moving && distance <= 5 {
                                 color = (255, 255, 255)
                             } else if x > 106 && x < 369 && y > 126 && y < 190 {
                                 color = (120, 95, 25)

@@ -669,22 +669,23 @@ final class StudioModel: ObservableObject {
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let audio: [Rally]
+                let audio: RallyDetector.AudioEvidence
                 do {
-                    audio = try await RallyDetector.analyze(
+                    audio = try await RallyDetector.analyzeEvidence(
                         source, duration: length, sensitivity: setting, ranges: ranges, rallyGap: gap, gameStarts: gameStarts
                     ) { [weak self] fraction in await self?.setProgress(fraction * (table == nil ? 1 : 0.25)) }
                 } catch MediaError.noAudio where table != nil {
-                    audio = []
+                    audio = RallyDetector.AudioEvidence()
                 }
                 let candidates: [Rally]
                 if let table {
                     candidates = try await PointDetector.findRallies(
-                        source, duration: length, ranges: ranges, audio: audio, table: table,
+                        source, duration: length, ranges: ranges, audio: audio.rallies,
+                        softImpacts: audio.softImpacts, table: table,
                         gameStarts: gameStarts, rallyGap: gap
                     ) { [weak self] fraction in await self?.setProgress(0.25 + fraction * 0.75) }
                 } else {
-                    candidates = audio
+                    candidates = audio.rallies
                 }
                 try Task.checkCancellation()
                 await self?.applyAnalysis(candidates, checkedVideo: table != nil)
