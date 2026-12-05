@@ -477,8 +477,9 @@ enum ClipExporter {
             try Task.checkCancellation()
             let number = String(format: "%0*d", digits, index + 1)
             let part = stage.appendingPathComponent("回合-\(number).mp4")
-            try await export([rally], source: source, to: part, scoreboard: scoreboard, crop: crop, service: turns) { _ in }
-            await progress(Double(index + 1) / Double(selected.count))
+            try await export([rally], source: source, to: part, scoreboard: scoreboard, crop: crop, service: turns) { fraction in
+                await progress((Double(index) + fraction) / Double(selected.count))
+            }
         }
 
         try Task.checkCancellation()
@@ -583,7 +584,19 @@ enum ClipExporter {
         defer {
             if fileManager.fileExists(atPath: temporary.path) { try? fileManager.removeItem(at: temporary) }
         }
+        let states = session.states(updateInterval: 0.2)
+        let monitor = Task {
+            for await state in states {
+                guard !Task.isCancelled else { break }
+                if case .exporting(let status) = state {
+                    await progress(min(0.99, status.fractionCompleted))
+                }
+            }
+        }
+        defer { monitor.cancel() }
         try await session.export(to: temporary, as: .mp4)
+        monitor.cancel()
+        await monitor.value
         try Task.checkCancellation()
         if fileManager.fileExists(atPath: destination.path) {
             _ = try fileManager.replaceItemAt(destination, withItemAt: temporary)

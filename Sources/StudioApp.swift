@@ -421,7 +421,7 @@ private struct StudioView: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay {
-                if let operation = model.operation, isRallyAnalysis(operation) {
+                if let operation = model.operation, showsLoadingCard(operation) {
                     RallyLoadingView(title: operation, progress: model.progress)
                 }
             }
@@ -1288,17 +1288,15 @@ private struct StudioView: View {
         if let rally = model.selection { model.seek(to: start ? rally.start : rally.end) }
     }
 
-    private func isRallyAnalysis(_ operation: String) -> Bool {
-        operation == "分析击球声" || operation == "分析画面与声音" || operation == "追踪回合末尾的球"
+    private func showsLoadingCard(_ operation: String) -> Bool {
+        operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "追踪回合末尾的球"
     }
 
     private var footer: some View {
         HStack(spacing: 12) {
             if let operation = model.operation {
                 Text(operation).font(.callout)
-                if operation == "逐回合导出" {
-                    ProgressView(value: model.progress).frame(maxWidth: 180)
-                } else if !isRallyAnalysis(operation) {
+                if !showsLoadingCard(operation) {
                     ProgressView().controlSize(.small)
                 }
                 Button("取消") { model.cancel() }.controlSize(.small)
