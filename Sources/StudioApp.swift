@@ -398,7 +398,7 @@ private struct StudioView: View {
                 } else {
                     PlayerSurface(player: model.player,
                                   scoreboard: model.showingEditor && model.scoreboard.enabled ? model.scoreboard : nil,
-                                  score: model.liveScore)
+                                  score: model.liveScore, sourceTime: model.position)
                 }
                 if let reason = model.playbackFailure {
                     ContentUnavailableView(
@@ -902,7 +902,7 @@ private struct StudioView: View {
             } else {
                 ScrollViewReader { reader in
                     ScrollView {
-                        LazyVStack(spacing: 5) {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 6), spacing: 6) {
                             ForEach(Array(model.visibleRallies.enumerated()), id: \.element.id) { index, rally in
                                 row(rally, number: index + 1, needsReview: risky.contains(rally.id))
                                     .id(rally.id)
@@ -969,51 +969,39 @@ private struct StudioView: View {
     }
 
     private func row(_ rally: Rally, number: Int, needsReview: Bool) -> some View {
-        let step = model.reviewStep(for: rally)
-        let eligible = model.canExportRally(rally)
-        let chosen = rally.included && eligible
-        let winner = model.scoreboard.award(for: rally).flatMap { award in
-            award.automatic ? nil : (award.winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
-        }
-        return HStack(spacing: 8) {
-            Button { model.toggle(rally.id) } label: {
-                Image(systemName: chosen ? "checkmark.square.fill" : "square")
-                    .foregroundStyle(chosen ? accent : .secondary)
-                    .frame(width: 22, height: 28)
-            }
-            .buttonStyle(.plain)
-            .disabled(!eligible)
-            .accessibilityLabel(chosen ? "从成片移除" : "加入成片")
-            Button { model.select(rally) } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("\(number). \(formatTime(rally.start))  –  \(formatTime(rally.end))")
-                        .font(.system(.callout, design: .monospaced))
-                    Label(step == .boundaries && model.needsRallyConfirmation(rally)
-                          ? "疑似回合 · 待确认" : step.title(for: rally), systemImage: step.symbol)
-                        .font(.caption2.weight(.medium)).foregroundStyle(step.tint)
-                        .lineLimit(1)
-                    if let winner { Text("\(winner)得分").font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
-                    if needsReview {
-                        Text("疑似重叠或跨局").font(.caption2).foregroundStyle(.orange)
+        let award = model.scoreboard.award(for: rally)
+        let featured = award.map { !$0.automatic && $0.winner == model.scoreboard.markedPlayer } ?? false
+        let selected = model.selectedID == rally.id
+        let reviewed = !model.needsReview(rally)
+        let status = model.reviewStep(for: rally).title(for: rally)
+        return Button { model.select(rally) } label: {
+            Text(String(number))
+                .font(.callout.monospacedDigit().weight(.semibold))
+                .foregroundStyle(selected ? Color.white : .primary)
+                .frame(maxWidth: .infinity, minHeight: 32)
+                .background(selected ? Color(red: 0.08, green: 0.17, blue: 0.28) : canvas, in: RoundedRectangle(cornerRadius: 5))
+                .overlay(alignment: .topTrailing) {
+                    if needsReview || reviewed {
+                        Image(systemName: needsReview ? "exclamationmark" : "checkmark").font(.system(size: 8)).padding(3)
+                            .foregroundStyle(selected ? Color.white : .secondary)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            Button { model.preview(rally) } label: {
-                Image(systemName: "play.circle").font(.system(size: 19))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("预览回合")
+                .overlay(alignment: .bottom) {
+                    if selected { Capsule().fill(.yellow).frame(width: 14, height: 2).padding(.bottom, 2) }
+                }
+                .overlay(alignment: .topLeading) {
+                    if featured { Circle().fill(Color.orange).frame(width: 6, height: 6).padding(3) }
+                }
+                .opacity(rally.included ? 1 : 0.55)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .background(model.selectedID == rally.id ? accent.opacity(0.12) : canvas,
-                    in: RoundedRectangle(cornerRadius: 6))
+        .buttonStyle(.plain)
+        .help("第 \(number) 球 · \(status)" + (featured ? " · " + (award?.winningPlay?.rawValue ?? "关注选手得分") : ""))
         .contextMenu {
+            Button("预览回合") { model.preview(rally) }
+            Button(rally.included ? "从成片移除" : "加入成片") { model.toggle(rally.id) }
+                .disabled(!model.canExportRally(rally))
             Button("仅导出此回合…") { model.requestExport(.combined, ids: [rally.id]) }
-                .disabled(!eligible || model.operation != nil)
+                .disabled(!model.canExportRally(rally) || model.operation != nil)
         }
     }
 
@@ -1092,6 +1080,12 @@ private struct StudioView: View {
                 }
             case .winner, .lossStage, .complete:
                 RallyScoreActions(model: model, rally: rally)
+                if let award = model.scoreboard.award(for: rally), !award.automatic, award.winner == model.scoreboard.markedPlayer {
+                    Picker("得分点", selection: Binding(get: { award.winningPlay }, set: { model.setWinningPlay($0, for: rally) })) {
+                        Text("未标注").tag(nil as WinningPlay?)
+                        ForEach(WinningPlay.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+                    }
+                }
                 if step != .winner { lossStageEditor(rally) }
             }
             if step == .complete || step == .nonPoint, let next = model.nextRallyToReview {
@@ -1743,7 +1737,7 @@ private struct RallyEditTimeline: View {
         let points = board.awards.filter { !board.onlyConfirmedPoints || !$0.automatic }.map { award in
             ScoreMarker(id: .rally(award.id), time: award.time,
                         label: award.winner == .left ? board.leftName + "得分" : board.rightName + "得分",
-                        color: award.winner == .left ? accent : Color(red: 0.10, green: 0.54, blue: 0.62))
+                        color: !award.automatic && award.winner == board.markedPlayer ? .orange : (award.winner == .left ? accent : Color(red: 0.10, green: 0.54, blue: 0.62)))
         }
         return points + board.cues.map { cue in
             ScoreMarker(id: .manual(cue.time), time: cue.time, label: "比分 \(cue.score.left):\(cue.score.right)",
@@ -2330,6 +2324,19 @@ private struct ScoreboardPane: View {
                         }
                     }
                     .controlSize(.small)
+                    Picker("首局画面左侧", selection: Binding(
+                        get: { model.scoreboard.firstGameLeftPlayer ?? .left }, set: { model.setFirstGameLeftPlayer($0) }
+                    )) {
+                        Text(model.scoreboard.leftName).tag(MatchSide.left)
+                        Text(model.scoreboard.rightName).tag(MatchSide.right)
+                    }
+                    .controlSize(.small)
+                    Picker("得分标记", selection: Binding(get: { model.scoreboard.featuredPlayer }, set: { model.setFeaturedPlayer($0) })) {
+                        Text("按姓名识别小八").tag(nil as MatchSide?)
+                        Text(model.scoreboard.leftName).tag(Optional(MatchSide.left))
+                        Text(model.scoreboard.rightName).tag(Optional(MatchSide.right))
+                    }
+                    .controlSize(.small)
                     Stepper(value: Binding(get: { model.scoreboard.sizeFactor }, set: { model.setScoreboardSize($0) }),
                             in: Scoreboard.sizes, step: 0.05) {
                         Text("记分牌大小 \(Int((model.scoreboard.sizeFactor * 100).rounded()))%")
@@ -2669,6 +2676,7 @@ private struct PlayerSurface: NSViewRepresentable {
     let player: AVPlayer
     let scoreboard: Scoreboard?
     let score: MatchScore
+    var sourceTime = 0.0
     var showControls = true
 
     func makeCoordinator() -> PlaybackScoreOverlay { PlaybackScoreOverlay() }
@@ -2683,7 +2691,7 @@ private struct PlayerSurface: NSViewRepresentable {
 
     func updateNSView(_ view: AVPlayerView, context: Context) {
         if view.player !== player { view.player = player }
-        context.coordinator.update(player: view, board: scoreboard, score: score)
+        context.coordinator.update(player: view, board: scoreboard, score: score, time: sourceTime)
     }
 }
 
@@ -2694,6 +2702,7 @@ private final class PlaybackScoreOverlay: NSView {
         let right: String
         let score: MatchScore
         let format: MatchFormat
+        let placement: ScoreboardPosition
     }
 
     private weak var playerView: AVPlayerView?
@@ -2705,7 +2714,7 @@ private final class PlaybackScoreOverlay: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func update(player: AVPlayerView, board: Scoreboard?, score: MatchScore) {
+    func update(player: AVPlayerView, board: Scoreboard?, score: MatchScore, time: Double) {
         playerView = player
         if let host = player.contentOverlayView, superview !== host {
             removeFromSuperview()
@@ -2723,7 +2732,10 @@ private final class PlaybackScoreOverlay: NSView {
         guard let board else { return }
         sizeFactor = board.sizeFactor
         placement = board.position
-        let next = Artwork(left: board.leftName, right: board.rightName, score: score, format: board.format)
+        let swapped = board.swapsEnds(at: time, score: score)
+        let next = Artwork(left: swapped ? board.rightName : board.leftName, right: swapped ? board.leftName : board.rightName,
+                           score: swapped ? MatchScore(left: score.right, right: score.left, leftGames: score.rightGames, rightGames: score.leftGames) : score,
+                           format: board.format, placement: board.position)
         if artwork != next {
             if let artwork, artwork.score != score, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 let animation = CATransition()
@@ -2734,13 +2746,12 @@ private final class PlaybackScoreOverlay: NSView {
                 badge.layer?.add(animation, forKey: "scoreChange")
             }
             artwork = next
-            badge.layer?.contents = ScoreboardRendering.image(left: next.left, right: next.right,
-                                                              score: next.score, format: next.format)
+            badge.layer?.contents = board.badge(score: score, swapped: swapped)
             setAccessibilityElement(true)
             setAccessibilityRole(.image)
-            let leftGames = next.format.showsGames ? "\(score.leftGames) 局，" : ""
-            let rightGames = next.format.showsGames ? "\(score.rightGames) 局，" : ""
-            setAccessibilityLabel("记分牌，\(next.left) \(leftGames)\(score.left) 分，\(next.right) \(rightGames)\(score.right) 分")
+            let leftGames = next.format.showsGames ? "\(next.score.leftGames) 局，" : ""
+            let rightGames = next.format.showsGames ? "\(next.score.rightGames) 局，" : ""
+            setAccessibilityLabel("记分牌，\(next.left) \(leftGames)\(next.score.left) 分，\(next.right) \(rightGames)\(next.score.right) 分")
         }
         badge.frame = displayedScoreRect
     }

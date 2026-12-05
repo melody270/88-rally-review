@@ -35,7 +35,7 @@ struct MatchScore: Equatable, Codable, Sendable {
         return nil
     }
 
-    private var gameWinner: MatchSide? {
+    fileprivate var gameWinner: MatchSide? {
         if left >= 11 && left - right >= 2 { return .left }
         if right >= 11 && right - left >= 2 { return .right }
         return nil
@@ -84,7 +84,12 @@ struct MatchScore: Equatable, Codable, Sendable {
 struct ScoreCue: Identifiable, Equatable, Sendable {
     let time: Double
     let score: MatchScore
+    var swapped = false
     var id: Double { time }
+}
+
+enum WinningPlay: String, CaseIterable, Codable, Sendable {
+    case serve = "发球得分", receive = "接发抢攻", thirdBall = "第三板抢攻", rally = "相持制胜", error = "对手失误"
 }
 
 struct PointAward: Equatable, Identifiable, Codable, Sendable {
@@ -92,6 +97,7 @@ struct PointAward: Equatable, Identifiable, Codable, Sendable {
     var time: Double
     let winner: MatchSide
     let automatic: Bool
+    var winningPlay: WinningPlay?
     var timingEdited = false
 }
 
@@ -114,19 +120,20 @@ struct GameMark: Identifiable, Equatable, Codable, Sendable {
 }
 
 enum ScoreboardPosition: String, CaseIterable, Hashable, Codable, Sendable {
+    case topCenter = "顶部居中"
     case bottomLeft = "左下", bottomRight = "右下", topLeft = "左上", topRight = "右上"
 
     static let defaultPosition: Self = .topRight
 
     func rect(in video: CGSize, format: MatchFormat = .singleGame, sizeFactor: CGFloat = Scoreboard.defaultSize) -> CGRect {
         guard video.width > 0, video.height > 0 else { return .zero }
-        let style = ScoreboardRendering.artboard(for: format)
+        let style = self == .topCenter ? ScoreboardRendering.stripSize : ScoreboardRendering.artboard(for: format)
         let referenceWidth: CGFloat = video.width >= video.height ? 1_140 : 870
         let scale = min(video.width / referenceWidth, video.height / 640) * sizeFactor
         let width = style.width * scale, height = style.height * scale
         let xInset = video.width * 0.035, yInset = video.height * 0.052
-        let x = self == .topRight || self == .bottomRight ? video.width - width - xInset : xInset
-        let y = self == .topLeft || self == .topRight ? yInset : video.height - height - yInset
+        let x = self == .topCenter ? (video.width - width) / 2 : self == .topRight || self == .bottomRight ? video.width - width - xInset : xInset
+        let y = self == .topCenter || self == .topLeft || self == .topRight ? yInset : video.height - height - yInset
         return CGRect(x: x, y: y, width: width, height: height)
     }
 }
@@ -151,6 +158,14 @@ struct Scoreboard: Equatable, Codable, Sendable {
     var enabled = false
     var leftName = "选手 A"
     var rightName = "选手 B"
+    var featuredPlayer: MatchSide?
+    var markedPlayer: MatchSide? {
+        if let featuredPlayer { return featuredPlayer }
+        if ["小八", "小8"].contains(leftName) { return .left }
+        if ["小八", "小8"].contains(rightName) { return .right }
+        return nil
+    }
+    var firstGameLeftPlayer: MatchSide?
     var leftProfile: PlayerProfile?
     var rightProfile: PlayerProfile?
     var format: MatchFormat = .singleGame
@@ -166,6 +181,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
     private var nonPoints: [UUID: Double] = [:]
 
     init(format: MatchFormat = .singleGame, onlyConfirmedPoints: Bool = false) {
+        if onlyConfirmedPoints { position = .topCenter }
         self.format = format
         self.onlyConfirmedPoints = onlyConfirmedPoints
     }
@@ -175,6 +191,18 @@ struct Scoreboard: Equatable, Codable, Sendable {
 
     func score(at time: Double) -> MatchScore {
         allChanges.last { $0.time <= time }?.score ?? initialScore
+    }
+
+    func swapsEnds(at time: Double, score: MatchScore) -> Bool {
+        let gameIndex: Int
+        if games.count > 1 {
+            gameIndex = openingScore.leftGames + openingScore.rightGames + games.prefix { $0.start <= time }.count - 1
+        } else {
+            let finished = format.showsGames && score.gameWinner != nil
+            gameIndex = max(0, score.leftGames + score.rightGames - (finished ? 1 : 0))
+        }
+        let changeAtFive = gameIndex == 2 * (format.winsRequired - 1) && max(score.left, score.right) >= 5
+        return ((firstGameLeftPlayer == .right) != !gameIndex.isMultiple(of: 2)) != changeAtFive
     }
 
     mutating func adjustPoint(for side: MatchSide, by delta: Int, at time: Double) {
@@ -242,7 +270,12 @@ struct Scoreboard: Equatable, Codable, Sendable {
         removeAward(rally.id)
         let editedTime = old.flatMap { $0.timingEdited ? $0.time : nil }
         let time = awardTime(for: rally, near: editedTime ?? rally.defaultScoreTime)
-        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, timingEdited: editedTime != nil))
+        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, winningPlay: old?.winner == winner ? old?.winningPlay : nil, timingEdited: editedTime != nil))
+    }
+
+    mutating func setWinningPlay(_ play: WinningPlay?, for id: UUID) {
+        guard let index = awards.firstIndex(where: { $0.id == id && !$0.automatic }) else { return }
+        awards[index].winningPlay = play
     }
 
     mutating func removeAward(_ id: UUID) {
@@ -267,7 +300,11 @@ struct Scoreboard: Equatable, Codable, Sendable {
         let ids = Set(rallies.map(\.id))
         awards.removeAll { $0.automatic && ids.contains($0.id) }
         for rally in rallies {
-            if let winner = points[rally.id] { setWinner(winner, for: rally, automatic: true) }
+            if let side = points[rally.id], !isConfirmed(rally) {
+                let before = rally.start
+                let swapped = swapsEnds(at: before, score: score(at: before))
+                setWinner(swapped ? side.opposite : side, for: rally, automatic: true)
+            }
         }
     }
 
@@ -284,7 +321,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         let old = awards[index]
         let time = awardTime(for: rally, near: time)
         guard old.time != time else { return }
-        awards[index] = PointAward(id: old.id, time: time, winner: old.winner, automatic: false, timingEdited: true)
+        awards[index] = PointAward(id: old.id, time: time, winner: old.winner, automatic: false, winningPlay: old.winningPlay, timingEdited: true)
     }
 
     private var initialScore: MatchScore {
@@ -334,12 +371,13 @@ struct Scoreboard: Equatable, Codable, Sendable {
         for range in ranges {
             let start = range.start.seconds
             let end = range.end.seconds
-            let startCue = ScoreCue(time: outputStart, score: changes.last { $0.time <= start }?.score ?? initialScore)
-            if result.last?.score != startCue.score { result.append(startCue) }
+            let first = changes.last { $0.time <= start }?.score ?? initialScore
+            let startCue = ScoreCue(time: outputStart, score: first, swapped: swapsEnds(at: start, score: first))
+            if result.last?.score != startCue.score || result.last?.swapped != startCue.swapped { result.append(startCue) }
             for cue in changes where cue.time > start && cue.time < end {
-                let rebased = ScoreCue(time: outputStart + cue.time - start, score: cue.score)
+                let rebased = ScoreCue(time: outputStart + cue.time - start, score: cue.score, swapped: swapsEnds(at: cue.time, score: cue.score))
                 if result.last?.time == rebased.time { result.removeLast() }
-                if result.last?.score != rebased.score { result.append(rebased) }
+                if result.last?.score != rebased.score || result.last?.swapped != rebased.swapped { result.append(rebased) }
             }
             outputStart += range.duration.seconds
         }
@@ -347,7 +385,19 @@ struct Scoreboard: Equatable, Codable, Sendable {
     }
 }
 
+extension Scoreboard {
+    func badge(score: MatchScore, swapped: Bool, pixelScale: CGFloat = 2) -> CGImage? {
+        let left = swapped ? rightName : leftName
+        let right = swapped ? leftName : rightName
+        let displayed = swapped ? MatchScore(left: score.right, right: score.left, leftGames: score.rightGames, rightGames: score.leftGames) : score
+        return ScoreboardRendering.image(left: left, right: right, score: displayed, format: format,
+                                         pixelScale: pixelScale, strip: position == .topCenter)
+    }
+}
+
 enum ScoreboardRendering {
+    static let stripSize = CGSize(width: 520, height: 56)
+
     static func artboard(for format: MatchFormat) -> CGSize {
         format.showsGames ? CGSize(width: 320, height: 96) : CGSize(width: 276, height: 76)
     }
@@ -377,8 +427,7 @@ enum ScoreboardRendering {
         for (index, cue) in cues.enumerated() {
             let score = CALayer()
             score.frame = badge.bounds
-            score.contents = image(left: board.leftName, right: board.rightName, score: cue.score,
-                                   format: board.format, pixelScale: pixelScale)
+            score.contents = board.badge(score: cue.score, swapped: cue.swapped, pixelScale: pixelScale)
             score.contentsScale = pixelScale
             if cues.count > 1 {
                 score.opacity = 0
@@ -409,8 +458,8 @@ enum ScoreboardRendering {
     }
 
     static func image(left: String, right: String, score: MatchScore, format: MatchFormat = .singleGame,
-                      pixelScale: CGFloat = 2) -> CGImage? {
-        let size = artboard(for: format)
+                      pixelScale: CGFloat = 2, strip: Bool = false) -> CGImage? {
+        let size = strip ? stripSize : artboard(for: format)
         let width = Int(ceil(size.width * pixelScale))
         let height = Int(ceil(size.height * pixelScale))
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -420,6 +469,31 @@ enum ScoreboardRendering {
         ) else { return nil }
         context.scaleBy(x: pixelScale, y: pixelScale)
         context.textMatrix = .identity
+        if strip {
+            context.setFillColor(CGColor(red: 0.055, green: 0.11, blue: 0.18, alpha: 0.91))
+            context.fill(CGRect(origin: .zero, size: size))
+            context.setStrokeColor(CGColor(gray: 1, alpha: 0.055))
+            for x in stride(from: -60, to: 520, by: 6) {
+                context.move(to: CGPoint(x: x, y: 0))
+                context.addLine(to: CGPoint(x: x + 54, y: 56))
+            }
+            context.strokePath()
+            context.setFillColor(color(10, 22, 36))
+            context.beginPath()
+            context.addLines(between: [CGPoint(x: 172,y: 0), CGPoint(x: 192,y: 56), CGPoint(x: 353,y: 56), CGPoint(x: 333,y: 0)])
+            context.closePath()
+            context.fillPath()
+            context.setFillColor(CGColor(red: 0.59, green: 0.79, blue: 1, alpha: 0.5))
+            for x in [20, 372] { context.fill(CGRect(x: x, y: 54, width: 128, height: 1)) }
+            var italic = CGAffineTransform(a: 1,b: 0,c: 0.13,d: 1,tx: 0,ty: 0)
+            let nameFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 23, &italic)
+            let pointsFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 31, &italic)
+            draw(left, font: nameFont, in: CGRect(x: 10,y: 0,width: 155,height: 56), centered: true, context: context)
+            draw(right, font: nameFont, in: CGRect(x: 355,y: 0,width: 155,height: 56), centered: true, context: context)
+            draw("\(score.left):\(score.right)", font: pointsFont, in: CGRect(x: 185,y: 0,width: 150,height: 56),
+                 centered: true, context: context, tint: color(255, 211, 120))
+            return context.makeImage()
+        }
         let panel = CGMutablePath()
         panel.addLines(between: [
             CGPoint(x: 0, y: 0),
@@ -501,10 +575,10 @@ enum ScoreboardRendering {
         return context.makeImage()
     }
 
-    private static func draw(_ value: String, font: CTFont, in frame: CGRect, centered: Bool, context: CGContext) {
+    private static func draw(_ value: String, font: CTFont, in frame: CGRect, centered: Bool, context: CGContext, tint: CGColor = color(250, 247, 255)) {
         let attributes: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): font,
-            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color(250, 247, 255),
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): tint,
         ]
         let raw = CTLineCreateWithAttributedString(NSAttributedString(string: value, attributes: attributes))
         let glyph = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))

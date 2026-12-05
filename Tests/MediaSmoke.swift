@@ -5,6 +5,18 @@ import Foundation
 struct MediaSmoke {
     static func main() async throws {
         try checkObliqueTable()
+        for format in [MatchFormat.bestOfThree, .bestOfFive, .bestOfSeven] {
+            var board = Scoreboard(format: format)
+            board.openingScore = MatchScore(left: 4, right: 4, leftGames: format.winsRequired-1, rightGames: format.winsRequired-1)
+            board.adjustPoint(for: .right, by: 1, at: 3)
+            let clips = [CMTimeRange(start: .zero, duration: CMTime(seconds: 5, preferredTimescale: 600))]
+            let cues = board.timeline(for: clips)
+            try check(cues.map(\.swapped) == [false, true] && cues.last?.score.right == 5, "deciding game switches ends at five")
+            board.firstGameLeftPlayer = .right
+            try check(board.timeline(for: clips).map(\.swapped) == [true, false], "opening ends reversed")
+            board.openingScore = MatchScore(left: 4, right: 4)
+            try check(board.timeline(for: clips).allSatisfy(\.swapped), "early games keep ends at five")
+        }
         try checkBestOfThree()
         try checkLongerSeries()
         try checkMarkedGames()
@@ -114,6 +126,21 @@ struct MediaSmoke {
             ScoreCue(time: 3, score: MatchScore(left: 2, right: 0)),
             ScoreCue(time: 4.5, score: MatchScore(left: 2, right: 1)),
         ], "score changes must move to the right timestamps after cuts")
+        var deciding = Scoreboard(format: .bestOfFive, onlyConfirmedPoints: true)
+        deciding.enabled = true
+        deciding.openingScore = MatchScore(left: 4, right: 3, leftGames: 2, rightGames: 2)
+        deciding.rightName = "小八"
+        deciding.setWinner(.left, for: cuts[0], automatic: false)
+        deciding.setWinner(.right, for: cuts[1], automatic: false)
+        deciding.setWinningPlay(.receive, for: cuts[1].id)
+        let restored = try JSONDecoder().decode(Scoreboard.self, from: JSONEncoder().encode(deciding))
+        try check(restored.markedPlayer == .right && restored.award(for: cuts[1])?.winningPlay == .receive, "winning marker persists with the player")
+        let stripOutput = directory.appendingPathComponent("decider-strip.mp4")
+        try await ClipExporter.export(cuts, source: source, to: stripOutput, scoreboard: deciding) { _ in }
+        let stripAsset = AVURLAsset(url: stripOutput)
+        let preSwitch = try await pixels(stripAsset, at: 1, placement: .topCenter)
+        let postSwitch = try await pixels(stripAsset, at: 4, placement: .topCenter)
+        try check(zip(preSwitch, postSwitch).filter { abs(Int($0)-Int($1)) > 35 }.count > 12, "deciding point updates the centered exported strip")
         var opening = Scoreboard()
         opening.openingScore = MatchScore(left: 6, right: 4)
         let openingCue = opening.timeline(for: [CMTimeRange(

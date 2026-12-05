@@ -1168,6 +1168,18 @@ final class StudioModel: ObservableObject {
         if wasPending, stage != nil { advanceIfReviewed(rally) }
     }
 
+    func setWinningPlay(_ play: WinningPlay?, for rally: Rally) {
+        recordEdit { scoreboard.setWinningPlay(play, for: rally.id) }
+    }
+
+    func setFeaturedPlayer(_ side: MatchSide?) {
+        recordEdit { scoreboard.featuredPlayer = side }
+    }
+
+    func setFirstGameLeftPlayer(_ player: MatchSide) {
+        recordEdit { scoreboard.firstGameLeftPlayer = player }
+    }
+
     func setScoreboardPosition(_ placement: ScoreboardPosition) {
         recordEdit { scoreboard.position = placement }
     }

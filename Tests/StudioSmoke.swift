@@ -130,11 +130,11 @@ struct StudioSmoke {
         guard model.scoreboard.award(for: marked) == nil else { throw StateError("undo winner") }
         model.redoEdit()
         guard model.scoreboard.award(for: marked)?.winner == .right else { throw StateError("redo winner") }
-        guard model.scoreboard.position == .topRight else { throw StateError("broadcast placement defaults to top-right") }
+        guard model.scoreboard.position == .topCenter else { throw StateError("broadcast placement defaults to top-center") }
         model.setScoreboardPosition(.bottomLeft)
         guard model.scoreboard.position == .bottomLeft else { throw StateError("position changes") }
         model.undoEdit()
-        guard model.scoreboard.position == .topRight else { throw StateError("undo restores position") }
+        guard model.scoreboard.position == .topCenter else { throw StateError("undo restores position") }
         model.returnToImport()
         guard !model.showingEditor, model.source == match, model.rallies.count == 3 else {
             throw StateError("return must keep the current edit")
