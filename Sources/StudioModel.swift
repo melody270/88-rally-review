@@ -779,6 +779,7 @@ final class StudioModel: ObservableObject {
         let ranges = analysisRanges
         let gameStarts = scoreboard.gameStarts
         let table = useVideoForRallies ? scoringTable : nil
+        let turns = scoreboard.turns
         let visualStarts = table != nil && useVisualServeDetection
         operation = table == nil ? "分析击球声" : "分析画面与声音"
         progress = 0
@@ -798,9 +799,9 @@ final class StudioModel: ObservableObject {
                     candidates = try await PointDetector.findRallies(
                         source, duration: length, ranges: ranges, audio: audio.rallies,
                         softImpacts: audio.softImpacts, table: table,
-                        gameStarts: gameStarts, rallyGap: gap, visualStarts: visualStarts
+                        gameStarts: gameStarts, rallyGap: gap, visualStarts: visualStarts, turns: turns
                     ) { [weak self] fraction in await self?.setProgress(0.25 + fraction * 0.60) }
-                    let servers = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, serving: true) {
+                    let servers = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, serving: true, turns: turns) {
                         [weak self] fraction in await self?.setProgress(0.85 + fraction * 0.15)
                     }
                     for i in candidates.indices { candidates[i].observedServeSide = servers[candidates[i].id] }
@@ -1418,11 +1419,12 @@ final class StudioModel: ObservableObject {
         let clips = rallies(in: reviewGame)
         guard !clips.isEmpty else { return }
         let length = duration
+        let turns = scoreboard.turns
         operation = "识别本局发球方"
         progress = 0
         job = Task { [weak self] in
             do {
-                let found = try await PointDetector.scan(source, duration: length, rallies: clips, table: table, serving: true) {
+                let found = try await PointDetector.scan(source, duration: length, rallies: clips, table: table, serving: true, turns: turns) {
                     [weak self] fraction in await self?.setProgress(fraction)
                 }
                 try Task.checkCancellation()
@@ -1457,12 +1459,13 @@ final class StudioModel: ObservableObject {
         player.pause()
         let length = duration
         scoringTable = table
+        let turns = scoreboard.turns
         operation = "追踪回合末尾的球"
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let points = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table) {
+                let points = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, turns: turns) {
                     [weak self] fraction in await self?.setProgress(fraction)
                 }
                 try Task.checkCancellation()

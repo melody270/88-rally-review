@@ -213,7 +213,7 @@ private struct StudioView: View {
         .sheet(isPresented: $showingCalibration) {
             if let source = model.source {
                 TableCalibrationSheet(source: source, duration: model.duration, position: model.position,
-                                      previous: model.scoringTable, action: model.calibrationAction,
+                                      previous: model.scoringTable, turns: model.scoreboard.turns, action: model.calibrationAction,
                                       start: model.completeCalibration)
             }
         }
@@ -2840,6 +2840,7 @@ private struct ScoreboardPane: View {
 
 private struct TableCalibrationSheet: View {
     let source: URL
+    let turns: Int
     let duration: Double
     let action: CalibrationAction
     let start: (TableCorners) -> Void
@@ -2851,14 +2852,15 @@ private struct TableCalibrationSheet: View {
     @State private var refresh = 0
     @Environment(\.dismiss) private var dismiss
 
-    init(source: URL, duration: Double, position: Double, previous: TableCorners?,
+    init(source: URL, duration: Double, position: Double, previous: TableCorners?, turns: Int,
          action: CalibrationAction, start: @escaping (TableCorners) -> Void) {
+        self.turns = turns
         self.source = source
         self.duration = duration
         self.action = action
         self.start = start
         _position = State(initialValue: min(position, max(0, duration - 0.05)))
-        _corners = State(initialValue: previous?.points ?? [])
+        _corners = State(initialValue: previous?.rotated(turns).points ?? [])
         _ends = State(initialValue: previous?.ends)
     }
 
@@ -2949,7 +2951,7 @@ private struct TableCalibrationSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(action == .cutRallies ? "开始分析画面" : "开始判分") {
-                    start(table)
+                    start(table.rotated(-turns))
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -2969,7 +2971,7 @@ private struct TableCalibrationSheet: View {
         .task(id: refresh) {
             do {
                 failure = false
-                let image = try await PointDetector.calibrationFrame(source, at: position)
+                let image = try await PointDetector.calibrationFrame(source, at: position, turns: turns)
                 if !Task.isCancelled { frame = image }
             } catch {
                 if !Task.isCancelled { frame = nil; failure = true }

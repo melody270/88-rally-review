@@ -21,6 +21,13 @@ struct TableCorners: Codable, Sendable {
     var frameAspect: CGFloat = 1
     var ends: TableEnds?
 
+    func rotated(_ turns: Int) -> Self {
+        let steps = ((turns % 4) + 4) % 4
+        var corners = points
+        for _ in 0..<steps { corners = corners.map { CGPoint(x: 1 - $0.y, y: $0.x) } }
+        return Self(points: corners, frameAspect: steps.isMultiple(of: 2) ? frameAspect : 1 / frameAspect, ends: ends)
+    }
+
     var layout: TableLayout? {
         guard points.count == 4, frameAspect.isFinite, frameAspect > 0,
               points.allSatisfy({ (0...1).contains($0.x) && (0...1).contains($0.y) }) else { return nil }
@@ -251,9 +258,8 @@ extension Array {
 }
 
 enum PointDetector {
-    static func calibrationFrame(_ url: URL, at seconds: Double) async throws -> CGImage {
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-        generator.appliesPreferredTrackTransform = true
+    static func calibrationFrame(_ url: URL, at seconds: Double, turns: Int = 0) async throws -> CGImage {
+        let generator = try await SourceScoreReader.generator(url, turns: turns)
         generator.maximumSize = CGSize(width: 1400, height: 1400)
         return try await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 60_000)).image
     }
@@ -264,16 +270,18 @@ enum PointDetector {
         rallies: [Rally],
         table: TableCorners,
         serving: Bool = false,
+        turns: Int = 0,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [UUID: MatchSide] {
-        guard let layout = table.layout, !rallies.isEmpty else { return [:] }
+        guard let layout = table.rotated(turns).layout, !rallies.isEmpty else { return [:] }
         let asset = AVURLAsset(url: url)
         guard let video = try await asset.loadTracks(withMediaType: .video).first else {
             throw MediaError.noVideo
         }
         let (size, rotation) = try await video.load(.naturalSize, .preferredTransform)
         guard size.width > 0, size.height > 0 else { throw MediaError.cannotTrackVideo }
-        let transform = DisplayTransform(source: size, rotation: rotation)
+        let display = VideoGeometry(naturalSize:size,orientation:rotation,frameRate:0).rotated(turns).orientation
+        let transform = DisplayTransform(source:size,rotation:display)
         var inferred: [UUID: MatchSide] = [:]
         for (index, rally) in rallies.enumerated() {
             try Task.checkCancellation()
@@ -288,9 +296,9 @@ enum PointDetector {
                 if serving {
                     possible = Set(traces.flatMap { rallySignals(in: $0, table: layout) }
                         .filter { $0.kind == .serve }.compactMap(\.fromSide))
-                    if rotation.isIdentity, let bounds = layout.poseBounds {
+                    if let bounds = layout.poseBounds {
                         let scope = AnalysisRange(start: max(0, rally.start - 0.15), end: min(rally.end, rally.start + 1.55))
-                        let poses = try await ServeActivityDetector.readPoses(asset, track: video, scope: scope, bounds: bounds) { _ in }
+                        let poses = try await ServeActivityDetector.readPoses(asset, track: video, scope: scope, bounds: bounds, display:display) { _ in }
                         if let side = ServeActivityDetector.tossSide(in: poses, bounds: bounds) { possible.insert(side) }
                     }
                 } else {
@@ -313,17 +321,19 @@ enum PointDetector {
         gameStarts: [Double] = [],
         rallyGap: Double = RallyDetector.defaultRallyGap,
         visualStarts: Bool = false,
+        turns: Int = 0,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
-        guard let layout = table.layout else { return audio }
+        guard let layout = table.rotated(turns).layout else { return audio }
         let asset = AVURLAsset(url: url)
         guard let video = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
         let (size, orientation) = try await video.load(.naturalSize, .preferredTransform)
         guard size.width > 0, size.height > 0 else { throw MediaError.cannotTrackVideo }
-        let transform = DisplayTransform(source: size, rotation: orientation)
+        let display = VideoGeometry(naturalSize:size,orientation:orientation,frameRate:0).rotated(turns).orientation
+        let transform = DisplayTransform(source:size,rotation:display)
         let serveBounds: ServePoseBounds?
         if visualStarts {
-            guard orientation.isIdentity, let bounds = layout.poseBounds else { throw MediaError.unsupportedServeView }
+            guard let bounds = layout.poseBounds else { throw MediaError.unsupportedServeView }
             serveBounds = bounds
         } else {
             serveBounds = nil
@@ -360,7 +370,7 @@ enum PointDetector {
             if let serveBounds {
                 let before = elapsed - scope.duration
                 let poses = try await ServeActivityDetector.readPoses(asset, track: video, scope: scope,
-                                                                     bounds: serveBounds) { fraction in
+                                                                     bounds: serveBounds, display:display) { fraction in
                     await progress(min(1, (before + scope.duration * (0.30 + 0.70 * fraction)) / total))
                 }
                 result += ServeActivityDetector.find(poses: poses, movement: movement, sound: Array(localImpacts),

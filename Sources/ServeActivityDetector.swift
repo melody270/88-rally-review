@@ -66,7 +66,7 @@ enum ServeActivityDetector {
     }
 
     static func readPoses(
-        _ asset: AVURLAsset, track: AVAssetTrack, scope: AnalysisRange, bounds: ServePoseBounds,
+        _ asset: AVURLAsset, track: AVAssetTrack, scope: AnalysisRange, bounds: ServePoseBounds, display: CGAffineTransform = .identity,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Frame] {
         let reader = try AVAssetReader(asset: asset)
@@ -96,7 +96,11 @@ enum ServeActivityDetector {
             let tick = Int((time * 15).rounded())
             guard tick > lastTick else { continue }
             lastTick = tick
-            let image = CIImage(cvPixelBuffer: pixels)
+            let raw = CIImage(cvPixelBuffer: pixels)
+            // Core Image uses a bottom-left origin. Convert the video display transform before cropping players.
+            let linear = CGAffineTransform(a: display.a,b: -display.b,c: -display.c,d: display.d,tx: 0,ty: 0)
+            let oriented = raw.transformed(by: linear)
+            let image = oriented.transformed(by: CGAffineTransform(translationX: -oriented.extent.minX,y: -oriented.extent.minY))
             let near = try pose(in: bounds.near, image: image, context: context, request: nearRequest)
             let far = try pose(in: bounds.far, image: image, context: context, request: farRequest)
             samples.append(Frame(time: time, near: near, far: far))
