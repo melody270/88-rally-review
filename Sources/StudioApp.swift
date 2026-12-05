@@ -97,6 +97,8 @@ private struct StudioView: View {
     @State private var dropTargeted = false
     @State private var showingCalibration = false
     @State private var showingGameAudit = false
+    @State private var showingClipSettings = false
+    @State private var showingDetectionSettings = false
     @State private var showingExportPicker = false
     @State private var showingProfiles = false
     @State private var queuedExport: (ExportMode, Set<UUID>)?
@@ -132,7 +134,7 @@ private struct StudioView: View {
         }
         .background(canvas)
         .background(StudioKeyboard { key in
-            guard !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !importer,
+            guard !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingClipSettings, !showingDetectionSettings, !importer,
                   !confirmReanalysis, model.errorMessage == nil,
                   model.pendingReplacement == nil, model.pendingScoreExport == nil, model.operation == nil else { return false }
             if key == 49, model.playbackReady, model.page != .importVideo {
@@ -648,7 +650,14 @@ private struct StudioView: View {
     private var editorSidebar: some View {
         VStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 5) {
-                Text("剪辑模式").font(.caption.weight(.semibold))
+                HStack {
+                    Text("剪辑模式").font(.caption.weight(.semibold))
+                    Spacer()
+                    Button("识别与记分设置") { showingClipSettings.toggle() }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .popover(isPresented: $showingClipSettings) { clipSettings }
+                }
                 Picker("剪辑模式", selection: Binding(
                     get: { model.clipMode }, set: { mode in model.setClipMode(mode) }
                 )) {
@@ -658,33 +667,7 @@ private struct StudioView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .disabled(model.operation != nil)
-                Text(model.clipMode == .highlights
-                     ? "默认勾选评分最高的最多 10 段。"
-                     : "默认勾选全部候选，包括很短的回合。")
-                    .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Toggle("结合画面识别回合", isOn: $model.useVideoForRallies)
-                        .font(.callout)
-                        .help("第一次需标记球台四角，用球的轨迹辅助识别发球和回合结束。")
-                    if model.useVideoForRallies && model.scoringTable != nil {
-                        Spacer()
-                        Button("重标球台") { model.requestCutCalibration() }
-                            .controlSize(.small)
-                    }
-                }
-                .disabled(model.operation != nil)
-                if model.useVideoForRallies {
-                    Toggle("画面找发球", isOn: $model.useVisualServeDetection)
-                        .font(.callout)
-                        .disabled(model.operation != nil)
-                        .help("适合固定横拍侧视角。用两端选手的动作找发球和停拍，击球声只在回合进行中辅助。")
-                }
-                Toggle("给无比分录像补记分", isOn: Binding(
-                    get: { model.supplementsScore }, set: { enabled in model.setSupplementScoring(enabled) }
-                ))
-                .font(.callout)
-                .disabled(model.operation != nil)
-                .help("剪完回合后进入判分，并把累计比分写入成片。")
+
             }
             .padding(10)
             .modifier(PanelStyle())
@@ -705,6 +688,40 @@ private struct StudioView: View {
                 ScoreboardPane(model: model)
             }
         }
+    }
+
+    private var clipSettings: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(model.clipMode == .highlights
+                 ? "默认勾选评分最高的最多 10 段。"
+                 : "默认勾选全部候选，包括很短的回合。")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Toggle("结合画面识别回合", isOn: $model.useVideoForRallies)
+                    .font(.callout)
+                    .help("第一次需标记球台四角，用球的轨迹辅助识别发球和回合结束。")
+                if model.useVideoForRallies && model.scoringTable != nil {
+                    Spacer()
+                    Button("重标球台") { model.requestCutCalibration() }
+                        .controlSize(.small)
+                }
+            }
+            .disabled(model.operation != nil)
+            if model.useVideoForRallies {
+                Toggle("画面找发球", isOn: $model.useVisualServeDetection)
+                    .font(.callout)
+                    .disabled(model.operation != nil)
+                    .help("适合固定横拍侧视角。用两端选手的动作找发球和停拍，击球声只在回合进行中辅助。")
+            }
+            Toggle("给无比分录像补记分", isOn: Binding(
+                get: { model.supplementsScore }, set: { enabled in model.setSupplementScoring(enabled) }
+            ))
+            .font(.callout)
+            .disabled(model.operation != nil)
+            .help("剪完回合后进入判分，并把累计比分写入成片。")
+        }
+        .padding(16)
+        .frame(width: 300)
     }
 
     private var rangePane: some View {
@@ -813,6 +830,14 @@ private struct StudioView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("回合").font(.headline)
+                    Button { showingDetectionSettings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("检测与勾选")
+                        .help("检测与勾选")
+                        .popover(isPresented: $showingDetectionSettings) {
+                            rallyDetectionSettings.padding(16).frame(width: 320)
+                        }
+                        .disabled(model.operation != nil)
                     Spacer()
                     let clips = model.visibleRallies
                     Text("已核对 \(clips.count { !model.needsReview($0) }) / \(clips.count)")
@@ -838,10 +863,12 @@ private struct StudioView: View {
                     }
                     .controlSize(.small)
                     .disabled(model.operation != nil)
-                    Text("已记分 \(review.confirmed.left):\(review.confirmed.right)")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    Text("待核对 · 剪点 \(review.pendingBoundaries.count)  判分 \(review.pending.count)  拍次 \(review.pendingLoss.count)")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    HStack {
+                        Text("比分 \(review.confirmed.left):\(review.confirmed.right)")
+                        Spacer()
+                        Text("待核对 · 剪点 \(review.pendingBoundaries.count)  判分 \(review.pending.count)  拍次 \(review.pendingLoss.count)")
+                    }
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 if !model.rallies.isEmpty {
                     HStack {
@@ -856,12 +883,7 @@ private struct StudioView: View {
                     .controlSize(.small)
                     .disabled(model.operation != nil)
                 }
-                DisclosureGroup("检测与勾选") {
-                    rallyDetectionSettings
-                        .padding(.top, 6)
-                }
-                .font(.caption)
-                .disabled(model.operation != nil)
+
             }
             .padding(14)
             Divider().overlay(line)
@@ -878,8 +900,8 @@ private struct StudioView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    ScrollViewReader { reader in
+                ScrollViewReader { reader in
+                    ScrollView {
                         LazyVStack(spacing: 5) {
                             ForEach(Array(model.visibleRallies.enumerated()), id: \.element.id) { index, rally in
                                 row(rally, number: index + 1, needsReview: risky.contains(rally.id))
@@ -887,17 +909,22 @@ private struct StudioView: View {
                             }
                         }
                         .padding(9)
-                        .onChange(of: model.selectedID) { _, id in
-                            if let id { reader.scrollTo(id) }
-                        }
+                    }
+                    .onAppear { if let id = model.selectedID { reader.scrollTo(id, anchor: .center) } }
+                    .onChange(of: model.selectedID) { _, id in
+                        if let id { reader.scrollTo(id) }
                     }
                 }
                 .disabled(model.operation != nil)
             }
             if let rally = model.selection, model.visibleRallies.contains(where: { $0.id == rally.id }) {
                 Divider().overlay(line)
-                editor(rally)
-                    .disabled(model.operation != nil)
+                ViewThatFits(in: .vertical) {
+                    editor(rally).fixedSize(horizontal: false, vertical: true)
+                    ScrollView { editor(rally) }
+                }
+                .frame(maxHeight: 176, alignment: .top)
+                .disabled(model.operation != nil)
             }
         }
         .frame(maxHeight: .infinity)
