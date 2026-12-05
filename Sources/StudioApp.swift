@@ -3,10 +3,13 @@ import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private let accent = Color(red: 0.08, green: 0.38, blue: 0.75)
-private let canvas = Color(red: 0.93, green: 0.95, blue: 0.98)
+private let accent = Color(red: 0.082, green: 0.176, blue: 0.282)
+private let gold = Color(red: 1, green: 0.827, blue: 0.471)
+private let steel = Color(red: 0.32, green: 0.42, blue: 0.53)
+private let amberInk = Color(red: 0.49, green: 0.32, blue: 0.09)
+private let canvas = Color(red: 0.949, green: 0.957, blue: 0.965)
 private let panel = Color.white
-private let line = Color(red: 0.80, green: 0.84, blue: 0.90)
+private let line = Color(red: 0.85, green: 0.88, blue: 0.90)
 
 private extension RallyReviewStep {
     var symbol: String {
@@ -20,9 +23,9 @@ private extension RallyReviewStep {
 
     var tint: Color {
         switch self {
-        case .boundaries: Color(red: 0.29, green: 0.39, blue: 0.56)
-        case .winner, .lossStage: Color(red: 0.63, green: 0.36, blue: 0.10)
-        case .complete: Color(red: 0.09, green: 0.47, blue: 0.39)
+        case .boundaries: steel
+        case .winner, .lossStage: amberInk
+        case .complete: accent
         case .nonPoint: .secondary
         }
     }
@@ -97,6 +100,7 @@ private struct StudioView: View {
     @State private var dropTargeted = false
     @State private var showingCalibration = false
     @State private var showingGameAudit = false
+    @State private var showingSteps = false
     @State private var showingClipSettings = false
     @State private var showingDetectionSettings = false
     @State private var showingExportPicker = false
@@ -106,8 +110,6 @@ private struct StudioView: View {
     var body: some View {
         VStack(spacing: 0) {
             toolbar
-            Divider().overlay(line)
-            StudioStepStrip(current: model.page)
             Divider().overlay(line)
             Group {
                 if model.page == .importVideo {
@@ -134,7 +136,7 @@ private struct StudioView: View {
         }
         .background(canvas)
         .background(StudioKeyboard { key in
-            guard !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingClipSettings, !showingDetectionSettings, !importer,
+            guard !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingClipSettings, !showingDetectionSettings, !importer,
                   !confirmReanalysis, model.errorMessage == nil,
                   model.pendingReplacement == nil, model.pendingScoreExport == nil, model.operation == nil else { return false }
             if key == 49, model.playbackReady, model.page != .importVideo {
@@ -230,7 +232,7 @@ private struct StudioView: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 13) {
+        HStack(spacing: 10) {
             if model.page != .importVideo {
                 Button { model.goBack() } label: {
                     Label(backTitle, systemImage: "chevron.left")
@@ -238,13 +240,7 @@ private struct StudioView: View {
                 .keyboardShortcut("[", modifiers: .command)
                 .disabled(model.operation != nil)
             }
-            Image(systemName: "film.stack")
-                .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(accent)
-                .frame(width: 40, height: 40)
-                .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
-                .accessibilityHidden(true)
-            Text("88复盘台").font(.system(size: 19, weight: .semibold))
+            StudioStepIndicator(current: model.page, expanded: $showingSteps)
             if model.page != .importVideo {
                 HStack(spacing: 4) {
                     Button { model.undoEdit() } label: { Label("撤销", systemImage: "arrow.uturn.backward") }
@@ -264,14 +260,13 @@ private struct StudioView: View {
                 Button("另存为…") { model.chooseProjectDestination(saveAs: true) }
                     .disabled(model.source == nil)
                 Divider()
+                if model.page != .importVideo {
+                    Button("更换录像…") { importer = true }
+                }
                 Button("对手资料…") { showingProfiles = true }
                     .disabled(model.source == nil)
             } label: { Label("项目", systemImage: "doc") }
             .fixedSize()
-            .disabled(model.operation != nil)
-            Button { importer = true } label: {
-                Label(model.page == .importVideo ? "导入录像" : "更换录像", systemImage: "folder")
-            }
             .disabled(model.operation != nil)
             if model.showingEditor {
                 Button {
@@ -312,9 +307,9 @@ private struct StudioView: View {
                 }
             }
         }
-        .controlSize(.large)
-        .padding(.horizontal, 19)
-        .padding(.vertical, 12)
+        .controlSize(.regular)
+        .padding(.horizontal, 16)
+        .frame(height: 44)
     }
 
     private var backTitle: String {
@@ -371,7 +366,7 @@ private struct StudioView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(20)
-        .background(Color(red: 0.87, green: 0.91, blue: 0.96), in: RoundedRectangle(cornerRadius: 11))
+        .background(canvas, in: RoundedRectangle(cornerRadius: 11))
         .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(line).allowsHitTesting(false) }
     }
 
@@ -386,7 +381,7 @@ private struct StudioView: View {
                 }
             }
             ZStack(alignment: .topLeading) {
-                Color(red: 0.87, green: 0.91, blue: 0.96)
+                canvas
                 if model.page == .cropFrame {
                     ZStack {
                         PlayerSurface(player: model.player, scoreboard: nil, score: model.liveScore, showControls: false)
@@ -979,7 +974,7 @@ private struct StudioView: View {
                 .font(.callout.monospacedDigit().weight(.semibold))
                 .foregroundStyle(selected ? Color.white : .primary)
                 .frame(maxWidth: .infinity, minHeight: 32)
-                .background(selected ? Color(red: 0.08, green: 0.17, blue: 0.28) : canvas, in: RoundedRectangle(cornerRadius: 5))
+                .background(selected ? accent : canvas, in: RoundedRectangle(cornerRadius: 5))
                 .overlay(alignment: .topTrailing) {
                     if needsReview || reviewed {
                         Image(systemName: needsReview ? "exclamationmark" : "checkmark").font(.system(size: 8)).padding(3)
@@ -987,10 +982,10 @@ private struct StudioView: View {
                     }
                 }
                 .overlay(alignment: .bottom) {
-                    if selected { Capsule().fill(.yellow).frame(width: 14, height: 2).padding(.bottom, 2) }
+                    if selected { Capsule().fill(gold).frame(width: 14, height: 2).padding(.bottom, 2) }
                 }
                 .overlay(alignment: .topLeading) {
-                    if featured { Circle().fill(Color.orange).frame(width: 6, height: 6).padding(3) }
+                    if featured { Circle().fill(gold).overlay { Circle().strokeBorder(amberInk, lineWidth: 0.6) }.frame(width: 6, height: 6).padding(3) }
                 }
                 .opacity(rally.included ? 1 : 0.55)
         }
@@ -1312,48 +1307,45 @@ private struct PlayerProfilesPanel: View {
     }
 }
 
-private struct StudioStepStrip: View {
+private struct StudioStepIndicator: View {
     let current: StudioPage
+    @Binding var expanded: Bool
 
     var body: some View {
-        HStack(spacing: 10) {
-            ForEach(StudioPage.allCases, id: \.self) { step in
-                if step != .importVideo {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                }
-                stepLabel(step)
+        Button { expanded.toggle() } label: {
+            HStack(spacing: 7) {
+                Text("\(current.rawValue)/\(StudioPage.allCases.count)")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(gold)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(accent, in: RoundedRectangle(cornerRadius: 4))
+                Text(title(for: current)).font(.headline)
+                Image(systemName: "chevron.down")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
+            .padding(.horizontal, 5)
+            .frame(minHeight: 30)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 19)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity)
-        .background(panel)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(StudioPage.allCases.map { "\($0.rawValue) \(title(for: $0))" }.joined(separator: "，"))
-        .accessibilityValue("当前第 \(current.rawValue) 步，\(title(for: current))")
-    }
-
-    private func stepLabel(_ step: StudioPage) -> some View {
-        let active = step == current
-        let completed = step.rawValue < current.rawValue
-        let numberColor = completed ? accent : Color.secondary
-
-        return HStack(spacing: 8) {
-            Text("\(step.rawValue)")
-                .font(.subheadline.weight(.semibold).monospacedDigit())
-                .foregroundStyle(active ? Color.white : numberColor)
-                .frame(width: 24, height: 24)
-                .background(active ? accent : canvas, in: Circle())
-            Text(title(for: step))
-                .font(.callout.weight(active ? .semibold : .medium))
-                .foregroundStyle(active ? accent : .secondary)
+        .buttonStyle(.plain)
+        .help("查看全部步骤")
+        .accessibilityLabel("第 \(current.rawValue) 步，\(title(for: current))，查看全部步骤")
+        .popover(isPresented: $expanded, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(StudioPage.allCases, id: \.self) { step in
+                    HStack(spacing: 10) {
+                        Text("\(step.rawValue)").font(.caption.monospacedDigit()).frame(width: 18)
+                        Text(title(for: step))
+                        Spacer()
+                        if step == current { Image(systemName: "circle.fill").font(.system(size: 6)) }
+                    }
+                    .foregroundStyle(step == current ? accent : Color.secondary)
+                    .fontWeight(step == current ? .semibold : .regular)
+                }
+            }
+            .padding(16)
+            .frame(width: 178)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(accent.opacity(active ? 0.12 : 0), in: Capsule())
     }
 
     private func title(for step: StudioPage) -> String {
@@ -1378,7 +1370,7 @@ private struct RallyLoadingView: View {
                 let phase = reduceMotion ? 0.18 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.4) / 2.4
                 Canvas { context, size in
                     let w = size.width, h = size.height
-                    let navy = Color(red: 0.16, green: 0.33, blue: 0.69)
+                    let navy = accent
                     let blue = Color(red: 0.28, green: 0.54, blue: 0.94)
                     let sky = Color(red: 0.51, green: 0.79, blue: 1)
                     let ice = Color(red: 0.86, green: 0.94, blue: 1)
@@ -1416,7 +1408,7 @@ private struct RallyLoadingView: View {
                     let shadow = 17 - 6 * lift
                     context.fill(Path(ellipseIn: CGRect(x: x - shadow / 2, y: 0.74*h, width: shadow, height: 4)),
                                  with: .color(navy.opacity(0.30 - 0.16 * lift)))
-                    context.fill(ball, with: .linearGradient(Gradient(colors: [ice, sky]),
+                    context.fill(ball, with: .linearGradient(Gradient(colors: [.white, gold]),
                                                              startPoint: CGPoint(x: x - 5, y: y - 6),
                                                              endPoint: CGPoint(x: x + 5, y: y + 8)))
                     context.stroke(ball, with: .color(navy), lineWidth: 1.5)
@@ -1517,7 +1509,7 @@ private struct GameAuditPanel: View {
                 if let expected {
                     Text(expected == audit.confirmed ? "已确认得分与局末比分一致。" : "左方\(difference(expected.left - audit.confirmed.left))，右方\(difference(expected.right - audit.confirmed.right))。")
                         .font(.caption)
-                        .foregroundStyle(expected == audit.confirmed ? Color.secondary : Color.orange)
+                        .foregroundStyle(expected == audit.confirmed ? Color.secondary : amberInk)
                     Button("清除局末比分") {
                         model.setGameExpected(nil, for: game)
                         left = ""
@@ -1737,11 +1729,11 @@ private struct RallyEditTimeline: View {
         let points = board.awards.filter { !board.onlyConfirmedPoints || !$0.automatic }.map { award in
             ScoreMarker(id: .rally(award.id), time: award.time,
                         label: award.winner == .left ? board.leftName + "得分" : board.rightName + "得分",
-                        color: !award.automatic && award.winner == board.markedPlayer ? .orange : (award.winner == .left ? accent : Color(red: 0.10, green: 0.54, blue: 0.62)))
+                        color: !award.automatic && award.winner == board.markedPlayer ? gold : (award.winner == .left ? accent : steel))
         }
         return points + board.cues.map { cue in
             ScoreMarker(id: .manual(cue.time), time: cue.time, label: "比分 \(cue.score.left):\(cue.score.right)",
-                        color: Color(red: 0.43, green: 0.32, blue: 0.70))
+                        color: amberInk)
         }
     }
 
@@ -2579,7 +2571,7 @@ private struct TableCalibrationSheet: View {
                                 if corners.count == 4 { path.closeSubpath() }
                             }
                         }
-                        .stroke(.yellow, lineWidth: 2)
+                        .stroke(gold, lineWidth: 2)
                         .allowsHitTesting(false)
                         if let layout {
                             Path { path in
@@ -2593,7 +2585,7 @@ private struct TableCalibrationSheet: View {
                         ForEach(corners.indices, id: \.self) { index in
                             Text("\(index + 1)").font(.caption.bold()).foregroundStyle(.black)
                                 .frame(width: 19, height: 19)
-                                .background(.yellow, in: Circle())
+                                .background(gold, in: Circle())
                                 .position(x: corners[index].x * width, y: corners[index].y * height)
                                 .allowsHitTesting(false)
                         }
@@ -2649,7 +2641,7 @@ private struct TableCalibrationSheet: View {
             }
             if corners.count == 4 && layout == nil {
                 Text("这四点没有围成有效的球台轮廓。请撤销错点，沿桌面边缘依次标记。")
-                    .font(.caption).foregroundStyle(.orange)
+                    .font(.caption).foregroundStyle(amberInk)
             } else {
                 Text(layout == nil ? "适合固定机位和清晰白球。轨迹看不清的回合会留待确认。"
                      : "白色虚线表示球网。若方向不对，请切换后再继续。")
