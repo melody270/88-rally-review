@@ -107,7 +107,10 @@ struct MatchAnalysisPane: View {
                             Text("第 \(index + 1) 局").tag(Optional(mark.id))
                         }
                     }.labelsHidden().fixedSize()
-                    Button { saveReport(report) } label: { Label("导出", systemImage: "square.and.arrow.up") }
+                    Menu {
+                        Button("PDF 文档…") { saveReport(report, pdf: true) }
+                        Button("HTML 网页…") { saveReport(report, pdf: false) }
+                    } label: { Label("导出", systemImage: "square.and.arrow.up") }
                         .controlSize(.small).disabled(report.points == 0)
                         .help("导出当前范围的图表报告")
                 }
@@ -173,15 +176,22 @@ struct MatchAnalysisPane: View {
         }.background(.background, in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private func saveReport(_ report: MatchAnalysis) {
+    private func saveReport(_ report: MatchAnalysis, pdf: Bool) {
         let scope = game.flatMap { id in board.games.firstIndex { $0.id == id } }.map { "第\($0 + 1)局" } ?? "整场"
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.html]
+        panel.allowedContentTypes = pdf ? [.pdf] : [.html]
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = "\(board.leftName)对\(board.rightName)-\(scope)复盘.html".replacingOccurrences(of: "/", with: "／")
+        panel.nameFieldStringValue = "\(board.leftName)对\(board.rightName)-\(scope)复盘.\(pdf ? "pdf" : "html")".replacingOccurrences(of: "/", with: "／")
         let html = report.document(board: board, scope: scope)
         panel.begin { result in
             guard result == .OK, let url = panel.url else { return }
+            if pdf {
+                do {
+                    try report.savePDF(board: board, scope: scope, to: url)
+                    NSWorkspace.shared.open(url)
+                } catch { NSApp.presentError(error) }
+                return
+            }
             do {
                 try html.write(to: url, atomically: true, encoding: .utf8)
                 NSWorkspace.shared.open(url)
@@ -301,8 +311,114 @@ extension MatchAnalysis {
         }
         return """
         <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>\(names[0]) 对 \(names[1]) · \(escape(scope))复盘</title>
-        <style>*{box-sizing:border-box}body{margin:0;background:#edf1f4;color:#142d44;font:15px/1.6 -apple-system,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}main{max-width:1040px;margin:auto;padding:32px 22px}.hero{background:#112b45;color:white;border-top:4px solid #efbe58;border-radius:12px;padding:26px 32px}.hero strong{color:#ffda82}h1{font-size:clamp(26px,5vw,48px);line-height:1.25;margin:10px 0}h2{font-size:23px;margin:24px 0 6px}article{background:white;padding:20px;border:1px solid #d9e2e9;border-radius:12px;min-width:0}article h2,header h3{margin:0}header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:12px}small{color:#576c7c}.hero small{color:#dde7ef}h3{font-size:16px}h4{margin:12px 0 3px}svg{width:100%;display:block}svg text{font:12px sans-serif;fill:#506477}.a,.b{stroke:#28567b;stroke-width:3;fill:none}.b{stroke:#bb821a;stroke-dasharray:6 3}.row{font-size:13px}.row i{flex:1;height:7px;border-radius:6px;background:#eef1f4;overflow:hidden}.row em{display:block;background:#28567b;height:100%}.row em.gold{background:#ce982d}aside{background:#fff5da;padding:12px;margin-top:16px;border-radius:6px}@media(max-width:700px){.grid{grid-template-columns:1fr}main{padding:12px}}@media print{main{padding:0}*{print-color-adjust:exact}article{break-inside:avoid}}</style>
+        <style>*{box-sizing:border-box}body{margin:0;background:#edf1f4;color:#142d44;font:15px/1.6 -apple-system,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}main{max-width:1040px;margin:auto;padding:32px 22px}.hero{background:#112b45;color:white;border-top:4px solid #efbe58;border-radius:12px;padding:26px 32px}.hero strong{color:#ffda82}h1{font-size:clamp(26px,5vw,48px);line-height:1.25;margin:10px 0}h2{font-size:23px;margin:24px 0 6px}article{background:white;padding:20px;border:1px solid #d9e2e9;border-radius:12px;min-width:0}article h2,header h3{margin:0}header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:12px}small{color:#576c7c}.hero small{color:#dde7ef}h3{font-size:16px}h4{margin:12px 0 3px}svg{width:100%;display:block}svg text{font:12px sans-serif;fill:#506477}.a,.b{stroke:#28567b;stroke-width:3;fill:none}.b{stroke:#bb821a;stroke-dasharray:6 3}.row{font-size:13px}.row i{flex:1;height:7px;border-radius:6px;background:#eef1f4;overflow:hidden}.row em{display:block;background:#28567b;height:100%}.row em.gold{background:#ce982d}aside{background:#fff5da;padding:12px;margin-top:16px;border-radius:6px}@media(max-width:700px){.grid{grid-template-columns:1fr}main{padding:12px}}@media print{*{-webkit-print-color-adjust:exact}body{font-size:12px;background:white}.grid{grid-template-columns:1fr 1fr}main>h2:last-of-type{break-before:page}h4{margin-top:5px}article{padding:12px}main{padding:0}*{print-color-adjust:exact}article{break-inside:avoid}}</style>
         <main><div class="hero"><small>88 复盘台　／　\(escape(scope))技术报告</small><h1>\(names[0])　<strong>\(stats[0].points) : \(stats[1].points)</strong>　\(names[1])</h1>累计得分 · 已确认 \(points) 球 · 待判 \(pending) 球</div><h2>逐球走势</h2><small>\(names[0]) 蓝色实线　／　\(names[1]) 金色虚线　·　按已确认得分累计</small><div class="grid">\(trends)</div><h2>双方技术表现</h2><div class="grid">\(profiles)</div></main></html>
         """
+    }
+}
+
+extension MatchAnalysis {
+    @MainActor func savePDF(board: Scoreboard, scope: String, to url: URL) throws {
+        let navy = Color(red: 0.08, green: 0.19, blue: 0.30)
+        let gold = Color(red: 0.83, green: 0.60, blue: 0.17)
+        let names = [board.leftName, board.rightName]
+        let sides: [MatchSide] = [.left, .right]
+        let stats = sides.map { players[$0] ?? Player() }
+        let data = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        guard let sink = CGDataConsumer(data: data), let context = CGContext(consumer: sink, mediaBox: &box, nil) else { throw CocoaError(.fileWriteUnknown) }
+        var number = 0
+        func page<V: View>(_ title: String, @ViewBuilder body: () -> V) throws {
+            number += 1
+            let content = VStack(alignment: .leading, spacing: 16) {
+                Text("88 复盘台     /     \(scope)").font(.caption.bold()).foregroundStyle(gold)
+                Text(title).font(.system(size: 27, weight: .bold))
+                Divider()
+                body()
+                Spacer(minLength: 0)
+                Divider()
+                HStack { Text(names.joined(separator: "  ×  ")); Spacer(); Text("\(number)") }.font(.caption).foregroundStyle(.secondary)
+            }.padding(34).frame(width: 595, height: 842, alignment: .topLeading)
+                .foregroundStyle(navy).background(.white).environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: content)
+            var drew = false
+            renderer.render { _, draw in
+                context.beginPDFPage(nil); draw(context); context.endPDFPage(); drew = true
+            }
+            if !drew { throw CocoaError(.fileWriteUnknown) }
+        }
+        func bar(_ label: String, value: Int, maxValue: Int, note: String, color: Color) -> some View {
+            HStack {
+                Text(label).frame(width: 85, alignment: .leading)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.gray.opacity(0.13)).frame(width: 224)
+                    Capsule().fill(color).frame(width: 224 * CGFloat(value) / CGFloat(max(1,maxValue)))
+                }.frame(height: 8)
+                Spacer(); Text(note).monospacedDigit()
+            }.font(.system(size: 13))
+        }
+        let games = board.games.enumerated().filter { sequences[$0.element.id] != nil }
+        for from in stride(from: 0, to: max(1,games.count), by: 3) {
+            try page("比赛走势") {
+                HStack { Text(names[0]); Spacer(); Text("\(stats[0].points) : \(stats[1].points)").foregroundStyle(.yellow); Spacer(); Text(names[1]) }
+                    .font(.title.bold()).padding(16).foregroundStyle(.white).background(navy, in: RoundedRectangle(cornerRadius: 9))
+                Text("累计得分 · 已确认 \(points) 球 · 待判 \(pending) 球").font(.caption)
+                Text("蓝实线  \(names[0])       金虚线  \(names[1])").font(.subheadline.bold())
+                ForEach(Array(games.dropFirst(from).prefix(3)), id: \.element.id) { item in
+                    let seq = sequences[item.element.id] ?? []
+                    let left = seq.filter { $0 == .left }.count
+                    Text("第 \(item.offset + 1) 局     \(left) : \(seq.count-left)").bold()
+                    Canvas { ctx, size in
+                        let peak = CGFloat(max(1,left,seq.count-left))
+                        for side in sides {
+                            var path = Path(), count = 0
+                            path.move(to: CGPoint(x: 0,y: size.height))
+                            for (j,winner) in seq.enumerated() {
+                                let x = size.width * CGFloat(j+1)/CGFloat(seq.count)
+                                path.addLine(to: CGPoint(x:x,y:size.height*(1-CGFloat(count)/peak)))
+                                if side == winner { count += 1 }
+                                path.addLine(to: CGPoint(x:x,y:size.height*(1-CGFloat(count)/peak)))
+                            }
+                            ctx.stroke(path, with:.color(side == .left ? navy : gold), style:StrokeStyle(lineWidth:2,dash:side == .left ? [] : [5,2]))
+                        }
+                    }.frame(height: 82).padding(5).background(Color.gray.opacity(0.05))
+                    HStack {Text("开局"); Spacer(); Text("第 \(seq.count) 球")}.font(.caption)
+                }
+            }
+        }
+        for (i,p) in stats.enumerated() {
+            let stages = ReviewStroke.allCases.map { stage in
+                (stage, p.wins.filter { $0.key.stage == stage }.values.reduce(0,+), p.losses.filter { $0.key.stage == stage }.values.reduce(0,+))
+            }.filter { $0.1+$0.2 > 0 }
+            let peak = stages.map { max($0.1,$0.2) }.max() ?? 1
+            try page(names[i] + " · 技术表现") {
+                Text("发接发效率").font(.headline)
+                bar("发球轮", value:p.serve.won,maxValue:p.serve.total,note:p.serve.label,color:navy)
+                bar("接发轮", value:p.receive.won,maxValue:p.receive.total,note:p.receive.label,color:gold)
+                Divider()
+                Text("拍次分布　蓝 · 得分　金 · 失分").font(.headline)
+                ForEach(stages.indices,id:\.self) { j in
+                    VStack(spacing: 3) {
+                        bar(stages[j].0.rawValue,value:stages[j].1,maxValue:peak,note:"得 \(stages[j].1)",color:navy)
+                        bar("",value:stages[j].2,maxValue:peak,note:"失 \(stages[j].2)",color:gold)
+                    }
+                }
+                if let top = p.ranked(p.losses).first {
+                    Text("训练重点").font(.headline)
+                    Text("\(top.key.label) · \(top.value) 分。\(top.key.drill)").fixedSize(horizontal:false,vertical:true)
+                }
+            }
+            let scenes = p.ranked(p.wins).map { ("得", $0.key.label,$0.value) } + p.ranked(p.losses).map { ("失",$0.key.label,$0.value) }
+            for from in stride(from: 0,to: scenes.count,by: 16) {
+                try page(names[i] + " · 得失分场景") {
+                    ForEach(from..<min(from+16,scenes.count),id:\.self) { j in
+                        HStack { Text(scenes[j].0).bold().foregroundStyle(scenes[j].0 == "得" ? navy : gold)
+                            Text(scenes[j].1); Spacer(); Text("\(scenes[j].2) 分").monospacedDigit() }
+                    }
+                }
+            }
+        }
+        context.closePDF()
+        try (data as Data).write(to: url, options: .atomic)
     }
 }

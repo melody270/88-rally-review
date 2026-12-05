@@ -1679,9 +1679,9 @@ final class StudioModel: ObservableObject {
             return
         }
         let panel = NSSavePanel()
-        panel.allowedContentTypes = (exportMode == .original || exportMode == .highQualityBoard) ? [.quickTimeMovie] : [.mpeg4Movie]
+        panel.allowedContentTypes = exportMode == .original ? [.quickTimeMovie] : [.mpeg4Movie]
         let suffix = selection.count == 1 ? "回合" : "\(selection.count)个回合"
-        panel.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + "-\(suffix)" + (exportMode == .original ? "-原画.mov" : exportMode == .highQualityBoard ? "-高清记分牌.mov" : ".mp4")
+        panel.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + "-\(suffix)" + (exportMode == .original ? "-原画.mov" : exportMode == .highQualityBoard ? "-高清记分牌.mp4" : ".mp4")
         panel.canCreateDirectories = true
         panel.begin { [weak self] response in
             guard response == .OK, let destination = panel.url else { return }

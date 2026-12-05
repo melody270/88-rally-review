@@ -563,8 +563,8 @@ enum ClipExporter {
             }
             cursor = cursor + range.duration
         }
-        let fileType: AVFileType = original || highQualityBoard ? .mov : .mp4
-        let preset = highQualityBoard ? AVAssetExportPresetAppleProRes422LPCM :
+        let fileType: AVFileType = original ? .mov : .mp4
+        let preset = highQualityBoard ? AVAssetExportPresetHEVCHighestQuality :
             (original ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality)
         guard let session = AVAssetExportSession(asset: composition, presetName: preset),
               session.supportedFileTypes.contains(fileType) else { throw MediaError.cannotExport }
