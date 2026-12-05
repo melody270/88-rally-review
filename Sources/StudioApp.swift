@@ -878,6 +878,15 @@ private struct StudioView: View {
                             GameAuditPanel(model: model, game: model.reviewGame) { showingGameAudit = false }.id(model.reviewGame.id)
                         }
                     }
+                    Spacer(minLength: 0)
+                    HStack(spacing: 2) {
+                        servicePaddle
+                        Text("发球")
+                        Text("+1").fontWeight(.bold).foregroundStyle(accent)
+                            .padding(.horizontal, 3).background(gold, in: RoundedRectangle(cornerRadius: 3))
+                        Text("得分")
+                    }.font(.caption2).fixedSize()
+
                 }
             }
             .controlSize(.small).disabled(model.operation != nil).padding(9)
@@ -895,17 +904,27 @@ private struct StudioView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                let turns = model.scoreboard.games.reduce(into: [UUID: Scoreboard.ServiceTurn]()) { result, game in
+                    if model.clipMode != .allRallies || game.id == model.reviewGame.id {
+                        result.merge(model.scoreboard.serviceTurns(in: model.rallies(in: game))) { first, _ in first }
+                    }
+                }
+                rallyColumns("回合", note: (model.scoreboard.markedPlayer.map { $0 == .left ? model.scoreboard.leftName : model.scoreboard.rightName } ?? "选手") + "得失分点", symbol: nil) { side in
+                    Text(side == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
+                }
+                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 6).padding(.vertical, 3)
                 ScrollViewReader { reader in
                     ScrollView {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 7), spacing: 4) {
+                        LazyVStack(spacing: 2) {
                             ForEach(Array(model.visibleRallies.enumerated()), id: \.element.id) { index, rally in
-                                row(rally, number: index + 1, needsReview: risky.contains(rally.id))
+                                row(rally, number: index + 1, needsReview: risky.contains(rally.id), turn: turns[rally.id])
                                     .id(rally.id)
                             }
                         }
-                        .padding(9)
+                        .padding(.horizontal, 6)
                     }
-                    .frame(maxHeight: CGFloat(min(5, max(1, (model.visibleRallies.count + 6) / 7))) * 29 + 16)
+                    .frame(maxHeight: CGFloat(min(6, model.visibleRallies.count)) * 26)
                     .onAppear { if let id = model.selectedID { reader.scrollTo(id, anchor: .center) } }
                     .onChange(of: model.selectedID) { _, id in
                         if let id { reader.scrollTo(id) }
@@ -964,34 +983,75 @@ private struct StudioView: View {
         }
     }
 
-    private func row(_ rally: Rally, number: Int, needsReview: Bool) -> some View {
-        let award = model.scoreboard.award(for: rally)
-        let featured = award.map { !$0.automatic && $0.winner == model.scoreboard.markedPlayer } ?? false
+    private func rallyColumns<Cell: View>(_ index: String, note: String, symbol: String?, @ViewBuilder cell: (MatchSide) -> Cell) -> some View {
+        HStack(spacing: 4) {
+            Text(index).monospacedDigit().frame(width: 30)
+            cell(.left).frame(width: 52)
+            cell(.right).frame(width: 52)
+            Text(note).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                if let symbol { Image(systemName: symbol).font(.caption2) } else { Color.clear }
+            }.frame(width: 12, height: 12)
+        }
+        .lineLimit(1).padding(.horizontal, 8)
+    }
+
+    private var servicePaddle: some View {
+        Canvas { context, size in
+            context.translateBy(x: size.width / 2, y: size.height / 2)
+            context.rotate(by: .degrees(34))
+            context.fill(Path(roundedRect: CGRect(x: -1.5, y: 2, width: 3, height: 6), cornerRadius: 1), with: .foreground)
+            context.fill(Path(ellipseIn: CGRect(x: -5.3, y: -7.5, width: 10.6, height: 12)), with: .foreground)
+        }.frame(width: 18, height: 18)
+    }
+
+    private func row(_ rally: Rally, number: Int, needsReview: Bool, turn: Scoreboard.ServiceTurn?) -> some View {
+        let board = model.scoreboard
+        func name(_ side: MatchSide) -> String { side == .left ? board.leftName : board.rightName }
+        let award = board.award(for: rally)
+        let server = turn.map { name($0.player) } ?? "待识别"
+        let winner = board.isNonPoint(rally) ? "不计分" : award.map { name($0.winner) + ($0.automatic ? "（建议）" : "") } ?? "待判分"
         let selected = model.selectedID == rally.id
-        let reviewed = !model.needsReview(rally)
         let status = model.reviewStep(for: rally).title(for: rally)
+        let symbol = needsReview ? "exclamationmark.triangle" : (model.needsReview(rally) ? nil : "checkmark")
+        let note: String
+        if board.isNonPoint(rally) { note = "不计分" }
+        else if let player = board.markedPlayer, let award, !award.automatic {
+            let prefix = award.winner == player ? "得 · " : "失 · "
+            if let entry = award.strokeReviews?[player.rawValue] {
+                let scene = entry.scenario.map(ReviewStroke.sceneLabel)
+                if let scene, scene != "场景不确定" { note = prefix + scene }
+                else { note = prefix + entry.stroke.rawValue }
+            } else if player == award.winner, let play = award.winningPlay {
+                note = prefix + play.rawValue
+            } else if player != award.winner, let stage = rally.lossStage {
+                note = prefix + stage.rawValue
+            } else { note = prefix + "待标" }
+        } else { note = board.markedPlayer == nil ? "未选关注选手" : "待判分" }
         return Button { model.select(rally) } label: {
-            Text(String(number))
-                .font(.callout.monospacedDigit().weight(.semibold))
+            rallyColumns(String(number), note: note, symbol: symbol) { side in
+                HStack(spacing: 4) {
+                    servicePaddle.opacity(turn?.player == side ? 1 : 0).frame(width: 23)
+                    Text(award?.automatic == true ? "?" : "+1")
+                        .font(.caption.weight(.bold).monospacedDigit()).foregroundStyle(accent)
+                        .frame(width: 23, height: 16)
+                        .background(award?.automatic == true ? canvas : gold, in: RoundedRectangle(cornerRadius: 4))
+                        .opacity(award?.winner == side && !board.isNonPoint(rally) ? 1 : 0)
+                }
+            }
+                .font(.callout.weight(selected ? .semibold : .regular))
                 .foregroundStyle(selected ? Color.white : .primary)
-                .frame(maxWidth: .infinity, minHeight: 25)
-                .background(selected ? accent : canvas, in: RoundedRectangle(cornerRadius: 5))
-                .overlay(alignment: .topTrailing) {
-                    if needsReview || reviewed {
-                        Image(systemName: needsReview ? "exclamationmark" : "checkmark").font(.system(size: 8)).padding(3)
-                            .foregroundStyle(selected ? Color.white : .secondary)
-                    }
+                .frame(minHeight: 24)
+                .background(selected ? accent : (number.isMultiple(of: 2) ? canvas : .clear), in: RoundedRectangle(cornerRadius: 4))
+                .overlay(alignment: .leading) {
+                    if selected { Capsule().fill(gold).frame(width: 3, height: 14) }
                 }
-                .overlay(alignment: .bottom) {
-                    if selected { Capsule().fill(gold).frame(width: 14, height: 2).padding(.bottom, 2) }
-                }
-                .overlay(alignment: .topLeading) {
-                    if featured { Circle().fill(gold).overlay { Circle().strokeBorder(amberInk, lineWidth: 0.6) }.frame(width: 6, height: 6).padding(3) }
-                }
-                .opacity(rally.included ? 1 : 0.55)
+                .opacity(rally.included ? 1 : 0.6)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("第 \(number) 球 · \(status)" + (featured ? " · " + (award?.winningPlay?.rawValue ?? "关注选手得分") : ""))
+        .accessibilityLabel("第\(number)球，发球方：\(server)，得分方：\(winner)，\(note)，\(status)")
+        .help("第\(number)球 · 发球：\(server)（\(turn?.source ?? "待识别")） · 得分：\(winner) · \(note) · \(status)")
         .contextMenu {
             Button("预览回合") { model.preview(rally) }
             Button(rally.included ? "从成片移除" : "加入成片") { model.toggle(rally.id) }
