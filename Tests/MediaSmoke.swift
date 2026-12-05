@@ -10,6 +10,7 @@ struct MediaSmoke {
         try checkMarkedGames()
         try checkRallyGrouping()
         try checkRallyWithReturn()
+        try checkLateHitAndLossStage()
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         FileHandle.standardError.write(Data("Fixtures: \(directory.path)\n".utf8))
         let silent = directory.appendingPathComponent("silent.mov")
@@ -431,6 +432,29 @@ struct MediaSmoke {
                                                scope: AnalysisRange(start: 0, end: 5))
         try check(clips.count == 1 && clips[0].visualEnd == 3.4 && clips[0].end > 3.7,
                   "a visible return keeps the exchange together past the apparent first finish")
+    }
+
+    static func checkLateHitAndLossStage() throws {
+        let start = Rally(start: 0.74, end: 4.34, score: 8, impulseCount: 2, lastImpact: 3.36,
+                          detectedImpacts: [1.89, 3.36])
+        let tail = Rally(start: 4.42, end: 6.40, score: 2, impulseCount: 1, lastImpact: 5.39,
+                         detectedImpacts: [5.39])
+        let scope = AnalysisRange(start: 0, end: 10)
+        let bridged = PointDetector.combineRallies(signals: [], audio: [start, tail], scope: scope)
+        try check(bridged.count == 1 && bridged[0].start == start.start && bridged[0].end == tail.end,
+                  "an isolated late impact with no visible restart stays in the current rally")
+        let distinct = PointDetector.combineRallies(signals: [RallySignal(time: 4.8, kind: .serve)],
+                                                   audio: [start, tail], scope: scope)
+        try check(distinct.count == 2, "a visible new serve keeps separate points")
+        for (index, stage) in LossStage.allCases.enumerated() {
+            let crossings = (0...index).map { hit in
+                RallySignal(time: 1.4 + Double(hit) * 0.46, kind: .crossing, fromSide: hit.isMultiple(of: 2) ? .left : .right)
+            }
+            let signals = [RallySignal(time: 1, kind: .serve)] + crossings +
+                [RallySignal(time: crossings.last!.time + 0.45, kind: .finish)]
+            let clip = PointDetector.combineRallies(signals: signals, audio: [], scope: scope).first
+            try check(clip?.suggestedLossStage == stage && clip?.lossStage == nil, "loss stage is suggested from continuous alternating strokes")
+        }
     }
 
     static func checkObliqueTable() throws {

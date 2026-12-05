@@ -265,10 +265,15 @@ struct StudioSmoke {
         guard coverageModel.selection?.id == firstClip.id, coverageModel.rallies.count == 4 else {
             throw StateError("undo restores the unsplit rally")
         }
+        coverageModel.markWinner(.left, for: firstClip)
         coverageModel.mergeSelectionWithNext()
         guard coverageModel.rallies.count == 3, coverageModel.selection?.id == secondClip.id,
               coverageModel.selection?.start == edit.start, coverageModel.selection?.end == secondClip.end else {
             throw StateError("join both parts of a rally and remove the duplicate clip")
+        }
+        guard coverageModel.scoreboard.award(for: secondClip)?.winner == .left,
+              coverageModel.scoreboard.award(for: firstClip) == nil else {
+            throw StateError("a confirmed point survives merging a mistaken split")
         }
         coverageModel.analyze()
         try await waitForIdle(coverageModel)
@@ -383,6 +388,16 @@ struct StudioSmoke {
               model.scoreboard.score(at: cue + 0.01).right == 1 else {
             throw StateError("playhead scoring updates the selected rally at its cue")
         }
+        model.setPlaybackRate(1.5)
+        let profile = PlayerProfile(style: "削球", forehand: "反胶", backhand: "长胶", rating: "开球网 1750")
+        model.setPlayerProfiles(left: PlayerProfile(), right: profile)
+        model.setLossStage(.third, for: rally)
+        model.toggle(rally.id)
+        guard model.exportClips(ids: nil).count == 1,
+              model.exportClips(ids: [rally.id]).map(\.id) == [rally.id],
+              model.exportClips(ids: [rally.id]).allSatisfy(\.included), model.includedCount == 1 else {
+            throw StateError("direct or custom export can pick one unchecked clip without changing the edit")
+        }
         let destination = directory.appendingPathComponent("roundtrip.rallyproject")
         try model.saveProject(to: destination)
         let reopened = StudioModel()
@@ -390,7 +405,8 @@ struct StudioSmoke {
         try await waitForIdle(reopened)
         guard reopened.page == .editor, reopened.reviewGame.id == 5, reopened.projectURL == destination,
               reopened.rallies == model.rallies, reopened.scoreboard == model.scoreboard,
-              reopened.crop == model.crop, reopened.selection?.id == rally.id,
+              reopened.crop == model.crop, reopened.selection?.id == rally.id, reopened.selection?.lossStage == .third,
+              reopened.playbackRate == 1.5, reopened.scoreboard.rightProfile == profile,
               reopened.timelineWindow == model.timelineWindow, abs(reopened.position - cue) < 0.1 else {
             throw StateError("opening a saved project restores crop, games, clips, scores, selection and timeline")
         }
@@ -403,6 +419,12 @@ struct StudioSmoke {
         guard nextSession.page == .editor, nextSession.projectURL == destination,
               nextSession.selection?.id == rally.id, abs(nextSession.position - (cue + 0.15)) < 0.1 else {
             throw StateError("the last auto-saved session resumes at the edited time after reopening")
+        }
+        nextSession.deleteSelection()
+        nextSession.analyze()
+        try await waitForIdle(nextSession)
+        guard nextSession.rallies.count == 1, nextSession.rallies.allSatisfy({ $0.end <= 5 }) else {
+            throw StateError("removing an automatic candidate keeps it out when analysis is rerun")
         }
     }
 

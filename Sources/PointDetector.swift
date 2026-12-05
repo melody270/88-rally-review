@@ -140,6 +140,7 @@ struct RallySignal: Sendable {
     enum Kind: Equatable, Sendable { case serve, crossing, finish }
     let time: Double
     let kind: Kind
+    var fromSide: MatchSide?
 }
 
 enum PointDetector {
@@ -189,6 +190,7 @@ enum PointDetector {
         audio: [Rally],
         table: TableCorners,
         gameStarts: [Double] = [],
+        rallyGap: Double = RallyDetector.defaultRallyGap,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
         guard let layout = table.layout else { return audio }
@@ -220,7 +222,7 @@ enum PointDetector {
                 start = end
             }
             let sound = audio.filter { scope.start <= $0.start && $0.end <= scope.end }
-            result += combineRallies(signals: signals, audio: sound, scope: scope)
+            result += combineRallies(signals: signals, audio: sound, scope: scope, rallyGap: rallyGap)
         }
         return result
     }
@@ -236,7 +238,7 @@ enum PointDetector {
                   samples[max(0, index - 5)...min(samples.count - 1, index + 6)].contains(where: { table.contains($0.point) }),
                   crossings.last.map({ b.time - samples[$0].time > 0.13 }) ?? true else { continue }
             crossings.append(index)
-            result.append(RallySignal(time: b.time, kind: .crossing))
+            result.append(RallySignal(time: b.time, kind: .crossing, fromSide: table.side(at: a.point)))
         }
         if let crossing = crossings.first, let serve = serveTime(in: samples, crossing: crossing, table: table) {
             result.append(RallySignal(time: serve, kind: .serve))
@@ -268,7 +270,8 @@ enum PointDetector {
         return nil
     }
 
-    static func combineRallies(signals: [RallySignal], audio: [Rally], scope: AnalysisRange) -> [Rally] {
+    static func combineRallies(signals: [RallySignal], audio: [Rally], scope: AnalysisRange,
+                               rallyGap: Double = RallyDetector.defaultRallyGap) -> [Rally] {
         let ordered = signals.sorted { $0.time < $1.time }
         let serves = distinctTimes(ordered, kind: .serve, separation: 0.24)
         let crossings = distinctTimes(ordered, kind: .crossing, separation: 0.12)
@@ -292,7 +295,7 @@ enum PointDetector {
             let span = finish - serve
             verified.append(Rally(start: start, end: end, score: min(90, span * 5 + Double(hitCount) * 2.6),
                                   impulseCount: hitCount, isHighlightCandidate: span >= 1.5 || hitCount >= 3,
-                                  visualEnd: finish))
+                                  visualEnd: finish, suggestedLossStage: lossStage(in: ordered, from: serve, to: finish)))
         }
 
         var uncovered: [AnalysisRange] = []
@@ -315,7 +318,46 @@ enum PointDetector {
                              lastImpact: last, detectedImpacts: hits)
             }
         }
-        return (verified + soundOnly).sorted { $0.start < $1.start }
+        let candidates = (verified + soundOnly).sorted { $0.start < $1.start }
+        var rallies: [Rally] = []
+        var previousWasBridged = false
+        for candidate in candidates {
+            if let previous = rallies.last, !previousWasBridged, !previous.visualVerified, !candidate.visualVerified,
+               previous.impulseCount >= 2, candidate.impulseCount == 1,
+               let lastHit = previous.lastImpact, let firstHit = candidate.detectedImpacts.first,
+               firstHit - lastHit <= rallyGap + 0.45, firstHit > lastHit,
+               !ordered.contains(where: { $0.kind != .crossing && lastHit < $0.time && $0.time <= firstHit }) {
+                // Keep an isolated late sound with the exchange unless the picture supports a new point.
+                rallies[rallies.count - 1] = Rally(start: previous.start, end: candidate.end,
+                    score: previous.score + candidate.score, impulseCount: previous.impulseCount + 1,
+                    isHighlightCandidate: previous.isHighlightCandidate || firstHit - previous.start >= 1.2,
+                    lastImpact: candidate.lastImpact, detectedImpacts: previous.detectedImpacts + candidate.detectedImpacts)
+                previousWasBridged = true
+            } else {
+                rallies.append(candidate)
+                previousWasBridged = false
+            }
+        }
+        return rallies
+    }
+
+    private static func lossStage(in signals: [RallySignal], from serve: Double, to finish: Double) -> LossStage? {
+        var crossings: [(time: Double, side: MatchSide)] = []
+        for signal in signals where signal.kind == .crossing && serve < signal.time && signal.time < finish {
+            guard let side = signal.fromSide else { return nil }
+            if let previous = crossings.last {
+                let gap = signal.time - previous.time
+                if gap < 0.12 {
+                    guard previous.side == side else { return nil }
+                    continue
+                }
+                guard previous.side != side, gap <= 1.15 else { return nil }
+            }
+            crossings.append((signal.time, side))
+        }
+        guard let first = crossings.first, let last = crossings.last,
+              first.time - serve <= 1.05, finish - last.time <= 1.05 else { return nil }
+        return LossStage.allCases[min(crossings.count, LossStage.allCases.count) - 1]
     }
 
     private static func distinctTimes(_ signals: [RallySignal], kind: RallySignal.Kind, separation: Double) -> [Double] {

@@ -69,6 +69,9 @@ private struct StudioView: View {
     @State private var dropTargeted = false
     @State private var showingCalibration = false
     @State private var showingGameAudit = false
+    @State private var showingExportPicker = false
+    @State private var showingProfiles = false
+    @State private var queuedExport: (ExportMode, Set<UUID>)?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -100,6 +103,20 @@ private struct StudioView: View {
             footer
         }
         .background(canvas)
+        .background(StudioKeyboard { key in
+            guard !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !importer,
+                  !confirmReanalysis, model.errorMessage == nil,
+                  model.pendingReplacement == nil, model.pendingScoreExport == nil, model.operation == nil else { return false }
+            if key == 49, model.playbackReady, model.page != .importVideo {
+                model.togglePlayback()
+                return true
+            }
+            if (key == 51 || key == 117), model.showingEditor, model.editorPane != .scope, model.selection != nil {
+                model.deleteSelection()
+                return true
+            }
+            return false
+        })
         .contentShape(Rectangle())
         .tint(accent)
         .fileImporter(isPresented: $importer, allowedContentTypes: [.movie]) { result in
@@ -109,6 +126,18 @@ private struct StudioView: View {
             }
         }
         .onDrop(of: [FileDrop.type], isTargeted: $dropTargeted, perform: importDrop)
+        .sheet(isPresented: $showingExportPicker, onDismiss: {
+            if let (mode, ids) = queuedExport {
+                queuedExport = nil
+                model.requestExport(mode, ids: ids)
+            }
+        }) {
+            ExportClipsPicker(model: model) { mode, ids in
+                queuedExport = (mode, ids)
+                showingExportPicker = false
+            }
+        }
+        .sheet(isPresented: $showingProfiles) { PlayerProfilesPanel(model: model) }
         .overlay {
             if dropTargeted {
                 RoundedRectangle(cornerRadius: 10).strokeBorder(accent, lineWidth: 2)
@@ -139,7 +168,7 @@ private struct StudioView: View {
             Button("重新分析") { model.analyze() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("手动添加、调整过剪点、拆分或合并的片段会保留。")
+            Text("会保留手动调整的片段，也会跳过你已经删掉的误识别片段。")
         }
         .onChange(of: model.calibrationRequest) { _, request in
             if request != nil { showingCalibration = true }
@@ -204,6 +233,9 @@ private struct StudioView: View {
                     .disabled(model.source == nil)
                 Button("另存为…") { model.chooseProjectDestination(saveAs: true) }
                     .disabled(model.source == nil)
+                Divider()
+                Button("对手资料…") { showingProfiles = true }
+                    .disabled(model.source == nil)
             } label: { Label("项目", systemImage: "doc") }
             .fixedSize()
             .disabled(model.operation != nil)
@@ -224,22 +256,29 @@ private struct StudioView: View {
                 .disabled(model.operation != nil || model.rangeStart != nil)
                 .help(model.rangeStart == nil ? "分析当前选择的录像范围" : "请先设终点，或取消未完成的选段。")
                 Menu {
-                    Button("合成一个 MP4…") { model.requestExport(.combined) }
-                    Button("每个回合一个 MP4…") { model.requestExport(.separate) }
+                    if let clip = model.selection, !clip.excludedAsDuplicate {
+                        Button("仅导出当前回合…") { model.requestExport(.combined, ids: [clip.id]) }
+                    }
+                    Button("挑选要导出的片段…") { showingExportPicker = true }
+                    Divider()
+                    Button("已勾选片段合成一个 MP4…") { model.requestExport(.combined) }
+                        .disabled(model.includedCount == 0)
+                    Button("已勾选片段分别导出…") { model.requestExport(.separate) }
+                        .disabled(model.includedCount == 0)
                 } label: {
                     Label("导出 MP4", systemImage: "square.and.arrow.up")
                 }
                 .buttonStyle(.borderedProminent)
                 .fixedSize(horizontal: true, vertical: false)
-                .disabled(model.includedCount == 0 || model.operation != nil)
+                .disabled(model.rallies.isEmpty || model.operation != nil)
                 .alert("还有回合需要核对", isPresented: Binding(
                     get: { model.pendingScoreExport != nil },
                     set: { if !$0 { model.dismissScoreExport() } }
-                ), presenting: model.pendingScoreExport) { mode in
+                ), presenting: model.pendingExportReview) { review in
                     Button("先核对比分", role: .cancel) { model.reviewScoresBeforeExport() }
-                    Button("按已记分导出") { model.chooseExportDestination(mode) }
-                } message: { _ in
-                    Text(model.exportReviewNotice ?? "请核对当前回合。")
+                    Button("按已记分导出") { model.confirmScoreExport(review) }
+                } message: { review in
+                    Text(review.notice)
                 }
             }
         }
@@ -369,6 +408,16 @@ private struct StudioView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!model.playbackReady)
+                    .help("空格播放或暂停")
+                    Picker("播放速度", selection: Binding(get: { model.playbackRate }, set: { model.setPlaybackRate($0) })) {
+                        ForEach(StudioModel.playbackRates, id: \.self) { rate in
+                            Text(String(format: "%g×", rate)).tag(rate)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .controlSize(.small)
+                    .disabled(!model.playbackReady || model.operation != nil)
                     Text(formatTime(model.position))
                         .monospacedDigit()
                         .frame(minWidth: 72, alignment: .leading)
@@ -400,10 +449,15 @@ private struct StudioView: View {
             ZStack(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 4).fill(canvas)
                 if model.page == .markGames {
-                    ForEach(model.scoreboard.games) { game in
-                        Rectangle().fill(accent)
-                            .frame(width: 2, height: 15)
-                            .offset(x: min(width - 2, width * game.start / length))
+                    ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
+                        let start = model.displayedGameStart(game)
+                        Text("\(index + 1)")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                            .frame(width: 16, height: 15)
+                            .background(accent, in: RoundedRectangle(cornerRadius: 3))
+                            .offset(x: min(max(0, width - 16), width * start / length))
+                            .allowsHitTesting(false)
                     }
                 }
                 Rectangle().fill(.primary)
@@ -498,32 +552,38 @@ private struct StudioView: View {
 
     private var gameMarkerSidebar: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("标记每局的起点").font(.title3.weight(.semibold))
-            Text("在原录像中找到下一局开打的位置，再添加局起点。只有一局时可以直接继续。")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text("4  标记分局").font(.title3.weight(.semibold))
+            Text("1  选这场比赛的赛制").font(.callout.weight(.semibold))
             Picker("赛制", selection: Binding(
                 get: { model.scoreboard.format }, set: { model.setMatchFormat($0) }
             )) {
                 ForEach(MatchFormat.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
+            Text("2  找到下一局的第一球").font(.callout.weight(.semibold))
+            Text("拖播放线到新一局第一次发球前，再点下方按钮。第 1 局从所选录像开始。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Button {
                 model.addGameMark()
             } label: {
-                Label("在播放位置标记新一局", systemImage: "flag")
+                Label("在 \(formatTime(model.position)) 添加局起点", systemImage: "flag")
             }
+            .fixedSize(horizontal: true, vertical: false)
             .disabled(!model.canMarkGame)
+            Text("3  核对实际打了几局").font(.callout.weight(.semibold))
             ScrollView {
                 VStack(spacing: 7) {
                     ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
                         let range = model.gameRange(game)
+                        let start = model.displayedGameStart(game)
                         HStack {
                             Button {
-                                model.seek(to: game.start)
+                                model.seek(to: start)
                             } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("第 \(index + 1) 局").font(.callout.weight(.semibold))
-                                    Text("\(formatTime(range.start)) – \(formatTime(range.end))")
+                                    Text("\(formatTime(start)) – \(formatTime(range.end))")
                                         .monospacedDigit().font(.caption).foregroundStyle(.secondary)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -873,6 +933,10 @@ private struct StudioView: View {
         .padding(.vertical, 7)
         .background(model.selectedID == rally.id ? accent.opacity(0.12) : canvas,
                     in: RoundedRectangle(cornerRadius: 6))
+        .contextMenu {
+            Button("仅导出此回合…") { model.requestExport(.combined, ids: [rally.id]) }
+                .disabled(rally.excludedAsDuplicate || model.operation != nil)
+        }
     }
 
     private func editor(_ rally: Rally) -> some View {
@@ -895,22 +959,28 @@ private struct StudioView: View {
                 Spacer()
                 Button { model.deleteSelection() } label: { Image(systemName: "trash") }
                     .buttonStyle(.borderless)
-                    .help("删除片段")
+                    .help("删除片段（Delete）")
                     .accessibilityLabel("删除片段")
             }
-            Text(formatTime(rally.start, precise: true) + " – " + formatTime(rally.end, precise: true))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+            HStack {
+                Text(formatTime(rally.start, precise: true) + " – " + formatTime(rally.end, precise: true))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Spacer()
+                if model.canMergeSelection {
+                    Button("合并下一段") { model.mergeSelectionWithNext() }
+                        .controlSize(.small).help("同一球被切成两段时使用")
+                }
+            }
             if model.clipMode == .allRallies {
                 RallyScoreActions(model: model, rally: rally)
             }
+            lossStageEditor(rally)
             DisclosureGroup("剪点微调") {
                 VStack(alignment: .leading, spacing: 7) {
                     boundary("入点", seconds: rally.start, start: true)
                     boundary("出点", seconds: rally.end, start: false)
                     HStack {
                         Button("从播放点拆分") { model.splitSelection() }.disabled(!model.canSplitSelection)
-                        Button("合并下一段") { model.mergeSelectionWithNext() }.disabled(!model.canMergeSelection)
                     }
                 }
                 .padding(.top, 5)
@@ -918,6 +988,22 @@ private struct StudioView: View {
             .font(.caption)
         }
         .padding(14)
+    }
+
+    private func lossStageEditor(_ rally: Rally) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Picker("失分拍次", selection: Binding(get: { rally.lossStage }, set: { model.setLossStage($0, for: rally) })) {
+                Text("待标").tag(nil as LossStage?)
+                ForEach(LossStage.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+            }
+            .help("按这一分结束的那一拍标记。画面证据足够时会给出建议。")
+            if let suggestion = rally.suggestedLossStage, rally.lossStage == nil {
+                Button("采用建议：\(suggestion.rawValue)") { model.setLossStage(suggestion, for: rally) }
+                    .buttonStyle(.link)
+            }
+        }
+        .controlSize(.small)
+        .font(.caption)
     }
 
     private func boundary(_ label: String, seconds: Double, start: Bool) -> some View {
@@ -990,6 +1076,135 @@ private struct StudioView: View {
     }
 }
 
+private struct StudioKeyboard: NSViewRepresentable {
+    let handle: (UInt16) -> Bool
+
+    func makeNSView(context: Context) -> KeyView { KeyView() }
+    func updateNSView(_ view: KeyView, context: Context) { view.handle = handle }
+
+    final class KeyView: NSView {
+        var handle: ((UInt16) -> Bool)?
+        private var monitor: Any?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window = self.window, event.window === window,
+                      window.attachedSheet == nil, NSApp.modalWindow == nil,
+                      !(window.firstResponder is NSText), !(window.firstResponder is NSTextField),
+                      event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+                      [49, 51, 117].contains(event.keyCode) else { return event }
+                if event.isARepeat { return nil }
+                return self.handle?(event.keyCode) == true ? nil : event
+            }
+        }
+    }
+}
+
+private struct ExportClipsPicker: View {
+    @ObservedObject var model: StudioModel
+    let export: (ExportMode, Set<UUID>) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection: Set<UUID> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("挑选要导出的片段").font(.title3.weight(.semibold))
+            HStack {
+                Text("已选 \(selection.count) 段").monospacedDigit()
+                Spacer()
+                Button("沿用成片勾选") { selection = Set(model.exportClips(ids: nil).map(\.id)) }
+                Button("清空") { selection = [] }.disabled(selection.isEmpty)
+            }
+            List {
+                ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
+                    let clips = model.rallies(in: game).filter { !$0.excludedAsDuplicate }
+                    if !clips.isEmpty {
+                        Section("第 \(index + 1) 局") {
+                            ForEach(Array(clips.enumerated()), id: \.element.id) { number, clip in
+                                Toggle(isOn: Binding(get: { selection.contains(clip.id) }, set: { checked in
+                                    if checked { selection.insert(clip.id) } else { selection.remove(clip.id) }
+                                })) {
+                                    HStack {
+                                        Text("第 \(number + 1) 段")
+                                        Text(formatTime(clip.start) + " – " + formatTime(clip.end))
+                                            .monospacedDigit().foregroundStyle(.secondary)
+                                        if model.scoreboard.award(for: clip)?.automatic == false {
+                                            Text("已判分").font(.caption).foregroundStyle(accent)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            HStack {
+                Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("分别导出…") { export(.separate, selection) }.disabled(selection.count < 2)
+                Button(selection.count > 1 ? "合成一个 MP4…" : "导出 MP4…") { export(.combined, selection) }
+                    .buttonStyle(.borderedProminent).disabled(selection.isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 540, height: 450)
+        .onAppear {
+            if let clip = model.selection, !clip.excludedAsDuplicate { selection = [clip.id] }
+        }
+    }
+}
+
+private struct PlayerProfilesPanel: View {
+    @ObservedObject var model: StudioModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var left = PlayerProfile()
+    @State private var right = PlayerProfile()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            Text("对手资料").font(.title3.weight(.semibold))
+            HStack(alignment: .top) {
+                profile(model.scoreboard.leftName, fields: $left)
+                profile(model.scoreboard.rightName, fields: $right)
+            }
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保存资料") {
+                    model.setPlayerProfiles(left: left, right: right)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 550)
+        .onAppear {
+            left = model.scoreboard.leftProfile ?? PlayerProfile()
+            right = model.scoreboard.rightProfile ?? PlayerProfile()
+        }
+    }
+
+    private func profile(_ name: String, fields: Binding<PlayerProfile>) -> some View {
+        GroupBox(name) {
+            VStack(spacing: 7) {
+                TextField("打法（如横板两面弧圈）", text: fields.style).accessibilityLabel(name + "打法")
+                TextField("正手胶皮", text: fields.forehand).accessibilityLabel(name + "正手胶皮")
+                TextField("反手胶皮", text: fields.backhand).accessibilityLabel(name + "反手胶皮")
+                TextField("积分（可注明平台）", text: fields.rating).accessibilityLabel(name + "积分")
+            }
+            .padding(5)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
 private struct StudioStepStrip: View {
     let current: StudioPage
 
@@ -1053,7 +1268,7 @@ private struct RallyLoadingView: View {
     var body: some View {
         VStack(spacing: 12) {
             TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { timeline in
-                let phase = reduceMotion ? 0.25 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.4) / 2.4
+                let phase = reduceMotion ? 0.18 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.4) / 2.4
                 Canvas { context, size in
                     let w = size.width, h = size.height
                     let navy = Color(red: 0.16, green: 0.33, blue: 0.69)
@@ -1085,10 +1300,15 @@ private struct RallyLoadingView: View {
                     net.addLines([CGPoint(x: 0.5*w, y: 0.34*h), CGPoint(x: 0.5*w, y: 0.81*h)])
                     context.stroke(net, with: .color(navy), style: StrokeStyle(lineWidth: 4, lineCap: .round))
                     let x = w * (0.13 + 0.74 * (1 - abs(2 * phase - 1)))
-                    let y = 0.52 * h
-                    let ball = Path(ellipseIn: CGRect(x: x - 8, y: y - 8, width: 16, height: 16))
-                    context.fill(Path(ellipseIn: CGRect(x: x - 7, y: 0.74*h, width: 14, height: 4)),
-                                 with: .color(navy.opacity(0.22)))
+                    let hop = (phase * 4).truncatingRemainder(dividingBy: 1)
+                    let lift = 4 * hop * (1 - hop)
+                    let y = h * (0.63 - 0.43 * lift)
+                    let squash = (1 - lift) * 1.8
+                    let ball = Path(ellipseIn: CGRect(x: x - 8 - squash, y: y - 8 + squash,
+                                                      width: 16 + 2 * squash, height: 16 - 2 * squash))
+                    let shadow = 17 - 6 * lift
+                    context.fill(Path(ellipseIn: CGRect(x: x - shadow / 2, y: 0.74*h, width: shadow, height: 4)),
+                                 with: .color(navy.opacity(0.30 - 0.16 * lift)))
                     context.fill(ball, with: .linearGradient(Gradient(colors: [ice, sky]),
                                                              startPoint: CGPoint(x: x - 5, y: y - 6),
                                                              endPoint: CGPoint(x: x + 5, y: y + 8)))
@@ -1357,7 +1577,6 @@ private struct CropGuide: View {
 
 private struct RallyEditTimeline: View {
     @ObservedObject var model: StudioModel
-    @FocusState private var timelineFocused: Bool
     @State private var pinchStart: Double?
     @State private var activeScore: ScoreMarker.ID?
     @State private var drag: EditDrag?
@@ -1491,11 +1710,6 @@ private struct RallyEditTimeline: View {
         }
         .font(.caption)
         .controlSize(.small)
-        .focusable()
-        .focused($timelineFocused)
-        .focusEffectDisabled()
-        .onKeyPress(.delete) { deleteFocusedRally() }
-        .onKeyPress(.deleteForward) { deleteFocusedRally() }
         .disabled(model.operation != nil)
         .onChange(of: model.position) { _, seconds in
             guard drag == nil, let range = model.timelineWindow, seconds < range.start || seconds > range.end else { return }
@@ -1528,12 +1742,6 @@ private struct RallyEditTimeline: View {
         setWindow(span: window.duration, around: (window.start + window.end) / 2 + seconds)
     }
 
-    private func deleteFocusedRally() -> KeyPress.Result {
-        guard model.selection != nil, model.operation == nil else { return .ignored }
-        model.deleteSelection()
-        return .handled
-    }
-
     private func setWindow(span: Double, around center: Double) {
         let length = min(model.duration, max(minimumSpan, span))
         let start = max(0, min(model.duration - length, center - length / 2))
@@ -1548,7 +1756,6 @@ private struct RallyEditTimeline: View {
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("rallyTimeline"))
                     .onChanged { value in
-                        timelineFocused = true
                         drag = .playhead
                         model.scrubTimeline(to: rail.time(at: value.location.x))
                     }
@@ -1601,7 +1808,6 @@ private struct RallyEditTimeline: View {
         let selected = model.selectedID == clip.id
         return ZStack(alignment: .topLeading) {
             Button {
-                timelineFocused = true
                 model.select(clip)
             } label: {
                 RoundedRectangle(cornerRadius: 3)
@@ -1638,8 +1844,7 @@ private struct RallyEditTimeline: View {
             .frame(width: 12, height: 25)
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("rallyTimeline"))
                 .onChanged { value in
-                    timelineFocused = true
-                    let range = trimmedOnRail(clip, start: start, by: rail.offset(value.translation.width), rail: rail)
+                        let range = trimmedOnRail(clip, start: start, by: rail.offset(value.translation.width), rail: rail)
                     drag = .trim(clip.id, range)
                     model.seek(to: start ? range.start : range.end)
                 }
@@ -1710,7 +1915,6 @@ private struct RallyEditTimeline: View {
     }
 
     private func focus(_ marker: ScoreMarker, at time: Double) {
-        timelineFocused = true
         if case let .rally(id) = marker.id, let clip = model.rallies.first(where: { $0.id == id }) {
             model.select(clip, at: time)
         } else {

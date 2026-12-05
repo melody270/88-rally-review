@@ -16,6 +16,12 @@ enum ExportMode {
     case combined, separate
 }
 
+struct ScoreExportReview {
+    let mode: ExportMode
+    let clips: [Rally]
+    let notice: String
+}
+
 enum CalibrationAction {
     case cutRallies, scorePoints
 }
@@ -56,7 +62,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var supplementsScore = false
     @Published private(set) var calibrationRequest: UUID?
     private(set) var calibrationAction: CalibrationAction = .scorePoints
-    @Published private(set) var pendingScoreExport: ExportMode?
+    @Published private(set) var pendingExportReview: ScoreExportReview?
     @Published private(set) var scoringTable: TableCorners?
     @Published var selectedID: UUID?
     @Published private(set) var reviewGameStart: Double = 0
@@ -72,6 +78,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var playbackReady = false
     @Published private(set) var playbackFailure: String?
     @Published private(set) var isPlaying = false
+    @Published private(set) var playbackRate: Float = 1
     @Published var errorMessage: String?
     @Published private var undoStack: [EditSnapshot] = []
     @Published private var redoStack: [EditSnapshot] = []
@@ -86,6 +93,7 @@ final class StudioModel: ObservableObject {
     private var job: Task<Void, Never>?
     private var videoInfo: VideoInfo?
     private var scoringGame: Double?
+    private var rejectedRallies: [RallyExclusion] = []
     private var sourceBookmark: Data?
     private var autosaveTask: Task<Void, Never>?
     private var lastSavedProject: Data?
@@ -132,13 +140,23 @@ final class StudioModel: ObservableObject {
             rally.start < end && !(clipMode == .allRallies ? scoreboard.isConfirmed(rally) : scoreboard.isReviewed(rally))
         }
     }
-    var exportReviewNotice: String? {
+    var pendingScoreExport: ExportMode? { pendingExportReview?.mode }
+    var exportReviewNotice: String? { exportReviewNotice(for: exportClips(ids: nil)) }
+
+    private func exportReviewNotice(for selection: [Rally]) -> String? {
         var notes: [String] = []
-        if unconfirmedScores > 0 { notes.append("\(unconfirmedScores) 段得分待确认") }
+        if let end = selection.map(\.end).max(), (supplementsScore || clipMode == .allRallies), scoreboard.enabled {
+            let unresolved = rallies.count { rally in
+                rally.start < end && !(clipMode == .allRallies ? scoreboard.isConfirmed(rally) : scoreboard.isReviewed(rally))
+            }
+            if unresolved > 0 { notes.append("\(unresolved) 段得分待确认") }
+        }
         if clipMode == .allRallies {
-            for (index, game) in scoreboard.games.enumerated() where rallies(in: game).contains(where: \.included) {
+            let games = Set(selection.map { scoreboard.gameID(at: $0.pointTime) })
+            let ids = Set(selection.map(\.id))
+            for (index, game) in scoreboard.games.enumerated() where games.contains(game.id) {
                 let review = audit(for: game)
-                if !review.duplicates.isEmpty || !review.crossingBoundary.isEmpty {
+                if (review.duplicates + review.crossingBoundary).contains(where: { ids.contains($0.id) }) {
                     notes.append("第 \(index + 1) 局有疑似重复或跨局片段")
                 }
                 if let expected = game.expected, expected != review.confirmed {
@@ -285,6 +303,11 @@ final class StudioModel: ObservableObject {
         return AnalysisRange(start: game.start, end: end)
     }
 
+    func displayedGameStart(_ game: GameMark) -> Double {
+        guard game.start == 0, let start = analysisRanges.first?.start, start < gameRange(game).end else { return game.start }
+        return start
+    }
+
     func rallies(in game: GameMark) -> [Rally] {
         rallies.filter { scoreboard.gameID(at: $0.pointTime) == game.id }
     }
@@ -344,7 +367,7 @@ final class StudioModel: ObservableObject {
         guard operation == nil, url.isFileURL else { return }
         if source?.standardizedFileURL == url.standardizedFileURL {
             continueEditing()
-        } else if !rallies.isEmpty || !analysisRanges.isEmpty || rangeStart != nil ||
+        } else if !rallies.isEmpty || !rejectedRallies.isEmpty || !analysisRanges.isEmpty || rangeStart != nil ||
                     crop != .full || scoreboard != Scoreboard(format: .bestOfThree) || projectURL != nil {
             pendingReplacement = url
         } else {
@@ -380,6 +403,7 @@ final class StudioModel: ObservableObject {
                 duration = info.duration.seconds
                 crop = .full
                 rallies = []
+                rejectedRallies = []
                 analysisRanges = []
                 rangeStart = nil
                 focusedRangeStart = nil
@@ -388,7 +412,7 @@ final class StudioModel: ObservableObject {
                 reviewGameStart = 0
                 supplementsScore = false
                 calibrationRequest = nil
-                pendingScoreExport = nil
+                pendingExportReview = nil
                 scoringTable = nil
                 undoStack.removeAll()
                 redoStack.removeAll()
@@ -410,6 +434,7 @@ final class StudioModel: ObservableObject {
                     scoringTable = project.table
                     sensitivity = project.sensitivity
                     rallyGap = project.rallyGap
+                    setPlaybackRate(project.playbackRate ?? 1)
                     timelineWindow = project.timelineWindow
                     updatePlaybackCrop()
                     seek(to: project.position)
@@ -463,7 +488,7 @@ final class StudioModel: ObservableObject {
     }
 
     func togglePlayback() {
-        guard playbackReady else { return }
+        guard playbackReady, operation == nil else { return }
         if isPlaying || previewRequest != nil {
             pausePlayback()
         } else {
@@ -471,6 +496,15 @@ final class StudioModel: ObservableObject {
             if position >= duration - 0.05 { player.seek(to: .zero) }
             player.play()
         }
+    }
+
+    static let playbackRates: [Float] = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2]
+
+    func setPlaybackRate(_ rate: Float) {
+        guard Self.playbackRates.contains(rate) else { return }
+        playbackRate = rate
+        player.defaultRate = rate
+        if player.rate != 0 { player.rate = rate }
     }
 
     func markRangeStart() {
@@ -580,7 +614,8 @@ final class StudioModel: ObservableObject {
                 let candidates: [Rally]
                 if let table {
                     candidates = try await PointDetector.findRallies(
-                        source, duration: length, ranges: ranges, audio: audio, table: table, gameStarts: gameStarts
+                        source, duration: length, ranges: ranges, audio: audio, table: table,
+                        gameStarts: gameStarts, rallyGap: gap
                     ) { [weak self] fraction in await self?.setProgress(0.25 + fraction * 0.75) }
                 } else {
                     candidates = audio
@@ -597,7 +632,8 @@ final class StudioModel: ObservableObject {
         let kept = rallies.filter(\.keepsTimingOnAnalysis)
         var unmatched = rallies.filter { !$0.keepsTimingOnAnalysis }
         let fresh = candidates.filter { candidate in
-            !kept.contains { $0.start <= candidate.pointTime && candidate.pointTime <= $0.end }
+            !kept.contains { $0.start <= candidate.pointTime && candidate.pointTime <= $0.end } &&
+                !rejectedRallies.contains { $0.matches(candidate) }
         }.map { candidate in
             var candidate = candidate
             let nearby = unmatched.indices.filter {
@@ -607,6 +643,7 @@ final class StudioModel: ObservableObject {
             if nearby.count == 1, let index = nearby.first {
                 let old = unmatched.remove(at: index)
                 candidate.id = old.id
+                candidate.lossStage = old.lossStage
                 if old.excludedAsDuplicate {
                     candidate.excludedAsDuplicate = true
                     candidate.included = false
@@ -815,13 +852,21 @@ final class StudioModel: ObservableObject {
     func mergeSelectionWithNext() {
         guard canMergeSelection, let current = selection, var next = adjacentRally(offset: 1) else { return }
         let nextID = next.id
+        let earlierAward = scoreboard.award(for: current)
+        let laterAward = scoreboard.award(for: next)
         next.start = current.start
         next.end = max(current.end, next.end)
         next.included = current.included || next.included
         next.timingEdited = true
+        next.suggestedLossStage = nil
+        if next.lossStage == nil { next.lossStage = current.lossStage }
         recordEdit {
             scoreboard.removeReview(for: current)
-            scoreboard.updateReviewTime(for: next)
+            if let earlierAward, !earlierAward.automatic, laterAward?.automatic != false {
+                scoreboard.setWinner(earlierAward.winner, for: next, automatic: false)
+            } else {
+                scoreboard.updateReviewTime(for: next)
+            }
             rallies.removeAll { $0.id == current.id || $0.id == nextID }
             rallies.append(next)
             rallies.sort { $0.start < $1.start }
@@ -835,6 +880,9 @@ final class StudioModel: ObservableObject {
         let next = adjacentRally(offset: 1)
         let previous = adjacentRally(offset: -1)
         recordEdit {
+            if selection.isAutomatic {
+                rejectedRallies.append(RallyExclusion(start: selection.start, end: selection.end, point: selection.pointTime))
+            }
             scoreboard.removeReview(for: selection)
             rallies.removeAll { $0.id == selection.id }
             selectedID = (next ?? previous)?.id
@@ -937,6 +985,18 @@ final class StudioModel: ObservableObject {
             scoreboard.leftName = first.isEmpty ? "选手 A" : first
             scoreboard.rightName = second.isEmpty ? "选手 B" : second
         }
+    }
+
+    func setPlayerProfiles(left: PlayerProfile, right: PlayerProfile) {
+        recordEdit {
+            scoreboard.leftProfile = left == PlayerProfile() ? nil : left
+            scoreboard.rightProfile = right == PlayerProfile() ? nil : right
+        }
+    }
+
+    func setLossStage(_ stage: LossStage?, for rally: Rally) {
+        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }) else { return }
+        recordEdit { rallies[index].lossStage = stage }
     }
 
     func setScoreboardPosition(_ placement: ScoreboardPosition) {
@@ -1086,6 +1146,7 @@ final class StudioModel: ObservableObject {
 
     private struct EditSnapshot: Equatable, Codable {
         let rallies: [Rally]
+        let rejectedRallies: [RallyExclusion]?
         let selectedID: UUID?
         let ranges: [AnalysisRange]
         let rangeStart: Double?
@@ -1095,6 +1156,16 @@ final class StudioModel: ObservableObject {
         let pane: EditorPane
         let mode: ClipMode
         let supplementsScore: Bool
+    }
+
+    private struct RallyExclusion: Equatable, Codable {
+        let start: Double
+        let end: Double
+        let point: Double
+
+        func matches(_ clip: Rally) -> Bool {
+            abs(point - clip.pointTime) <= 0.45 && min(end, clip.end) - max(start, clip.start) >= clip.duration * 0.70
+        }
     }
 
     private enum ProjectError: LocalizedError {
@@ -1120,6 +1191,7 @@ final class StudioModel: ObservableObject {
         let useVideo: Bool
         let sensitivity: Double
         let rallyGap: Double
+        let playbackRate: Float?
         let timelineWindow: AnalysisRange?
         let savedFile: URL?
 
@@ -1153,7 +1225,8 @@ final class StudioModel: ObservableObject {
         let snapshot = Project(schema: 1, source: source, bookmark: sourceBookmark, edit: editSnapshot,
                                page: page, resumePage: resumePage, position: position, reviewGame: reviewGameStart,
                                table: scoringTable, useVideo: useVideoForRallies, sensitivity: sensitivity,
-                               rallyGap: rallyGap, timelineWindow: timelineWindow, savedFile: savedFile)
+                               rallyGap: rallyGap, playbackRate: playbackRate,
+                               timelineWindow: timelineWindow, savedFile: savedFile)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(snapshot)
@@ -1244,7 +1317,7 @@ final class StudioModel: ObservableObject {
     }
 
     private var editSnapshot: EditSnapshot {
-        EditSnapshot(rallies: rallies, selectedID: selectedID, ranges: analysisRanges,
+        EditSnapshot(rallies: rallies, rejectedRallies: rejectedRallies, selectedID: selectedID, ranges: analysisRanges,
                      rangeStart: rangeStart, focusedRangeStart: focusedRangeStart, crop: crop,
                      scoreboard: scoreboard, pane: editorPane, mode: clipMode,
                      supplementsScore: supplementsScore)
@@ -1254,7 +1327,7 @@ final class StudioModel: ObservableObject {
         let before = editSnapshot
         edit()
         let after = editSnapshot
-        guard before.rallies != after.rallies || before.ranges != after.ranges ||
+        guard before.rallies != after.rallies || before.rejectedRallies != after.rejectedRallies || before.ranges != after.ranges ||
                 before.rangeStart != after.rangeStart || before.crop != after.crop ||
                 before.scoreboard != after.scoreboard ||
                 before.mode != after.mode || before.supplementsScore != after.supplementsScore else { return }
@@ -1266,6 +1339,7 @@ final class StudioModel: ObservableObject {
     private func restore(_ edit: EditSnapshot) {
         pausePlayback()
         rallies = edit.rallies
+        rejectedRallies = edit.rejectedRallies ?? []
         selectedID = edit.selectedID
         analysisRanges = edit.ranges
         rangeStart = edit.rangeStart
@@ -1285,42 +1359,55 @@ final class StudioModel: ObservableObject {
         supplementsScore = edit.supplementsScore
     }
 
-    func requestExport(_ mode: ExportMode) {
-        guard showingEditor, operation == nil, includedCount > 0 else { return }
-        if exportReviewNotice != nil {
-            pendingScoreExport = mode
-        } else {
-            chooseExportDestination(mode)
+    func exportClips(ids: Set<UUID>?) -> [Rally] {
+        rallies.compactMap { clip in
+            guard !clip.excludedAsDuplicate, ids?.contains(clip.id) ?? clip.included else { return nil }
+            var chosen = clip
+            chosen.included = true
+            return chosen
         }
     }
 
-    func dismissScoreExport() { pendingScoreExport = nil }
+    func requestExport(_ mode: ExportMode, ids: Set<UUID>? = nil) {
+        let selection = exportClips(ids: ids)
+        guard showingEditor, operation == nil, !selection.isEmpty else { return }
+        if let notice = exportReviewNotice(for: selection) {
+            pendingExportReview = ScoreExportReview(mode: mode, clips: selection, notice: notice)
+        } else {
+            chooseExportDestination(mode, selection: selection)
+        }
+    }
+
+    func dismissScoreExport() { pendingExportReview = nil }
 
     func reviewScoresBeforeExport() {
         dismissScoreExport()
         editorPane = clipMode == .allRallies ? .rallies : .scoreboard
     }
 
-    func chooseExportDestination(_ exportMode: ExportMode) {
+    func confirmScoreExport(_ review: ScoreExportReview) {
         dismissScoreExport()
+        chooseExportDestination(review.mode, selection: review.clips)
+    }
+
+    private func chooseExportDestination(_ exportMode: ExportMode, selection: [Rally]) {
+        guard let source, operation == nil, !selection.isEmpty else { return }
         if exportMode == .separate {
-            chooseSeparateExportFolder()
+            chooseSeparateExportFolder(selection)
             return
         }
-        guard let source, operation == nil, includedCount > 0 else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
-        let suffix = clipMode == .highlights ? "精彩球" : "全部回合"
+        let suffix = selection.count == 1 ? "回合" : "\(selection.count)个回合"
         panel.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + "-\(suffix).mp4"
         panel.canCreateDirectories = true
         panel.begin { [weak self] response in
             guard response == .OK, let destination = panel.url else { return }
-            Task { @MainActor in self?.export(to: destination, separate: false) }
+            Task { @MainActor in self?.export(selection, to: destination, separate: false) }
         }
     }
 
-    private func chooseSeparateExportFolder() {
-        guard source != nil, operation == nil, includedCount > 0 else { return }
+    private func chooseSeparateExportFolder(_ selection: [Rally]) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -1330,18 +1417,17 @@ final class StudioModel: ObservableObject {
         panel.message = "应用会在所选位置新建文件夹，把勾选的回合按录像顺序分别保存。"
         panel.begin { [weak self] response in
             guard response == .OK, let destination = panel.url else { return }
-            Task { @MainActor in self?.export(to: destination, separate: true) }
+            Task { @MainActor in self?.export(selection, to: destination, separate: true) }
         }
     }
 
-    private func export(to destination: URL, separate: Bool) {
+    private func export(_ selection: [Rally], to destination: URL, separate: Bool) {
         guard let source, operation == nil else { return }
         guard destination.standardizedFileURL.resolvingSymlinksInPath() !=
                 source.standardizedFileURL.resolvingSymlinksInPath() else {
             errorMessage = "请选择其他文件名，避免覆盖原录像。"
             return
         }
-        let selection = rallies
         let board = scoreboard
         let crop = crop
         player.pause()

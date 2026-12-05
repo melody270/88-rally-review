@@ -100,6 +100,13 @@ struct GamePoints: Equatable, Codable, Sendable {
     var right = 0
 }
 
+struct PlayerProfile: Equatable, Codable, Sendable {
+    var style = ""
+    var forehand = ""
+    var backhand = ""
+    var rating = ""
+}
+
 struct GameMark: Identifiable, Equatable, Codable, Sendable {
     let start: Double
     var expected: GamePoints?
@@ -144,6 +151,8 @@ struct Scoreboard: Equatable, Codable, Sendable {
     var enabled = false
     var leftName = "选手 A"
     var rightName = "选手 B"
+    var leftProfile: PlayerProfile?
+    var rightProfile: PlayerProfile?
     var format: MatchFormat = .singleGame
     var openingScore = MatchScore()
     var position: ScoreboardPosition = .defaultPosition
