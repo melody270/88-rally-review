@@ -92,11 +92,57 @@ enum WinningPlay: String, CaseIterable, Codable, Sendable {
     case serve = "发球得分", receive = "接发抢攻", thirdBall = "第三板抢攻", rally = "相持制胜", error = "对手失误"
 }
 
+enum ReviewStroke: String, Codable, CaseIterable {
+    case serve = "① 发球", receive = "② 接发球", third = "③ 第三板", fourth = "④ 第四板", later = "⑤ 第五板及以后"
+    case opponentServe = "对方发球失误", opponentError = "对方自行失误", unclear = "无法判断"
+
+    static func stages(won: Bool) -> [Self] {
+        [.serve, .receive, .third, .fourth, .later] + (won ? [.opponentServe, .opponentError] : []) + [.unclear]
+    }
+
+    func scenarios(won: Bool) -> [String] {
+        let choices: [String]
+        switch self {
+        case .serve:
+            choices = won ? ["对方接发下网", "对方接发出界", "对方漏接发球"] : ["发球下网", "发球出台", "发球违例", "发球被抢攻得分"]
+        case .receive:
+            choices = won ? ["摆短得分", "劈长得分", "挑打得分", "拧拉得分", "接发抢拉得分"] :
+                ["接发下网", "接发出界", "漏接发球", "接发冒高被扣杀", "接发偏长被抢攻"]
+        case .third, .fourth, .later:
+            choices = won ? ["拉球得分", "攻球得分", "搓球得分", "防守得分"] :
+                ["拉球失误", "攻球失误", "搓球失误", "防守失误", "被对方直接打穿"]
+        case .opponentServe, .opponentError, .unclear: return []
+        }
+        return choices + ["只记拍次"]
+    }
+
+    static func from(_ stage: LossStage) -> Self {
+        switch stage {
+        case .serve: .serve
+        case .receive: .receive
+        case .third: .third
+        case .fourth: .fourth
+        case .fifthOrLater: .later
+        case .unclear: .unclear
+        }
+    }
+}
+
+struct StrokeReview: Codable, Equatable {
+    var stroke: ReviewStroke
+    var scenario: String?
+    func complete(won: Bool) -> Bool {
+        let choices = stroke.scenarios(won: won)
+        return choices.isEmpty || scenario.map(choices.contains) == true
+    }
+}
+
 struct PointAward: Equatable, Identifiable, Codable, Sendable {
     let id: UUID
     var time: Double
     let winner: MatchSide
     let automatic: Bool
+    var strokeReviews: [String: StrokeReview]?
     var winningPlay: WinningPlay?
     var timingEdited = false
 }
@@ -200,6 +246,22 @@ struct Scoreboard: Equatable, Codable, Sendable {
         self.onlyConfirmedPoints = onlyConfirmedPoints
     }
 
+    func inferredGameStarts(in rallies: [Rally]) -> [Double] {
+        guard games.count == 1, format.showsGames, openingScore == MatchScore(),
+              manualEntries.isEmpty, !awards.isEmpty, awards.allSatisfy({ !$0.automatic }) else { return [] }
+        let points = awards.sorted { $0.time < $1.time }
+        let scored = rallies.filter { !isNonPoint($0) && !$0.excludedAsDuplicate }.sorted { $0.start < $1.start }
+        guard scored.map(\.id) == points.map(\.id) else { return [] }
+        var starts: [Double] = []
+        var score = MatchScore()
+        for (rally, award) in zip(scored, points) {
+            if score.matchWinner(in: format) != nil { return [] }
+            if score.gameWinner != nil { starts.append(rally.start) }
+            score.adjustPoint(for: award.winner, by: 1, format: format)
+        }
+        return starts
+    }
+
     var gameStarts: [Double] { games.dropFirst().map(\.start) }
     func gameID(at time: Double) -> Double { games.last { $0.start <= time }?.id ?? 0 }
 
@@ -284,7 +346,13 @@ struct Scoreboard: Equatable, Codable, Sendable {
         removeAward(rally.id)
         let editedTime = old.flatMap { $0.timingEdited ? $0.time : nil }
         let time = awardTime(for: rally, near: editedTime ?? rally.defaultScoreTime)
-        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, winningPlay: old?.winner == winner ? old?.winningPlay : nil, timingEdited: editedTime != nil))
+        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, strokeReviews: old?.winner == winner ? old?.strokeReviews : nil, winningPlay: old?.winner == winner ? old?.winningPlay : nil, timingEdited: editedTime != nil))
+    }
+
+    mutating func setStrokeReview(_ entry: StrokeReview, for id: UUID, player: MatchSide) {
+        guard let index = awards.firstIndex(where: { $0.id == id && !$0.automatic }) else { return }
+        if awards[index].strokeReviews == nil { awards[index].strokeReviews = [:] }
+        awards[index].strokeReviews?[player.rawValue] = entry
     }
 
     mutating func setWinningPlay(_ play: WinningPlay?, for id: UUID) {
@@ -335,7 +403,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         let old = awards[index]
         let time = awardTime(for: rally, near: time)
         guard old.time != time else { return }
-        awards[index] = PointAward(id: old.id, time: time, winner: old.winner, automatic: false, winningPlay: old.winningPlay, timingEdited: true)
+        awards[index] = PointAward(id: old.id, time: time, winner: old.winner, automatic: false, strokeReviews: old.strokeReviews, winningPlay: old.winningPlay, timingEdited: true)
     }
 
     private var initialScore: MatchScore {

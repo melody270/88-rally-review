@@ -48,7 +48,7 @@ struct GameAudit {
 enum RallyReviewStep: String {
     case boundaries = "剪点待确认"
     case winner = "得分待确认"
-    case lossStage = "失分拍次待确认"
+    case lossStage = "得失分点待确认"
     case complete = "已核对"
     case nonPoint = "不计分"
 }
@@ -326,6 +326,13 @@ final class StudioModel: ObservableObject {
         rallies.filter { scoreboard.gameID(at: $0.pointTime) == game.id }
     }
 
+    func splitGamesFromScores() {
+        let starts = scoreboard.inferredGameStarts(in: rallies)
+        guard !starts.isEmpty else { return }
+        recordEdit { scoreboard.games.append(contentsOf: starts.map { GameMark(start: $0) }) }
+        if let selection { reviewGameStart = scoreboard.gameID(at: selection.pointTime) }
+    }
+
     func showReviewGame(_ start: Double) {
         guard let game = scoreboard.games.first(where: { $0.id == start }) else { return }
         reviewGameStart = game.id
@@ -341,6 +348,10 @@ final class StudioModel: ObservableObject {
         if scoreboard.isNonPoint(rally) { return .nonPoint }
         if !rally.isBoundaryConfirmed { return .boundaries }
         if !scoreboard.isConfirmed(rally) { return .winner }
+        if let player = scoreboard.markedPlayer, let award = scoreboard.award(for: rally) {
+            let complete = award.strokeReviews?[player.rawValue]?.complete(won: player == award.winner) == true
+            return complete ? .complete : .lossStage
+        }
         return rally.lossStage == nil ? .lossStage : .complete
     }
 
@@ -1167,6 +1178,17 @@ final class StudioModel: ObservableObject {
         let wasPending = rallies[index].lossStage == nil
         recordEdit { rallies[index].lossStage = stage }
         if wasPending, stage != nil { advanceIfReviewed(rally) }
+    }
+
+    func reviewStroke(_ stroke: ReviewStroke, scenario: String? = nil, for rally: Rally) {
+        guard operation == nil, let player = scoreboard.markedPlayer, rally.isBoundaryConfirmed,
+              let award = scoreboard.award(for: rally), !award.automatic else { return }
+        let won = award.winner == player
+        guard ReviewStroke.stages(won: won).contains(stroke),
+              scenario.map(stroke.scenarios(won: won).contains) ?? true else { return }
+        let entry = StrokeReview(stroke: stroke, scenario: scenario)
+        recordEdit { scoreboard.setStrokeReview(entry, for: rally.id, player: player) }
+        if entry.complete(won: won) { advanceIfReviewed(rally) }
     }
 
     func setWinningPlay(_ play: WinningPlay?, for rally: Rally) {

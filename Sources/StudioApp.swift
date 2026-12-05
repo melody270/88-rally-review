@@ -125,7 +125,7 @@ private struct StudioView: View {
                         case .markGames:
                             gameMarkerSidebar.frame(width: 330)
                         case .editor, .importVideo:
-                            editorSidebar.frame(width: 330)
+                            editorSidebar.frame(width: model.editorPane == .rallies ? 300 : 330)
                         }
                     }
                 }
@@ -822,65 +822,45 @@ private struct StudioView: View {
         let review = model.clipMode == .allRallies ? model.audit(for: model.reviewGame) : nil
         let risky = Set((review?.duplicates ?? []).map(\.id) + (review?.crossingBoundary ?? []).map(\.id))
         return VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("回合").font(.headline)
-                    Button { showingDetectionSettings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("检测与勾选")
-                        .help("检测与勾选")
-                        .popover(isPresented: $showingDetectionSettings) {
-                            rallyDetectionSettings.padding(16).frame(width: 320)
-                        }
-                        .disabled(model.operation != nil)
-                    Spacer()
-                    let clips = model.visibleRallies
-                    Text("已核对 \(clips.count { !model.needsReview($0) }) / \(clips.count)")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                }
-                if let review {
-                    HStack {
-                        Picker("复盘局", selection: Binding(
-                            get: { model.reviewGame.id }, set: { model.showReviewGame($0) }
-                        )) {
+                    if let review {
+                        Picker("当前局", selection: Binding(get: { model.reviewGame.id }, set: { model.showReviewGame($0) })) {
                             ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
                                 Text("第 \(index + 1) 局").tag(game.id)
                             }
+                        }.labelsHidden().fixedSize()
+                        Text("\(review.confirmed.left):\(review.confirmed.right)").monospacedDigit()
+                    } else { Text("回合").font(.headline) }
+                    Spacer()
+                    let clips = model.visibleRallies
+                    Text("已核对 \(clips.count { !model.needsReview($0) })/\(clips.count)").font(.caption)
+                    Button { showingDetectionSettings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
+                        .buttonStyle(.borderless).accessibilityLabel("回合设置")
+                        .popover(isPresented: $showingDetectionSettings) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Toggle("完成后自动下一球", isOn: $model.autoAdvanceReview)
+                                if let review {
+                                    Button("生成本局判分建议") { showingDetectionSettings = false; model.requestTableCalibration(game: model.reviewGame) }
+                                        .disabled(review.pending.isEmpty && !review.pendingBoundaries.contains { !model.scoreboard.isConfirmed($0) })
+                                }
+                                rallyDetectionSettings
+                            }.padding(14).frame(width: 310)
                         }
-                        .labelsHidden()
-                        Button("生成判分建议") { model.requestTableCalibration(game: model.reviewGame) }
-                            .disabled(review.pending.isEmpty && !review.pendingBoundaries.contains { !model.scoreboard.isConfirmed($0) })
-                        Button("核对本局") { showingGameAudit.toggle() }
-                            .popover(isPresented: $showingGameAudit) {
-                                GameAuditPanel(model: model, game: model.reviewGame) { showingGameAudit = false }
-                                    .id(model.reviewGame.id)
-                            }
-                    }
-                    .controlSize(.small)
-                    .disabled(model.operation != nil)
-                    HStack {
-                        Text("比分 \(review.confirmed.left):\(review.confirmed.right)")
-                        Spacer()
-                        Text("待核对 · 剪点 \(review.pendingBoundaries.count)  判分 \(review.pending.count)  拍次 \(review.pendingLoss.count)")
-                    }
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                if !model.rallies.isEmpty {
-                    HStack {
-                        Button("开始核对") { model.startRallyReview() }
-                            .disabled(model.firstRallyToReview == nil)
-                            .help("从本局首个待核对回合开始，按录像顺序往后")
-                        Spacer(minLength: 4)
-                        Toggle("完成后自动下一球", isOn: $model.autoAdvanceReview)
-                            .toggleStyle(.checkbox)
+                HStack {
+                    Button("开始核对") { model.startRallyReview() }.disabled(model.firstRallyToReview == nil)
+                    if review != nil {
+                        if !model.scoreboard.inferredGameStarts(in: model.rallies).isEmpty {
+                            Button("按比分分局") { model.splitGamesFromScores() }
+                        }
+                        Button("本局详情") { showingGameAudit.toggle() }.popover(isPresented: $showingGameAudit) {
+                            GameAuditPanel(model: model, game: model.reviewGame) { showingGameAudit = false }.id(model.reviewGame.id)
+                        }
                     }
-                    .font(.caption)
-                    .controlSize(.small)
-                    .disabled(model.operation != nil)
                 }
-
             }
-            .padding(14)
+            .controlSize(.small).disabled(model.operation != nil).padding(9)
             Divider().overlay(line)
             if model.visibleRallies.isEmpty {
                 VStack(spacing: 10) {
@@ -897,7 +877,7 @@ private struct StudioView: View {
             } else {
                 ScrollViewReader { reader in
                     ScrollView {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 6), spacing: 6) {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 7), spacing: 4) {
                             ForEach(Array(model.visibleRallies.enumerated()), id: \.element.id) { index, rally in
                                 row(rally, number: index + 1, needsReview: risky.contains(rally.id))
                                     .id(rally.id)
@@ -905,6 +885,7 @@ private struct StudioView: View {
                         }
                         .padding(9)
                     }
+                    .frame(maxHeight: CGFloat(min(5, max(1, (model.visibleRallies.count + 6) / 7))) * 29 + 16)
                     .onAppear { if let id = model.selectedID { reader.scrollTo(id, anchor: .center) } }
                     .onChange(of: model.selectedID) { _, id in
                         if let id { reader.scrollTo(id) }
@@ -918,7 +899,7 @@ private struct StudioView: View {
                     editor(rally).fixedSize(horizontal: false, vertical: true)
                     ScrollView { editor(rally) }
                 }
-                .frame(maxHeight: 176, alignment: .top)
+                .frame(maxHeight: .infinity, alignment: .top)
                 .disabled(model.operation != nil)
             }
         }
@@ -973,7 +954,7 @@ private struct StudioView: View {
             Text(String(number))
                 .font(.callout.monospacedDigit().weight(.semibold))
                 .foregroundStyle(selected ? Color.white : .primary)
-                .frame(maxWidth: .infinity, minHeight: 32)
+                .frame(maxWidth: .infinity, minHeight: 25)
                 .background(selected ? accent : canvas, in: RoundedRectangle(cornerRadius: 5))
                 .overlay(alignment: .topTrailing) {
                     if needsReview || reviewed {
@@ -1076,11 +1057,11 @@ private struct StudioView: View {
                 }
             case .winner, .lossStage, .complete:
                 RallyScoreActions(model: model, rally: rally)
-                if step != .winner { lossStageEditor(rally) }
-                if let award = model.scoreboard.award(for: rally), !award.automatic, award.winner == model.scoreboard.markedPlayer {
-                    Picker("得分方式（选填）", selection: Binding(get: { award.winningPlay }, set: { model.setWinningPlay($0, for: rally) })) {
-                        Text("未标注").tag(nil as WinningPlay?)
-                        ForEach(WinningPlay.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+                if step != .winner, let award = model.scoreboard.award(for: rally) {
+                    if let player = model.scoreboard.markedPlayer {
+                        strokeEditor(rally, award: award, player: player)
+                    } else {
+                        lossStageEditor(rally)
                     }
                 }
             }
@@ -1091,6 +1072,46 @@ private struct StudioView: View {
         }
         .font(.caption)
         .controlSize(.small)
+    }
+
+    private func strokeEditor(_ rally: Rally, award: PointAward, player: MatchSide) -> some View {
+        let won = award.winner == player
+        let entry = award.strokeReviews?[player.rawValue]
+        let name = player == .left ? model.scoreboard.leftName : model.scoreboard.rightName
+        let previousStage = won ? nil : rally.lossStage.map(ReviewStroke.from)
+        let stage = entry?.stroke ?? previousStage
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(name + (won ? "得分点" : "失分点")).font(.headline)
+            if let stage {
+                HStack {
+                    Menu(stage.rawValue) {
+                        ForEach(ReviewStroke.stages(won: won), id: \.self) { choice in
+                            Button(choice.rawValue) { model.reviewStroke(choice, for: rally) }
+                        }
+                    }.fixedSize()
+                    if !stage.scenarios(won: won).isEmpty {
+                        Menu(entry?.scenario ?? "选择场景") {
+                            ForEach(stage.scenarios(won: won), id: \.self) { scene in
+                                Button(scene) { model.reviewStroke(stage, scenario: scene, for: rally) }
+                            }
+                        }
+                    } else if entry == nil {
+                        Button("确认") { model.reviewStroke(stage, for: rally) }
+                    }
+                }
+            } else {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
+                    ForEach(ReviewStroke.stages(won: won), id: \.self) { choice in
+                        Button(choice.rawValue) { model.reviewStroke(choice, for: rally) }
+                    }
+                }
+                if !won, let suggested = rally.suggestedLossStage {
+                    Button("采用建议拍次 · " + suggested.rawValue) {
+                        model.reviewStroke(.from(suggested), for: rally)
+                    }.buttonStyle(.link)
+                }
+            }
+        }
     }
 
     private func lossStageEditor(_ rally: Rally) -> some View {
