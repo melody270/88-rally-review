@@ -1634,6 +1634,65 @@ private struct StudioStepIndicator: View {
     }
 }
 
+private struct RallyTableFrame: View {
+    let phase: Double
+
+    var body: some View {
+        Canvas { ctx, size in
+            ctx.scaleBy(x:size.width/182, y:size.height/84)
+            func point(_ x: Double, _ y: Double) -> CGPoint { CGPoint(x:x,y:y) }
+            func stroke(_ a: CGPoint, _ b: CGPoint, _ color: Color, _ width: CGFloat) {
+                var path = Path()
+                path.move(to:a); path.addLine(to:b)
+                ctx.stroke(path,with:.color(color),style:StrokeStyle(lineWidth:width,lineCap:.round))
+            }
+            let field = CGRect(x:0,y:0,width:182,height:84)
+            ctx.fill(Path(roundedRect:field,cornerRadius:14),with:.color(accent))
+            let surface = Color(red:0.15,green:0.34,blue:0.51)
+            let rim = Color(red:0.65,green:0.77,blue:0.85)
+            for x in [27.0,155.0] { stroke(point(x,65),point(x,75),surface,4) }
+            var table = Path()
+            table.addLines([point(29,43),point(153,43),point(168,66),point(14,66)])
+            table.closeSubpath()
+            ctx.fill(table,with:.color(surface))
+            ctx.stroke(table,with:.color(rim),lineWidth:1.2)
+            stroke(point(21.5,54.5),point(160.5,54.5),rim.opacity(0.65),0.7)
+
+            var net = Path()
+            net.addLines([point(91,33),point(91,43),point(94,66),point(94,56)])
+            net.closeSubpath()
+            ctx.fill(net,with:.color(accent))
+            stroke(point(91,33),point(94,56),.white,1.3)
+            stroke(point(94,56),point(94,67),rim,1.4)
+
+            // A stroke starts just beyond the end line. The ball contacts the far half once.
+            let strokePhase = phase * 2
+            let t = strokePhase.truncatingRemainder(dividingBy:1)
+            let bounce = 0.74, contactHeight = 18.0, gravity = 230.0
+            let verticalSpeed = gravity*bounce/2 - contactHeight/bounce
+            let remaining = 1-bounce
+            let reboundSpeed = contactHeight/remaining + gravity*remaining/2
+            let dt = t-bounce
+            let height = max(0,t < bounce ? contactHeight+verticalSpeed*t-gravity*t*t/2
+                                       : reboundSpeed*dt-gravity*dt*dt/2)
+            let x = 17 + 148*(strokePhase < 1 ? t : 1-t)
+            let radius = 4.6, y = 54.5-height-radius
+            if (21.5...160.5).contains(x) {
+                let width = 2*radius/(1+height/30)
+                ctx.fill(Path(ellipseIn:CGRect(x:x-width/2,y:53,width:width,height:3)),
+                         with:.color(accent.opacity(0.72-height/80)))
+            }
+            for isLeft in [true,false] {
+                let edge = isLeft ? 11.0 : 171.0
+                let dir = isLeft ? -1.0 : 1.0
+                stroke(point(edge,34),point(edge+dir*3.5,41),rim,2.5)
+                ctx.fill(Path(ellipseIn:CGRect(x:edge-3.4,y:24,width:6.8,height:12)),with:.color(rim))
+            }
+            ctx.fill(Path(ellipseIn:CGRect(x:x-radius,y:y-radius,width:2*radius,height:2*radius)),with:.color(gold))
+        }
+    }
+}
+
 private struct RallyLoadingView: View {
     let title: String
     let progress: Double
@@ -1643,59 +1702,7 @@ private struct RallyLoadingView: View {
         VStack(spacing: 12) {
             TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { timeline in
                 let phase = reduceMotion ? 0.18 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.4) / 2.4
-                Canvas { context, size in
-                    let w = size.width, h = size.height
-                    let navy = accent
-                    let blue = Color(red: 0.28, green: 0.54, blue: 0.94)
-                    let sky = Color(red: 0.51, green: 0.79, blue: 1)
-                    let ice = Color(red: 0.86, green: 0.94, blue: 1)
-                    context.fill(Path(roundedRect: CGRect(x: 1, y: 0, width: w - 2, height: h), cornerRadius: 20),
-                                 with: .color(ice.opacity(0.85)))
-                    let corners = [CGPoint(x: 0.17*w, y: 0.48*h), CGPoint(x: 0.83*w, y: 0.48*h),
-                                   CGPoint(x: 0.96*w, y: 0.82*h), CGPoint(x: 0.04*w, y: 0.82*h)]
-                    var legs = Path()
-                    for x in [0.15, 0.85] {
-                        legs.move(to: CGPoint(x: x*w, y: 0.78*h))
-                        legs.addLine(to: CGPoint(x: x*w, y: 0.93*h))
-                    }
-                    context.stroke(legs, with: .color(navy), style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                    var table = Path()
-                    table.addLines(corners)
-                    table.closeSubpath()
-                    context.fill(table, with: .linearGradient(Gradient(colors: [sky, blue]),
-                                                               startPoint: CGPoint(x: 0, y: 0.46*h),
-                                                               endPoint: CGPoint(x: w, y: 0.9*h)))
-                    context.stroke(table, with: .color(navy), style: StrokeStyle(lineWidth: 2.8, lineJoin: .round))
-                    var lines = Path()
-                    lines.move(to: CGPoint(x: 0.106*w, y: 0.65*h))
-                    lines.addLine(to: CGPoint(x: 0.894*w, y: 0.65*h))
-                    context.stroke(lines, with: .color(ice), lineWidth: 1.4)
-                    var net = Path()
-                    net.addLines([CGPoint(x: 0.5*w, y: 0.34*h), CGPoint(x: 0.5*w, y: 0.81*h)])
-                    context.stroke(net, with: .color(navy), style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                    let x = w * (0.13 + 0.74 * (1 - abs(2 * phase - 1)))
-                    let hop = (phase * 4).truncatingRemainder(dividingBy: 1)
-                    let lift = 4 * hop * (1 - hop)
-                    let y = h * (0.63 - 0.43 * lift)
-                    let squash = (1 - lift) * 1.8
-                    let ball = Path(ellipseIn: CGRect(x: x - 8 - squash, y: y - 8 + squash,
-                                                      width: 16 + 2 * squash, height: 16 - 2 * squash))
-                    let shadow = 17 - 6 * lift
-                    context.fill(Path(ellipseIn: CGRect(x: x - shadow / 2, y: 0.74*h, width: shadow, height: 4)),
-                                 with: .color(navy.opacity(0.30 - 0.16 * lift)))
-                    context.fill(ball, with: .linearGradient(Gradient(colors: [.white, gold]),
-                                                             startPoint: CGPoint(x: x - 5, y: y - 6),
-                                                             endPoint: CGPoint(x: x + 5, y: y + 8)))
-                    context.stroke(ball, with: .color(navy), lineWidth: 1.5)
-                    for dx in [-2.8, 2.8] {
-                        context.fill(Path(ellipseIn: CGRect(x: x + dx - 1, y: y - 1.5, width: 2, height: 2.5)),
-                                     with: .color(navy))
-                    }
-                    var smile = Path()
-                    smile.move(to: CGPoint(x: x - 1.7, y: y + 2))
-                    smile.addQuadCurve(to: CGPoint(x: x + 1.7, y: y + 2), control: CGPoint(x: x, y: y + 4.5))
-                    context.stroke(smile, with: .color(navy), style: StrokeStyle(lineWidth: 1, lineCap: .round))
-                }
+                RallyTableFrame(phase:phase)
             }
             .frame(width: 182, height: 84)
             .accessibilityHidden(true)
