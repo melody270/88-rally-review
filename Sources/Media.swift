@@ -523,7 +523,7 @@ enum ClipExporter {
         service: [Scoreboard.ServiceSpan]? = nil,
         original: Bool = false,
         highQualityBoard: Bool = false,
-        analysisCard: CGImage? = nil,
+        analysisCards: [CGImage] = [],
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -565,11 +565,11 @@ enum ClipExporter {
             cursor = cursor + range.duration
         }
         let gameplayEnd = cursor
-        if analysisCard != nil, let last = ranges.last {
+        if !analysisCards.isEmpty, let last = ranges.last {
             let tail = CMTimeMinimum(last.duration, CMTime(seconds: 1, preferredTimescale: 600))
             let range = CMTimeRange(start: last.end - tail, duration: tail)
             try videoTrack.insertTimeRange(range, of: video, at: cursor)
-            let readingTime = CMTime(seconds: 12, preferredTimescale: 600)
+            let readingTime = CMTime(seconds: Double(analysisCards.count) * 8, preferredTimescale: 600)
             videoTrack.scaleTimeRange(CMTimeRange(start: cursor, duration: tail), toDuration: readingTime)
             cursor = cursor + readingTime
         }
@@ -578,6 +578,7 @@ enum ClipExporter {
             (original ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality)
         guard let session = AVAssetExportSession(asset: composition, presetName: preset),
               session.supportedFileTypes.contains(fileType) else { throw MediaError.cannotExport }
+        if !analysisCards.isEmpty { session.fileLengthLimit = Int64(cursor.seconds * 600_000) }
         session.shouldOptimizeForNetworkUse = true
         if highQualityBoard || (!original && (scoreboard.enabled || !crop.isFullFrame)) {
             let (size, rate) = try await video.load(.naturalSize, .nominalFrameRate)
@@ -587,7 +588,7 @@ enum ClipExporter {
                 trackID: videoTrack.trackID, crop: highQualityBoard ? .full : crop, duration: cursor
             )
             if scoreboard.enabled || highQualityBoard {
-                ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies), duration: gameplayEnd, analysisCard: analysisCard, to: rendered)
+                ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies), duration: gameplayEnd, analysisCards: analysisCards, to: rendered)
             }
             session.videoComposition = rendered
         }

@@ -54,6 +54,27 @@ struct MatchAnalysis {
     }
 
     var players: [MatchSide: Player] = [:]
+    struct GameRate {
+        var serve = Rate()
+        var receive = Rate()
+    }
+    var gameRates: [Double: [MatchSide: GameRate]] = [:]
+
+    func changes(board: Scoreboard, side: MatchSide) -> [String] {
+        var previous: GameRate?
+        var lines: [String] = []
+        for (i, game) in board.games.enumerated() {
+            guard let current = gameRates[game.id]?[side] else { previous = nil; continue }
+            func value(_ rate: Rate, _ old: Rate?) -> String {
+                guard let old, old.total > 0, rate.total > 0 else { return rate.label }
+                let delta = Int((100 * (Double(rate.won)/Double(rate.total) - Double(old.won)/Double(old.total))).rounded())
+                return rate.label + (delta == 0 ? "（持平）" : "（" + (delta > 0 ? "+" : "") + String(delta) + " 个百分点）")
+            }
+            lines.append("第\(i+1)局　发球 " + value(current.serve,previous?.serve) + "　接发 " + value(current.receive,previous?.receive))
+            previous = current
+        }
+        return lines
+    }
     var sequences: [Double: [MatchSide]] = [:]
     var pending = 0
     var points: Int { players.values.reduce(0) { $0 + $1.points } }
@@ -69,8 +90,8 @@ struct MatchAnalysis {
                 for side in [MatchSide.left, .right] {
                     let won = side == award.winner
                     if let server = turns[rally.id]?.player {
-                        if server == side { players[side, default: Player()].serve.add(won) }
-                        else { players[side, default: Player()].receive.add(won) }
+                        if server == side { gameRates[id, default: [:]][side, default: GameRate()].serve.add(won); players[side, default: Player()].serve.add(won) }
+                        else { gameRates[id, default: [:]][side, default: GameRate()].receive.add(won); players[side, default: Player()].receive.add(won) }
                     }
                     var review = award.strokeReviews?[side.rawValue]
                     if review == nil, !won { review = Self.opponentLoss(from: award.strokeReviews?[award.winner.rawValue]) }
@@ -136,6 +157,7 @@ struct MatchAnalysisPane: View {
                         Text(side == .left ? board.leftName : board.rightName).bold()
                         rateBar("发球", rate: player.serve, side: side)
                         rateBar("接发", rate: player.receive, side: side)
+                        ForEach(report.changes(board: board, side: side), id: \.self) { Text($0).font(.caption).fixedSize(horizontal:false,vertical:true) }
                     }
                     Text("分局走势 · 已确认得分").font(.headline)
                     ForEach(Array(board.games.enumerated()), id: \.element.id) { index, mark in
@@ -291,7 +313,7 @@ extension MatchAnalysis {
         }
         var profiles = ""
         for (i, p) in stats.enumerated() {
-            var bars = ""
+            var bars = changes(board:board,side:sides[i]).map { "<p>" + escape($0) + "</p>" }.joined()
             for (role, rate) in [("发球轮", p.serve), ("接发轮", p.receive)] {
                 bars += row(role, rate.won, rate.total, rate.label, gold: i == 1)
             }
@@ -319,36 +341,37 @@ extension MatchAnalysis {
 }
 
 extension MatchAnalysis {
-    @MainActor func videoCard(board: Scoreboard) -> CGImage? {
-        let navy = Color(red: 0.065, green: 0.15, blue: 0.24)
-        let yellow = Color(red: 1, green: 0.82, blue: 0.43)
-        let side = board.markedPlayer ?? .right
-        let player = players[side] ?? Player()
-        let name = side == .left ? board.leftName : board.rightName
+    @MainActor func videoCards(board: Scoreboard) -> [CGImage] {
+        let navy = Color(red:0.06,green:0.15,blue:0.25), yellow = Color(red:1,green:0.82,blue:0.43)
+        let side = board.markedPlayer ?? .right, player = players[side] ?? Player()
         let losses = Dictionary(grouping: player.losses, by: { $0.key.stage }).mapValues { $0.reduce(0) { $0 + $1.value } }
-        let topStage = ReviewStroke.allCases.filter { losses[$0] != nil }.max { losses[$0, default:0] < losses[$1, default:0] }
-        let content = VStack(alignment: .leading, spacing: 15) {
-            Text("88 复盘台　／　赛后分析").font(.system(size: 20,weight:.semibold)).foregroundStyle(yellow)
-            HStack {
-                Text(board.leftName); Spacer()
-                Text("\(players[.left]?.points ?? 0) : \(players[.right]?.points ?? 0)").foregroundStyle(yellow)
-                Spacer(); Text(board.rightName)
-            }.font(.system(size: 48,weight:.bold))
-            Text("所选回合累计得分 · 已确认 \(points) 球").font(.system(size:16))
-            Divider().overlay(yellow)
-            Text("\(name) · 技术复盘").font(.system(size:26,weight:.bold))
-            Text("发球轮  \(player.serve.label)　　 接发轮  \(player.receive.label)")
-            if let win = player.ranked(player.wins).first { Text("得分场景　\(win.key.label)　\(win.value) 分") }
-            if let topStage, let count = losses[topStage] {
-                Text("失分最多　\(topStage.rawValue)　\(count) 分").foregroundStyle(yellow)
-                let drill = player.ranked(player.losses).first { $0.key.stage == topStage }
-                if let drill { Text("下次训练　\(drill.key.drill)").fixedSize(horizontal:false,vertical:true) }
-            }
-        }.font(.system(size:21)).foregroundStyle(.white).padding(46)
-            .frame(width:960,height:540,alignment:.leading).background(navy).environment(\.colorScheme,.dark)
-        let renderer = ImageRenderer(content: content)
-        renderer.scale = 2
-        return renderer.cgImage
+        let peak = ReviewStroke.allCases.filter { losses[$0] != nil }.max { losses[$0,default:0] < losses[$1,default:0] }
+        let wins = Dictionary(grouping: player.wins, by: { $0.key.scene ?? $0.key.stage.rawValue }).mapValues { $0.reduce(0) { $0 + $1.value } }
+        let best = wins.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.first
+        let turns = board.games.enumerated().compactMap { i,g -> String? in
+            guard let rates = gameRates[g.id]?[side] else { return nil }
+            return "第\(i+1)局　发 \(rates.serve.label)　接 \(rates.receive.label)"
+        }
+        return [false,true].compactMap { drill in
+            let view = VStack(alignment:.leading,spacing:14) {
+                HStack { Text("88  复盘台"); Spacer(); Text((side == .left ? board.leftName : board.rightName) + " ／ 赛后复盘") }.font(.system(size:22,weight:.bold)).foregroundStyle(yellow)
+                Divider().overlay(yellow)
+                Text(drill ? "下次怎么练" : "关键得失分").font(.system(size:56,weight:.heavy))
+                if drill {
+                    if peak == .later {
+                        Text("先挡固定点，再接随机第二板").foregroundStyle(yellow)
+                        Text("每组 10 球。分开记：第一板挡回几次，连续两板都挡回几次。").font(.system(size:35,weight:.medium))
+                    } else if let tip = player.ranked(player.losses).first(where: { $0.key.stage == peak }) { Text(tip.key.drill) }
+                    else { Text("补标失分拍次后再确定训练重点。") }
+                } else {
+                    if let best { Text("得分　" + best.key + "　" + String(best.value) + " 分") }
+                    if let peak { Text("失分　" + peak.rawValue + "　" + String(losses[peak,default:0]) + " 分").foregroundStyle(yellow) }
+                    ForEach(Array(turns.suffix(2)),id:\.self) { Text($0).font(.system(size:28,weight:.medium)) }
+                }
+            }.font(.system(size:40,weight:.bold)).foregroundStyle(.white).padding(46).frame(width:960,height:540,alignment:.leading).background(navy).environment(\.colorScheme,.dark)
+            let renderer = ImageRenderer(content:view); renderer.scale = 2
+            return renderer.cgImage
+        }
     }
 }
 
@@ -405,6 +428,7 @@ extension MatchAnalysis {
                 }
                 Divider()
                 section(name + "的发接发")
+                ForEach(changes(board:board,side:side),id:\.self) { Text($0).font(.system(size:16,weight:.medium)).fixedSize(horizontal:false,vertical:true) }
                 ForEach([true,false],id:\.self) { serve in
                     let rate = serve ? player.serve : player.receive
                     HStack { Text(serve ? "发球轮" : "接发轮");Spacer();Text(rate.label).bold() }

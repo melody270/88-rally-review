@@ -1711,8 +1711,8 @@ final class StudioModel: ObservableObject {
             return
         }
         let board = scoreboard
-        let card = analysis ? MatchAnalysis(board: board, rallies: selection, game: nil).videoCard(board: board) : nil
-        if analysis && card == nil { errorMessage = "生成分析片尾失败"; return }
+        let cards = analysis ? MatchAnalysis(board: board, rallies: selection, game: nil).videoCards(board: board) : []
+        if analysis && cards.count != 2 { errorMessage = "生成分析片尾失败"; return }
         let turns = board.serviceSpans(for: rallies)
         let crop = crop
         player.pause()
@@ -1732,7 +1732,7 @@ final class StudioModel: ObservableObject {
                     )
                 } else {
                     try await ClipExporter.export(
-                        selection, source: source, to: destination, scoreboard: board, crop: crop, service: turns, original: original, highQualityBoard: highQualityBoard, analysisCard: card, progress: progress
+                        selection, source: source, to: destination, scoreboard: board, crop: crop, service: turns, original: original, highQualityBoard: highQualityBoard, analysisCards: cards, progress: progress
                     )
                     result = destination
                 }
