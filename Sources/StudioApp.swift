@@ -471,13 +471,17 @@ private struct StudioView: View {
                     Text(formatTime(model.navigationOffset(at:model.position)))
                         .monospacedDigit()
                         .frame(minWidth: 72, alignment: .leading)
-                    Slider(value: Binding(get: { model.navigationOffset(at:model.position) }, set: { offset in
-                        let seconds = model.sourceTime(atOffset:offset)
-                        if model.showingEditor && model.editorPane != .scope { model.scrubTimeline(to: seconds) }
-                        else { model.seek(to: seconds) }
-                    }),
-                           in: 0...max(0.001, model.navigationDuration))
-                        .accessibilityLabel("播放位置")
+                    if model.page == .markGames {
+                        Text("/").foregroundStyle(.secondary)
+                    } else {
+                        Slider(value: Binding(get: { model.navigationOffset(at:model.position) }, set: { offset in
+                            let seconds = model.sourceTime(atOffset:offset)
+                            if model.showingEditor && model.editorPane != .scope { model.scrubTimeline(to: seconds) }
+                            else { model.seek(to: seconds) }
+                        }),
+                               in: 0...max(0.001, model.navigationDuration))
+                            .accessibilityLabel("播放位置")
+                    }
                     Text(formatTime(model.navigationDuration))
                         .monospacedDigit().foregroundStyle(.secondary)
                     if model.showingEditor {
@@ -501,37 +505,63 @@ private struct StudioView: View {
     }
 
     private var timeline: some View {
-        GeometryReader { geometry in
-            let width = geometry.size.width
-            let length = max(0.001, model.navigationDuration)
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 4).fill(canvas)
-                if model.page == .markGames {
-                    ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
+        let length = max(0.001, model.navigationDuration)
+        let next = model.gameNumber(at:model.position) + 1
+        let marked = model.scoreboard.games.first { game in
+            guard let start = model.selectedSpans(for:game).first?.start else { return false }
+            return abs(start - model.position) < 0.5
+        }
+        return VStack(alignment:.leading,spacing:6) {
+            HStack {
+                Label("左右拖黄线，找到下一局第一次发球前", systemImage:"arrow.left.and.right")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                Text("原片 " + formatTime(model.position)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            GeometryReader { geo in
+                let width = geo.size.width
+                let x = min(max(0,width-18),max(0,width * model.navigationOffset(at:model.position)/length - 9))
+                ZStack(alignment:.leading) {
+                    RoundedRectangle(cornerRadius:7).fill(canvas)
+                    ForEach(Array(model.scoreboard.games.enumerated()),id:\.element.id) { index,game in
                         if let span = model.selectedSpans(for:game).first {
-                            let start = model.navigationOffset(at:span.start)
-                            Text("\(index + 1)")
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.white)
-                                .frame(width: 16, height: 15)
-                                .background(accent, in: RoundedRectangle(cornerRadius: 3))
-                                .offset(x: min(max(0, width - 16), width * start / length))
-                                .allowsHitTesting(false)
+                            let offset = model.navigationOffset(at:span.start)
+                            Label("\(index+1)", systemImage:"flag.fill")
+                                .font(.caption2.bold()).foregroundStyle(accent)
+                                .offset(x:min(max(0,width-32),width*offset/length+4),y:-5)
                         }
                     }
+                    VStack(spacing:0) {
+                        Image(systemName:"arrow.left.and.right").font(.system(size:10,weight:.heavy)).frame(width:18,height:14)
+                            .foregroundStyle(accent).background(gold,in:RoundedRectangle(cornerRadius:4))
+                        Rectangle().fill(gold).frame(width:3)
+                    }.offset(x:x)
+                }.contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance:0).onChanged { drag in
+                        model.seek(to:model.sourceTime(atOffset:length*drag.location.x/max(1,width)))
+                    })
+            }.frame(height:32)
+                .accessibilityElement(children:.ignore)
+                .accessibilityLabel("拖动播放线")
+                .accessibilityValue(formatTime(model.position))
+                .accessibilityAdjustableAction { direction in
+                    let delta: Double = direction == .increment ? 0.5 : -0.5
+                    model.seek(to:model.sourceTime(atOffset:model.navigationOffset(at:model.position)+delta))
                 }
-                Rectangle().fill(.primary)
-                    .frame(width: 2, height: 15)
-                    .offset(x: max(0, min(width - 2, width * model.navigationOffset(at:model.position) / length)))
-            }
-            .clipped()
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onChanged {
-                model.seek(to: model.sourceTime(atOffset:length * $0.location.x / max(1,width)))
-            })
-            .accessibilityHidden(true)
+            HStack {
+                if let marked {
+                    Label("第 \(model.gameNumber(at:marked.start)) 局起点已标好",systemImage:"checkmark.circle.fill")
+                } else if !model.canMarkGame {
+                    Text("把黄线拖到片段中间")
+                } else {
+                    Label("对准后点右侧按钮",systemImage:"arrow.right")
+                }
+                Spacer()
+                Button { model.addGameMark() } label: {
+                    Label("标为第 \(next) 局起点",systemImage:"flag.fill")
+                }.buttonStyle(.borderedProminent).tint(accent).disabled(!model.canMarkGame)
+            }.font(.caption)
         }
-        .frame(height: 15)
     }
 
     private var selectionSidebar: some View {
@@ -618,11 +648,19 @@ private struct StudioView: View {
         }
     }
 
+    private func gameStep(_ number: Int, _ title: String) -> some View {
+        HStack(spacing:8) {
+            Text("\(number)").font(.caption.bold()).foregroundStyle(.white)
+                .frame(width:20,height:20).background(accent,in:Circle())
+            Text(title).font(.callout.bold())
+        }
+    }
+
     private var gameMarkerSidebar: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("4  标记分局").font(.title3.weight(.semibold))
+            Text("标记分局").font(.title3.weight(.semibold))
             let games = model.scoreboard.games.enumerated().filter { !model.selectedSpans(for:$0.element).isEmpty }
-            Text("1  选这场比赛的赛制").font(.callout.weight(.semibold))
+            gameStep(1,"选赛制")
             Picker("赛制", selection: Binding(
                 get: { model.scoreboard.format }, set: { model.setMatchFormat($0) }
             )) {
@@ -630,17 +668,22 @@ private struct StudioView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            Text("2  找到下一局的第一球").font(.callout.weight(.semibold))
-            Text(model.scopedGameSetup ? "播放线只走已选片段。拖到下一局第一次发球前，按原片时间标记起点。" : "拖播放线到新一局第一次发球前，再点下方按钮。")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Button {
-                model.addGameMark()
-            } label: {
-                Label("在 \(formatTime(model.position)) 添加局起点", systemImage: "flag")
+            Divider()
+            gameStep(2,"标出每局第一球")
+            if model.scoreboard.format == .singleGame {
+                Label("单局已标好，直接确认即可",systemImage:"checkmark.circle.fill").font(.callout).foregroundStyle(accent)
+            } else {
+            HStack(spacing:8) {
+                Image(systemName:"arrow.left").bold()
+                Label("拖黄线",systemImage:"hand.draw")
+                Image(systemName:"chevron.right").font(.caption2)
+                Label("点标记",systemImage:"flag.fill")
+            }.font(.callout.weight(.medium)).foregroundStyle(accent)
+                .padding(8).frame(maxWidth:.infinity,alignment:.leading)
+                .background(gold.opacity(0.24),in:RoundedRectangle(cornerRadius:7))
             }
-            .fixedSize(horizontal: true, vertical: false)
-            .disabled(!model.canMarkGame)
-            Text("3  核对实际打了几局").font(.callout.weight(.semibold))
+            Divider()
+            gameStep(3,"点局名回看，再确认")
             ScrollView {
                 VStack(spacing: 7) {
                     ForEach(games, id: \.element.id) { index, game in
@@ -665,8 +708,8 @@ private struct StudioView: View {
                                     .accessibilityLabel("移除第 \(index + 1) 局起点")
                             }
                         }
-                        .padding(9)
-                        .background(canvas, in: RoundedRectangle(cornerRadius: 7))
+                        .padding(8)
+                        .background(model.scoreboard.gameID(at:model.position) == game.id ? gold.opacity(0.18) : canvas, in: RoundedRectangle(cornerRadius:7))
                     }
                 }
             }
