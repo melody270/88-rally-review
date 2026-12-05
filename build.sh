@@ -9,7 +9,7 @@ archive="$project_dir/../outputs/88复盘台-Mac.zip"
 mkdir -p "$build_dir/module-cache" "$app/Contents/MacOS"
 swiftc -swift-version 6 -target arm64-apple-macosx15.0 -O -parse-as-library \
     -module-cache-path "$build_dir/module-cache" \
-    "$project_dir/Sources/FileDrop.swift" "$project_dir/Sources/Media.swift" \
+    "$project_dir/Sources/SourceScore.swift" "$project_dir/Sources/FileDrop.swift" "$project_dir/Sources/Media.swift" \
     "$project_dir/Sources/Scoreboard.swift" "$project_dir/Sources/PointDetector.swift" \
     "$project_dir/Sources/ServeActivityDetector.swift" \
     "$project_dir/Sources/MatchAnalysis.swift" "$project_dir/Sources/StudioModel.swift" "$project_dir/Sources/StudioApp.swift" \

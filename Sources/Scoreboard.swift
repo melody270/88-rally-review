@@ -149,6 +149,7 @@ struct PointAward: Equatable, Identifiable, Codable, Sendable {
     let automatic: Bool
     var strokeReviews: [String: StrokeReview]?
     var winningPlay: WinningPlay?
+    var fromSourceScore: Bool?
     var timingEdited = false
 }
 
@@ -220,6 +221,10 @@ struct Scoreboard: Equatable, Codable, Sendable {
     }
 
     var fadesScoreChanges: Bool?
+    var sourceUnclear: Set<UUID>?
+    var sourceRegion: SourceScoreRegion?
+    var rotationQuarterTurns: Int?
+    var turns: Int { ((rotationQuarterTurns ?? 0) % 4 + 4) % 4 }
     var enabled = false
     var leftName = "选手 A"
     var rightName = "选手 B"
@@ -393,10 +398,27 @@ struct Scoreboard: Equatable, Codable, Sendable {
         awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, strokeReviews: old?.winner == winner ? old?.strokeReviews : nil, winningPlay: old?.winner == winner ? old?.winningPlay : nil, timingEdited: editedTime != nil))
     }
 
+    mutating func applySourceReadings(_ readings: [UUID:MatchSide], candidates: [Rally]) {
+        if sourceUnclear == nil { sourceUnclear = [] }
+        for clip in candidates where !isNonPoint(clip) && !clip.excludedAsDuplicate {
+            let prior = award(for: clip)
+            if let prior, !prior.automatic && prior.fromSourceScore != true { continue }
+            if let winner = readings[clip.id] {
+                setWinner(winner, for: clip, automatic: false)
+                if let index = awards.firstIndex(where: { $0.id == clip.id }) { awards[index].fromSourceScore = true }
+                sourceUnclear?.remove(clip.id)
+            } else {
+                removeAward(clip.id)
+                sourceUnclear?.insert(clip.id)
+            }
+        }
+    }
+
     mutating func setStrokeReview(_ entry: StrokeReview, for id: UUID, player: MatchSide) {
         guard let index = awards.firstIndex(where: { $0.id == id && !$0.automatic }) else { return }
         if awards[index].strokeReviews == nil { awards[index].strokeReviews = [:] }
         awards[index].strokeReviews?[player.rawValue] = entry
+        awards[index].fromSourceScore = nil // Keep human-reviewed points on subsequent OCR passes.
     }
 
     mutating func setWinningPlay(_ play: WinningPlay?, for id: UUID) {
@@ -592,7 +614,7 @@ enum ScoreboardRendering {
         let badge = CALayer()
         badge.frame = frame
         badge.masksToBounds = true
-        overlay.addSublayer(badge)
+        if board.sourceRegion == nil { overlay.addSublayer(badge) }
         let pixelScale = min(4, max(2, ceil(frame.width / artboard(for: board.format).width)))
         for (index, cue) in cues.enumerated() {
             let score = CALayer()

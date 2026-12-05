@@ -100,6 +100,7 @@ private struct StudioView: View {
     @State private var dropTargeted = false
     @State private var showingCalibration = false
     @State private var showingGameAudit = false
+    @State private var choosingSourceScore = false
     @State private var showingSteps = false
     @State private var showingBoardSettings = false
     @State private var previousTool: EditorPane = .rallies
@@ -139,7 +140,7 @@ private struct StudioView: View {
         }
         .background(canvas)
         .background(StudioKeyboard { key in
-            guard !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingClipSettings, !showingDetectionSettings, !importer,
+            guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingClipSettings, !showingDetectionSettings, !importer,
                   !confirmReanalysis, model.errorMessage == nil,
                   model.pendingReplacement == nil, model.pendingScoreExport == nil, model.operation == nil else { return false }
             if key == 49, model.playbackReady, model.page != .importVideo {
@@ -172,6 +173,7 @@ private struct StudioView: View {
                 showingExportPicker = false
             }
         }
+        .sheet(isPresented: $choosingSourceScore) { SourceScorePicker(model:model) }
         .sheet(isPresented: $showingProfiles) { PlayerProfilesPanel(model: model) }
         .overlay {
             if dropTargeted {
@@ -408,7 +410,7 @@ private struct StudioView: View {
                     .padding(16)
                 } else {
                     PlayerSurface(player: model.player,
-                                  scoreboard: model.showingEditor && model.scoreboard.enabled ? model.scoreboard : nil,
+                                  scoreboard: model.showingEditor && model.scoreboard.enabled && model.scoreboard.sourceRegion == nil ? model.scoreboard : nil,
                                   score: model.liveScore, sourceTime: model.position, rallies: model.rallies)
                 }
                 if let reason = model.playbackFailure {
@@ -531,6 +533,14 @@ private struct StudioView: View {
 
     private var selectionSidebar: some View {
         VStack(spacing: 10) {
+            VStack(alignment:.leading,spacing:6) {
+                HStack {
+                    Text("画面方向"); Spacer()
+                    Button { model.rotateVideo(-1) } label: { Label("左转",systemImage:"rotate.left") }
+                    Button { model.rotateVideo(1) } label: { Label("右转",systemImage:"rotate.right") }
+                }
+                sourceScoreControls
+            }.padding(10).modifier(PanelStyle())
             rangePane
             VStack(alignment: .leading, spacing: 8) {
                 if model.rangeStart != nil {
@@ -709,6 +719,22 @@ private struct StudioView: View {
         }
     }
 
+    private var sourceScoreControls: some View {
+        VStack(alignment:.leading,spacing:5) {
+            Button(model.scoreboard.sourceRegion == nil ? "使用原片比分…" : "重新框选原片比分…") {
+                showingClipSettings = false
+                model.pausePlayback()
+                choosingSourceScore = true
+            }
+            if model.scoreboard.sourceRegion != nil {
+                HStack {
+                    if model.showingEditor { Button("读取原片比分") { model.readSourceScore() } }
+                    Button("关闭原片比分") { model.configureSourceScore(nil) }
+                }.controlSize(.small)
+            }
+        }.disabled(model.operation != nil)
+    }
+
     private var clipSettings: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(model.clipMode == .highlights
@@ -732,11 +758,13 @@ private struct StudioView: View {
                     .disabled(model.operation != nil)
                     .help("适合固定横拍侧视角。用两端选手的动作找发球和停拍，击球声只在回合进行中辅助。")
             }
+            sourceScoreControls
             Toggle("给无比分录像补记分", isOn: Binding(
                 get: { model.supplementsScore }, set: { enabled in model.setSupplementScoring(enabled) }
             ))
             .font(.callout)
             .disabled(model.operation != nil)
+            .disabled(model.scoreboard.sourceRegion != nil)
             .help("剪完回合后进入判分，并把累计比分写入成片。")
         }
         .padding(16)
@@ -1040,9 +1068,11 @@ private struct StudioView: View {
         let winner = board.isNonPoint(rally) ? "不计分" : award.map { name($0.winner) + ($0.automatic ? "（建议）" : "") } ?? "待判分"
         let selected = model.selectedID == rally.id
         let status = model.reviewStep(for: rally).title(for: rally)
-        let symbol = needsReview ? "exclamationmark.triangle" : (model.needsReview(rally) ? nil : "checkmark")
+        let unclear = board.sourceRegion != nil && board.sourceUnclear?.contains(rally.id) == true && !board.isConfirmed(rally)
+        let symbol = needsReview || unclear ? "exclamationmark.triangle" : (model.needsReview(rally) ? nil : "checkmark")
         let note: String
         if board.isNonPoint(rally) { note = "不计分" }
+        else if unclear { note = "原片比分不清 · 待核对" }
         else if let player = board.markedPlayer, let award, !award.automatic {
             let prefix = award.winner == player ? "得 · " : "失 · "
             if let entry = award.strokeReviews?[player.rawValue] {
@@ -1637,6 +1667,7 @@ private struct RallyScoreActions: View {
         VStack(alignment: .leading, spacing: 6) {
             if let award, !award.automatic {
                 let name = award.winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName
+                if award.fromSourceScore == true { Text("原片比分识别").font(.caption).foregroundStyle(.secondary) }
                 HStack(spacing: 4) {
                     Text("+1").font(.caption.bold()).foregroundStyle(accent)
                         .padding(.horizontal, 4).background(gold, in: RoundedRectangle(cornerRadius: 3))
@@ -1651,6 +1682,7 @@ private struct RallyScoreActions: View {
                 Button("恢复计分") { model.setNonPoint(rally, ignored: false) }
             } else {
                 Text("② 这一球谁得分？").font(.headline)
+                if model.scoreboard.sourceRegion != nil && model.scoreboard.sourceUnclear?.contains(rally.id) == true { Text("原片比分不清或跳分，请核对。").foregroundStyle(.orange) }
                 if let award {
                     let name = award.winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName
                     Text("系统建议：\(name)得分，请点选确认。").font(.caption).foregroundStyle(.secondary)
@@ -2508,9 +2540,11 @@ private struct ScoreboardPane: View {
     private func scorePanel(score: MatchScore, format: MatchFormat, manualScores: [ScoreCue]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 11) {
+                if model.scoreboard.sourceRegion != nil { Text("使用原片比分 · 导出保留原画面记分牌").font(.caption) }
                 Toggle("在预览和成片中显示记分牌", isOn: Binding(
                     get: { model.scoreboard.enabled }, set: { model.showScoreboard($0) }
                 ))
+                .disabled(model.scoreboard.sourceRegion != nil)
                 .font(.subheadline.weight(.semibold))
                 Picker("赛制", selection: Binding(
                     get: { model.scoreboard.format }, set: { model.setMatchFormat($0) }
@@ -2520,7 +2554,7 @@ private struct ScoreboardPane: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                if model.scoreboard.enabled {
+                if model.scoreboard.enabled || model.scoreboard.sourceRegion != nil {
                     Picker("画面位置", selection: Binding(
                         get: { model.scoreboard.position }, set: { placement in model.setScoreboardPosition(placement) }
                     )) {

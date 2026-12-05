@@ -1,0 +1,174 @@
+import AVFoundation
+import SwiftUI
+import Vision
+
+struct SourceScoreRegion: Codable, Equatable, Sendable {
+    var rect: CGRect     // Top-left origin in the rotated, uncropped picture.
+    var followsEnds: Bool?
+    var readingTurns: Int?
+    var first: MatchSide // Left digit, or top digit for a vertical scoreboard.
+}
+
+enum SourceScoreReader {
+    struct Pair: Equatable { var first: Int; var second: Int }
+    static func generator(_ url: URL, turns: Int) async throws -> AVAssetImageGenerator {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        if turns == 0 { generator.appliesPreferredTrackTransform = true }
+        else {
+            let info = try await VideoInfo.load(url)
+            generator.videoComposition = info.geometry.rotated(turns).composition(trackID:info.trackID,crop:.full,duration:info.duration)
+        }
+        generator.requestedTimeToleranceBefore = CMTime(value:1,timescale:30)
+        generator.requestedTimeToleranceAfter = CMTime(value:1,timescale:30)
+        return generator
+    }
+
+    static func preview(_ url: URL, turns: Int, at time: Double) async throws -> CGImage {
+        let g = try await generator(url,turns:turns)
+        return try await g.image(at:CMTime(seconds:time,preferredTimescale:600)).image
+    }
+
+    static func read(_ image: CGImage, rect: CGRect) throws -> Pair? {
+        let pixels = rect.applying(CGAffineTransform(scaleX:CGFloat(image.width),y:CGFloat(image.height))).integral
+        guard let crop = image.cropping(to:pixels) else { return nil }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        request.recognitionLanguages = ["en-US"]
+        try VNImageRequestHandler(cgImage:crop).perform([request])
+        var blocks: [(CGRect,[Int])] = []
+        for item in request.results ?? [] {
+            guard let text = item.topCandidates(1).first else { continue }
+            let numbers = text.string.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            if numbers.isEmpty { continue }
+            let plain = text.string.trimmingCharacters(in:.whitespacesAndNewlines)
+            let cleanPair = plain.range(of: #"^[0-9]{1,2}\s*[:：–-]\s*[0-9]{1,2}$"#, options:.regularExpression) != nil
+            let onlyScores = plain.range(of: #"^[0-9\s:：–-]+$"#,options:.regularExpression) != nil
+            guard onlyScores, text.confidence >= (cleanPair ? 0.50 : 0.65), numbers.allSatisfy({ (0...99).contains($0) }) else { return nil }
+            blocks.append((item.boundingBox,numbers))
+        }
+        if blocks.count == 2 {
+            let a = blocks[0].0, b = blocks[1].0
+            if a.maxY < b.minY || b.maxY < a.minY { blocks.sort { $0.0.midY > $1.0.midY } }
+            else { blocks.sort { $0.0.midX < $1.0.midX } }
+        }
+        let digits = blocks.flatMap { $0.1 }
+        return digits.count == 2 ? Pair(first:digits[0],second:digits[1]) : nil
+    }
+
+    static func stable(_ values: [Pair]) -> Pair? {
+        guard values.count >= 2, let first = values.first, values.allSatisfy({ $0 == first }) else { return nil }
+        return first
+    }
+
+    static func winner(before: Pair?, after: Pair?, first: MatchSide) -> MatchSide? {
+        guard let before, let after else { return nil }
+        switch (after.first-before.first, after.second-before.second) {
+        case (1,0): return first
+        case (0,1): return first.opposite
+        default: return nil
+        }
+    }
+
+    static func scan(_ url: URL, board: Scoreboard, rallies: [Rally], duration: Double,
+                     progress: @escaping @Sendable (Double) async -> Void) async throws -> [UUID:MatchSide] {
+        guard let region = board.sourceRegion else { return [:] }
+        let readingTurns = region.readingTurns ?? board.turns
+        let generator = try await generator(url,turns:readingTurns)
+        var readingRect = region.rect
+        for _ in 0..<((readingTurns-board.turns+4)%4) {
+            readingRect = CGRect(x:1-readingRect.maxY,y:readingRect.minX,width:readingRect.height,height:readingRect.width)
+        }
+        let ordered = rallies.filter { !$0.excludedAsDuplicate }.sorted { $0.start < $1.start }
+        var result: [UUID:MatchSide] = [:]
+        func sample(_ times: [Double]) async throws -> Pair? {
+            var pairs: [Pair] = []
+            var seen = Set<Int64>()
+            for time in times {
+                try Task.checkCancellation()
+                guard let frame = try? await generator.image(at:CMTime(seconds:time,preferredTimescale:600)),
+                      seen.insert(CMTimeConvertScale(frame.actualTime,timescale:600,method:.default).value).inserted else { continue }
+                if let pair = try read(frame.image,rect:readingRect) { pairs.append(pair) }
+            }
+            return stable(pairs)
+        }
+        for (i,r) in ordered.enumerated() {
+            if !board.isNonPoint(r), board.award(for:r)?.automatic != false || board.award(for:r)?.fromSourceScore == true {
+                let start = max(0,r.start)
+                let last = min(duration-0.05, i+1 < ordered.count ? ordered[i+1].start-0.08 : duration-0.05,
+                               board.games.first(where: { $0.start > r.pointTime }) .map { $0.start-0.08 } ?? duration,
+                               max(r.end,r.pointTime)+2.4)
+                let preEnd = min(start+0.5,r.pointTime-0.10)
+                let postStart = max(r.pointTime+0.12,start)
+                if preEnd-start >= 0.14, last-postStart >= 0.2 {
+                    let before = try await sample([start,(start+preEnd)/2,preEnd])
+                    let after = try await sample([max(postStart,last-0.65),max(postStart,last-0.28),last])
+                    var first = region.first
+                    if region.followsEnds == true, let before {
+                        let index = max(0,board.games.prefix { $0.start <= r.pointTime }.count-1)
+                        let deciding = index == 2*(board.format.winsRequired-1) && board.format.showsGames
+                        if !index.isMultiple(of:2) { first = first.opposite }
+                        if deciding && max(before.first,before.second) >= 5 { first = first.opposite }
+                        if deciding, let after, max(before.first,before.second) < 5 && max(after.first,after.second) >= 5 {
+                            continue // The graphics may change order on the scoring frame.
+                        }
+                    }
+                    result[r.id] = winner(before:before,after:after,first:first)
+                }
+            }
+            await progress(Double(i+1)/Double(ordered.count))
+        }
+        return result
+    }
+}
+
+struct SourceScorePicker: View {
+    @ObservedObject var model: StudioModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var frame: CGImage?
+    @State private var rect = CGRect.zero
+    @State private var first = MatchSide.left
+    @State private var followsEnds = false
+    @State private var time = 0.0
+    @State private var error = ""
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("框选原片比分").font(.title2.bold())
+            Text("拖框只圈住双方的本局分数，按从左到右或从上到下的顺序读取。").foregroundStyle(.secondary)
+            GeometryReader { proxy in
+                if let frame {
+                    let scale = min(proxy.size.width/CGFloat(frame.width),proxy.size.height/CGFloat(frame.height))
+                    let w = CGFloat(frame.width)*scale, h = CGFloat(frame.height)*scale
+                    ZStack(alignment:.topLeading) {
+                        Image(decorative:frame,scale:1).resizable()
+                        Rectangle().strokeBorder(.yellow,lineWidth:3).background(.yellow.opacity(0.12))
+                            .frame(width:rect.width*w,height:rect.height*h).offset(x:rect.minX*w,y:rect.minY*h)
+                    }.frame(width:w,height:h).contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance:1).onChanged { drag in
+                            func point(_ p:CGPoint)->CGPoint { CGPoint(x:min(1,max(0,p.x/w)),y:min(1,max(0,p.y/h))) }
+                            let a=point(drag.startLocation),b=point(drag.location)
+                            rect=CGRect(x:min(a.x,b.x),y:min(a.y,b.y),width:abs(a.x-b.x),height:abs(a.y-b.y))
+                        }).frame(maxWidth:.infinity,maxHeight:.infinity)
+                } else if error.isEmpty { ProgressView() } else { Text(error) }
+            }
+            Slider(value:$time,in:0...max(0.01,model.duration-0.05))
+            Picker(followsEnds ? "第一局开局左侧或上方数字属于" : "左侧或上方数字属于",selection:$first) {
+                Text(model.scoreboard.leftName).tag(MatchSide.left)
+                Text(model.scoreboard.rightName).tag(MatchSide.right)
+            }
+            Toggle("原记分牌随双方换边调整姓名顺序",isOn:$followsEnds)
+            HStack { Spacer();Button("取消") { dismiss() };Button("使用这个区域") {
+                model.configureSourceScore(SourceScoreRegion(rect:rect,followsEnds:followsEnds,readingTurns:model.scoreboard.turns,first:first));dismiss()
+            }.buttonStyle(.borderedProminent).disabled(frame == nil || rect.width<0.01 || rect.height<0.01) }
+        }.padding(20).frame(width:690,height:490)
+        .onAppear { time=model.position;rect=model.scoreboard.sourceRegion?.rect ?? .zero;first=model.scoreboard.sourceRegion?.first ?? .left;followsEnds=model.scoreboard.sourceRegion?.followsEnds ?? false }
+        .task(id:time) {
+            guard let url=model.source else {return}
+            do {
+                let result=try await SourceScoreReader.preview(url,turns:model.scoreboard.turns,at:min(time,max(0,model.duration-0.05)))
+                try Task.checkCancellation();frame=result;error=""
+            } catch { if !Task.isCancelled {frame=nil;self.error="这一帧无法显示，请拖动时间轴。"} }
+        }
+    }
+}

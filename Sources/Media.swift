@@ -129,6 +129,11 @@ struct FrameCrop: Equatable, Codable, Sendable {
     static let full = Self(rect: fullRect, aspect: .original)
     var isFullFrame: Bool { rect == Self.fullRect }
 
+    func preservingScore(_ region: SourceScoreRegion?) -> Self {
+        if let region, !rect.contains(region.rect) { return .full }
+        return self
+    }
+
     func changingAspect(to aspect: CropAspect, in source: CGSize) -> Self {
         guard let ratio = aspect.ratio(in: source) else { return Self(rect: rect, aspect: .free) }
         let normalizedRatio = ratio * source.height / source.width
@@ -144,6 +149,16 @@ struct VideoGeometry: Sendable {
     let naturalSize: CGSize
     let orientation: CGAffineTransform
     let frameRate: Float
+
+    func rotated(_ turns: Int) -> Self {
+        guard turns != 0 else { return self }
+        let transforms = [CGAffineTransform.identity, CGAffineTransform(a:0,b:1,c:-1,d:0,tx:0,ty:0),
+                          CGAffineTransform(a:-1,b:0,c:0,d:-1,tx:0,ty:0), CGAffineTransform(a:0,b:-1,c:1,d:0,tx:0,ty:0)]
+        var t = orientation.concatenating(transforms[turns])
+        let bounds = CGRect(origin:.zero,size:naturalSize).applying(t).standardized
+        t.tx -= bounds.minX; t.ty -= bounds.minY
+        return Self(naturalSize:naturalSize,orientation:t,frameRate:frameRate)
+    }
 
     var uprightBounds: CGRect {
         CGRect(origin: .zero, size: naturalSize).applying(orientation).standardized
@@ -541,7 +556,8 @@ enum ClipExporter {
             withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid
         ) else { throw MediaError.cannotExport }
         let orientation = try await video.load(.preferredTransform)
-        videoTrack.preferredTransform = orientation
+        let naturalSize = try await video.load(.naturalSize)
+        videoTrack.preferredTransform = VideoGeometry(naturalSize:naturalSize,orientation:orientation,frameRate:0).rotated(scoreboard.turns).orientation
         let audioTrack = audio.flatMap { _ in
             composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
         }
@@ -580,12 +596,12 @@ enum ClipExporter {
               session.supportedFileTypes.contains(fileType) else { throw MediaError.cannotExport }
         if !analysisCards.isEmpty { session.fileLengthLimit = Int64(cursor.seconds * 600_000) }
         session.shouldOptimizeForNetworkUse = true
-        if highQualityBoard || (!original && (scoreboard.enabled || !crop.isFullFrame)) {
+        if highQualityBoard || (!original && (scoreboard.enabled || !crop.isFullFrame || scoreboard.turns != 0)) {
             let (size, rate) = try await video.load(.naturalSize, .nominalFrameRate)
             guard size.width > 0, size.height > 0 else { throw MediaError.cannotExport }
-            let geometry = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: rate)
+            let geometry = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: rate).rotated(scoreboard.turns)
             let rendered = geometry.composition(
-                trackID: videoTrack.trackID, crop: highQualityBoard ? .full : crop, duration: cursor
+                trackID: videoTrack.trackID, crop: highQualityBoard ? .full : crop.preservingScore(scoreboard.sourceRegion), duration: cursor
             )
             if scoreboard.enabled || highQualityBoard {
                 ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies), duration: gameplayEnd, analysisCards: analysisCards, to: rendered)

@@ -141,8 +141,8 @@ final class StudioModel: ObservableObject {
     }
     var reviewGame: GameMark { scoreboard.games.first { $0.id == reviewGameStart } ?? scoreboard.games[0] }
     var visibleRallies: [Rally] { clipMode == .allRallies ? rallies(in: reviewGame) : rallies }
-    var sourceSize: CGSize { videoInfo?.geometry.uprightBounds.size ?? .zero }
-    var cropSize: CGSize { videoInfo?.geometry.renderSize(for: crop) ?? .zero }
+    var sourceSize: CGSize { videoInfo?.geometry.rotated(scoreboard.turns).uprightBounds.size ?? .zero }
+    var cropSize: CGSize { videoInfo?.geometry.rotated(scoreboard.turns).renderSize(for: crop) ?? .zero }
     var canUndo: Bool { page != .importVideo && operation == nil && !undoStack.isEmpty }
     var canRedo: Bool { page != .importVideo && operation == nil && !redoStack.isEmpty }
     var liveScore: MatchScore { scoreboard.score(at: position) }
@@ -159,7 +159,7 @@ final class StudioModel: ObservableObject {
         let stages = selection.count { reviewStep(for: $0) == .lossStage }
         if boundaries > 0 { notes.append("\(boundaries) 段剪点待确认") }
         if scores > 0 { notes.append("\(scores) 段得分待确认") }
-        if scoreboard.enabled && stages > 0 { notes.append("\(stages) 段失分拍次待确认") }
+        if (scoreboard.enabled || scoreboard.sourceRegion != nil) && stages > 0 { notes.append("\(stages) 段失分拍次待确认") }
         if clipMode == .allRallies {
             let games = Set(selection.map { scoreboard.gameID(at: $0.pointTime) })
             let ids = Set(selection.map(\.id))
@@ -177,7 +177,7 @@ final class StudioModel: ObservableObject {
     }
 
     private func unconfirmedScores(for selection: [Rally]) -> Int {
-        guard scoreboard.enabled, let end = selection.map(\.end).max() else { return 0 }
+        guard scoreboard.enabled || scoreboard.sourceRegion != nil, let end = selection.map(\.end).max() else { return 0 }
         return rallies.count { $0.start < end && !scoreboard.isConfirmed($0) }
     }
     var canFinishRange: Bool {
@@ -258,6 +258,54 @@ final class StudioModel: ObservableObject {
         }
         page = .cropFrame
         status = ""
+    }
+
+    func rotateVideo(_ step: Int) {
+        guard page == .selectRanges, operation == nil else { return }
+        func rotatedRect(_ r: CGRect) -> CGRect {
+            CGRect(x:step > 0 ? 1-r.maxY : r.minY,y:step > 0 ? r.minX : 1-r.maxX,width:r.height,height:r.width)
+        }
+        recordEdit {
+            scoreboard.rotationQuarterTurns = (scoreboard.turns + step + 4) % 4
+            if !crop.isFullFrame { crop = FrameCrop(rect:rotatedRect(crop.rect),aspect:.free) }
+            if var region = scoreboard.sourceRegion {
+                region.rect = rotatedRect(region.rect)
+                scoreboard.sourceRegion = region
+            }
+        }
+        updatePlaybackCrop()
+    }
+
+    func configureSourceScore(_ region: SourceScoreRegion?) {
+        guard operation == nil else { return }
+        recordEdit {
+            scoreboard.sourceRegion = region
+            supplementsScore = false
+            if region != nil { scoreboard.enabled = false }
+        }
+        updatePlaybackCrop()
+        if region != nil && !rallies.isEmpty { readSourceScore() }
+    }
+
+    func readSourceScore() {
+        guard let source, scoreboard.sourceRegion != nil, operation == nil, !rallies.isEmpty else { return }
+        let board = scoreboard, clips = rallies, length = duration
+        pausePlayback()
+        operation = "读取原片比分"
+        progress = 0
+        job = Task.detached(priority:.userInitiated) { [weak self] in
+            do {
+                let readings = try await SourceScoreReader.scan(source,board:board,rallies:clips,duration:length) { [weak self] in await self?.setProgress($0) }
+                try Task.checkCancellation()
+                await self?.finishSourceScore(readings,clips:clips)
+            } catch { await self?.endOperation(error) }
+        }
+    }
+
+    private func finishSourceScore(_ readings: [UUID:MatchSide], clips: [Rally]) {
+        recordEdit { scoreboard.applySourceReadings(readings,candidates:clips) }
+        status = "原片比分识别完成 · 读到 " + String(readings.count) + " 球，待核对 " + String(clips.filter { scoreboard.sourceUnclear?.contains($0.id) == true && !scoreboard.isConfirmed($0) }.count) + " 球。"
+        endOperation()
     }
 
     func setCrop(_ next: FrameCrop) {
@@ -564,9 +612,10 @@ final class StudioModel: ObservableObject {
 
     private func updatePlaybackCrop() {
         guard let item = player.currentItem, let videoInfo else { return }
-        if (showingEditor || page == .markGames) && !crop.isFullFrame {
-            item.videoComposition = videoInfo.geometry.composition(
-                trackID: videoInfo.trackID, crop: crop, duration: videoInfo.duration
+        let visibleCrop = (showingEditor || page == .markGames) ? crop.preservingScore(scoreboard.sourceRegion) : .full
+        if !visibleCrop.isFullFrame || scoreboard.turns != 0 {
+            item.videoComposition = videoInfo.geometry.rotated(scoreboard.turns).composition(
+                trackID: videoInfo.trackID, crop: visibleCrop, duration: videoInfo.duration
             )
         } else {
             guard item.videoComposition != nil else { return }
@@ -789,7 +838,8 @@ final class StudioModel: ObservableObject {
             status = "找到 \(fresh.count) 段候选。可逐段预览，再拖动剪点、拆分或合并。"
         }
         endOperation()
-        if supplementsScore && showingEditor && !rallies.isEmpty {
+        if scoreboard.sourceRegion != nil && showingEditor { readSourceScore() }
+        else if supplementsScore && showingEditor && !rallies.isEmpty {
             startSupplementScoring()
         }
     }
@@ -1076,6 +1126,7 @@ final class StudioModel: ObservableObject {
     }
 
     func showScoreboard(_ enabled: Bool) {
+        guard scoreboard.sourceRegion == nil else { return }
         recordEdit {
             scoreboard.enabled = enabled
             if !enabled { supplementsScore = false }
@@ -1083,7 +1134,7 @@ final class StudioModel: ObservableObject {
     }
 
     func setSupplementScoring(_ enabled: Bool) {
-        guard operation == nil, supplementsScore != enabled else { return }
+        guard scoreboard.sourceRegion == nil, operation == nil, supplementsScore != enabled else { return }
         recordEdit {
             supplementsScore = enabled
             scoreboard.enabled = enabled
@@ -1102,6 +1153,7 @@ final class StudioModel: ObservableObject {
     }
 
     func requestTableCalibration(game: GameMark? = nil) {
+        if scoreboard.sourceRegion != nil { readSourceScore(); return }
         guard showingEditor, source != nil, operation == nil, !rallies.isEmpty,
               rallies.contains(where: {
                   !scoreboard.isNonPoint($0) && scoreboard.award(for: $0)?.automatic != false
@@ -1271,7 +1323,7 @@ final class StudioModel: ObservableObject {
         let wasPending = needsReview(rally)
         recordEdit {
             restoreDuplicate(rally)
-            scoreboard.enabled = true
+            scoreboard.enabled = scoreboard.sourceRegion == nil
             scoreboard.setWinner(winner, for: rally, automatic: false)
         }
         if wasPending { advanceIfReviewed(rally) }
@@ -1290,7 +1342,7 @@ final class StudioModel: ObservableObject {
         }
         let wasPending = clip.map(needsReview) ?? false
         recordEdit {
-            scoreboard.enabled = true
+            scoreboard.enabled = scoreboard.sourceRegion == nil
             if let clip {
                 restoreDuplicate(clip)
                 scoreboard.setWinner(side, for: clip, automatic: false)
@@ -1375,7 +1427,7 @@ final class StudioModel: ObservableObject {
         recordEdit {
             scoreboard.applyInferred(points, to: candidates)
             if !points.isEmpty {
-                scoreboard.enabled = true
+                scoreboard.enabled = scoreboard.sourceRegion == nil
                 editorPane = .rallies
             }
         }
@@ -1613,11 +1665,10 @@ final class StudioModel: ObservableObject {
         analysisRanges = edit.ranges
         rangeStart = edit.rangeStart
         focusedRangeStart = edit.focusedRangeStart
-        if crop != edit.crop {
-            crop = edit.crop
-            if showingEditor { updatePlaybackCrop() }
-        }
+        let refresh = crop != edit.crop || scoreboard.turns != edit.scoreboard.turns || scoreboard.sourceRegion != edit.scoreboard.sourceRegion
+        crop = edit.crop
         scoreboard = edit.scoreboard
+        if refresh { updatePlaybackCrop() }
         scoreboard.onlyConfirmedPoints = true
         if let selection {
             reviewGameStart = scoreboard.gameID(at: selection.pointTime)
