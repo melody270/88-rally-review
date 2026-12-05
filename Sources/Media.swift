@@ -522,6 +522,7 @@ enum ClipExporter {
         crop: FrameCrop = .full,
         service: [Scoreboard.ServiceSpan]? = nil,
         original: Bool = false,
+        highQualityBoard: Bool = false,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -562,18 +563,20 @@ enum ClipExporter {
             }
             cursor = cursor + range.duration
         }
-        let fileType: AVFileType = original ? .mov : .mp4
-        guard let session = AVAssetExportSession(asset: composition, presetName: original ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality),
+        let fileType: AVFileType = original || highQualityBoard ? .mov : .mp4
+        let preset = highQualityBoard ? AVAssetExportPresetAppleProRes422LPCM :
+            (original ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality)
+        guard let session = AVAssetExportSession(asset: composition, presetName: preset),
               session.supportedFileTypes.contains(fileType) else { throw MediaError.cannotExport }
         session.shouldOptimizeForNetworkUse = true
-        if !original && (scoreboard.enabled || !crop.isFullFrame) {
+        if highQualityBoard || (!original && (scoreboard.enabled || !crop.isFullFrame)) {
             let (size, rate) = try await video.load(.naturalSize, .nominalFrameRate)
             guard size.width > 0, size.height > 0 else { throw MediaError.cannotExport }
             let geometry = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: rate)
             let rendered = geometry.composition(
-                trackID: videoTrack.trackID, crop: crop, duration: cursor
+                trackID: videoTrack.trackID, crop: highQualityBoard ? .full : crop, duration: cursor
             )
-            if scoreboard.enabled {
+            if scoreboard.enabled || highQualityBoard {
                 ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies), duration: cursor, to: rendered)
             }
             session.videoComposition = rendered
@@ -582,7 +585,7 @@ enum ClipExporter {
         // Stage alongside the destination so a canceled or failed export cannot overwrite an existing file.
         let fileManager = FileManager.default
         let temporary = destination.deletingLastPathComponent()
-            .appendingPathComponent(".rally-edit-\(UUID().uuidString).\(original ? "mov" : "mp4")")
+            .appendingPathComponent(".rally-edit-\(UUID().uuidString).\(fileType == .mov ? "mov" : "mp4")")
         defer {
             if fileManager.fileExists(atPath: temporary.path) { try? fileManager.removeItem(at: temporary) }
         }

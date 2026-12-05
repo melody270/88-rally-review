@@ -291,12 +291,14 @@ private struct StudioView: View {
                     Divider()
                     Button("已勾选片段合成一个 MP4…") { model.requestExport(.combined) }
                         .disabled(model.includedCount == 0)
+                    Button("高清记分牌 · 原片全幅 ProRes…") { model.requestExport(.highQualityBoard) }
+                        .disabled(model.includedCount == 0)
                     Button("原画剪辑 MOV（保留码流，无记分牌和裁剪）…") { model.requestExport(.original) }
                         .disabled(model.includedCount == 0)
                     Button("已勾选片段分别导出…") { model.requestExport(.separate) }
                         .disabled(model.includedCount == 0)
                 } label: {
-                    Label("导出 MP4", systemImage: "square.and.arrow.up")
+                    Label("导出视频", systemImage: "square.and.arrow.up")
                 }
                 .buttonStyle(.borderedProminent)
                 .fixedSize(horizontal: true, vertical: false)
@@ -1291,7 +1293,7 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "追踪回合末尾的球"
+        operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "追踪回合末尾的球"
     }
 
     private var footer: some View {
