@@ -376,11 +376,56 @@ enum PointDetector {
                 result += ServeActivityDetector.find(poses: poses, movement: movement, sound: Array(localImpacts),
                                                      scope: scope, bounds: serveBounds)
             } else {
-                result += combineRallies(signals: signals, audio: sound, scope: scope, rallyGap: rallyGap,
-                                        activity: PlayerActivity(movement), softImpacts: localImpacts)
+                let activity = PlayerActivity(movement)
+                let detected = combineRallies(signals: signals, audio: sound, scope: scope, rallyGap: rallyGap,
+                                              activity: activity, softImpacts: localImpacts)
+                result += reviewOpening(detected, scope: scope, signals: signals, movement: movement,
+                                        softImpacts: localImpacts)
             }
         }
         return result
+    }
+
+    // At a game or selection boundary a quiet serve can precede the first strong sound.
+    // Look for independent evidence in the opening before accepting an uncovered gap.
+    private static func reviewOpening(_ detected: [Rally], scope: AnalysisRange, signals: [RallySignal],
+                                      movement: [PlayerMotion], softImpacts: ArraySlice<Double>) -> [Rally] {
+        let limit = min(scope.end, scope.start + 35)
+        let openingMotion = movement.prefix { $0.time < limit }
+        guard !openingMotion.isEmpty else { return detected }
+        let crossings = signals.filter { $0.kind == .crossing && $0.time < limit }.map(\.time)
+        let hits = Array(softImpacts.prefix { $0 < limit })
+        let events = (hits + crossings).sorted()
+        var groups: [[Double]] = []
+        for time in events {
+            if let last = groups.last?.last, time - last <= 1.85 {
+                groups[groups.count - 1].append(time)
+            } else {
+                groups.append([time])
+            }
+        }
+        var result = detected
+        for group in groups {
+            guard let first = group.first, let last = group.last, last - first >= 0.6 else { continue }
+            let impacts = hits.filter { first <= $0 && $0 <= last }
+            let hasCrossing = crossings.contains { first <= $0 && $0 <= last }
+            guard impacts.count >= (hasCrossing ? 2 : 3),
+                  openingMotion.contains(where: { first - 0.35 <= $0.time && $0.time <= last + 0.35 &&
+                      $0.near >= 0.015 && $0.far >= 0.06 }) else { continue }
+            let overlaps = result.indices.filter { result[$0].start <= last && first <= result[$0].end }
+            guard overlaps.count <= 1 else { continue }
+            let previousEnd = result.filter { $0.end < first }.map(\.end).max() ?? scope.start
+            let start = max(previousEnd, first - 2.9)
+            if let i = overlaps.first {
+                if !result[i].visualVerified { result[i].start = min(result[i].start, start) }
+            } else {
+                let next = result.filter { $0.start > last }.map(\.start).min() ?? scope.end
+                result.append(Rally(start: start, end: min(next, last + 0.75), score: 0,
+                                    impulseCount: impacts.count, isHighlightCandidate: false,
+                                    lastImpact: impacts.last, detectedImpacts: impacts, softAudioRecovery: true))
+            }
+        }
+        return result.sorted { $0.start < $1.start }
     }
 
     static func rallySignals(in samples: [BallSample], table: TableLayout) -> [RallySignal] {

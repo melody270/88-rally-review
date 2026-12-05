@@ -1,3 +1,4 @@
+import CryptoKit
 import AppKit
 import AVFoundation
 import SwiftUI
@@ -113,6 +114,43 @@ final class StudioModel: ObservableObject {
     private var lastSavedProject: Data?
     private var attemptedRecovery = false
     private var savedSeek: Double?
+    struct RecentProject: Identifiable {
+        let id: URL
+        let title: String
+        let mode: ClipMode
+        let rallies: Int
+        let date: Date
+    }
+    @Published private(set) var recentProjects: [RecentProject] = []
+    private var libraryID: UUID? = UUID()
+    private var historyFolder: URL { recoveryURL.deletingPathExtension().appendingPathExtension("history") }
+
+    private func historyURL(source: URL, saved: URL?, id: UUID?) -> URL {
+        let key = saved?.standardizedFileURL.path ?? id?.uuidString ?? source.standardizedFileURL.path
+        let name = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        return historyFolder.appendingPathComponent(name + ".rallyproject")
+    }
+
+    func loadProjectHistory() {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: historyFolder, withIntermediateDirectories: true)
+            if let data = try? Data(contentsOf: recoveryURL),
+               let old = try? JSONDecoder().decode(Project.self, from: data) {
+                let target = historyURL(source: old.source, saved: old.savedFile, id: old.libraryID)
+                if !fm.fileExists(atPath: target.path) { try data.write(to: target, options: .atomic) }
+            }
+            let files = try fm.contentsOfDirectory(at: historyFolder, includingPropertiesForKeys: [.contentModificationDateKey])
+            recentProjects = files.compactMap { file in
+                guard let data = try? Data(contentsOf: file),
+                      let p = try? JSONDecoder().decode(Project.self, from: data) else { return nil }
+                let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                return RecentProject(id: file, title: (p.savedFile ?? p.source).deletingPathExtension().lastPathComponent,
+                                     mode: p.edit.mode, rallies: p.edit.rallies.count, date: date ?? .distantPast)
+            }.sorted { $0.date > $1.date }
+        } catch { finish(error) }
+    }
+
     private let recoveryURL: URL
 
     var selection: Rally? { rallies.first { $0.id == selectedID } }
@@ -560,6 +598,7 @@ final class StudioModel: ObservableObject {
 
     private func importVideo(_ url: URL, project: Project? = nil, file: URL? = nil) {
         guard operation == nil else { return }
+        if source != nil { saveRecovery() }
         pausePlayback()
         operation = "读取录像"
         progress = 0
@@ -573,6 +612,7 @@ final class StudioModel: ObservableObject {
                 }
                 if project == nil, let importMode { clipMode = importMode }
                 self.importMode = nil
+                libraryID = project == nil ? UUID() : project?.libraryID
                 source = url
                 sourceBookmark = try? url.bookmarkData(options: .minimalBookmark)
                 projectURL = file
@@ -1574,6 +1614,7 @@ final class StudioModel: ObservableObject {
         let playbackRate: Float?
         let autoAdvanceReview: Bool?
         let timelineWindow: AnalysisRange?
+        var libraryID: UUID?
         let savedFile: URL?
 
         func isValid(duration: Double) -> Bool {
@@ -1609,7 +1650,7 @@ final class StudioModel: ObservableObject {
                                sensitivity: sensitivity,
                                rallyGap: rallyGap, reactionSeconds: reactionSeconds, playbackRate: playbackRate,
                                autoAdvanceReview: autoAdvanceReview,
-                               timelineWindow: timelineWindow, savedFile: savedFile)
+                               timelineWindow: timelineWindow, libraryID: libraryID, savedFile: savedFile)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(snapshot)
@@ -1689,6 +1730,10 @@ final class StudioModel: ObservableObject {
             guard data != lastSavedProject else { return }
             let recovery = recoveryURL
             try FileManager.default.createDirectory(at: recovery.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard let source else { return }
+            let file = historyURL(source: source, saved: projectURL, id: libraryID)
+            try FileManager.default.createDirectory(at: historyFolder, withIntermediateDirectories: true)
+            try data.write(to: file, options: .atomic)
             try data.write(to: recovery, options: .atomic)
             if let projectURL { try data.write(to: projectURL, options: .atomic) }
             lastSavedProject = data

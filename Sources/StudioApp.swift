@@ -56,7 +56,7 @@ struct RallyStudioApp: App {
                         model.requestImport(url)
                     }
                 }
-                .task { model.resumeLastProject() }
+
                 .onReceive(model.objectWillChange) { _ in model.scheduleRecovery() }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     model.saveRecovery()
@@ -376,29 +376,32 @@ private struct StudioView: View {
                 }
                 Button("打开已有项目…") { model.chooseProjectToOpen() }.buttonStyle(.link)
             }
-            if let source = model.source {
-                Divider().frame(width: 340)
-                HStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(source.lastPathComponent).font(.headline)
-                            .lineLimit(1).truncationMode(.middle)
-                        Text(model.resumePage != .editor
-                             ? "已选 \(model.analysisRanges.count) 个片段"
-                             : "当前剪辑 · \(model.rallies.count) 段")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 10)
-                    Button(resumeTitle) {
-                        model.continueEditing()
-                    }
-                        .buttonStyle(.borderedProminent)
-                }
-                .padding(15)
-                .frame(width: 340)
-                .modifier(PanelStyle())
+            if !model.recentProjects.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("最近项目").font(.headline)
+                    ScrollView {
+                        LazyVStack(spacing: 4) {
+                            ForEach(model.recentProjects) { item in
+                                Button { model.openProject(item.id, recovering: true) } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(item.title).font(.headline).lineLimit(1)
+                                            Text("\(item.mode.rawValue) · \(item.rallies) 个回合").font(.caption)
+                                        }
+                                        Spacer()
+                                        Text(item.date, style: .date).font(.caption)
+                                        Image(systemName: "chevron.right")
+                                    }
+                                    .padding(10).background(.white, in: RoundedRectangle(cornerRadius: 8))
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }.frame(maxHeight: 200)
+                }.frame(maxWidth: 500)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { model.saveRecovery(); model.loadProjectHistory() }
         .padding(20)
         .background(canvas, in: RoundedRectangle(cornerRadius: 11))
         .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(line).allowsHitTesting(false) }
@@ -2440,15 +2443,47 @@ private struct TimelineScrollMonitor: NSViewRepresentable {
 private struct RangeTrimTimeline: View {
     @ObservedObject var model: StudioModel
 
+    @State private var window: AnalysisRange?
+    @State private var pinchSpan: Double?
+
+    private func show(span: Double, around time: Double) {
+        let length = min(model.duration, max(2, span))
+        let start = min(max(0, time - length / 2), model.duration - length)
+        window = length < model.duration ? AnalysisRange(start: start, end: start + length) : nil
+    }
+
     var body: some View {
         let focused = model.focusedAnalysisRange
         let whole = AnalysisRange(start: 0, end: model.duration)
-        TrimTimeline(range: focused ?? whole, visible: whole, position: model.position,
-                     nearby: model.analysisRanges.filter { $0.id != focused?.id },
-                     pendingStart: model.rangeStart, canEdit: model.canDragRange,
-                     minimumLength: AnalysisRange.minimumLength, seek: model.seek) { result in
-            model.trimRange(result, replacing: focused)
-        }
+        let visible = window ?? whole
+        let anchor = (visible.start...visible.end).contains(model.position) ? model.position : (visible.start + visible.end) / 2
+        VStack(spacing: 5) {
+            HStack {
+                Text(formatTime(visible.start) + " – " + formatTime(visible.end)).monospacedDigit()
+                Spacer()
+                Button("定位起点") { let t = model.rangeStart ?? focused?.start ?? 0; model.seek(to:t); show(span: min(visible.duration, 30), around:t) }
+                Button("定位终点") { let t = focused?.end ?? model.duration; model.seek(to:t); show(span: min(visible.duration, 30), around:t) }
+                Button { show(span:visible.duration * 2, around:anchor) } label: { Image(systemName:"minus.magnifyingglass") }.disabled(window == nil).accessibilityLabel("缩小时间轴")
+                Button { show(span:visible.duration / 2, around:anchor) } label: { Image(systemName:"plus.magnifyingglass") }.disabled(visible.duration <= 2).accessibilityLabel("放大时间轴")
+                Button("全片") { window = nil }.disabled(window == nil)
+            }.font(.caption).controlSize(.small)
+            TrimTimeline(range: focused ?? whole, visible: visible, position: model.position,
+                         nearby: model.analysisRanges.filter { $0.id != focused?.id },
+                         pendingStart: model.rangeStart, canEdit: model.canDragRange,
+                         minimumLength: AnalysisRange.minimumLength, seek: model.seek) { result in
+                model.trimRange(result, replacing: focused)
+            }.simultaneousGesture(MagnifyGesture().onChanged { gesture in
+                if pinchSpan == nil { pinchSpan = visible.duration }
+                show(span:(pinchSpan ?? visible.duration) / Double(gesture.magnification), around:anchor)
+            }.onEnded { _ in pinchSpan = nil })
+            if window != nil, model.duration > visible.duration {
+                HStack {
+                    Text("平移").font(.caption)
+                    Slider(value: Binding(get: { visible.start }, set: { show(span:visible.duration, around:$0 + visible.duration / 2) }),
+                           in: 0...(model.duration - visible.duration)).accessibilityLabel("平移选段时间轴")
+                }.controlSize(.small)
+            }
+        }.onChange(of: model.source) { window = nil }
     }
 }
 
@@ -2512,10 +2547,13 @@ private struct TrimTimeline: View {
                     Rectangle().fill(Color.primary)
                         .frame(width: 2, height: trackHeight - 6)
                         .position(x: x(position), y: trackHeight / 2)
+                        .opacity((visible.start...visible.end).contains(position) ? 1 : 0)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
-                    if pendingStart == nil {
+                    if pendingStart == nil, (visible.start...visible.end).contains(bounds.start) {
                         handle(.start, center: startX - handleWidth / 2, available: available, bounds: bounds)
+                    }
+                    if pendingStart == nil, (visible.start...visible.end).contains(bounds.end) {
                         handle(.end, center: endX + handleWidth / 2, available: available, bounds: bounds)
                     }
                 }
@@ -2593,9 +2631,9 @@ private struct TrimTimeline: View {
         let minimum = min(minimumLength, visible.duration)
         switch edge {
         case .start:
-            return AnalysisRange(start: max(visible.start, min(range.end - minimum, range.start + delta)), end: range.end)
+            return AnalysisRange(start: max(visible.start, min(visible.end, range.end - minimum, range.start + delta)), end: range.end)
         case .end:
-            return AnalysisRange(start: range.start, end: min(visible.end, max(range.start + minimum, range.end + delta)))
+            return AnalysisRange(start: range.start, end: min(visible.end, max(visible.start, range.start + minimum, range.end + delta)))
         }
     }
 }
