@@ -101,6 +101,7 @@ final class StudioModel: ObservableObject {
     private var itemStatusObservation: NSKeyValueObservation?
     private var transportObservation: NSKeyValueObservation?
     private var playbackID = UUID()
+    private var continuingThroughRanges = false
     private var previewEnd: Double?
     private var previewRequest: UUID?
     private var job: Task<Void, Never>?
@@ -136,18 +137,19 @@ final class StudioModel: ObservableObject {
     var canOpenGames: Bool { page == .cropFrame && videoInfo != nil && operation == nil }
     var canEnterEditor: Bool { page == .markGames && videoInfo != nil && operation == nil && rangeStart == nil }
     var scopedGameSetup: Bool { page == .markGames && !analysisRanges.isEmpty }
-    var navigationDuration: Double { scopedGameSetup ? analysisDuration : duration }
+    var usesSelectionClock: Bool { !analysisRanges.isEmpty && (page == .markGames || (showingEditor && editorPane != .scope)) }
+    var navigationDuration: Double { usesSelectionClock ? analysisDuration : duration }
 
     func navigationOffset(at sourceTime: Double) -> Double {
-        guard scopedGameSetup else { return sourceTime }
+        guard usesSelectionClock else { return sourceTime }
         return analysisRanges.reduce(0) { $0 + min($1.duration,max(0,sourceTime-$1.start)) }
     }
 
-    func sourceTime(atOffset offset: Double) -> Double {
-        guard scopedGameSetup, let last = analysisRanges.last else { return offset }
+    func sourceTime(atOffset offset: Double, preferPreviousEnd: Bool = false) -> Double {
+        guard usesSelectionClock, let last = analysisRanges.last else { return offset }
         var remaining = max(0,offset)
         for range in analysisRanges {
-            if remaining < range.duration { return range.start + remaining }
+            if remaining < range.duration || (preferPreviousEnd && remaining == range.duration) { return range.start + remaining }
             remaining -= range.duration
         }
         return last.end
@@ -155,7 +157,7 @@ final class StudioModel: ObservableObject {
 
     private func boundedSourceTime(_ seconds: Double) -> Double {
         let value = min(duration,max(0,seconds))
-        guard scopedGameSetup else { return value }
+        guard usesSelectionClock else { return value }
         for range in analysisRanges where value <= range.end { return max(range.start,value) }
         return analysisRanges.last?.end ?? value
     }
@@ -354,6 +356,7 @@ final class StudioModel: ObservableObject {
         resumePage = .editor
         page = .editor
         updatePlaybackCrop()
+        if usesSelectionClock { seek(to:position); reviewGameStart = scoreboard.gameID(at:position) }
         if rallies.isEmpty {
             status = analysisRanges.isEmpty
                 ? "使用全片。选好剪辑模式后，点「开始自动剪辑」。"
@@ -665,10 +668,10 @@ final class StudioModel: ObservableObject {
         guard playbackReady, operation == nil else { return }
         if isPlaying || previewRequest != nil || previewEnd != nil {
             pausePlayback()
-        } else if scopedGameSetup, let first = analysisRanges.first {
+        } else if usesSelectionClock, let first = analysisRanges.first {
             let range = analysisRanges.first { position < $0.end - 0.015 } ?? first
             let start = position < range.end - 0.015 ? max(range.start,position) : range.start
-            playPreview(from:start,to:range.end)
+            playPreview(from:start,to:range.end, continueRanges:true)
         } else {
             previewEnd = nil
             if position >= duration - 0.05 { player.seek(to: .zero) }
@@ -975,9 +978,10 @@ final class StudioModel: ObservableObject {
         playPreview(from: range.start, to: range.end)
     }
 
-    func playPreview(from start: Double, to end: Double) {
+    func playPreview(from start: Double, to end: Double, continueRanges: Bool = false) {
         guard playbackReady else { return }
         pausePlayback()
+        continuingThroughRanges = continueRanges
         let request = UUID()
         previewRequest = request
         player.seek(to: time(start), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] success in
@@ -986,7 +990,7 @@ final class StudioModel: ObservableObject {
                 self.previewRequest = nil
                 guard success else { return }
                 self.previewEnd = end
-                if self.scopedGameSetup { self.player.currentItem?.forwardPlaybackEndTime = self.time(end) }
+                if self.usesSelectionClock { self.player.currentItem?.forwardPlaybackEndTime = self.time(end) }
                 self.player.play()
             }
         }
@@ -1079,7 +1083,12 @@ final class StudioModel: ObservableObject {
         status = String(format: "已保留回合后 %.2f 秒画面和原声。", newEnd - oldEnd)
     }
 
-    func trimRally(_ id: UUID, to bounds: AnalysisRange) {
+    func trimRally(_ id: UUID, to requested: AnalysisRange) {
+        var bounds = requested
+        if usesSelectionClock, let clip = rallies.first(where: { $0.id == id }),
+           let scope = analysisRanges.first(where: { $0.start < clip.end && clip.start < $0.end }) {
+            bounds = AnalysisRange(start:max(scope.start,requested.start),end:min(scope.end,requested.end))
+        }
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == id }),
               bounds.start >= 0, bounds.end <= duration,
               bounds.duration >= min(Rally.minimumLength, duration) - 0.000001,
@@ -1840,6 +1849,7 @@ final class StudioModel: ObservableObject {
     func pausePlayback() {
         player.pause()
         if player.currentItem?.forwardPlaybackEndTime.isValid == true { player.currentItem?.forwardPlaybackEndTime = .invalid }
+        continuingThroughRanges = false
         previewEnd = nil
         previewRequest = nil
     }
@@ -1848,10 +1858,10 @@ final class StudioModel: ObservableObject {
         guard source != nil, seconds.isFinite else { return }
         position = boundedSourceTime(seconds)
         if let end = previewEnd, seconds >= end - 0.015 {
-            if scopedGameSetup, let next = analysisRanges.first(where: { $0.start >= end }) {
-                playPreview(from:next.start,to:next.end)
+            if usesSelectionClock, continuingThroughRanges, let next = analysisRanges.first(where: { $0.start >= end }) {
+                playPreview(from:next.start,to:next.end,continueRanges:true)
             } else { seek(to: end) }
-        } else if isPlaying && previewEnd == nil && showingEditor && editorPane != .scope,
+        } else if isPlaying && (previewEnd == nil || continuingThroughRanges) && showingEditor && editorPane != .scope,
                   let clip = rally(at: position), clip.id != selectedID {
             selectedID = clip.id
             reviewGameStart = scoreboard.gameID(at: clip.pointTime)

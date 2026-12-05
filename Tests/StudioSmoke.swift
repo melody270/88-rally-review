@@ -70,7 +70,9 @@ struct StudioSmoke {
         model.seek(to: model.duration)
         guard model.position == 9.4 else { throw StateError("cannot seek past selected footage during game setup") }
         model.enterEditor()
-        guard model.showingEditor, model.analysisRanges.count == 1, model.rallies.isEmpty,
+        guard model.showingEditor, model.usesSelectionClock, abs(model.navigationDuration - 3.9) < 0.001,
+              model.navigationOffset(at:5.5) == 0, model.sourceTime(atOffset:1) == 6.5,
+              model.analysisRanges.count == 1, model.rallies.isEmpty,
               model.player.currentItem?.videoComposition?.renderSize == CGSize(width: 108, height: 192) else {
             throw StateError("confirmed ranges are preserved entering the editor without auto-starting")
         }

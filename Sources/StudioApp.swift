@@ -395,7 +395,7 @@ private struct StudioView: View {
                         }
                 }
                 if model.source != nil {
-                    Text(formatTime(model.navigationDuration)).monospacedDigit().foregroundStyle(.secondary)
+                    Text((model.usesSelectionClock ? "选段 " : "") + formatTime(model.navigationDuration)).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
             ZStack(alignment: .topLeading) {
@@ -411,7 +411,7 @@ private struct StudioView: View {
                 } else {
                     PlayerSurface(player: model.player,
                                   scoreboard: model.showingEditor && model.scoreboard.enabled && model.scoreboard.sourceRegion == nil ? model.scoreboard : nil,
-                                  score: model.liveScore, sourceTime: model.position, rallies: model.rallies, showControls: !model.scopedGameSetup)
+                                  score: model.liveScore, sourceTime: model.position, rallies: model.rallies, showControls: !model.usesSelectionClock)
                 }
                 if let reason = model.playbackFailure {
                     ContentUnavailableView(
@@ -454,8 +454,8 @@ private struct StudioView: View {
                     .help("空格播放或暂停")
                     if model.showingEditor {
                         Button(model.editorPane == .scope ? "完成选段" : "分析范围") {
-                            if model.editorPane == .scope { model.editorPane = previousTool }
-                            else { previousTool = model.editorPane; model.editorPane = .scope }
+                            if model.editorPane == .scope { model.editorPane = previousTool; model.seek(to:model.position) }
+                            else { model.pausePlayback(); previousTool = model.editorPane; model.editorPane = .scope }
                         }
                         .controlSize(.small)
                     }
@@ -1180,7 +1180,7 @@ private struct StudioView: View {
                     Text("第\(number + 1)球").font(.headline).foregroundStyle(accent)
                 }
                 Spacer()
-                Text(formatTime(rally.start, precise: true) + " – " + formatTime(rally.end, precise: true))
+                Text(formatTime(model.navigationOffset(at:rally.start), precise: true) + " – " + formatTime(model.navigationOffset(at:rally.end), precise: true))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             reviewActions(rally)
@@ -1354,7 +1354,7 @@ private struct StudioView: View {
     private func boundary(_ label: String, seconds: Double, start: Bool) -> some View {
         HStack {
             Text(label).foregroundStyle(.secondary)
-            Text(formatTime(seconds, precise: true)).monospacedDigit()
+            Text(formatTime(model.navigationOffset(at:seconds), precise: true)).monospacedDigit()
             Spacer()
             Button { nudgeBoundary(start: start, to: seconds - model.frameStep) } label: {
                 Image(systemName: "minus")
@@ -1475,7 +1475,7 @@ private struct ExportClipsPicker: View {
                                 })) {
                                     HStack {
                                         Text("第 \(number + 1) 段")
-                                        Text(formatTime(clip.start) + " – " + formatTime(clip.end))
+                                        Text(formatTime(model.navigationOffset(at:clip.start)) + " – " + formatTime(model.navigationOffset(at:clip.end)))
                                             .monospacedDigit().foregroundStyle(.secondary)
                                         if model.scoreboard.award(for: clip)?.automatic == false {
                                             Text("已判分").font(.caption).foregroundStyle(accent)
@@ -1822,7 +1822,7 @@ private struct GameAuditPanel: View {
                     Text("疑似重复的片段").font(.subheadline.weight(.semibold))
                     ForEach(audit.duplicates) { rally in
                         HStack {
-                            Button(formatTime(rally.start) + " – " + formatTime(rally.end)) { model.select(rally); dismiss() }
+                            Button(formatTime(model.navigationOffset(at:rally.start)) + " – " + formatTime(model.navigationOffset(at:rally.end))) { model.select(rally); dismiss() }
                             Spacer()
                             Button("标为重复") { model.excludeDuplicate(rally) }
                         }
@@ -1832,7 +1832,7 @@ private struct GameAuditPanel: View {
                     Divider()
                     Text("跨局的片段").font(.subheadline.weight(.semibold))
                     ForEach(audit.crossingBoundary) { rally in
-                        Button(formatTime(rally.start) + " – " + formatTime(rally.end)) { model.select(rally); dismiss() }
+                        Button(formatTime(model.navigationOffset(at:rally.start)) + " – " + formatTime(model.navigationOffset(at:rally.end))) { model.select(rally); dismiss() }
                     }
                 }
                 if !audit.gaps.isEmpty {
@@ -2005,23 +2005,32 @@ private struct RallyEditTimeline: View {
     }
 
     private struct Rail {
-        let range: AnalysisRange
+        let range: AnalysisRange  // Selected-footage clock.
+        let sourceOffset: (Double) -> Double
+        let sourceAt: (Double) -> Double
+        let visible: (Double) -> Bool
         let width: CGFloat
         let margin: CGFloat = 12
         var usable: CGFloat { max(1, width - 2 * margin) }
 
-        func contains(_ time: Double) -> Bool { range.start <= time && time <= range.end }
+        func contains(_ time: Double) -> Bool { visible(time) && range.start <= sourceOffset(time) && sourceOffset(time) <= range.end }
         func x(_ time: Double) -> CGFloat {
-            margin + usable * min(1, max(0, (time - range.start) / range.duration))
+            xOffset(sourceOffset(time))
+        }
+        func xOffset(_ time: Double) -> CGFloat {
+            margin + usable * min(1, max(0, (time - range.start) / max(0.001,range.duration)))
         }
         func time(at x: CGFloat) -> Double {
-            range.start + range.duration * min(1, max(0, (x - margin) / usable))
+            sourceAt(range.start + range.duration * min(1, max(0, (x - margin) / usable)))
         }
         func offset(_ translation: CGFloat) -> Double { range.duration * translation / usable }
     }
 
-    private var game: AnalysisRange { model.gameRange(model.reviewGame) }
-    private var window: AnalysisRange { model.timelineWindow ?? game }
+    private var window: AnalysisRange {
+        let source = model.timelineWindow ?? model.gameRange(model.reviewGame)
+        let start = model.navigationOffset(at:source.start), end = model.navigationOffset(at:source.end)
+        return end > start ? AnalysisRange(start:start,end:end) : AnalysisRange(start:0,end:model.navigationDuration)
+    }
     private var markers: [ScoreMarker] {
         let board = model.scoreboard
         let points = board.awards.filter { !board.onlyConfirmedPoints || !$0.automatic }.map { award in
@@ -2055,7 +2064,7 @@ private struct RallyEditTimeline: View {
                     .help("在时间轴显示整局")
                 Button("定位回合") {
                     guard let clip = model.selection else { return }
-                    setWindow(span: clip.duration + 1.6, around: (clip.start + clip.end) / 2)
+                    setWindow(span: clip.duration + 1.6, around: model.navigationOffset(at:(clip.start + clip.end) / 2))
                     if model.position < clip.start || model.position > clip.end { model.seek(to: clip.start) }
                 }
                 .disabled(model.selection == nil)
@@ -2068,7 +2077,7 @@ private struct RallyEditTimeline: View {
                 .font(.caption).foregroundStyle(.secondary)
                 .padding(.top, 20)
                 GeometryReader { geometry in
-                    let rail = Rail(range: window, width: geometry.size.width)
+                    let rail = Rail(range:window, sourceOffset:model.navigationOffset, sourceAt:{ model.sourceTime(atOffset:$0) }, visible:{ t in !model.usesSelectionClock || model.analysisRanges.contains { $0.start <= t && t <= $0.end } }, width:geometry.size.width)
                     track(rail, markers: markers, focusedID: focusedID)
                         .background(TimelineScrollMonitor { delta in
                             guard model.operation == nil, drag == nil else { return }
@@ -2088,9 +2097,9 @@ private struct RallyEditTimeline: View {
                 Slider(value: Binding(get: { window.start }, set: { start in
                     model.pausePlayback()
                     setWindow(span: window.duration, around: start + window.duration / 2)
-                }), in: 0...max(0.001, model.duration - window.duration))
+                }), in: 0...max(0.001, model.navigationDuration - window.duration))
                     .accessibilityLabel("左右滑动时间轴")
-                    .disabled(window.duration >= model.duration)
+                    .disabled(window.duration >= model.navigationDuration)
                 Menu("播放点记分") {
                     Button(model.scoreboard.leftName + "得分") { model.scoreAtPlayhead(.left) }
                     Button(model.scoreboard.rightName + "得分") { model.scoreAtPlayhead(.right) }
@@ -2100,7 +2109,7 @@ private struct RallyEditTimeline: View {
             }
             HStack(spacing: 6) {
                 if let marker = focusedMarker {
-                    Text(marker.label + " · " + preciseTime(displayTime(marker)))
+                    Text(marker.label + " · " + preciseTime(model.navigationOffset(at:displayTime(marker))))
                         .monospacedDigit().lineLimit(1)
                     Spacer(minLength: 0)
                     Button { adjust(marker, to: marker.time - model.frameStep) } label: { Image(systemName: "minus") }
@@ -2122,27 +2131,28 @@ private struct RallyEditTimeline: View {
         .disabled(model.operation != nil)
         .onChange(of: model.position) { _, seconds in
             guard drag == nil, let range = model.timelineWindow, seconds < range.start || seconds > range.end else { return }
-            setWindow(span: range.duration, around: seconds)
+            setWindow(span: window.duration, around: model.navigationOffset(at:seconds))
         }
         .onChange(of: model.selectedID) { _, id in
             if let activeScore, activeScore != id.map({ .rally($0) }) { self.activeScore = nil }
         }
     }
 
-    private var minimumSpan: Double { min(model.duration, max(0.5, model.frameStep * 12)) }
+    private var minimumSpan: Double { min(model.navigationDuration, max(0.5, model.frameStep * 12)) }
 
     private var zoomAmount: Double {
-        guard model.duration > minimumSpan, window.duration > 0 else { return 0 }
-        return min(1, max(0, log(model.duration / window.duration) / log(model.duration / minimumSpan)))
+        guard model.navigationDuration > minimumSpan, window.duration > 0 else { return 0 }
+        return min(1, max(0, log(model.navigationDuration / window.duration) / log(model.navigationDuration / minimumSpan)))
     }
 
     private var zoomAnchor: Double {
         let range = window
-        return (range.start...range.end).contains(model.position) ? model.position : (range.start + range.end) / 2
+        let current = model.navigationOffset(at:model.position)
+        return (range.start...range.end).contains(current) ? current : (range.start + range.end) / 2
     }
 
     private func zoom(to fraction: Double) {
-        let length = model.duration * pow(minimumSpan / model.duration, fraction)
+        let length = model.navigationDuration * pow(minimumSpan / model.navigationDuration, fraction)
         setWindow(span: length, around: zoomAnchor)
     }
 
@@ -2152,9 +2162,9 @@ private struct RallyEditTimeline: View {
     }
 
     private func setWindow(span: Double, around center: Double) {
-        let length = min(model.duration, max(minimumSpan, span))
-        let start = max(0, min(model.duration - length, center - length / 2))
-        let range = AnalysisRange(start: start, end: start + length)
+        let length = min(model.navigationDuration, max(minimumSpan, span))
+        let start = max(0, min(model.navigationDuration - length, center - length / 2))
+        let range = AnalysisRange(start:model.sourceTime(atOffset:start), end:model.sourceTime(atOffset:start+length,preferPreviousEnd:true))
         if model.timelineWindow != range { model.timelineWindow = range }
     }
 
@@ -2179,7 +2189,7 @@ private struct RallyEditTimeline: View {
                     .frame(width: 1, height: 60).position(x: rail.x(time), y: 51)
                     .allowsHitTesting(false)
             }
-            ForEach(model.rallies.filter { $0.start < rail.range.end && $0.end > rail.range.start }) { clip in
+            ForEach(model.rallies.filter { rail.sourceOffset($0.start) < rail.range.end && rail.sourceOffset($0.end) > rail.range.start && rail.sourceOffset($0.end) > rail.sourceOffset($0.start) }) { clip in
                 clipBand(clip, number: numbers[clip.id], rail: rail).zIndex(model.selectedID == clip.id ? 2 : 1)
             }
             ForEach(markers.filter { rail.contains(displayTime($0)) }) { marker in
@@ -2200,7 +2210,7 @@ private struct RallyEditTimeline: View {
         return ZStack(alignment: .topLeading) {
             ForEach(0...divisions, id: \.self) { index in
                 let seconds = rail.range.start + rail.range.duration * Double(index) / Double(divisions)
-                let x = rail.x(seconds)
+                let x = rail.xOffset(seconds)
                 Rectangle().fill(line).frame(width: 1, height: 65).position(x: x, y: 50)
                 Text(preciseTime(seconds, digits: rail.range.duration < 5 ? 2 : 0))
                     .monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
@@ -2243,7 +2253,7 @@ private struct RallyEditTimeline: View {
             .buttonStyle(.plain)
             .frame(width: max(4, endX - startX), height: 20)
             .position(x: (startX + endX) / 2, y: 37)
-            .accessibilityLabel("回合 \(preciseTime(bounds.start)) 至 \(preciseTime(bounds.end))，\(step.title(for: clip))")
+            .accessibilityLabel("回合 \(preciseTime(model.navigationOffset(at:bounds.start))) 至 \(preciseTime(model.navigationOffset(at:bounds.end)))，\(step.title(for: clip))")
             if selected {
                 if rail.contains(bounds.start) { clipHandle(clip, start: true, at: startX, rail: rail) }
                 if rail.contains(bounds.end) { clipHandle(clip, start: false, at: endX, rail: rail) }
@@ -2277,7 +2287,7 @@ private struct RallyEditTimeline: View {
             .help("拖动调整" + label)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(label + "把手")
-            .accessibilityValue(preciseTime(start ? clipBounds(clip).start : clipBounds(clip).end))
+            .accessibilityValue(preciseTime(model.navigationOffset(at:start ? clipBounds(clip).start : clipBounds(clip).end)))
             .accessibilityAdjustableAction { direction in
                 let range = trimmed(clip, start: start, by: direction == .increment ? model.frameStep : -model.frameStep)
                 model.trimRally(clip.id, to: range)
@@ -2295,7 +2305,8 @@ private struct RallyEditTimeline: View {
 
     private func trimmedOnRail(_ clip: Rally, start: Bool, by delta: Double, rail: Rail) -> AnalysisRange {
         let edge = start ? clip.start : clip.end
-        let proposed = min(rail.range.end, max(rail.range.start, edge + delta))
+        let offset = min(rail.range.end, max(rail.range.start, rail.sourceOffset(edge) + delta))
+        let proposed = model.sourceTime(atOffset:offset,preferPreviousEnd:!start)
         return trimmed(clip, start: start, by: proposed - edge)
     }
 
@@ -2324,10 +2335,10 @@ private struct RallyEditTimeline: View {
                     drag = nil
                 })
             .position(x: rail.x(displayTime(marker)), y: 69)
-            .help(marker.label + " · " + preciseTime(marker.time) + "，拖动可调整")
+            .help(marker.label + " · " + preciseTime(model.navigationOffset(at:marker.time)) + "，拖动可调整")
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(marker.label)
-            .accessibilityValue(preciseTime(displayTime(marker)))
+            .accessibilityValue(preciseTime(model.navigationOffset(at:displayTime(marker))))
             .accessibilityAdjustableAction { direction in
                 adjust(marker, to: marker.time + (direction == .increment ? model.frameStep : -model.frameStep))
             }
@@ -2693,7 +2704,7 @@ private struct ScoreboardPane: View {
                         .font(.caption.weight(.semibold)).foregroundStyle(accent)
                 }
                 HStack {
-                    Text("当前时间 \(formatTime(model.position))").monospacedDigit().foregroundStyle(.secondary)
+                    Text("当前时间 \(formatTime(model.navigationOffset(at:model.position)))").monospacedDigit().foregroundStyle(.secondary)
                     Spacer()
                     Button(format.showsGames ? "本局分归零" : "比分归零") { model.resetScore() }
                         .disabled(score.matchWinner(in: format) != nil || (score.left == 0 && score.right == 0))
@@ -2722,7 +2733,7 @@ private struct ScoreboardPane: View {
                             HStack {
                                 Button { model.seek(to: cue.time) } label: {
                                     HStack {
-                                        Text(formatTime(cue.time))
+                                        Text(formatTime(model.navigationOffset(at:cue.time)))
                                         Spacer()
                                         if format.showsGames {
                                             Text("局 \(cue.score.leftGames):\(cue.score.rightGames)")
@@ -2747,7 +2758,7 @@ private struct ScoreboardPane: View {
                                 Button {
                                     model.seek(to: point.time)
                                 } label: {
-                                    Text("\(formatTime(point.time)) · \(point.winner == .left ? "左方" : "右方")得分")
+                                    Text("\(formatTime(model.navigationOffset(at:point.time))) · \(point.winner == .left ? "左方" : "右方")得分")
                                         .font(.caption)
                                 }.buttonStyle(.plain)
                                 Spacer()
@@ -2767,7 +2778,7 @@ private struct ScoreboardPane: View {
 
     private func pointRow(_ rally: Rally) -> some View {
         HStack {
-            Text(formatTime(rally.start) + " – " + formatTime(rally.end))
+            Text(formatTime(model.navigationOffset(at:rally.start)) + " – " + formatTime(model.navigationOffset(at:rally.end)))
                 .font(.caption.monospacedDigit())
             Spacer()
             Text(model.reviewStep(for: rally).rawValue).font(.caption2).foregroundStyle(.secondary)
