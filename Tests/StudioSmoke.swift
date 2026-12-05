@@ -263,6 +263,18 @@ struct StudioSmoke {
         guard coverageModel.clipMode == .allRallies, coverageModel.includedCount == 4 else {
             throw StateError("redo restores all-rallies mode")
         }
+        coverageModel.useVideoForRallies = true
+        let weakClip = coverageModel.rallies[0]
+        guard coverageModel.needsRallyConfirmation(weakClip), coverageModel.includedCount == 1,
+              coverageModel.exportClips(ids: [weakClip.id]).isEmpty else {
+            throw StateError("weak sound candidates stay visible and excluded in video-assisted review")
+        }
+        coverageModel.confirmBoundaries(for: weakClip)
+        guard coverageModel.exportClips(ids: [weakClip.id]).map(\.id) == [weakClip.id] else {
+            throw StateError("confirming a suspected rally makes it eligible for export")
+        }
+        coverageModel.undoEdit()
+        coverageModel.useVideoForRallies = false
         let firstClip = coverageModel.rallies[0]
         let secondClip = coverageModel.rallies[1]
         coverageModel.select(firstClip)
@@ -375,6 +387,23 @@ struct StudioSmoke {
               visualModel.scoringTable != nil else {
             throw StateError("visual analysis starts after calibration and selects visually verified silent rallies")
         }
+        let clip = visualModel.rallies[0]
+        guard clip.end - clip.pointTime >= 1.19, clip.end <= visualModel.rallies[1].start else {
+            throw StateError("automatic reaction time stays before the next rally")
+        }
+        visualModel.select(clip)
+        visualModel.confirmBoundaries(for: clip)
+        visualModel.markWinner(.left, for: clip)
+        let scoreTime = visualModel.scoreboard.award(for: clip)?.time
+        visualModel.extendSelectionReaction()
+        guard let extended = visualModel.selection, extended.end > clip.end, extended.end - clip.end <= 0.50001,
+              extended.isBoundaryConfirmed, extended.pointTime == clip.pointTime,
+              extended.defaultScoreTime == clip.defaultScoreTime,
+              visualModel.scoreboard.award(for: extended)?.time == scoreTime else {
+            throw StateError("the reaction button adds footage while keeping the original point and review")
+        }
+        visualModel.undoEdit()
+        guard visualModel.selection?.end == clip.end else { throw StateError("undo the reaction tail") }
         print("PASS: trim handles, multiple ranges, undo/redo, import steps, and clipping/scoring")
     }
 
@@ -475,6 +504,7 @@ struct StudioSmoke {
         model.setPlayerProfiles(left: PlayerProfile(), right: profile)
         model.setLossStage(.third, for: rally)
         model.autoAdvanceReview = false
+        model.reactionSeconds = 1.8
         model.toggle(rally.id)
         guard model.exportClips(ids: nil).count == 1,
               model.exportClips(ids: [rally.id]).map(\.id) == [rally.id],
@@ -491,7 +521,7 @@ struct StudioSmoke {
               reopened.crop == model.crop, reopened.selection?.id == rally.id, reopened.selection?.lossStage == .third,
               reopened.selection?.isBoundaryConfirmed == true,
               !reopened.autoAdvanceReview,
-              reopened.playbackRate == 1.5, reopened.scoreboard.rightProfile == profile,
+              reopened.playbackRate == 1.5, reopened.reactionSeconds == 1.8, reopened.scoreboard.rightProfile == profile,
               reopened.timelineWindow == model.timelineWindow, abs(reopened.position - cue) < 0.1 else {
             throw StateError("opening a saved project restores crop, games, clips, scores, selection and timeline")
         }

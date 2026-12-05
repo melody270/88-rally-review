@@ -17,13 +17,22 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var suggestedLossStage: LossStage?
     var lossStage: LossStage?
     var boundariesConfirmed: Bool?
+    var softAudioRecovery: Bool?
+    var reactionStart: Double?
 
     static let minimumLength = 0.15
+    static let defaultReactionSeconds = 1.2
+    static let reactionOptions = 0.0...3.0
     var duration: Double { end - start }
-    var pointTime: Double { max(start, min(end, visualEnd ?? lastImpact.map { $0 + 0.18 } ?? end - 0.18)) }
+    var endWithoutReaction: Double { max(start, min(end, reactionStart ?? end)) }
+    var pointTime: Double {
+        max(start, min(endWithoutReaction, visualEnd ?? lastImpact.map { $0 + 0.18 } ?? endWithoutReaction - 0.18))
+    }
     var defaultScoreTime: Double {
-        let finish = visualEnd.map { $0 + 0.06 } ?? lastImpact.map { $0 + 0.50 } ?? end - 0.20
-        return scoreTime(withinClip: finish)
+        let boundary = endWithoutReaction
+        let finish = visualEnd.map { $0 + 0.06 } ?? lastImpact.map { $0 + 0.50 } ?? boundary - 0.20
+        let tail = min(0.09, (boundary - start) / 3)
+        return min(boundary - tail, max(start, finish))
     }
     func scoreTime(withinClip time: Double) -> Double {
         // Leave frames after the cue so an exported clip can show its own resulting score.
@@ -34,6 +43,12 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var isAutomatic: Bool { impulseCount > 0 || visualVerified }
     var isBoundaryConfirmed: Bool { boundariesConfirmed == true }
     var keepsTimingOnAnalysis: Bool { timingEdited || isBoundaryConfirmed || !isAutomatic }
+
+    mutating func extendForReaction(to seconds: Double) {
+        guard seconds.isFinite, seconds > end else { return }
+        reactionStart = endWithoutReaction
+        end = seconds
+    }
 }
 
 enum LossStage: String, CaseIterable, Codable, Sendable {

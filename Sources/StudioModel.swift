@@ -81,6 +81,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var projectURL: URL?
     @Published var sensitivity = 0.50
     @Published var rallyGap = RallyDetector.defaultRallyGap
+    @Published var reactionSeconds = Rally.defaultReactionSeconds
     @Published var useVideoForRallies = false
     @Published private(set) var operation: String?
     @Published private(set) var progress = 0.0
@@ -126,7 +127,7 @@ final class StudioModel: ObservableObject {
         let rate = Double(videoInfo?.geometry.frameRate ?? 30)
         return rate.isFinite && rate > 0 ? 1 / rate : 1 / 30
     }
-    var includedCount: Int { rallies.filter(\.included).count }
+    var includedCount: Int { rallies.count { $0.included && canExportRally($0) } }
     var showingEditor: Bool { page == .editor }
     var canContinueToCrop: Bool {
         page == .selectRanges && source != nil && operation == nil && rangeStart == nil
@@ -191,7 +192,7 @@ final class StudioModel: ObservableObject {
     }
     var includedDuration: Double {
         let timeline = CMTimeRange(start: .zero, duration: CMTime(seconds: duration, preferredTimescale: 60_000))
-        return ClipExporter.merged(rallies, within: timeline).reduce(0) { $0 + $1.duration.seconds }
+        return ClipExporter.merged(exportClips(ids: nil), within: timeline).reduce(0) { $0 + $1.duration.seconds }
     }
 
     init(recoveryURL: URL? = nil) {
@@ -381,7 +382,11 @@ final class StudioModel: ObservableObject {
     func confirmBoundaries(for rally: Rally) {
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }),
               !rallies[index].excludedAsDuplicate, !rallies[index].isBoundaryConfirmed else { return }
-        recordEdit { rallies[index].boundariesConfirmed = true }
+        recordEdit {
+            let wasSuspected = needsRallyConfirmation(rallies[index])
+            rallies[index].boundariesConfirmed = true
+            if wasSuspected && clipMode == .allRallies { rallies[index].included = true }
+        }
         advanceIfReviewed(rally)
     }
 
@@ -479,6 +484,7 @@ final class StudioModel: ObservableObject {
                 calibrationRequest = nil
                 pendingExportReview = nil
                 scoringTable = nil
+                reactionSeconds = Rally.defaultReactionSeconds
                 undoStack.removeAll()
                 redoStack.removeAll()
                 editorPane = .rallies
@@ -499,6 +505,9 @@ final class StudioModel: ObservableObject {
                     scoringTable = project.table
                     sensitivity = project.sensitivity
                     rallyGap = project.rallyGap
+                    reactionSeconds = project.reactionSeconds.map {
+                        min(Rally.reactionOptions.upperBound, max(Rally.reactionOptions.lowerBound, $0))
+                    } ?? Rally.defaultReactionSeconds
                     setPlaybackRate(project.playbackRate ?? 1)
                     autoAdvanceReview = project.autoAdvanceReview ?? true
                     timelineWindow = project.timelineWindow
@@ -718,10 +727,20 @@ final class StudioModel: ObservableObject {
             }
             return candidate
         }
+        let scopedEnds = analysisScopes(duration: duration, ranges: analysisRanges, gameStarts: scoreboard.gameStarts)
+        let ordered = (kept + fresh).sorted { $0.start < $1.start }
+        let adjusted = ordered.enumerated().map { index, item in
+            guard !item.keepsTimingOnAnalysis else { return item }
+            let next = index + 1 < ordered.count ? ordered[index + 1].start : duration
+            var rally = item
+            let limit = reactionLimit(for: rally, nextStart: next, scopes: scopedEnds)
+            rally.extendForReaction(to: min(limit, rally.pointTime + reactionSeconds))
+            return rally
+        }
         recordEdit {
             for old in unmatched { scoreboard.removeReview(for: old) }
-            for clip in fresh { scoreboard.updateReviewTime(for: clip) }
-            rallies = (kept + fresh).sorted { $0.start < $1.start }
+            for clip in adjusted where !clip.keepsTimingOnAnalysis { scoreboard.updateReviewTime(for: clip) }
+            rallies = adjusted
             if selection == nil { selectedID = rallies.first?.id }
             if let selection { reviewGameStart = scoreboard.gameID(at: selection.pointTime) }
             applyModeSelection()
@@ -732,7 +751,8 @@ final class StudioModel: ObservableObject {
                 status = "未检出完整轨迹或清晰击球声。可查看球台标记，或手动添加片段。"
             } else {
                 let verified = fresh.count(where: \.visualVerified)
-                status = "画面候选 \(verified) 段，声音候选 \(fresh.count - verified) 段。请先核对回合边界。"
+                let suspected = fresh.count(where: needsRallyConfirmation)
+                status = "完整球路 \(verified) 段，声音候选 \(fresh.count - verified) 段。\(suspected) 段证据较弱，待确认。"
             }
         } else if candidates.isEmpty {
             status = "没有找到清晰的击球声。可以提高灵敏度，或手动添加片段。"
@@ -764,11 +784,11 @@ final class StudioModel: ObservableObject {
     private func applyModeSelection() {
         if clipMode == .allRallies {
             for index in rallies.indices where rallies[index].isAutomatic && !rallies[index].excludedAsDuplicate {
-                rallies[index].included = true
+                rallies[index].included = canExportRally(rallies[index])
             }
             return
         }
-        let top = Set(rallies.filter { $0.isAutomatic && $0.isHighlightCandidate && !$0.excludedAsDuplicate }.sorted {
+        let top = Set(rallies.filter { $0.isAutomatic && $0.isHighlightCandidate && canExportRally($0) }.sorted {
             $0.score == $1.score ? $0.start < $1.start : $0.score > $1.score
         }.prefix(10).map(\.id))
         for index in rallies.indices where rallies[index].isAutomatic {
@@ -777,14 +797,14 @@ final class StudioModel: ObservableObject {
     }
 
     func selectAll() {
-        let include = rallies.contains { !$0.included && !$0.excludedAsDuplicate }
+        let include = rallies.contains { !$0.included && canExportRally($0) }
         recordEdit {
-            for index in rallies.indices where !rallies[index].excludedAsDuplicate { rallies[index].included = include }
+            for index in rallies.indices where canExportRally(rallies[index]) { rallies[index].included = include }
         }
     }
 
     func toggle(_ id: UUID) {
-        guard let index = rallies.firstIndex(where: { $0.id == id }), !rallies[index].excludedAsDuplicate else { return }
+        guard let index = rallies.firstIndex(where: { $0.id == id }), canExportRally(rallies[index]) else { return }
         recordEdit { rallies[index].included.toggle() }
     }
 
@@ -909,6 +929,38 @@ final class StudioModel: ObservableObject {
         trimRally(rally.id, to: AnalysisRange(start: from, end: to))
     }
 
+    private func reactionLimit(for rally: Rally, nextStart: Double, scopes: [AnalysisRange]) -> Double {
+        let point = rally.pointTime
+        let gameEnd = scoreboard.gameStarts.first { $0 > point } ?? duration
+        let scopeEnd = scopes.first { $0.start <= point && point < $0.end }?.end ?? duration
+        return min(duration, nextStart, gameEnd, scopeEnd)
+    }
+
+    private var selectionReactionLimit: Double? {
+        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == selectedID }),
+              !rallies[index].excludedAsDuplicate else { return nil }
+        let next = index + 1 < rallies.count ? rallies[index + 1].start : duration
+        let scopes = analysisScopes(duration: duration, ranges: analysisRanges, gameStarts: scoreboard.gameStarts)
+        return reactionLimit(for: rallies[index], nextStart: next, scopes: scopes)
+    }
+
+    var canExtendSelectionReaction: Bool {
+        guard let selection, let limit = selectionReactionLimit else { return false }
+        return limit - selection.end >= frameStep
+    }
+
+    func extendSelectionReaction() {
+        guard canExtendSelectionReaction, let limit = selectionReactionLimit,
+              let index = rallies.firstIndex(where: { $0.id == selectedID }) else { return }
+        let oldEnd = rallies[index].end
+        let newEnd = min(limit, oldEnd + 0.5)
+        recordEdit {
+            rallies[index].extendForReaction(to: newEnd)
+            rallies[index].timingEdited = true
+        }
+        status = String(format: "已保留回合后 %.2f 秒画面和原声。", newEnd - oldEnd)
+    }
+
     func trimRally(_ id: UUID, to bounds: AnalysisRange) {
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == id }),
               bounds.start >= 0, bounds.end <= duration,
@@ -983,7 +1035,8 @@ final class StudioModel: ObservableObject {
         let previous = adjacentRally(offset: -1)
         recordEdit {
             if selection.isAutomatic {
-                rejectedRallies.append(RallyExclusion(start: selection.start, end: selection.end, point: selection.pointTime))
+                rejectedRallies.append(RallyExclusion(start: selection.start, end: selection.endWithoutReaction,
+                                                      point: selection.pointTime))
             }
             scoreboard.removeReview(for: selection)
             rallies.removeAll { $0.id == selection.id }
@@ -1205,7 +1258,7 @@ final class StudioModel: ObservableObject {
         scoringGame = nil
         let candidates = rallies.filter {
             (selectedGame == nil || scoreboard.gameID(at: $0.pointTime) == selectedGame) &&
-                !scoreboard.isNonPoint($0) && scoreboard.award(for: $0)?.automatic != false
+                !needsRallyConfirmation($0) && !scoreboard.isNonPoint($0) && scoreboard.award(for: $0)?.automatic != false
         }
         guard !candidates.isEmpty else {
             status = rallies.isEmpty ? "先剪出回合，再开始自动判分。" : "当前回合已经全部确认。"
@@ -1285,7 +1338,9 @@ final class StudioModel: ObservableObject {
         let point: Double
 
         func matches(_ clip: Rally) -> Bool {
-            abs(point - clip.pointTime) <= 0.45 && min(end, clip.end) - max(start, clip.start) >= clip.duration * 0.70
+            let trimmedEnd = clip.endWithoutReaction
+            return abs(point - clip.pointTime) <= 0.45 &&
+                min(end, trimmedEnd) - max(start, clip.start) >= (trimmedEnd - clip.start) * 0.70
         }
     }
 
@@ -1312,6 +1367,7 @@ final class StudioModel: ObservableObject {
         let useVideo: Bool
         let sensitivity: Double
         let rallyGap: Double
+        let reactionSeconds: Double?
         let playbackRate: Float?
         let autoAdvanceReview: Bool?
         let timelineWindow: AnalysisRange?
@@ -1347,7 +1403,8 @@ final class StudioModel: ObservableObject {
         let snapshot = Project(schema: 1, source: source, bookmark: sourceBookmark, edit: editSnapshot,
                                page: page, resumePage: resumePage, position: position, reviewGame: reviewGameStart,
                                table: scoringTable, useVideo: useVideoForRallies, sensitivity: sensitivity,
-                               rallyGap: rallyGap, playbackRate: playbackRate, autoAdvanceReview: autoAdvanceReview,
+                               rallyGap: rallyGap, reactionSeconds: reactionSeconds, playbackRate: playbackRate,
+                               autoAdvanceReview: autoAdvanceReview,
                                timelineWindow: timelineWindow, savedFile: savedFile)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -1482,9 +1539,16 @@ final class StudioModel: ObservableObject {
         supplementsScore = edit.supplementsScore
     }
 
+    func needsRallyConfirmation(_ clip: Rally) -> Bool {
+        useVideoForRallies && clip.isAutomatic && !clip.isBoundaryConfirmed && !clip.visualVerified &&
+            (clip.softAudioRecovery == true || clip.impulseCount <= 2)
+    }
+
+    func canExportRally(_ clip: Rally) -> Bool { !clip.excludedAsDuplicate && !needsRallyConfirmation(clip) }
+
     func exportClips(ids: Set<UUID>?) -> [Rally] {
         rallies.compactMap { clip in
-            guard !clip.excludedAsDuplicate, ids?.contains(clip.id) ?? clip.included else { return nil }
+            guard canExportRally(clip), ids?.contains(clip.id) ?? clip.included else { return nil }
             var chosen = clip
             chosen.included = true
             return chosen

@@ -251,7 +251,7 @@ enum PointDetector {
         var inferred: [UUID: MatchSide] = [:]
         for (index, rally) in rallies.enumerated() {
             try Task.checkCancellation()
-            let scoringTime = rally.visualVerified || rally.lastImpact != nil ? rally.pointTime : rally.end
+            let scoringTime = rally.visualVerified || rally.lastImpact != nil ? rally.pointTime : rally.endWithoutReaction
             let start = max(rally.start, scoringTime - 3.2)
             let end = min(duration, scoringTime + 0.52)
             if end - start >= 0.38 {
@@ -531,7 +531,7 @@ enum PointDetector {
             refined.append(Rally(start: safeStart, end: safeEnd,
                                  score: min(90, (last - first) * 5 + Double(hits.count) * 2.6),
                                  impulseCount: hits.count, isHighlightCandidate: hits.count >= 3,
-                                 lastImpact: last, detectedImpacts: Array(hits)))
+                                 lastImpact: last, detectedImpacts: Array(hits), softAudioRecovery: true))
         }
         return refined.sorted { $0.start < $1.start }
     }

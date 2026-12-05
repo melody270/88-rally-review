@@ -915,9 +915,16 @@ private struct StudioView: View {
                 Text(String(format: "%.1f 秒", model.rallyGap)).monospacedDigit().fixedSize()
             }
             .help("同一回合被切碎时调长，两球被连在一起时调短，再点「开始自动剪辑」。")
+            HStack(spacing: 10) {
+                Text("回合后保留")
+                Slider(value: $model.reactionSeconds, in: Rally.reactionOptions, step: 0.1)
+                    .accessibilityLabel("回合后保留时间")
+                Text(String(format: "%.1f 秒", model.reactionSeconds)).monospacedDigit().fixedSize()
+            }
+            .help("自动剪辑时，尽量在回合结束后保留这段时间的画面和原声。遇到下一球、分局或选段结尾时提前停。")
             if !model.rallies.isEmpty {
                 HStack {
-                    Button(model.rallies.contains { !$0.included && !$0.excludedAsDuplicate } ? "全选全部局" : "取消全选") { model.selectAll() }
+                    Button(model.rallies.contains { !$0.included && model.canExportRally($0) } ? "全选全部局" : "取消全选") { model.selectAll() }
                     Button("按模式勾选") { model.resetModeSelection() }
                         .disabled(!model.rallies.contains(where: \.isAutomatic))
                 }
@@ -928,23 +935,26 @@ private struct StudioView: View {
 
     private func row(_ rally: Rally, number: Int, needsReview: Bool) -> some View {
         let step = model.reviewStep(for: rally)
+        let eligible = model.canExportRally(rally)
+        let chosen = rally.included && eligible
         let winner = model.scoreboard.award(for: rally).flatMap { award in
             award.automatic ? nil : (award.winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
         }
         return HStack(spacing: 8) {
             Button { model.toggle(rally.id) } label: {
-                Image(systemName: rally.included ? "checkmark.square.fill" : "square")
-                    .foregroundStyle(rally.included ? accent : .secondary)
+                Image(systemName: chosen ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(chosen ? accent : .secondary)
                     .frame(width: 22, height: 28)
             }
             .buttonStyle(.plain)
-            .disabled(rally.excludedAsDuplicate)
-            .accessibilityLabel(rally.included ? "从成片移除" : "加入成片")
+            .disabled(!eligible)
+            .accessibilityLabel(chosen ? "从成片移除" : "加入成片")
             Button { model.select(rally) } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("\(number). \(formatTime(rally.start))  –  \(formatTime(rally.end))")
                         .font(.system(.callout, design: .monospaced))
-                    Label(step.title(for: rally), systemImage: step.symbol)
+                    Label(step == .boundaries && model.needsRallyConfirmation(rally)
+                          ? "疑似回合 · 待确认" : step.title(for: rally), systemImage: step.symbol)
                         .font(.caption2.weight(.medium)).foregroundStyle(step.tint)
                         .lineLimit(1)
                     if let winner { Text("\(winner)得分").font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
@@ -968,7 +978,7 @@ private struct StudioView: View {
                     in: RoundedRectangle(cornerRadius: 6))
         .contextMenu {
             Button("仅导出此回合…") { model.requestExport(.combined, ids: [rally.id]) }
-                .disabled(rally.excludedAsDuplicate || model.operation != nil)
+                .disabled(!eligible || model.operation != nil)
         }
     }
 
@@ -1014,6 +1024,9 @@ private struct StudioView: View {
                     boundary("入点", seconds: rally.start, start: true)
                     boundary("出点", seconds: rally.end, start: false)
                     HStack {
+                        Button("尾巴 +0.5 秒") { model.extendSelectionReaction() }
+                            .disabled(!model.canExtendSelectionReaction)
+                            .help("多保留半秒表情和原声，直到下一球、分局或选段结尾")
                         Button("从播放点拆分") { model.splitSelection() }.disabled(!model.canSplitSelection)
                     }
                 }
