@@ -1712,7 +1712,7 @@ final class StudioModel: ObservableObject {
         }
         let board = scoreboard
         let cards = analysis ? MatchAnalysis(board: board, rallies: selection, game: nil).videoCards(board: board) : []
-        if analysis && cards.count != 2 { errorMessage = "生成分析片尾失败"; return }
+        if analysis && cards.isEmpty { errorMessage = "生成分析片尾失败"; return }
         let turns = board.serviceSpans(for: rallies)
         let crop = crop
         player.pause()

@@ -376,13 +376,14 @@ extension MatchAnalysis {
 
 private struct StageComparison: View {
     let games: [MatchAnalysis.StageGame]
+    var stages = ReviewStroke.allCases
     var body: some View {
         Grid(alignment:.leading,horizontalSpacing:15,verticalSpacing:4) {
             GridRow {
                 Text("结束拍次")
                 ForEach(games,id:\.number) { Text("第\($0.number)局").bold() }
             }
-            ForEach(ReviewStroke.allCases.filter { stage in games.contains { let t = $0.tally(stage); return t.won + t.lost > 0 } },id:\.self) { stage in
+            ForEach(stages.filter { stage in games.contains { let t = $0.tally(stage); return t.won + t.lost > 0 } },id:\.self) { stage in
                 GridRow {
                     Text(stage.rawValue)
                     ForEach(games,id:\.number) { game in
@@ -401,33 +402,58 @@ extension MatchAnalysis {
         let side = board.markedPlayer ?? .right, player = players[side] ?? Player()
         let losses = Dictionary(grouping: player.losses, by: { $0.key.stage }).mapValues { $0.reduce(0) { $0 + $1.value } }
         let peak = ReviewStroke.allCases.filter { losses[$0] != nil }.max { losses[$0,default:0] < losses[$1,default:0] }
-        let rounds = Array(stageGames(board,side).suffix(2))
-        let turns = board.games.enumerated().compactMap { i,g -> String? in
-            guard let rates = gameRates[g.id]?[side] else { return nil }
-            return "第\(i+1)局　发 \(rates.serve.label)　接 \(rates.receive.label)"
+        let allGames = stageGames(board,side)
+        let pairs = allGames.count < 2 ? [allGames] : zip(allGames,allGames.dropFirst()).map { [$0,$1] }
+        enum Page {
+            case stages([StageGame], [ReviewStroke])
+            case service([StageGame])
+            case training
         }
-        return [false,true].compactMap { drill in
+        var pages: [Page] = []
+        for pair in pairs {
+            let stages = ReviewStroke.allCases.filter { stage in pair.contains { let t = $0.tally(stage); return t.won + t.lost > 0 } }
+            for start in stride(from:0,to:max(1,stages.count),by:5) {
+                pages.append(.stages(pair,Array(stages.dropFirst(start).prefix(5))))
+            }
+            if allGames.count > 2, pair.contains(where: { gameRates[board.games[$0.number-1].id]?[side] != nil }) {
+                pages.append(.service(pair))
+            }
+        }
+        pages.append(.training)
+        func rates(_ game: StageGame) -> String {
+            let r = gameRates[board.games[game.number-1].id]?[side] ?? GameRate()
+            return "第\(game.number)局　发 \(r.serve.label)　接 \(r.receive.label)"
+        }
+        var cards: [CGImage] = []
+        for page in pages {
             let view = VStack(alignment:.leading,spacing:14) {
                 HStack { Text("88  复盘台"); Spacer(); Text((side == .left ? board.leftName : board.rightName) + " ／ 赛后复盘") }.font(.system(size:22,weight:.bold)).foregroundStyle(yellow)
                 Divider().overlay(yellow)
-                Text(drill ? "下次怎么练" : "关键得失分").font(.system(size:56,weight:.heavy))
-                if drill {
+                switch page {
+                case .training:
+                    Text("下次怎么练").font(.system(size:56,weight:.heavy))
                     if peak == .later {
                         Text("先挡固定点，再接随机第二板").foregroundStyle(yellow)
                         Text("每组 10 球。分开记：第一板挡回几次，连续两板都挡回几次。").font(.system(size:35,weight:.medium))
                     } else if let tip = player.ranked(player.losses).first(where: { $0.key.stage == peak }) { Text(tip.key.drill) }
                     else { Text("补标失分拍次后再确定训练重点。") }
-                    ForEach(Array(turns.suffix(2)),id:\.self) { Text($0).font(.system(size:23)) }
-                } else {
-                    StageComparison(games:rounds).font(.system(size:29,weight:.medium))
+                    if allGames.count <= 2 { ForEach(allGames,id:\.number) { Text(rates($0)).font(.system(size:23)) } }
+                case .service(let rounds):
+                    Text("发接发变化").font(.system(size:56,weight:.heavy))
+                    ForEach(rounds,id:\.number) { Text(rates($0)).font(.system(size:36,weight:.medium)) }
+                case .stages(let rounds,let stages):
+                    Text("关键得失分").font(.system(size:56,weight:.heavy))
+                    StageComparison(games:rounds,stages:stages).font(.system(size:29,weight:.medium))
                     if rounds.count == 2, let change = Self.stageChange(rounds[0],rounds[1]) {
                         Text(change).font(.system(size:31,weight:.bold)).foregroundStyle(yellow)
                     }
                 }
             }.font(.system(size:40,weight:.bold)).foregroundStyle(.white).padding(46).frame(width:960,height:540,alignment:.leading).background(navy).environment(\.colorScheme,.dark)
             let renderer = ImageRenderer(content:view); renderer.scale = 2
-            return renderer.cgImage
+            guard let image = renderer.cgImage else { return [] }
+            cards.append(image)
         }
+        return cards
     }
 }
 
