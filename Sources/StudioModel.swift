@@ -1152,8 +1152,9 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    func setPlayerProfiles(left: PlayerProfile, right: PlayerProfile) {
+    func setPlayerProfiles(left: PlayerProfile, right: PlayerProfile, match: MatchDetails? = nil) {
         recordEdit {
+            if let match { scoreboard.matchDetails = match == MatchDetails() ? nil : match }
             scoreboard.leftProfile = left == PlayerProfile() ? nil : left
             scoreboard.rightProfile = right == PlayerProfile() ? nil : right
         }

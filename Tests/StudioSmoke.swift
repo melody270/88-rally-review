@@ -501,7 +501,8 @@ struct StudioSmoke {
         }
         model.setPlaybackRate(1.5)
         let profile = PlayerProfile(style: "削球", forehand: "反胶", backhand: "长胶", rating: "开球网 1750")
-        model.setPlayerProfiles(left: PlayerProfile(), right: profile)
+        let match = MatchDetails(platform: "爱聚网", division: "U1799", stage: .knockout, leftEntryRating: "1695", rightEntryRating: "1602")
+        model.setPlayerProfiles(left: PlayerProfile(), right: profile, match: match)
         model.setLossStage(.third, for: rally)
         model.autoAdvanceReview = false
         model.reactionSeconds = 1.8
@@ -523,7 +524,7 @@ struct StudioSmoke {
               reopened.selection?.isBoundaryConfirmed == true,
               !reopened.autoAdvanceReview,
               reopened.playbackRate == 1.5, reopened.reactionSeconds == 1.8, reopened.useVisualServeDetection,
-              reopened.scoreboard.rightProfile == profile,
+              reopened.scoreboard.rightProfile == profile, reopened.scoreboard.matchDetails == match,
               reopened.timelineWindow == model.timelineWindow, abs(reopened.position - cue) < 0.1 else {
             throw StateError("opening a saved project restores crop, games, clips, scores, selection and timeline")
         }

@@ -106,6 +106,19 @@ struct GamePoints: Equatable, Codable, Sendable {
     var right = 0
 }
 
+enum TournamentStage: String, CaseIterable, Codable, Sendable {
+    case group = "小组赛", knockout = "淘汰赛", qualifying = "资格赛", placement = "排位赛", other = "其他"
+}
+
+struct MatchDetails: Equatable, Codable, Sendable {
+    var platform = ""
+    var eventURL = ""
+    var division = ""
+    var stage: TournamentStage?
+    var leftEntryRating = ""
+    var rightEntryRating = ""
+}
+
 struct PlayerProfile: Equatable, Codable, Sendable {
     var style = ""
     var forehand = ""
@@ -166,6 +179,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         return nil
     }
     var firstGameLeftPlayer: MatchSide?
+    var matchDetails: MatchDetails?
     var leftProfile: PlayerProfile?
     var rightProfile: PlayerProfile?
     var format: MatchFormat = .singleGame
@@ -483,8 +497,21 @@ enum ScoreboardRendering {
             context.addLines(between: [CGPoint(x: 172,y: 0), CGPoint(x: 192,y: 56), CGPoint(x: 353,y: 56), CGPoint(x: 333,y: 0)])
             context.closePath()
             context.fillPath()
-            context.setFillColor(CGColor(red: 0.59, green: 0.79, blue: 1, alpha: 0.5))
-            for x in [20, 372] { context.fill(CGRect(x: x, y: 54, width: 128, height: 1)) }
+            let edge = color(162, 206, 255)
+            if let glow = CGGradient(colorsSpace: colorSpace, colors: [
+                edge.copy(alpha: 0.65)!, edge.copy(alpha: 0)!
+            ] as CFArray, locations: [0, 1]) {
+                for x: CGFloat in [84, 436] {
+                    for depth: CGFloat in [12, 1.8] {
+                        context.saveGState()
+                        context.translateBy(x: x, y: 55)
+                        context.scaleBy(x: 78, y: depth)
+                        context.drawRadialGradient(glow, startCenter: .zero, startRadius: 0,
+                                                   endCenter: .zero, endRadius: 1, options: [])
+                        context.restoreGState()
+                    }
+                }
+            }
             var italic = CGAffineTransform(a: 1,b: 0,c: 0.13,d: 1,tx: 0,ty: 0)
             let nameFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 23, &italic)
             let pointsFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 31, &italic)
