@@ -58,6 +58,32 @@ struct MatchAnalysis {
         var serve = Rate()
         var receive = Rate()
     }
+    struct StageGame {
+        let number: Int
+        let stats: Player
+        func tally(_ stage: ReviewStroke) -> (won: Int, lost: Int) {
+            (stats.wins.filter { $0.key.stage == stage }.values.reduce(0,+),
+             stats.losses.filter { $0.key.stage == stage }.values.reduce(0,+))
+        }
+    }
+    var gameTechniques: [Double: [MatchSide: Player]] = [:]
+
+    func stageGames(_ board: Scoreboard, _ side: MatchSide) -> [StageGame] {
+        board.games.enumerated().compactMap { index, game in
+            guard sequences[game.id] != nil else { return nil }
+            return StageGame(number: index + 1, stats: gameTechniques[game.id]?[side] ?? Player())
+        }
+    }
+
+    static func stageChange(_ first: StageGame, _ second: StageGame) -> String? {
+        let differences = ReviewStroke.allCases.map { stage in
+            let a = first.tally(stage), b = second.tally(stage)
+            return (stage, (b.won-b.lost) - (a.won-a.lost))
+        }
+        guard let minimum = differences.map({ $0.1 }).min(), minimum < 0 else { return nil }
+        let names = differences.filter { $0.1 == minimum }.map { $0.0.rawValue }.joined(separator:"、")
+        return "\(names)净得分比第\(first.number)局少 \(-minimum) 分"
+    }
     var gameRates: [Double: [MatchSide: GameRate]] = [:]
 
     func changes(board: Scoreboard, side: MatchSide) -> [String] {
@@ -100,6 +126,8 @@ struct MatchAnalysis {
                     }
                     guard let review, review.stroke != .unclear else { continue }
                     let technique = Technique(stage: review.stroke, scene: review.scenario == "只记拍次" ? nil : review.scenario)
+                    if won { gameTechniques[id,default: [:]][side,default:Player()].wins[technique,default:0] += 1 }
+                    else { gameTechniques[id,default: [:]][side,default:Player()].losses[technique,default:0] += 1 }
                     if won { players[side, default: Player()].wins[technique, default: 0] += 1 }
                     else { players[side, default: Player()].losses[technique, default: 0] += 1 }
                 }
@@ -177,6 +205,12 @@ struct MatchAnalysisPane: View {
                         }
                         if !player.losses.isEmpty || !player.wins.isEmpty {
                             stageProfile(player)
+                        }
+                        let rounds = report.stageGames(board,side)
+                        if !rounds.isEmpty {
+                            Text("逐局拍次对比").bold()
+                            ScrollView(.horizontal) { StageComparison(games:rounds) }
+                            if rounds.count >= 2, let change = MatchAnalysis.stageChange(rounds[rounds.count-2], rounds[rounds.count-1]) { Text(change).font(.caption.bold()) }
                         }
                         observations(player, won: true)
                         observations(player, won: false)
@@ -340,14 +374,34 @@ extension MatchAnalysis {
     }
 }
 
+private struct StageComparison: View {
+    let games: [MatchAnalysis.StageGame]
+    var body: some View {
+        Grid(alignment:.leading,horizontalSpacing:15,verticalSpacing:4) {
+            GridRow {
+                Text("结束拍次")
+                ForEach(games,id:\.number) { Text("第\($0.number)局").bold() }
+            }
+            ForEach(ReviewStroke.allCases.filter { stage in games.contains { let t = $0.tally(stage); return t.won + t.lost > 0 } },id:\.self) { stage in
+                GridRow {
+                    Text(stage.rawValue)
+                    ForEach(games,id:\.number) { game in
+                        let t = game.tally(stage)
+                        Text("\(t.won) 得　\(t.lost) 失").monospacedDigit()
+                    }
+                }
+            }
+        }
+    }
+}
+
 extension MatchAnalysis {
     @MainActor func videoCards(board: Scoreboard) -> [CGImage] {
         let navy = Color(red:0.06,green:0.15,blue:0.25), yellow = Color(red:1,green:0.82,blue:0.43)
         let side = board.markedPlayer ?? .right, player = players[side] ?? Player()
         let losses = Dictionary(grouping: player.losses, by: { $0.key.stage }).mapValues { $0.reduce(0) { $0 + $1.value } }
         let peak = ReviewStroke.allCases.filter { losses[$0] != nil }.max { losses[$0,default:0] < losses[$1,default:0] }
-        let wins = Dictionary(grouping: player.wins, by: { $0.key.scene ?? $0.key.stage.rawValue }).mapValues { $0.reduce(0) { $0 + $1.value } }
-        let best = wins.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.first
+        let rounds = Array(stageGames(board,side).suffix(2))
         let turns = board.games.enumerated().compactMap { i,g -> String? in
             guard let rates = gameRates[g.id]?[side] else { return nil }
             return "第\(i+1)局　发 \(rates.serve.label)　接 \(rates.receive.label)"
@@ -363,10 +417,12 @@ extension MatchAnalysis {
                         Text("每组 10 球。分开记：第一板挡回几次，连续两板都挡回几次。").font(.system(size:35,weight:.medium))
                     } else if let tip = player.ranked(player.losses).first(where: { $0.key.stage == peak }) { Text(tip.key.drill) }
                     else { Text("补标失分拍次后再确定训练重点。") }
+                    ForEach(Array(turns.suffix(2)),id:\.self) { Text($0).font(.system(size:23)) }
                 } else {
-                    if let best { Text("得分　" + best.key + "　" + String(best.value) + " 分") }
-                    if let peak { Text("失分　" + peak.rawValue + "　" + String(losses[peak,default:0]) + " 分").foregroundStyle(yellow) }
-                    ForEach(Array(turns.suffix(2)),id:\.self) { Text($0).font(.system(size:28,weight:.medium)) }
+                    StageComparison(games:rounds).font(.system(size:29,weight:.medium))
+                    if rounds.count == 2, let change = Self.stageChange(rounds[0],rounds[1]) {
+                        Text(change).font(.system(size:31,weight:.bold)).foregroundStyle(yellow)
+                    }
                 }
             }.font(.system(size:40,weight:.bold)).foregroundStyle(.white).padding(46).frame(width:960,height:540,alignment:.leading).background(navy).environment(\.colorScheme,.dark)
             let renderer = ImageRenderer(content:view); renderer.scale = 2
@@ -451,6 +507,26 @@ extension MatchAnalysis {
                 }
                 if let weak, weak.2 > 0 {
                     Text("\(weak.0.rawValue)丢了 \(weak.2) 分，占全部 \(opponent.points) 个失分的 \(100*weak.2/max(1,opponent.points))%。").bold().fixedSize(horizontal:false,vertical:true)
+                }
+                Divider()
+                section("每局得失分对照")
+                let rounds = stageGames(board,side)
+                ForEach(rounds.indices,id:\.self) { i in
+                    let g = rounds[i]
+                    Text("第\(g.number)局").font(.title2.bold())
+                    ForEach(ReviewStroke.allCases.filter { let t = g.tally($0); return t.won+t.lost > 0 },id:\.self) { stage in
+                        let count = g.tally(stage)
+                        VStack(alignment:.leading,spacing:4) {
+                            HStack { Text(stage.rawValue).bold(); Spacer(); Text("\(count.won) 得　\(count.lost) 失").bold() }
+                            ForEach([true,false],id:\.self) { won in
+                                let entries = g.stats.ranked(won ? g.stats.wins : g.stats.losses).filter { $0.key.stage == stage }
+                                if !entries.isEmpty {
+                                    Text((won ? "得 · " : "失 · ") + entries.map { ($0.key.scene ?? "只记拍次") + " ×" + String($0.value) }.joined(separator:"、")).font(.callout)
+                                }
+                            }
+                        }
+                    }
+                    if i > 0, let change = Self.stageChange(rounds[i-1],g) { Text(change).bold() }
                 }
                 Divider()
                 section("能拿分的球")
