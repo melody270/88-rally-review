@@ -329,6 +329,7 @@ struct StudioSmoke {
             throw StateError("a standalone score cue can move to a new source time")
         }
         try await checkGameReview(match)
+        try await checkSequentialReview(directory.appendingPathComponent("short-match.mp4"))
         try await checkProjectLifecycle(match, in: directory)
         let trimModel = StudioModel()
         trimModel.requestImport(match)
@@ -377,6 +378,67 @@ struct StudioSmoke {
         print("PASS: trim handles, multiple ranges, undo/redo, import steps, and clipping/scoring")
     }
 
+    static func checkSequentialReview(_ source: URL) async throws {
+        let model = StudioModel()
+        model.requestImport(source)
+        try await waitForIdle(model)
+        model.openCrop()
+        model.openGameSetup()
+        model.enterEditor()
+        model.setClipMode(.allRallies)
+        model.analyze()
+        try await waitForIdle(model)
+        let originals = model.rallies
+        guard originals.count == 4 else { throw StateError("expected four review candidates") }
+        let first = originals[0], second = originals[1], third = originals[2], fourth = originals[3]
+        model.select(third)
+        model.startRallyReview()
+        model.confirmBoundaries(for: first)
+        model.markWinner(.left, for: first)
+        guard model.selection?.id == first.id, model.selection.map(model.reviewStep(for:)) == .lossStage else {
+            throw StateError("review starts from the earliest candidate and waits for all three checks")
+        }
+        model.setLossStage(.third, for: first)
+        guard model.selection?.id == second.id, model.position == second.start,
+              model.rallies.first.map(model.reviewStep(for:)) == .complete else {
+            throw StateError("completing a rally selects and seeks the following candidate")
+        }
+        model.select(third)
+        let gap = AnalysisRange(start: third.end, end: fourth.start)
+        guard model.gapForMissingRally == gap else { throw StateError("gap after the selected rally") }
+        model.scrubTimeline(to: (gap.start + gap.end) / 2)
+        guard model.selection == nil, model.gapForMissingRally == gap else { throw StateError("the playhead can target a gap") }
+        model.insertMissingRally()
+        guard let inserted = model.selection, inserted.start == gap.start, inserted.end == gap.end,
+              model.rallies.map(\.id) == [first.id, second.id, third.id, inserted.id, fourth.id],
+              model.reviewStep(for: inserted) == .boundaries, model.scoreboard.award(for: inserted) == nil else {
+            throw StateError("inserting a missing rally uses the empty interval and leaves neighbors intact")
+        }
+        model.confirmBoundaries(for: inserted)
+        model.markWinner(.right, for: inserted)
+        model.setLossStage(.receive, for: inserted)
+        guard model.selection?.id == fourth.id, model.position == fourth.start else {
+            throw StateError("inserted rallies participate in chronological auto-advance")
+        }
+        model.undoEdit()
+        guard model.selection?.id == inserted.id, model.position == inserted.start,
+              model.selection.map(model.reviewStep(for:)) == .lossStage else {
+            throw StateError("undo returns to the rally whose last check was undone")
+        }
+        model.redoEdit()
+        guard model.selection?.id == fourth.id else { throw StateError("redo restores the next selection") }
+        model.setNonPoint(fourth, ignored: true)
+        guard model.selection?.id == fourth.id, model.nextRallyToReview == nil, model.needsReview(second),
+              model.firstRallyToReview?.id == second.id else { throw StateError("auto-advance never wraps past the end") }
+
+        model.autoAdvanceReview = false
+        model.select(second)
+        model.setNonPoint(second, ignored: true)
+        guard model.selection?.id == second.id, model.nextRallyToReview?.id == third.id else {
+            throw StateError("auto-advance can be disabled without disabling manual navigation")
+        }
+    }
+
     static func checkProjectLifecycle(_ source: URL, in directory: URL) async throws {
         let recovery = directory.appendingPathComponent("auto-recovery.rallyproject")
         let model = StudioModel(recoveryURL: recovery)
@@ -412,6 +474,7 @@ struct StudioSmoke {
         let profile = PlayerProfile(style: "削球", forehand: "反胶", backhand: "长胶", rating: "开球网 1750")
         model.setPlayerProfiles(left: PlayerProfile(), right: profile)
         model.setLossStage(.third, for: rally)
+        model.autoAdvanceReview = false
         model.toggle(rally.id)
         guard model.exportClips(ids: nil).count == 1,
               model.exportClips(ids: [rally.id]).map(\.id) == [rally.id],
@@ -427,6 +490,7 @@ struct StudioSmoke {
               reopened.rallies == model.rallies, reopened.scoreboard == model.scoreboard,
               reopened.crop == model.crop, reopened.selection?.id == rally.id, reopened.selection?.lossStage == .third,
               reopened.selection?.isBoundaryConfirmed == true,
+              !reopened.autoAdvanceReview,
               reopened.playbackRate == 1.5, reopened.scoreboard.rightProfile == profile,
               reopened.timelineWindow == model.timelineWindow, abs(reopened.position - cue) < 0.1 else {
             throw StateError("opening a saved project restores crop, games, clips, scores, selection and timeline")
@@ -473,6 +537,12 @@ struct StudioSmoke {
         model.confirmBoundaries(for: second)
         model.markWinner(.left, for: first)
         model.markWinner(.right, for: second)
+        model.select(first)
+        guard model.gapForMissingRally == nil else { throw StateError("a game break is not an insertion gap") }
+        model.setLossStage(.unclear, for: first)
+        guard model.selection?.id == second.id, model.reviewGame.id == games[1].id else {
+            throw StateError("sequential review continues into the next game")
+        }
         guard model.audit(for: games[0]).confirmed == GamePoints(left: 1),
               model.audit(for: games[1]).confirmed == GamePoints(right: 1) else {
             throw StateError("each game counts confirmed points independently")

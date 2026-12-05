@@ -77,6 +77,7 @@ final class StudioModel: ObservableObject {
     @Published var selectedID: UUID?
     @Published private(set) var reviewGameStart: Double = 0
     @Published var timelineWindow: AnalysisRange?
+    @Published var autoAdvanceReview = true
     @Published private(set) var projectURL: URL?
     @Published var sensitivity = 0.50
     @Published var rallyGap = RallyDetector.defaultRallyGap
@@ -341,19 +342,47 @@ final class StudioModel: ObservableObject {
         return rally.lossStage == nil ? .lossStage : .complete
     }
 
+    func needsReview(_ rally: Rally) -> Bool {
+        let step = reviewStep(for: rally)
+        return step != .complete && step != .nonPoint
+    }
+
+    var firstRallyToReview: Rally? {
+        if clipMode == .allRallies {
+            return rallies.first { scoreboard.gameID(at: $0.pointTime) >= reviewGameStart && needsReview($0) }
+        }
+        return rallies.first(where: needsReview)
+    }
+
     var nextRallyToReview: Rally? {
-        let clips = visibleRallies
-        let after = clips.firstIndex { $0.id == selectedID }.map { $0 + 1 } ?? 0
-        return (clips[after...] + clips[..<after]).first {
-            let step = reviewStep(for: $0)
-            return $0.id != selectedID && step != .complete && step != .nonPoint
+        guard let index = rallies.firstIndex(where: { $0.id == selectedID }) else { return firstRallyToReview }
+        return rallies[(index + 1)...].first(where: needsReview)
+    }
+
+    func startRallyReview() {
+        guard operation == nil, let first = firstRallyToReview else { return }
+        editorPane = .rallies
+        select(first)
+    }
+
+    private func advanceIfReviewed(_ rally: Rally) {
+        guard autoAdvanceReview, selectedID == rally.id, let completed = selection,
+              !needsReview(completed) else { return }
+        if let next = nextRallyToReview {
+            select(next)
+            status = "已核对，已定位到下一球。"
+        } else if rallies.contains(where: needsReview) {
+            status = "已核对这一球。前面还有待核对的片段。"
+        } else {
+            status = "全部回合已核对。"
         }
     }
 
     func confirmBoundaries(for rally: Rally) {
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }),
-              !rallies[index].excludedAsDuplicate else { return }
+              !rallies[index].excludedAsDuplicate, !rallies[index].isBoundaryConfirmed else { return }
         recordEdit { rallies[index].boundariesConfirmed = true }
+        advanceIfReviewed(rally)
     }
 
     func audit(for game: GameMark) -> GameAudit {
@@ -471,6 +500,7 @@ final class StudioModel: ObservableObject {
                     sensitivity = project.sensitivity
                     rallyGap = project.rallyGap
                     setPlaybackRate(project.playbackRate ?? 1)
+                    autoAdvanceReview = project.autoAdvanceReview ?? true
                     timelineWindow = project.timelineWindow
                     updatePlaybackCrop()
                     seek(to: project.position)
@@ -824,19 +854,50 @@ final class StudioModel: ObservableObject {
     }
 
     func addManual() {
-        guard showingEditor, source != nil else { return }
+        guard showingEditor, source != nil, operation == nil else { return }
         let game = scoreboard.games.last { $0.start <= position } ?? scoreboard.games[0]
         let span = gameRange(game)
         let start = min(position, max(span.start, span.end - min(1, span.duration)))
-        let rally = Rally(start: start, end: min(span.end, start + 6), score: 0, impulseCount: 0)
+        insertManual(in: AnalysisRange(start: start, end: min(span.end, start + 6)))
+        status = "已添加手动片段。拖动两个把手调整入点和出点。"
+    }
+
+    var gapForMissingRally: AnalysisRange? {
+        guard showingEditor, operation == nil else { return nil }
+        let anchor = selection?.pointTime ?? position
+        let game = scoreboard.games.last { $0.start <= anchor } ?? scoreboard.games[0]
+        let bounds = gameRange(game)
+        let clips = rallies(in: game).filter { !$0.excludedAsDuplicate }
+        let nextIndex: Int
+        if let selection {
+            guard let index = clips.firstIndex(where: { $0.id == selection.id }), index + 1 < clips.count else { return nil }
+            nextIndex = index + 1
+        } else {
+            guard let index = clips.firstIndex(where: { $0.start > position }), index > 0 else { return nil }
+            nextIndex = index
+        }
+        guard let previousEnd = clips[..<nextIndex].map(\.end).max() else { return nil }
+        let start = max(bounds.start, previousEnd)
+        let end = min(bounds.end, clips[nextIndex].start)
+        guard end - start >= Rally.minimumLength, selection != nil || position >= start else { return nil }
+        return AnalysisRange(start: start, end: end)
+    }
+
+    func insertMissingRally() {
+        guard let gap = gapForMissingRally else { return }
+        insertManual(in: gap)
+        timelineWindow = AnalysisRange(start: max(0, gap.start - 0.75), end: min(duration, gap.end + 0.75))
+        status = "已在两球之间补入片段。调整剪点后，再确认这一球。"
+    }
+
+    private func insertManual(in bounds: AnalysisRange) {
+        let rally = Rally(start: bounds.start, end: bounds.end, score: 0, impulseCount: 0)
         recordEdit {
             rallies.append(rally)
             rallies.sort { $0.start < $1.start }
-            selectedID = rally.id
-            reviewGameStart = scoreboard.gameID(at: rally.pointTime)
             editorPane = .rallies
+            select(rally)
         }
-        status = "已添加手动片段。拖动两个把手调整入点和出点。"
     }
 
     func setBoundary(start: Bool, to seconds: Double) {
@@ -997,10 +1058,13 @@ final class StudioModel: ObservableObject {
     }
 
     func setNonPoint(_ rally: Rally, ignored: Bool) {
+        guard operation == nil, rallies.contains(where: { $0.id == rally.id }) else { return }
+        let wasNonPoint = scoreboard.isNonPoint(rally)
         recordEdit {
             scoreboard.setNonPoint(rally, ignored: ignored)
             if !ignored { restoreDuplicate(rally) }
         }
+        if ignored && !wasNonPoint { advanceIfReviewed(rally) }
     }
 
     func excludeDuplicate(_ rally: Rally) {
@@ -1038,7 +1102,9 @@ final class StudioModel: ObservableObject {
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }),
               rallies[index].isBoundaryConfirmed, !scoreboard.isNonPoint(rallies[index]),
               scoreboard.award(for: rallies[index])?.automatic == false else { return }
+        let wasPending = rallies[index].lossStage == nil
         recordEdit { rallies[index].lossStage = stage }
+        if wasPending, stage != nil { advanceIfReviewed(rally) }
     }
 
     func setScoreboardPosition(_ placement: ScoreboardPosition) {
@@ -1090,11 +1156,13 @@ final class StudioModel: ObservableObject {
 
     func markWinner(_ winner: MatchSide, for rally: Rally) {
         guard operation == nil, let rally = rallies.first(where: { $0.id == rally.id }), rally.isBoundaryConfirmed else { return }
+        let wasPending = needsReview(rally)
         recordEdit {
             restoreDuplicate(rally)
             scoreboard.enabled = true
             scoreboard.setWinner(winner, for: rally, automatic: false)
         }
+        if wasPending { advanceIfReviewed(rally) }
     }
 
     func scoreAtPlayhead(_ side: MatchSide) {
@@ -1108,6 +1176,7 @@ final class StudioModel: ObservableObject {
             status = "先确认这一球的起点和终点，再记分。"
             return
         }
+        let wasPending = clip.map(needsReview) ?? false
         recordEdit {
             scoreboard.enabled = true
             if let clip {
@@ -1118,6 +1187,7 @@ final class StudioModel: ObservableObject {
                 scoreboard.adjustPoint(for: side, by: 1, at: seconds)
             }
         }
+        if let clip, wasPending { advanceIfReviewed(clip) }
     }
 
     func removeAward(_ award: PointAward) {
@@ -1178,15 +1248,19 @@ final class StudioModel: ObservableObject {
 
     func undoEdit() {
         guard canUndo, let previous = undoStack.popLast() else { return }
+        let selectedBeforeUndo = selectedID
         redoStack.append(editSnapshot)
         restore(previous)
+        if selectedID != selectedBeforeUndo, let selection { select(selection) }
         status = "已撤销上一步。"
     }
 
     func redoEdit() {
         guard canRedo, let next = redoStack.popLast() else { return }
+        let selectedBeforeRedo = selectedID
         undoStack.append(editSnapshot)
         restore(next)
+        if selectedID != selectedBeforeRedo, let selection { select(selection) }
         status = "已重做上一步。"
     }
 
@@ -1238,6 +1312,7 @@ final class StudioModel: ObservableObject {
         let sensitivity: Double
         let rallyGap: Double
         let playbackRate: Float?
+        let autoAdvanceReview: Bool?
         let timelineWindow: AnalysisRange?
         let savedFile: URL?
 
@@ -1271,7 +1346,7 @@ final class StudioModel: ObservableObject {
         let snapshot = Project(schema: 1, source: source, bookmark: sourceBookmark, edit: editSnapshot,
                                page: page, resumePage: resumePage, position: position, reviewGame: reviewGameStart,
                                table: scoringTable, useVideo: useVideoForRallies, sensitivity: sensitivity,
-                               rallyGap: rallyGap, playbackRate: playbackRate,
+                               rallyGap: rallyGap, playbackRate: playbackRate, autoAdvanceReview: autoAdvanceReview,
                                timelineWindow: timelineWindow, savedFile: savedFile)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]

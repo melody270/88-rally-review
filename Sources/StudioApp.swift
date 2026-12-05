@@ -8,6 +8,34 @@ private let canvas = Color(red: 0.93, green: 0.95, blue: 0.98)
 private let panel = Color.white
 private let line = Color(red: 0.80, green: 0.84, blue: 0.90)
 
+private extension RallyReviewStep {
+    var symbol: String {
+        switch self {
+        case .boundaries: "circle.dashed"
+        case .winner, .lossStage: "circle.lefthalf.filled"
+        case .complete: "checkmark.circle.fill"
+        case .nonPoint: "minus.circle"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .boundaries: Color(red: 0.29, green: 0.39, blue: 0.56)
+        case .winner, .lossStage: Color(red: 0.63, green: 0.36, blue: 0.10)
+        case .complete: Color(red: 0.09, green: 0.47, blue: 0.39)
+        case .nonPoint: .secondary
+        }
+    }
+
+    func title(for rally: Rally) -> String {
+        if rally.excludedAsDuplicate { return "已排除重复" }
+        if self == .boundaries { return rally.isAutomatic ? "自动候选 · 未核对" : "手动片段 · 未核对" }
+        if self == .nonPoint { return "已核对 · 不计分" }
+        if self == .complete { return "人工已核对" }
+        return rawValue
+    }
+}
+
 @main
 struct RallyStudioApp: App {
     @StateObject private var model = StudioModel()
@@ -430,10 +458,17 @@ private struct StudioView: View {
                     Text(formatTime(model.duration))
                         .monospacedDigit().foregroundStyle(.secondary)
                     if model.showingEditor {
-                        Button { model.addManual() } label: {
-                            Label("添加片段", systemImage: "plus")
+                        if model.selection == nil && model.gapForMissingRally != nil {
+                            Button { model.insertMissingRally() } label: {
+                                Label("两球间补漏球", systemImage: "plus")
+                            }
+                            .help("用两球之间的空档添加一个待核对片段")
+                        } else {
+                            Button { model.addManual() } label: {
+                                Label("添加片段", systemImage: "plus")
+                            }
+                            .disabled(model.operation != nil)
                         }
-                        .disabled(model.operation != nil)
                     }
                 }
             }
@@ -773,7 +808,9 @@ private struct StudioView: View {
                 HStack {
                     Text("回合").font(.headline)
                     Spacer()
-                    Text("\(model.visibleRallies.count) 段").font(.caption).foregroundStyle(.secondary)
+                    let clips = model.visibleRallies
+                    Text("已核对 \(clips.count { !model.needsReview($0) }) / \(clips.count)")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 if let review {
                     HStack {
@@ -799,6 +836,19 @@ private struct StudioView: View {
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     Text("待核对 · 剪点 \(review.pendingBoundaries.count)  判分 \(review.pending.count)  拍次 \(review.pendingLoss.count)")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                if !model.rallies.isEmpty {
+                    HStack {
+                        Button("开始核对") { model.startRallyReview() }
+                            .disabled(model.firstRallyToReview == nil)
+                            .help("从本局首个待核对回合开始，按录像顺序往后")
+                        Spacer(minLength: 4)
+                        Toggle("完成后自动下一球", isOn: $model.autoAdvanceReview)
+                            .toggleStyle(.checkbox)
+                    }
+                    .font(.caption)
+                    .controlSize(.small)
+                    .disabled(model.operation != nil)
                 }
                 DisclosureGroup("检测与勾选") {
                     rallyDetectionSettings
@@ -877,7 +927,11 @@ private struct StudioView: View {
     }
 
     private func row(_ rally: Rally, number: Int, needsReview: Bool) -> some View {
-        HStack(spacing: 8) {
+        let step = model.reviewStep(for: rally)
+        let winner = model.scoreboard.award(for: rally).flatMap { award in
+            award.automatic ? nil : (award.winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
+        }
+        return HStack(spacing: 8) {
             Button { model.toggle(rally.id) } label: {
                 Image(systemName: rally.included ? "checkmark.square.fill" : "square")
                     .foregroundStyle(rally.included ? accent : .secondary)
@@ -890,33 +944,12 @@ private struct StudioView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("\(number). \(formatTime(rally.start))  –  \(formatTime(rally.end))")
                         .font(.system(.callout, design: .monospaced))
-                    if rally.excludedAsDuplicate {
-                        Text("已排除重复").font(.caption2).foregroundStyle(.secondary)
-                    } else if rally.timingEdited {
-                        Text("已调整剪点").font(.caption2).foregroundStyle(.secondary)
-                    } else if rally.visualVerified {
-                        Text("画面候选").font(.caption2).foregroundStyle(.secondary)
-                    } else if !rally.isAutomatic {
-                        Text("手动片段").font(.caption2).foregroundStyle(.secondary)
-                    } else if model.useVideoForRallies {
-                        Text("声音候选 · 待核对").font(.caption2).foregroundStyle(.secondary)
-                    } else if !rally.isHighlightCandidate {
-                        Text(rally.impulseCount == 1 ? "单次击球声 · 建议预览" : "短回合")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    } else {
-                        Text("推荐分 \(Int(rally.score.rounded()))").font(.caption2).foregroundStyle(.secondary)
-                    }
+                    Label(step.title(for: rally), systemImage: step.symbol)
+                        .font(.caption2.weight(.medium)).foregroundStyle(step.tint)
+                        .lineLimit(1)
+                    if let winner { Text("\(winner)得分").font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
                     if needsReview {
                         Text("疑似重叠或跨局").font(.caption2).foregroundStyle(.orange)
-                    }
-                    if !rally.excludedAsDuplicate {
-                        let step = model.reviewStep(for: rally)
-                        let winner = model.scoreboard.award(for: rally).flatMap { award in
-                            award.automatic ? nil : (award.winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
-                        }
-                        Text(winner.map { $0 + "得分 · " + step.rawValue } ?? step.rawValue)
-                            .font(.caption2).foregroundStyle(step == .complete ? accent : Color.secondary)
-                            .lineLimit(1)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -966,6 +999,10 @@ private struct StudioView: View {
                 Text(formatTime(rally.start, precise: true) + " – " + formatTime(rally.end, precise: true))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer()
+                if model.gapForMissingRally != nil {
+                    Button("补漏球") { model.insertMissingRally() }
+                        .controlSize(.small).help("在这一球和下一球之间添加待核对的回合")
+                }
                 if model.canMergeSelection {
                     Button("合并下一段") { model.mergeSelectionWithNext() }
                         .controlSize(.small).help("同一球被切成两段时使用")
@@ -1846,16 +1883,26 @@ private struct RallyEditTimeline: View {
         let bounds = clipBounds(clip)
         let startX = rail.x(bounds.start), endX = rail.x(bounds.end)
         let selected = model.selectedID == clip.id
+        let step = model.reviewStep(for: clip)
         return ZStack(alignment: .topLeading) {
             Button {
                 model.select(clip)
             } label: {
                 RoundedRectangle(cornerRadius: 3)
-                    .fill(clip.included ? accent.opacity(selected ? 0.86 : 0.48) : Color.gray.opacity(0.35))
-                    .overlay { if selected { RoundedRectangle(cornerRadius: 3).strokeBorder(accent, lineWidth: 1) } }
+                    .fill(step.tint.opacity(clip.included ? (selected ? 0.88 : 0.36) : 0.12))
                     .overlay {
-                        if let number, endX - startX >= 30 {
-                            Text("\(number)").font(.caption.weight(.semibold)).monospacedDigit()
+                        RoundedRectangle(cornerRadius: 3)
+                            .strokeBorder(selected ? accent : step.tint.opacity(0.62),
+                                          style: StrokeStyle(lineWidth: selected ? 1.5 : 1,
+                                                             dash: step == .boundaries ? [3, 2] : []))
+                    }
+                    .overlay {
+                        if endX - startX >= 31 {
+                            HStack(spacing: 3) {
+                                Image(systemName: step.symbol)
+                                if let number, endX - startX >= 44 { Text("\(number)").monospacedDigit() }
+                            }
+                                .font(.caption2.weight(.semibold))
                                 .foregroundStyle(selected && clip.included ? Color.white : Color.primary)
                                 .allowsHitTesting(false)
                         }
@@ -1864,7 +1911,7 @@ private struct RallyEditTimeline: View {
             .buttonStyle(.plain)
             .frame(width: max(4, endX - startX), height: 20)
             .position(x: (startX + endX) / 2, y: 37)
-            .accessibilityLabel("回合 \(preciseTime(bounds.start)) 至 \(preciseTime(bounds.end))")
+            .accessibilityLabel("回合 \(preciseTime(bounds.start)) 至 \(preciseTime(bounds.end))，\(step.title(for: clip))")
             if selected {
                 if rail.contains(bounds.start) { clipHandle(clip, start: true, at: startX, rail: rail) }
                 if rail.contains(bounds.end) { clipHandle(clip, start: false, at: endX, rail: rail) }
