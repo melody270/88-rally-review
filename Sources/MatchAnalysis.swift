@@ -1,5 +1,6 @@
 import SwiftUI
 import Charts
+import UniformTypeIdentifiers
 
 struct MatchAnalysis {
     struct Rate {
@@ -106,6 +107,9 @@ struct MatchAnalysisPane: View {
                             Text("第 \(index + 1) 局").tag(Optional(mark.id))
                         }
                     }.labelsHidden().fixedSize()
+                    Button { saveReport(report) } label: { Label("导出", systemImage: "square.and.arrow.up") }
+                        .controlSize(.small).disabled(report.points == 0)
+                        .help("导出当前范围的图表报告")
                 }
                 Text("已确认 \(report.points) 分 · 待判 \(report.pending) 球").foregroundStyle(.secondary)
                 if report.points > 0 {
@@ -169,6 +173,22 @@ struct MatchAnalysisPane: View {
         }.background(.background, in: RoundedRectangle(cornerRadius: 10))
     }
 
+    private func saveReport(_ report: MatchAnalysis) {
+        let scope = game.flatMap { id in board.games.firstIndex { $0.id == id } }.map { "第\($0 + 1)局" } ?? "整场"
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.html]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "\(board.leftName)对\(board.rightName)-\(scope)复盘.html".replacingOccurrences(of: "/", with: "／")
+        let html = report.document(board: board, scope: scope)
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            do {
+                try html.write(to: url, atomically: true, encoding: .utf8)
+                NSWorkspace.shared.open(url)
+            } catch { NSApp.presentError(error) }
+        }
+    }
+
     private let ochre = Color(red: 0.82, green: 0.58, blue: 0.12)
 
     private func rateBar(_ label: String, rate: MatchAnalysis.Rate, side: MatchSide) -> some View {
@@ -229,5 +249,60 @@ struct MatchAnalysisPane: View {
                 HStack { Text(entry.key.label); Spacer(); Text("\(entry.value) 分").monospacedDigit() }
             }
         }
+    }
+}
+
+extension MatchAnalysis {
+    func document(board: Scoreboard, scope: String) -> String {
+        func escape(_ text: String) -> String {
+            text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+        }
+        let names = [escape(board.leftName), escape(board.rightName)]
+        let sides: [MatchSide] = [.left, .right]
+        let stats = sides.map { players[$0] ?? Player() }
+        var trends = ""
+        for (i, game) in board.games.enumerated() {
+            guard let sequence = sequences[game.id], !sequence.isEmpty else { continue }
+            let left = sequence.filter { $0 == .left }.count
+            let right = sequence.count - left
+            let peak = max(1, left, right)
+            var paths = ["M24 110", "M24 110"], scores = [0, 0]
+            for (j, winner) in sequence.enumerated() {
+                scores[winner == .left ? 0 : 1] += 1
+                for k in 0..<2 { paths[k] += "H\(24 + 550 * (j + 1) / sequence.count)V\(110 - 92 * scores[k] / peak)" }
+            }
+            trends += """
+            <article><header><h3>第 \(i + 1) 局</h3><b>\(left) : \(right)</b></header><svg viewBox="0 0 600 137" role="img" aria-label="已确认回合累计得分走势"><path d="M24 18H574 M24 110H574" stroke="#dae3e9"/><text x="0" y="23">\(peak)</text><text x="9" y="114">0</text><text x="24" y="133">开局</text><text x="574" y="133" text-anchor="end">第 \(sequence.count) 球</text><path class="a" d="\(paths[0])"/><path class="b" d="\(paths[1])"/></svg></article>
+            """
+        }
+        func row(_ name: String, _ value: Int, _ maxValue: Int, _ label: String, gold: Bool) -> String {
+            "<div class='row'><span>\(name)</span><i><em class='\(gold ? "gold" : "")' style='width:\(100 * value / max(1,maxValue))%'></em></i><strong>\(label)</strong></div>"
+        }
+        var profiles = ""
+        for (i, p) in stats.enumerated() {
+            var bars = ""
+            for (role, rate) in [("发球轮", p.serve), ("接发轮", p.receive)] {
+                bars += row(role, rate.won, rate.total, rate.label, gold: i == 1)
+            }
+            let stages = ReviewStroke.allCases.map { stage in
+                (stage, p.wins.filter { $0.key.stage == stage }.values.reduce(0,+), p.losses.filter { $0.key.stage == stage }.values.reduce(0,+))
+            }.filter { $0.1 + $0.2 > 0 }
+            let peak = stages.map { max($0.1,$0.2) }.max() ?? 1
+            var distribution = ""
+            for (stage, won, lost) in stages {
+                distribution += "<h4>\(escape(stage.rawValue))</h4>" + row("得分", won, peak, "\(won)", gold: false) + row("失分", lost, peak, "\(lost)", gold: true)
+            }
+            var notes = ""
+            for (title, entries) in [("得分场景", p.wins), ("失分场景", p.losses)] {
+                notes += "<h4>\(title)</h4>" + (entries.isEmpty ? "暂无标注" : p.ranked(entries).map { "\(escape($0.key.label)) <b>\($0.value) 分</b>" }.joined(separator: "<br>"))
+            }
+            let drill = p.ranked(p.losses).first.map { "\(escape($0.key.label)) · \($0.value) 分。\($0.key.drill)" } ?? "补充失分拍次后生成训练建议。"
+            profiles += "<article><h2>\(names[i])</h2><h3>发接发效率</h3>\(bars)<h3>拍次分布</h3>\(distribution.isEmpty ? "暂无标注" : distribution)\(notes)<aside><b>训练重点</b><br>\(drill)</aside></article>"
+        }
+        return """
+        <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>\(names[0]) 对 \(names[1]) · \(escape(scope))复盘</title>
+        <style>*{box-sizing:border-box}body{margin:0;background:#edf1f4;color:#142d44;font:15px/1.6 -apple-system,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}main{max-width:1040px;margin:auto;padding:32px 22px}.hero{background:#112b45;color:white;border-top:4px solid #efbe58;border-radius:12px;padding:26px 32px}.hero strong{color:#ffda82}h1{font-size:clamp(26px,5vw,48px);line-height:1.25;margin:10px 0}h2{font-size:23px;margin:24px 0 6px}article{background:white;padding:20px;border:1px solid #d9e2e9;border-radius:12px;min-width:0}article h2,header h3{margin:0}header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:12px}small{color:#576c7c}.hero small{color:#dde7ef}h3{font-size:16px}h4{margin:12px 0 3px}svg{width:100%;display:block}svg text{font:12px sans-serif;fill:#506477}.a,.b{stroke:#28567b;stroke-width:3;fill:none}.b{stroke:#bb821a;stroke-dasharray:6 3}.row{font-size:13px}.row i{flex:1;height:7px;border-radius:6px;background:#eef1f4;overflow:hidden}.row em{display:block;background:#28567b;height:100%}.row em.gold{background:#ce982d}aside{background:#fff5da;padding:12px;margin-top:16px;border-radius:6px}@media(max-width:700px){.grid{grid-template-columns:1fr}main{padding:12px}}@media print{main{padding:0}*{print-color-adjust:exact}article{break-inside:avoid}}</style>
+        <main><div class="hero"><small>88 复盘台　／　\(escape(scope))技术报告</small><h1>\(names[0])　<strong>\(stats[0].points) : \(stats[1].points)</strong>　\(names[1])</h1>累计得分 · 已确认 \(points) 球 · 待判 \(pending) 球</div><h2>逐球走势</h2><small>\(names[0]) 蓝色实线　／　\(names[1]) 金色虚线　·　按已确认得分累计</small><div class="grid">\(trends)</div><h2>双方技术表现</h2><div class="grid">\(profiles)</div></main></html>
+        """
     }
 }
