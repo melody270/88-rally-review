@@ -521,6 +521,7 @@ enum ClipExporter {
         scoreboard: Scoreboard = Scoreboard(),
         crop: FrameCrop = .full,
         service: [Scoreboard.ServiceSpan]? = nil,
+        original: Bool = false,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -561,10 +562,11 @@ enum ClipExporter {
             }
             cursor = cursor + range.duration
         }
-        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality),
-              session.supportedFileTypes.contains(.mp4) else { throw MediaError.cannotExport }
+        let fileType: AVFileType = original ? .mov : .mp4
+        guard let session = AVAssetExportSession(asset: composition, presetName: original ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality),
+              session.supportedFileTypes.contains(fileType) else { throw MediaError.cannotExport }
         session.shouldOptimizeForNetworkUse = true
-        if scoreboard.enabled || !crop.isFullFrame {
+        if !original && (scoreboard.enabled || !crop.isFullFrame) {
             let (size, rate) = try await video.load(.naturalSize, .nominalFrameRate)
             guard size.width > 0, size.height > 0 else { throw MediaError.cannotExport }
             let geometry = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: rate)
@@ -580,7 +582,7 @@ enum ClipExporter {
         // Stage alongside the destination so a canceled or failed export cannot overwrite an existing file.
         let fileManager = FileManager.default
         let temporary = destination.deletingLastPathComponent()
-            .appendingPathComponent(".rally-edit-\(UUID().uuidString).mp4")
+            .appendingPathComponent(".rally-edit-\(UUID().uuidString).\(original ? "mov" : "mp4")")
         defer {
             if fileManager.fileExists(atPath: temporary.path) { try? fileManager.removeItem(at: temporary) }
         }
@@ -594,7 +596,7 @@ enum ClipExporter {
             }
         }
         defer { monitor.cancel() }
-        try await session.export(to: temporary, as: .mp4)
+        try await session.export(to: temporary, as: fileType)
         monitor.cancel()
         await monitor.value
         try Task.checkCancellation()

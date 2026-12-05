@@ -1,4 +1,5 @@
 import SwiftUI
+import Charts
 
 struct MatchAnalysis {
     struct Rate {
@@ -52,6 +53,7 @@ struct MatchAnalysis {
     }
 
     var players: [MatchSide: Player] = [:]
+    var sequences: [Double: [MatchSide]] = [:]
     var pending = 0
     var points: Int { players.values.reduce(0) { $0 + $1.points } }
 
@@ -59,8 +61,9 @@ struct MatchAnalysis {
         let groups = Dictionary(grouping: rallies.filter { !$0.excludedAsDuplicate }) { board.gameID(at: $0.start) }
         for (id, group) in groups where game == nil || game == id {
             let turns = board.serviceTurns(in: group.sorted { $0.start < $1.start })
-            for rally in group where !board.isNonPoint(rally) {
+            for rally in group.sorted(by: { $0.start < $1.start }) where !board.isNonPoint(rally) {
                 guard let award = board.award(for: rally), !award.automatic else { pending += 1; continue }
+                sequences[id, default: []].append(award.winner)
                 players[award.winner, default: Player()].points += 1
                 for side in [MatchSide.left, .right] {
                     let won = side == award.winner
@@ -120,11 +123,18 @@ struct MatchAnalysisPane: View {
                         }.foregroundStyle(Color(red: 1, green: 0.83, blue: 0.47))
                     }.padding(12).foregroundStyle(.white).background(navy, in: RoundedRectangle(cornerRadius: 8))
                     Text("发接发效率").font(.headline)
-                    Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
-                        GridRow { Text(""); Text(board.leftName); Text(board.rightName) }.bold()
-                        GridRow { Text("发球轮"); Text(left.serve.label); Text(right.serve.label) }
-                        GridRow { Text("接发轮"); Text(left.receive.label); Text(right.receive.label) }
-                    }.monospacedDigit()
+                    ForEach([MatchSide.left, .right], id: \.self) { side in
+                        let player = report.players[side] ?? .init()
+                        Text(side == .left ? board.leftName : board.rightName).bold()
+                        rateBar("发球", rate: player.serve, side: side)
+                        rateBar("接发", rate: player.receive, side: side)
+                    }
+                    Text("分局走势 · 已确认得分").font(.headline)
+                    ForEach(Array(board.games.enumerated()), id: \.element.id) { index, mark in
+                        if let sequence = report.sequences[mark.id] {
+                            trend(sequence, title: "第 \(index + 1) 局")
+                        }
+                    }
                     Text("轮次按得分 / 已知发球方的回合数计算。").font(.caption).foregroundStyle(.secondary)
                     ForEach([MatchSide.left, .right], id: \.self) { side in
                         let player = report.players[side] ?? .init()
@@ -135,7 +145,7 @@ struct MatchAnalysisPane: View {
                             Text(difference == 0 ? "本场发球轮和接发轮得分率持平。" :
                                 (difference > 0 ? "本场发球轮更强，接发轮较弱。" : "本场接发轮更强，发球轮较弱。"))
                         }
-                        if !player.losses.isEmpty {
+                        if !player.losses.isEmpty || !player.wins.isEmpty {
                             stageProfile(player)
                         }
                         observations(player, won: true)
@@ -159,25 +169,51 @@ struct MatchAnalysisPane: View {
         }.background(.background, in: RoundedRectangle(cornerRadius: 10))
     }
 
+    private let ochre = Color(red: 0.82, green: 0.58, blue: 0.12)
+
+    private func rateBar(_ label: String, rate: MatchAnalysis.Rate, side: MatchSide) -> some View {
+        HStack {
+            Text(label)
+            ProgressView(value: Double(rate.won), total: Double(max(1, rate.total)))
+                .tint(side == .left ? navy : ochre)
+            Text(rate.label).monospacedDigit()
+        }.font(.caption)
+    }
+
+    private func trend(_ sequence: [MatchSide], title: String) -> some View {
+        var left = [0], right = [0]
+        for winner in sequence {
+            left.append((left.last ?? 0) + (winner == .left ? 1 : 0))
+            right.append((right.last ?? 0) + (winner == .right ? 1 : 0))
+        }
+        return VStack(alignment: .leading) {
+            Text("\(title)　\(board.leftName) \(left.last ?? 0) ／ \(board.rightName) \(right.last ?? 0)").font(.caption.bold())
+            Chart {
+                ForEach(left.indices, id: \.self) { i in
+                    LineMark(x: .value("已确认回合", i), y: .value("得分", left[i]), series: .value("选手", "左"))
+                        .foregroundStyle(navy).interpolationMethod(.stepEnd)
+                    LineMark(x: .value("已确认回合", i), y: .value("得分", right[i]), series: .value("选手", "右"))
+                        .foregroundStyle(ochre).lineStyle(StrokeStyle(lineWidth: 2, dash: [5, 2])).interpolationMethod(.stepEnd)
+                }
+            }.frame(height: 100)
+        }
+    }
+
     private func stageProfile(_ player: MatchAnalysis.Player) -> some View {
-        let totals = Dictionary(grouping: player.losses, by: { $0.key.stage })
-            .mapValues { $0.reduce(0) { $0 + $1.value } }
-        let peak = totals.values.max() ?? 1
-        let stages = ReviewStroke.allCases.filter { totals[$0] != nil }
-        return VStack(alignment: .leading, spacing: 5) {
-            Text("失分拍次分布").font(.caption.bold())
+        let wins = Dictionary(grouping: player.wins, by: { $0.key.stage }).mapValues { $0.reduce(0) { $0 + $1.value } }
+        let losses = Dictionary(grouping: player.losses, by: { $0.key.stage }).mapValues { $0.reduce(0) { $0 + $1.value } }
+        let stages = ReviewStroke.allCases.filter { wins[$0] != nil || losses[$0] != nil }
+        let peak = max(1, wins.values.max() ?? 0, losses.values.max() ?? 0)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("拍次分布　蓝 · 得分　黄 · 失分").font(.caption.bold())
             ForEach(stages, id: \.self) { stage in
-                let count = totals[stage] ?? 0
                 HStack {
-                    Text(stage.rawValue).font(.caption).frame(width: 94, alignment: .leading)
-                    GeometryReader { proxy in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color.secondary.opacity(0.12))
-                            Capsule().fill(count == peak ? Color(red: 0.87, green: 0.65, blue: 0.23) : navy)
-                                .frame(width: proxy.size.width * CGFloat(count) / CGFloat(peak))
-                        }
-                    }.frame(height: 7)
-                    Text("\(count) 分").font(.caption.monospacedDigit())
+                    Text(stage.rawValue).font(.caption).frame(width: 90, alignment: .leading)
+                    VStack(spacing: 3) {
+                        ProgressView(value: Double(wins[stage] ?? 0), total: Double(peak)).tint(navy)
+                        ProgressView(value: Double(losses[stage] ?? 0), total: Double(peak)).tint(ochre)
+                    }
+                    Text("\(wins[stage] ?? 0) / \(losses[stage] ?? 0)").font(.caption.monospacedDigit())
                 }
             }
         }
