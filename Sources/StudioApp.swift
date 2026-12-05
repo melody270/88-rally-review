@@ -559,7 +559,10 @@ private struct StudioView: View {
                 Spacer()
                 Button { model.addGameMark() } label: {
                     Label("标为第 \(next) 局起点",systemImage:"flag.fill")
-                }.buttonStyle(.borderedProminent).tint(accent).disabled(!model.canMarkGame)
+                    .font(.callout.bold()).padding(.horizontal,10).padding(.vertical,5)
+                        .foregroundStyle(model.canMarkGame ? .white : .secondary)
+                        .background(model.canMarkGame ? accent : canvas,in:RoundedRectangle(cornerRadius:6))
+                }.buttonStyle(.plain).disabled(!model.canMarkGame)
             }.font(.caption)
         }
     }
@@ -713,9 +716,12 @@ private struct StudioView: View {
                     }
                 }
             }
-            Button("确认 \(games.count) 局，进入剪辑") { model.enterEditor() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+            Button { model.enterEditor() } label: {
+                Label("确认 \(games.count) 局，进入剪辑",systemImage:"arrow.right")
+                    .font(.callout.bold()).padding(8).frame(maxWidth:.infinity)
+                    .foregroundStyle(.white).background(accent,in:RoundedRectangle(cornerRadius:7))
+            }
+                .buttonStyle(.plain)
                 .disabled(!model.canEnterEditor)
         }
         .padding(14)
