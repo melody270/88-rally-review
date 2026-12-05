@@ -12,7 +12,7 @@ swiftc -swift-version 6 -target arm64-apple-macosx15.0 -O -parse-as-library \
     "$project_dir/Sources/FileDrop.swift" "$project_dir/Sources/Media.swift" \
     "$project_dir/Sources/Scoreboard.swift" "$project_dir/Sources/PointDetector.swift" \
     "$project_dir/Sources/ServeActivityDetector.swift" \
-    "$project_dir/Sources/StudioModel.swift" "$project_dir/Sources/StudioApp.swift" \
+    "$project_dir/Sources/MatchAnalysis.swift" "$project_dir/Sources/StudioModel.swift" "$project_dir/Sources/StudioApp.swift" \
     -o "$build_dir/RallyStudio"
 mv -f "$build_dir/RallyStudio" "$app/Contents/MacOS/RallyStudio"
 cp "$project_dir/Info.plist" "$app/Contents/Info.plist"

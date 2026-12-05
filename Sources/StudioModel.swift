@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum EditorPane: String, Hashable, Codable {
-    case scope, rallies, scoreboard
+    case scope, rallies, scoreboard, analysis
 }
 
 enum ClipMode: String, Hashable, Codable {

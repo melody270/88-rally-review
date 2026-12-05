@@ -671,6 +671,7 @@ private struct StudioView: View {
                 Text("分析范围").tag(EditorPane.scope)
                 Text("回合").tag(EditorPane.rallies)
                 Text("记分牌").tag(EditorPane.scoreboard)
+                Text("比赛分析").tag(EditorPane.analysis)
             }
             .labelsHidden()
             .pickerStyle(.segmented)
@@ -682,6 +683,8 @@ private struct StudioView: View {
                 sidebar
             case .scoreboard:
                 ScoreboardPane(model: model)
+            case .analysis:
+                MatchAnalysisPane(board: model.scoreboard, rallies: model.rallies)
             }
         }
     }
