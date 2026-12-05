@@ -135,7 +135,7 @@ final class StudioModel: ObservableObject {
         page == .selectRanges && source != nil && operation == nil && rangeStart == nil
     }
     var canOpenGames: Bool { page == .cropFrame && videoInfo != nil && operation == nil }
-    var canEnterEditor: Bool { page == .markGames && videoInfo != nil && operation == nil && rangeStart == nil }
+    var canEnterEditor: Bool { (page == .markGames || (page == .cropFrame && clipMode == .highlights)) && videoInfo != nil && operation == nil && rangeStart == nil }
     var scopedGameSetup: Bool { page == .markGames && !analysisRanges.isEmpty }
     var usesSelectionClock: Bool { !analysisRanges.isEmpty && (page == .markGames || (showingEditor && editorPane != .scope)) }
     var navigationDuration: Double { usesSelectionClock ? analysisDuration : duration }
@@ -269,7 +269,8 @@ final class StudioModel: ObservableObject {
             updatePlaybackCrop()
             status = ""
         case .editor:
-            page = .markGames
+            page = clipMode == .highlights ? .cropFrame : .markGames
+            updatePlaybackCrop()
             seek(to: position)
             status = ""
         }
@@ -359,7 +360,7 @@ final class StudioModel: ObservableObject {
         if usesSelectionClock { seek(to:position); reviewGameStart = scoreboard.gameID(at:position) }
         if rallies.isEmpty {
             status = analysisRanges.isEmpty
-                ? "使用全片。选好剪辑模式后，点「开始自动剪辑」。"
+                ? "使用全片。点「开始自动剪辑」。"
                 : "已确认 \(analysisRanges.count) 段。自动剪辑会分析这些片段。"
         } else {
             status = "已应用画面设置。"
@@ -532,10 +533,16 @@ final class StudioModel: ObservableObject {
                          crossingBoundary: active.filter { $0.start < range.start || $0.end > range.end }, gaps: gaps)
     }
 
+    @Published var importMode: ClipMode?
+    @Published var videoAwaitingMode: URL?
+
     func requestImport(_ url: URL) {
         guard operation == nil, url.isFileURL else { return }
         if source?.standardizedFileURL == url.standardizedFileURL {
+            if let importMode { setClipMode(importMode); self.importMode = nil }
             continueEditing()
+        } else if importMode == nil {
+            videoAwaitingMode = url
         } else if !rallies.isEmpty || !rejectedRallies.isEmpty || !analysisRanges.isEmpty || rangeStart != nil ||
                     crop != .full || scoreboard != Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true) || projectURL != nil {
             pendingReplacement = url
@@ -564,6 +571,8 @@ final class StudioModel: ObservableObject {
                 if let project, !project.isValid(duration: info.duration.seconds) {
                     throw ProjectError.invalid
                 }
+                if project == nil, let importMode { clipMode = importMode }
+                self.importMode = nil
                 source = url
                 sourceBookmark = try? url.bookmarkData(options: .minimalBookmark)
                 projectURL = file

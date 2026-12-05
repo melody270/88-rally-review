@@ -161,6 +161,13 @@ private struct StudioView: View {
             case .failure(let error): model.errorMessage = error.localizedDescription
             }
         }
+        .confirmationDialog("这段录像用于什么？", isPresented: Binding(
+            get: { model.videoAwaitingMode != nil },
+            set: { if !$0 { model.videoAwaitingMode = nil } }
+        ), titleVisibility: .visible, presenting: model.videoAwaitingMode) { url in
+            Button("剪精彩视频") { model.importMode = .highlights; model.requestImport(url) }
+            Button("分析比赛") { model.importMode = .allRallies; model.requestImport(url) }
+        }
         .onDrop(of: [FileDrop.type], isTargeted: $dropTargeted, perform: importDrop)
         .sheet(isPresented: $showingExportPicker, onDismiss: {
             if let (mode, ids) = queuedExport {
@@ -328,7 +335,7 @@ private struct StudioView: View {
         case .importVideo, .selectRanges: "返回导入"
         case .cropFrame: "返回选段"
         case .markGames: "返回裁剪"
-        case .editor: "返回分局"
+        case .editor: model.clipMode == .highlights ? "返回裁剪" : "返回分局"
         }
     }
 
@@ -341,18 +348,34 @@ private struct StudioView: View {
         }
     }
 
+    private func taskCard(_ mode: ClipMode, _ title: String, _ detail: String, _ icon: String) -> some View {
+        Button { model.importMode = mode } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                Image(systemName: icon).foregroundStyle(gold).font(.title2)
+                Text(title).font(.title2.bold())
+                Text(detail).font(.callout)
+            }
+            .padding(20).frame(width: 240, alignment: .leading)
+            .foregroundStyle(.white).background(accent, in: RoundedRectangle(cornerRadius: 12))
+        }.buttonStyle(.plain)
+    }
+
     private var importPane: some View {
         VStack(spacing: 18) {
-            Image(systemName: "play.rectangle")
-                .font(.system(size: 48, weight: .ultraLight))
-                .foregroundStyle(accent)
-                .accessibilityHidden(true)
-            Text("导入一场比赛").font(.system(size: 25, weight: .semibold))
-            Text(dropTargeted ? "松开鼠标即可导入" : "从访达拖入 MP4 / MOV，或选择录像。")
-                .font(.callout).foregroundStyle(.secondary)
-            Button("选择录像…") { importer = true }
-                .controlSize(.large)
-                .disabled(model.operation != nil)
+            if let mode = model.importMode {
+                Text(mode == .highlights ? "剪精彩视频" : "分析比赛").font(.title.bold())
+                Text(dropTargeted ? "松开即可导入" : "拖入比赛录像，再选择要处理的片段")
+                    .foregroundStyle(.secondary)
+                Button("选择录像…") { importer = true }.buttonStyle(.borderedProminent)
+                Button("重新选择用途") { model.importMode = nil }.buttonStyle(.link)
+            } else {
+                Text("这次想做什么？").font(.title.bold())
+                HStack(spacing: 16) {
+                    taskCard(.highlights, "剪精彩视频", "挑出精彩回合，导出集锦", "scissors")
+                    taskCard(.allRallies, "分析比赛", "逐球核对比分，生成复盘报告", "chart.bar")
+                }
+                Button("打开已有项目…") { model.chooseProjectToOpen() }.buttonStyle(.link)
+            }
             if let source = model.source {
                 Divider().frame(width: 340)
                 HStack(spacing: 16) {
@@ -635,9 +658,9 @@ private struct StudioView: View {
                 Text(model.rangeStart != nil ? "请返回选段，设好终点或取消这次选段。"
                      : model.analysisRanges.isEmpty ? "应用到整段录像" : "应用到已选的 \(model.analysisRanges.count) 个片段")
                     .font(.caption).foregroundStyle(.secondary)
-                Button { model.openGameSetup() } label: {
+                Button { if model.clipMode == .highlights { model.enterEditor() } else { model.openGameSetup() } } label: {
                     HStack {
-                        Text(model.crop.isFullFrame ? "保留原画面，去分局" : "确认裁剪，去分局")
+                        Text(model.clipMode == .highlights ? "确认画面，去剪精彩球" : "确认画面，去标记分局")
                         Spacer(minLength: 8)
                         Image(systemName: "arrow.right").accessibilityHidden(true)
                     }
@@ -1665,28 +1688,22 @@ private struct RallyTableFrame: View {
             stroke(point(91,33),point(94,56),.white,1.3)
             stroke(point(94,56),point(94,67),rim,1.4)
 
-            // A stroke starts just beyond the end line. The ball contacts the far half once.
-            let strokePhase = phase * 2
-            let t = strokePhase.truncatingRemainder(dividingBy:1)
-            let bounce = 0.74, contactHeight = 18.0, gravity = 230.0
-            let verticalSpeed = gravity*bounce/2 - contactHeight/bounce
-            let remaining = 1-bounce
-            let reboundSpeed = contactHeight/remaining + gravity*remaining/2
-            let dt = t-bounce
-            let height = max(0,t < bounce ? contactHeight+verticalSpeed*t-gravity*t*t/2
-                                       : reboundSpeed*dt-gravity*dt*dt/2)
-            let x = 17 + 148*(strokePhase < 1 ? t : 1-t)
+            let x = -8 + 198 * phase
+            let height: Double
+            if phase < 0.25 {
+                height = 32 * (1 - pow(phase / 0.25, 2))
+            } else if phase < 0.75 {
+                let u = (phase - 0.25) / 0.5
+                height = 96 * u * (1 - u)
+            } else {
+                let elapsed = phase - 0.75
+                height = elapsed * (145 - 384 * elapsed)
+            }
             let radius = 4.6, y = 54.5-height-radius
             if (21.5...160.5).contains(x) {
                 let width = 2*radius/(1+height/30)
                 ctx.fill(Path(ellipseIn:CGRect(x:x-width/2,y:53,width:width,height:3)),
                          with:.color(accent.opacity(0.72-height/80)))
-            }
-            for isLeft in [true,false] {
-                let edge = isLeft ? 11.0 : 171.0
-                let dir = isLeft ? -1.0 : 1.0
-                stroke(point(edge,34),point(edge+dir*3.5,41),rim,2.5)
-                ctx.fill(Path(ellipseIn:CGRect(x:edge-3.4,y:24,width:6.8,height:12)),with:.color(rim))
             }
             ctx.fill(Path(ellipseIn:CGRect(x:x-radius,y:y-radius,width:2*radius,height:2*radius)),with:.color(gold))
         }
@@ -1702,7 +1719,7 @@ private struct RallyLoadingView: View {
         VStack(spacing: 12) {
             TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { timeline in
                 let phase = reduceMotion ? 0.18 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.4) / 2.4
-                RallyTableFrame(phase:phase)
+                RallyTableFrame(phase:phase).clipShape(RoundedRectangle(cornerRadius:14))
             }
             .frame(width: 182, height: 84)
             .accessibilityHidden(true)
