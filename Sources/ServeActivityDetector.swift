@@ -158,7 +158,13 @@ enum ServeActivityDetector {
             let local = movement[max(0, i - 2)...min(i + 2, movement.count - 1)]
             return Motion(time: movement[i].time, near: local.map(\.near).max() ?? 0, far: local.map(\.far).max() ?? 0)
         }
-        let windows = activityWindows(motion, sound: sound, near: nearStrokes, far: farStrokes)
+        let primary = activityWindows(motion, sound: sound, near: nearStrokes, far: farStrokes)
+        let recovered = activityWindows(motion, sound: sound, near: nearStrokes, far: farStrokes, partialView: true).filter { window in
+            !primary.contains { $0.begin < window.end && window.begin < $0.end } &&
+                window.near.count >= 4 && window.far.count >= 2 &&
+                between(sound, window.begin, window.end, by: \.self).count >= 2
+        }
+        let windows = (primary + recovered).sorted { $0.begin < $1.begin }
         var result: [Rally] = []
         for (index, window) in windows.enumerated() {
             let earlyNear = between(nearBody, window.activeStart - 0.60, window.activeStart + 1.05, by: \.time)
@@ -280,15 +286,17 @@ enum ServeActivityDetector {
         }
     }
 
-    private static func activityWindows(_ motion: [Motion], sound: [Double], near: [Stroke], far: [Stroke]) -> [ActivityWindow] {
-        var active = motion.map { $0.near >= 0.156 && $0.far >= 0.043 }
+    private static func activityWindows(_ motion: [Motion], sound: [Double], near: [Stroke], far: [Stroke], partialView: Bool = false) -> [ActivityWindow] {
+        let nearFloor = partialView ? 0.145 : 0.156
+        let farFloor = partialView ? 0.046 : 0.043
+        var active = motion.map { $0.near >= nearFloor && $0.far >= farFloor }
         for gap in runs(active, value: false) where gap.lowerBound > 0 && gap.upperBound < motion.count {
             let start = motion[gap.lowerBound]
             let after = motion[gap.upperBound]
             let duration = after.time - motion[gap.lowerBound - 1].time
-            guard duration <= 0.85 else { continue }
+            guard duration <= (partialView ? 1.05 : 0.85) else { continue }
             let bridged = !between(sound, start.time - 0.10, after.time + 0.10, by: \.self).isEmpty &&
-                motion[gap].contains { $0.near >= 0.156 * 0.87 } && motion[gap].contains { $0.far >= 0.043 * 0.80 }
+                motion[gap].contains { $0.near >= nearFloor * (partialView ? 0.80 : 0.87) } && motion[gap].contains { $0.far >= farFloor * 0.80 }
             if duration <= 0.47 || bridged {
                 for index in gap { active[index] = true }
             }
@@ -296,7 +304,7 @@ enum ServeActivityDetector {
         return runs(active, value: true).compactMap { interval in
             guard interval.count >= 12,
                   let highNear = motion[interval].map(\.near).max(), let highFar = motion[interval].map(\.far).max(),
-                  highNear >= 0.264 || (highNear >= 0.210 && highFar >= 0.115) else { return nil }
+                  highNear >= (partialView ? 0.246 : 0.264) || (highNear >= 0.210 && highFar >= 0.115) else { return nil }
             let first = motion[interval.lowerBound].time
             let last = motion[interval.upperBound - 1].time
             let near = Array(between(near, first - 0.55, last + 0.20, by: \.time))
@@ -342,7 +350,7 @@ enum ServeActivityDetector {
             let farSwing = between(far, time - 0.25, time + 0.25, by: \.time).contains { $0.strength >= 0.40 }
             let farReady = between(farBody, time - 0.27, time + 0.15, by: \.time).contains(where: \.facingTable)
             let occludedReply = (farSwing && farMotion >= 0.10) ||
-                (nearMotion >= 0.245 && farMotion >= 0.060 && farReady)
+                (nearMotion >= 0.245 && farMotion >= 0.060 && (farReady || nearMotion >= 0.260))
             if (nearSwing && farMotion >= 0.052) || (farSwing && nearMotion >= 0.093) ||
                 (nearMotion >= 0.183 && farMotion >= 0.096) || occludedReply {
                 end = min(limit, max(end, time + 0.42))
