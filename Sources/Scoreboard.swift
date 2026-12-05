@@ -84,6 +84,7 @@ struct MatchScore: Equatable, Codable, Sendable {
 struct ScoreCue: Identifiable, Equatable, Sendable {
     let time: Double
     let score: MatchScore
+    var server: MatchSide?
     var swapped = false
     var id: Double { time }
 }
@@ -488,20 +489,36 @@ struct Scoreboard: Equatable, Codable, Sendable {
     }
 
     /// Rebase source timestamps onto the exported movie and carry in the score at every cut.
-    func timeline(for ranges: [CMTimeRange]) -> [ScoreCue] {
+    struct ServiceSpan: Sendable {
+        let start: Double
+        let end: Double
+        let player: MatchSide?
+    }
+
+    func serviceSpans(for rallies: [Rally]) -> [ServiceSpan] {
+        games.flatMap { game in
+            let clips = rallies.filter { gameID(at: $0.pointTime) == game.id }.sorted { $0.start < $1.start }
+            let turns = serviceTurns(in: clips)
+            return clips.map { ServiceSpan(start: $0.start, end: $0.end, player: turns[$0.id]?.player) }
+        }.sorted { $0.start < $1.start }
+    }
+
+    func timeline(for ranges: [CMTimeRange], service: [ServiceSpan] = []) -> [ScoreCue] {
         var result: [ScoreCue] = []
         var outputStart = 0.0
         let changes = allChanges
+        let boundaries = service.flatMap { [$0.start, $0.end] } + changes.map(\.time)
         for range in ranges {
             let start = range.start.seconds
             let end = range.end.seconds
-            let first = changes.last { $0.time <= start }?.score ?? initialScore
-            let startCue = ScoreCue(time: outputStart, score: first, swapped: swapsEnds(at: start, score: first))
-            if result.last?.score != startCue.score || result.last?.swapped != startCue.swapped { result.append(startCue) }
-            for cue in changes where cue.time > start && cue.time < end {
-                let rebased = ScoreCue(time: outputStart + cue.time - start, score: cue.score, swapped: swapsEnds(at: cue.time, score: cue.score))
-                if result.last?.time == rebased.time { result.removeLast() }
-                if result.last?.score != rebased.score || result.last?.swapped != rebased.swapped { result.append(rebased) }
+            let times = Set(boundaries.filter { $0 > start && $0 < end }).union([start]).sorted()
+            for time in times {
+                let score = changes.last { $0.time <= time }?.score ?? initialScore
+                let server = service.last { $0.start <= time && time < $0.end }?.player
+                let cue = ScoreCue(time: outputStart + (time - start), score: score, server: server, swapped: swapsEnds(at: time, score: score))
+                if result.last?.score != score || result.last?.server != server || result.last?.swapped != cue.swapped {
+                    result.append(cue)
+                }
             }
             outputStart += range.duration.seconds
         }
@@ -510,12 +527,12 @@ struct Scoreboard: Equatable, Codable, Sendable {
 }
 
 extension Scoreboard {
-    func badge(score: MatchScore, swapped: Bool, pixelScale: CGFloat = 2) -> CGImage? {
+    func badge(score: MatchScore, swapped: Bool, server: MatchSide? = nil, pixelScale: CGFloat = 2) -> CGImage? {
         let left = swapped ? rightName : leftName
         let right = swapped ? leftName : rightName
         let displayed = swapped ? MatchScore(left: score.right, right: score.left, leftGames: score.rightGames, rightGames: score.leftGames) : score
         return ScoreboardRendering.image(left: left, right: right, score: displayed, format: format,
-                                         pixelScale: pixelScale, strip: position == .topCenter)
+                                         pixelScale: pixelScale, strip: position == .topCenter, server: swapped ? server?.opposite : server)
     }
 }
 
@@ -529,6 +546,7 @@ enum ScoreboardRendering {
     static func addOverlay(
         _ board: Scoreboard,
         ranges: [CMTimeRange],
+        service: [Scoreboard.ServiceSpan] = [],
         duration: CMTime,
         to composition: AVMutableVideoComposition
     ) {
@@ -539,7 +557,7 @@ enum ScoreboardRendering {
         video.frame = overlay.bounds
         overlay.addSublayer(video)
 
-        let cues = board.timeline(for: ranges)
+        let cues = board.timeline(for: ranges, service: service)
         let placement = board.position.rect(in: size, format: board.format, sizeFactor: board.sizeFactor)
         let frame = CGRect(x: placement.minX, y: size.height - placement.maxY,
                            width: placement.width, height: placement.height)
@@ -551,7 +569,7 @@ enum ScoreboardRendering {
         for (index, cue) in cues.enumerated() {
             let score = CALayer()
             score.frame = badge.bounds
-            score.contents = board.badge(score: cue.score, swapped: cue.swapped, pixelScale: pixelScale)
+            score.contents = board.badge(score: cue.score, swapped: cue.swapped, server: cue.server, pixelScale: pixelScale)
             score.contentsScale = pixelScale
             if cues.count > 1 {
                 score.opacity = 0
@@ -563,7 +581,7 @@ enum ScoreboardRendering {
                 animation.toValue = 1
                 animation.isRemovedOnCompletion = false
                 score.add(animation, forKey: "score")
-                if index > 0 {
+                if index > 0 && cues[index - 1].score != cue.score {
                     let slide = CABasicAnimation(keyPath: "transform.translation.x")
                     slide.beginTime = animation.beginTime
                     slide.duration = min(0.12, animation.duration / 3)
@@ -582,7 +600,7 @@ enum ScoreboardRendering {
     }
 
     static func image(left: String, right: String, score: MatchScore, format: MatchFormat = .singleGame,
-                      pixelScale: CGFloat = 2, strip: Bool = false) -> CGImage? {
+                      pixelScale: CGFloat = 2, strip: Bool = false, server: MatchSide? = nil) -> CGImage? {
         let size = strip ? stripSize : artboard(for: format)
         let width = Int(ceil(size.width * pixelScale))
         let height = Int(ceil(size.height * pixelScale))
@@ -625,8 +643,14 @@ enum ScoreboardRendering {
             var italic = CGAffineTransform(a: 1,b: 0,c: 0.13,d: 1,tx: 0,ty: 0)
             let nameFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 23, &italic)
             let pointsFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 31, &italic)
-            draw(left, font: nameFont, in: CGRect(x: 10,y: 0,width: 155,height: 56), centered: true, context: context)
-            draw(right, font: nameFont, in: CGRect(x: 355,y: 0,width: 155,height: 56), centered: true, context: context)
+            for (side, name, center) in [(MatchSide.left, left, CGFloat(87.5)), (.right, right, CGFloat(432.5))] {
+                let textFrame = CGRect(x: center - 63, y: 0, width: 126, height: 56)
+                let width = draw(name, font: nameFont, in: textFrame, centered: true, context: context)
+                if side == server {
+                    let direction: CGFloat = side == .left ? -1 : 1
+                    paddle(in: context, x: center + direction * (width / 2 + 12), y: 28)
+                }
+            }
             draw("\(score.left):\(score.right)", font: pointsFont, in: CGRect(x: 185,y: 0,width: 150,height: 56),
                  centered: true, context: context, tint: color(255, 211, 120))
             return context.makeImage()
@@ -686,7 +710,8 @@ enum ScoreboardRendering {
                 context.fill(gamesTile)
                 draw(String(games), font: gamesFont, in: gamesTile, centered: true, context: context)
             }
-            draw(name, font: nameFont, in: CGRect(x: 24, y: y, width: gamesX - 35, height: rowHeight),
+            if (index == 0 ? MatchSide.left : .right) == server { paddle(in: context, x: 22, y: y + 19) }
+            draw(name, font: nameFont, in: CGRect(x: 35, y: y, width: gamesX - 45, height: rowHeight),
                  centered: false, context: context)
             draw(String(points), font: digitsFont, in: tile, centered: true, context: context)
         }
@@ -712,7 +737,18 @@ enum ScoreboardRendering {
         return context.makeImage()
     }
 
-    private static func draw(_ value: String, font: CTFont, in frame: CGRect, centered: Bool, context: CGContext, tint: CGColor = color(250, 247, 255)) {
+    private static func paddle(in ctx: CGContext, x: CGFloat, y: CGFloat) {
+        ctx.saveGState()
+        ctx.translateBy(x: x, y: y)
+        ctx.rotate(by: -0.55)
+        ctx.setFillColor(color(255, 211, 120))
+        ctx.fillEllipse(in: CGRect(x: -6, y: -2, width: 12, height: 15))
+        ctx.fill(CGRect(x: -2, y: -9, width: 4, height: 9))
+        ctx.restoreGState()
+    }
+
+    @discardableResult
+    private static func draw(_ value: String, font: CTFont, in frame: CGRect, centered: Bool, context: CGContext, tint: CGColor = color(250, 247, 255)) -> CGFloat {
         let attributes: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): font,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): tint,
@@ -728,6 +764,7 @@ enum ScoreboardRendering {
         context.textPosition = CGPoint(x: frame.minX + offset, y: frame.minY + (frame.height - ascent + descent) / 2)
         CTLineDraw(line, context)
         context.restoreGState()
+        return min(textWidth, frame.width)
     }
 
     private static func color(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat) -> CGColor {

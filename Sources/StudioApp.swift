@@ -394,7 +394,7 @@ private struct StudioView: View {
                 } else {
                     PlayerSurface(player: model.player,
                                   scoreboard: model.showingEditor && model.scoreboard.enabled ? model.scoreboard : nil,
-                                  score: model.liveScore, sourceTime: model.position)
+                                  score: model.liveScore, sourceTime: model.position, rallies: model.rallies)
                 }
                 if let reason = model.playbackFailure {
                     ContentUnavailableView(
@@ -2861,6 +2861,7 @@ private struct PlayerSurface: NSViewRepresentable {
     let scoreboard: Scoreboard?
     let score: MatchScore
     var sourceTime = 0.0
+    var rallies: [Rally] = []
     var showControls = true
 
     func makeCoordinator() -> PlaybackScoreOverlay { PlaybackScoreOverlay() }
@@ -2875,7 +2876,7 @@ private struct PlayerSurface: NSViewRepresentable {
 
     func updateNSView(_ view: AVPlayerView, context: Context) {
         if view.player !== player { view.player = player }
-        context.coordinator.update(player: view, board: scoreboard, score: score, time: sourceTime)
+        context.coordinator.update(player: view, board: scoreboard, score: score, time: sourceTime, rallies: rallies)
     }
 }
 
@@ -2887,10 +2888,14 @@ private final class PlaybackScoreOverlay: NSView {
         let score: MatchScore
         let format: MatchFormat
         let placement: ScoreboardPosition
+        let server: MatchSide?
     }
 
     private weak var playerView: AVPlayerView?
     private var artwork: Artwork?
+    private var serviceBoard: Scoreboard?
+    private var serviceRallies: [Rally] = []
+    private var service: [Scoreboard.ServiceSpan] = []
     private let badge = NSView()
     private var placement: ScoreboardPosition = .defaultPosition
     private var sizeFactor = Scoreboard.defaultSize
@@ -2898,7 +2903,7 @@ private final class PlaybackScoreOverlay: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func update(player: AVPlayerView, board: Scoreboard?, score: MatchScore, time: Double) {
+    func update(player: AVPlayerView, board: Scoreboard?, score: MatchScore, time: Double, rallies: [Rally]) {
         playerView = player
         if let host = player.contentOverlayView, superview !== host {
             removeFromSuperview()
@@ -2914,14 +2919,20 @@ private final class PlaybackScoreOverlay: NSView {
         }
         isHidden = board == nil
         guard let board else { return }
+        if serviceBoard != board || serviceRallies != rallies {
+            serviceBoard = board
+            serviceRallies = rallies
+            service = board.serviceSpans(for: rallies)
+        }
+        let server = service.last { $0.start <= time && time < $0.end }?.player
         sizeFactor = board.sizeFactor
         placement = board.position
         let swapped = board.swapsEnds(at: time, score: score)
         let next = Artwork(left: swapped ? board.rightName : board.leftName, right: swapped ? board.leftName : board.rightName,
                            score: swapped ? MatchScore(left: score.right, right: score.left, leftGames: score.rightGames, rightGames: score.leftGames) : score,
-                           format: board.format, placement: board.position)
+                           format: board.format, placement: board.position, server: server)
         if artwork != next {
-            if let artwork, artwork.score != score, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            if let artwork, artwork.score != next.score, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 let animation = CATransition()
                 animation.type = .push
                 animation.subtype = .fromRight
@@ -2930,7 +2941,7 @@ private final class PlaybackScoreOverlay: NSView {
                 badge.layer?.add(animation, forKey: "scoreChange")
             }
             artwork = next
-            badge.layer?.contents = board.badge(score: score, swapped: swapped)
+            badge.layer?.contents = board.badge(score: score, swapped: swapped, server: server)
             setAccessibilityElement(true)
             setAccessibilityRole(.image)
             let leftGames = next.format.showsGames ? "\(next.score.leftGames) 局，" : ""

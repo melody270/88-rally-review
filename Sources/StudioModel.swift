@@ -1707,6 +1707,7 @@ final class StudioModel: ObservableObject {
             return
         }
         let board = scoreboard
+        let turns = board.serviceSpans(for: rallies)
         let crop = crop
         player.pause()
         operation = separate ? "逐回合导出" : "导出 MP4"
@@ -1721,11 +1722,11 @@ final class StudioModel: ObservableObject {
                 let result: URL
                 if separate {
                     result = try await ClipExporter.exportSeparate(
-                        selection, source: source, to: destination, scoreboard: board, crop: crop, progress: progress
+                        selection, source: source, to: destination, scoreboard: board, crop: crop, service: turns, progress: progress
                     )
                 } else {
                     try await ClipExporter.export(
-                        selection, source: source, to: destination, scoreboard: board, crop: crop, progress: progress
+                        selection, source: source, to: destination, scoreboard: board, crop: crop, service: turns, progress: progress
                     )
                     result = destination
                 }

@@ -458,6 +458,7 @@ enum ClipExporter {
         to parent: URL,
         scoreboard: Scoreboard,
         crop: FrameCrop = .full,
+        service: [Scoreboard.ServiceSpan]? = nil,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> URL {
         let selected = rallies.filter(\.included).sorted {
@@ -470,12 +471,13 @@ enum ClipExporter {
         defer {
             if fileManager.fileExists(atPath: stage.path) { try? fileManager.removeItem(at: stage) }
         }
+        let turns = service ?? scoreboard.serviceSpans(for: rallies)
         let digits = max(3, String(selected.count).count)
         for (index, rally) in selected.enumerated() {
             try Task.checkCancellation()
             let number = String(format: "%0*d", digits, index + 1)
             let part = stage.appendingPathComponent("回合-\(number).mp4")
-            try await export([rally], source: source, to: part, scoreboard: scoreboard, crop: crop) { _ in }
+            try await export([rally], source: source, to: part, scoreboard: scoreboard, crop: crop, service: turns) { _ in }
             await progress(Double(index + 1) / Double(selected.count))
         }
 
@@ -517,6 +519,7 @@ enum ClipExporter {
         to destination: URL,
         scoreboard: Scoreboard = Scoreboard(),
         crop: FrameCrop = .full,
+        service: [Scoreboard.ServiceSpan]? = nil,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -568,7 +571,7 @@ enum ClipExporter {
                 trackID: videoTrack.trackID, crop: crop, duration: cursor
             )
             if scoreboard.enabled {
-                ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, duration: cursor, to: rendered)
+                ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies), duration: cursor, to: rendered)
             }
             session.videoComposition = rendered
         }
