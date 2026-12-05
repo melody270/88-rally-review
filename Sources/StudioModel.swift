@@ -135,8 +135,42 @@ final class StudioModel: ObservableObject {
     }
     var canOpenGames: Bool { page == .cropFrame && videoInfo != nil && operation == nil }
     var canEnterEditor: Bool { page == .markGames && videoInfo != nil && operation == nil && rangeStart == nil }
+    var scopedGameSetup: Bool { page == .markGames && !analysisRanges.isEmpty }
+    var navigationDuration: Double { scopedGameSetup ? analysisDuration : duration }
+
+    func navigationOffset(at sourceTime: Double) -> Double {
+        guard scopedGameSetup else { return sourceTime }
+        return analysisRanges.reduce(0) { $0 + min($1.duration,max(0,sourceTime-$1.start)) }
+    }
+
+    func sourceTime(atOffset offset: Double) -> Double {
+        guard scopedGameSetup, let last = analysisRanges.last else { return offset }
+        var remaining = max(0,offset)
+        for range in analysisRanges {
+            if remaining < range.duration { return range.start + remaining }
+            remaining -= range.duration
+        }
+        return last.end
+    }
+
+    private func boundedSourceTime(_ seconds: Double) -> Double {
+        let value = min(duration,max(0,seconds))
+        guard scopedGameSetup else { return value }
+        for range in analysisRanges where value <= range.end { return max(range.start,value) }
+        return analysisRanges.last?.end ?? value
+    }
+
+    func selectedSpans(for game: GameMark) -> [AnalysisRange] {
+        let span = gameRange(game)
+        guard scopedGameSetup else { return [span] }
+        return analysisRanges.compactMap {
+            let a = max(span.start,$0.start), b = min(span.end,$0.end)
+            return a < b ? AnalysisRange(start:a,end:b) : nil
+        }
+    }
     var canMarkGame: Bool {
-        operation == nil && position >= 0.5 && position <= duration - 0.5 &&
+        operation == nil && navigationOffset(at:position) >= 0.5 && navigationOffset(at:position) <= navigationDuration - 0.5 &&
+            (!scopedGameSetup || analysisRanges.contains { $0.start <= position && position < $0.end }) &&
             !scoreboard.games.contains { abs($0.start - position) < 0.5 }
     }
     var reviewGame: GameMark { scoreboard.games.first { $0.id == reviewGameStart } ?? scoreboard.games[0] }
@@ -234,6 +268,7 @@ final class StudioModel: ObservableObject {
             status = ""
         case .editor:
             page = .markGames
+            seek(to: position)
             status = ""
         }
     }
@@ -333,6 +368,7 @@ final class StudioModel: ObservableObject {
         pausePlayback()
         page = .markGames
         updatePlaybackCrop()
+        seek(to: analysisRanges.first?.start ?? position)
         status = ""
     }
 
@@ -627,8 +663,12 @@ final class StudioModel: ObservableObject {
 
     func togglePlayback() {
         guard playbackReady, operation == nil else { return }
-        if isPlaying || previewRequest != nil {
+        if isPlaying || previewRequest != nil || previewEnd != nil {
             pausePlayback()
+        } else if scopedGameSetup, let first = analysisRanges.first {
+            let range = analysisRanges.first { position < $0.end - 0.015 } ?? first
+            let start = position < range.end - 0.015 ? max(range.start,position) : range.start
+            playPreview(from:start,to:range.end)
         } else {
             previewEnd = nil
             if position >= duration - 0.05 { player.seek(to: .zero) }
@@ -905,7 +945,7 @@ final class StudioModel: ObservableObject {
 
     func seek(to seconds: Double) {
         pausePlayback()
-        position = min(duration, max(0, seconds))
+        position = boundedSourceTime(seconds)
         player.seek(to: time(position), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
@@ -946,6 +986,7 @@ final class StudioModel: ObservableObject {
                 self.previewRequest = nil
                 guard success else { return }
                 self.previewEnd = end
+                if self.scopedGameSetup { self.player.currentItem?.forwardPlaybackEndTime = self.time(end) }
                 self.player.play()
             }
         }
@@ -1798,15 +1839,18 @@ final class StudioModel: ObservableObject {
 
     func pausePlayback() {
         player.pause()
+        if player.currentItem?.forwardPlaybackEndTime.isValid == true { player.currentItem?.forwardPlaybackEndTime = .invalid }
         previewEnd = nil
         previewRequest = nil
     }
 
     private func updatePlayhead(_ seconds: Double) {
         guard source != nil, seconds.isFinite else { return }
-        position = min(duration, max(0, seconds))
+        position = boundedSourceTime(seconds)
         if let end = previewEnd, seconds >= end - 0.015 {
-            seek(to: end)
+            if scopedGameSetup, let next = analysisRanges.first(where: { $0.start >= end }) {
+                playPreview(from:next.start,to:next.end)
+            } else { seek(to: end) }
         } else if isPlaying && previewEnd == nil && showingEditor && editorPane != .scope,
                   let clip = rally(at: position), clip.id != selectedID {
             selectedID = clip.id

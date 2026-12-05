@@ -395,7 +395,7 @@ private struct StudioView: View {
                         }
                 }
                 if model.source != nil {
-                    Text(formatTime(model.duration)).monospacedDigit().foregroundStyle(.secondary)
+                    Text(formatTime(model.navigationDuration)).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
             ZStack(alignment: .topLeading) {
@@ -411,7 +411,7 @@ private struct StudioView: View {
                 } else {
                     PlayerSurface(player: model.player,
                                   scoreboard: model.showingEditor && model.scoreboard.enabled && model.scoreboard.sourceRegion == nil ? model.scoreboard : nil,
-                                  score: model.liveScore, sourceTime: model.position, rallies: model.rallies)
+                                  score: model.liveScore, sourceTime: model.position, rallies: model.rallies, showControls: !model.scopedGameSetup)
                 }
                 if let reason = model.playbackFailure {
                     ContentUnavailableView(
@@ -468,16 +468,17 @@ private struct StudioView: View {
                     .fixedSize()
                     .controlSize(.small)
                     .disabled(!model.playbackReady || model.operation != nil)
-                    Text(formatTime(model.position))
+                    Text(formatTime(model.navigationOffset(at:model.position)))
                         .monospacedDigit()
                         .frame(minWidth: 72, alignment: .leading)
-                    Slider(value: Binding(get: { model.position }, set: { seconds in
+                    Slider(value: Binding(get: { model.navigationOffset(at:model.position) }, set: { offset in
+                        let seconds = model.sourceTime(atOffset:offset)
                         if model.showingEditor && model.editorPane != .scope { model.scrubTimeline(to: seconds) }
                         else { model.seek(to: seconds) }
                     }),
-                           in: 0...max(0.001, model.duration))
+                           in: 0...max(0.001, model.navigationDuration))
                         .accessibilityLabel("播放位置")
-                    Text(formatTime(model.duration))
+                    Text(formatTime(model.navigationDuration))
                         .monospacedDigit().foregroundStyle(.secondary)
                     if model.showingEditor {
                         if model.selection == nil && model.gapForMissingRally != nil {
@@ -502,29 +503,31 @@ private struct StudioView: View {
     private var timeline: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
-            let length = max(0.001, model.duration)
+            let length = max(0.001, model.navigationDuration)
             ZStack(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 4).fill(canvas)
                 if model.page == .markGames {
                     ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
-                        let start = model.displayedGameStart(game)
-                        Text("\(index + 1)")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.white)
-                            .frame(width: 16, height: 15)
-                            .background(accent, in: RoundedRectangle(cornerRadius: 3))
-                            .offset(x: min(max(0, width - 16), width * start / length))
-                            .allowsHitTesting(false)
+                        if let span = model.selectedSpans(for:game).first {
+                            let start = model.navigationOffset(at:span.start)
+                            Text("\(index + 1)")
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.white)
+                                .frame(width: 16, height: 15)
+                                .background(accent, in: RoundedRectangle(cornerRadius: 3))
+                                .offset(x: min(max(0, width - 16), width * start / length))
+                                .allowsHitTesting(false)
+                        }
                     }
                 }
                 Rectangle().fill(.primary)
                     .frame(width: 2, height: 15)
-                    .offset(x: max(0, min(width - 2, width * model.position / length)))
+                    .offset(x: max(0, min(width - 2, width * model.navigationOffset(at:model.position) / length)))
             }
             .clipped()
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged {
-                model.seek(to: length * $0.location.x / max(1, width))
+                model.seek(to: model.sourceTime(atOffset:length * $0.location.x / max(1,width)))
             })
             .accessibilityHidden(true)
         }
@@ -618,6 +621,7 @@ private struct StudioView: View {
     private var gameMarkerSidebar: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("4  标记分局").font(.title3.weight(.semibold))
+            let games = model.scoreboard.games.enumerated().filter { !model.selectedSpans(for:$0.element).isEmpty }
             Text("1  选这场比赛的赛制").font(.callout.weight(.semibold))
             Picker("赛制", selection: Binding(
                 get: { model.scoreboard.format }, set: { model.setMatchFormat($0) }
@@ -627,7 +631,7 @@ private struct StudioView: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             Text("2  找到下一局的第一球").font(.callout.weight(.semibold))
-            Text("拖播放线到新一局第一次发球前，再点下方按钮。第 1 局从所选录像开始。")
+            Text(model.scopedGameSetup ? "播放线只走已选片段。拖到下一局第一次发球前，按原片时间标记起点。" : "拖播放线到新一局第一次发球前，再点下方按钮。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Button {
                 model.addGameMark()
@@ -639,16 +643,16 @@ private struct StudioView: View {
             Text("3  核对实际打了几局").font(.callout.weight(.semibold))
             ScrollView {
                 VStack(spacing: 7) {
-                    ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
-                        let range = model.gameRange(game)
-                        let start = model.displayedGameStart(game)
+                    ForEach(games, id: \.element.id) { index, game in
+                        let spans = model.selectedSpans(for:game)
+                        let start = spans.first?.start ?? game.start
                         HStack {
                             Button {
                                 model.seek(to: start)
                             } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("第 \(index + 1) 局").font(.callout.weight(.semibold))
-                                    Text("\(formatTime(start)) – \(formatTime(range.end))")
+                                    Text(spans.map { "\(formatTime($0.start)) – \(formatTime($0.end))" }.joined(separator:"、"))
                                         .monospacedDigit().font(.caption).foregroundStyle(.secondary)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -666,7 +670,7 @@ private struct StudioView: View {
                     }
                 }
             }
-            Button("确认 \(model.scoreboard.games.count) 局，进入剪辑") { model.enterEditor() }
+            Button("确认 \(games.count) 局，进入剪辑") { model.enterEditor() }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .disabled(!model.canEnterEditor)
@@ -2935,6 +2939,8 @@ private struct PlayerSurface: NSViewRepresentable {
     }
 
     func updateNSView(_ view: AVPlayerView, context: Context) {
+        let controls: AVPlayerViewControlsStyle = showControls ? .inline : .none
+        if view.controlsStyle != controls { view.controlsStyle = controls }
         if view.player !== player { view.player = player }
         context.coordinator.update(player: view, board: scoreboard, score: score, time: sourceTime, rallies: rallies)
     }
