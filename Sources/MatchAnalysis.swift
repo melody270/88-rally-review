@@ -106,10 +106,22 @@ struct MatchAnalysisPane: View {
                 }
                 Text("已确认 \(report.points) 分 · 待判 \(report.pending) 球").foregroundStyle(.secondary)
                 if report.points > 0 {
-                    Text("技术统计").font(.headline)
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(board.leftName).font(.caption)
+                            Text("\(left.points)").font(.system(size: 28, weight: .bold)).monospacedDigit()
+                        }
+                        Spacer()
+                        Text("回合得分").font(.caption)
+                        Spacer()
+                        VStack(alignment: .trailing) {
+                            Text(board.rightName).font(.caption)
+                            Text("\(right.points)").font(.system(size: 28, weight: .bold)).monospacedDigit()
+                        }.foregroundStyle(Color(red: 1, green: 0.83, blue: 0.47))
+                    }.padding(12).foregroundStyle(.white).background(navy, in: RoundedRectangle(cornerRadius: 8))
+                    Text("发接发效率").font(.headline)
                     Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                         GridRow { Text(""); Text(board.leftName); Text(board.rightName) }.bold()
-                        GridRow { Text("得分"); Text("\(left.points)"); Text("\(right.points)") }
                         GridRow { Text("发球轮"); Text(left.serve.label); Text(right.serve.label) }
                         GridRow { Text("接发轮"); Text(left.receive.label); Text(right.receive.label) }
                     }.monospacedDigit()
@@ -122,6 +134,9 @@ struct MatchAnalysisPane: View {
                             let difference = player.serve.won * player.receive.total - player.receive.won * player.serve.total
                             Text(difference == 0 ? "本场发球轮和接发轮得分率持平。" :
                                 (difference > 0 ? "本场发球轮更强，接发轮较弱。" : "本场接发轮更强，发球轮较弱。"))
+                        }
+                        if !player.losses.isEmpty {
+                            stageProfile(player)
                         }
                         observations(player, won: true)
                         observations(player, won: false)
@@ -142,6 +157,30 @@ struct MatchAnalysisPane: View {
                 } else { Text("在「回合」里确认得分方后，这里会自动生成分析。") }
             }.font(.callout).padding(12).frame(maxWidth: .infinity, alignment: .leading)
         }.background(.background, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func stageProfile(_ player: MatchAnalysis.Player) -> some View {
+        let totals = Dictionary(grouping: player.losses, by: { $0.key.stage })
+            .mapValues { $0.reduce(0) { $0 + $1.value } }
+        let peak = totals.values.max() ?? 1
+        let stages = ReviewStroke.allCases.filter { totals[$0] != nil }
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("失分拍次分布").font(.caption.bold())
+            ForEach(stages, id: \.self) { stage in
+                let count = totals[stage] ?? 0
+                HStack {
+                    Text(stage.rawValue).font(.caption).frame(width: 94, alignment: .leading)
+                    GeometryReader { proxy in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.secondary.opacity(0.12))
+                            Capsule().fill(count == peak ? Color(red: 0.87, green: 0.65, blue: 0.23) : navy)
+                                .frame(width: proxy.size.width * CGFloat(count) / CGFloat(peak))
+                        }
+                    }.frame(height: 7)
+                    Text("\(count) 分").font(.caption.monospacedDigit())
+                }
+            }
+        }
     }
 
     @ViewBuilder private func observations(_ player: MatchAnalysis.Player, won: Bool) -> some View {

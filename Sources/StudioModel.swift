@@ -64,7 +64,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var position = 0.0
     @Published private(set) var rallies: [Rally] = []
     @Published private(set) var clipMode: ClipMode = .highlights
-    @Published var editorPane: EditorPane = .scope
+    @Published var editorPane: EditorPane = .rallies
     @Published private(set) var analysisRanges: [AnalysisRange] = []
     @Published private(set) var rangeStart: Double?
     @Published private(set) var focusedRangeStart: Double?
@@ -1624,7 +1624,7 @@ final class StudioModel: ObservableObject {
         } else if !scoreboard.games.contains(where: { $0.id == reviewGameStart }) {
             reviewGameStart = 0
         }
-        editorPane = edit.pane
+        editorPane = edit.pane == .scoreboard ? .rallies : edit.pane
         clipMode = edit.mode
         supplementsScore = edit.supplementsScore
     }

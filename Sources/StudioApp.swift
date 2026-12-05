@@ -101,6 +101,8 @@ private struct StudioView: View {
     @State private var showingCalibration = false
     @State private var showingGameAudit = false
     @State private var showingSteps = false
+    @State private var showingBoardSettings = false
+    @State private var previousTool: EditorPane = .rallies
     @State private var showingClipSettings = false
     @AppStorage("showRallyTechniqueColumn") private var showRallyTechniqueColumn = false
     @State private var showingDetectionSettings = false
@@ -137,7 +139,7 @@ private struct StudioView: View {
         }
         .background(canvas)
         .background(StudioKeyboard { key in
-            guard !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingClipSettings, !showingDetectionSettings, !importer,
+            guard !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingClipSettings, !showingDetectionSettings, !importer,
                   !confirmReanalysis, model.errorMessage == nil,
                   model.pendingReplacement == nil, model.pendingScoreExport == nil, model.operation == nil else { return false }
             if key == 49, model.playbackReady, model.page != .importVideo {
@@ -377,6 +379,13 @@ private struct StudioView: View {
                 Text(model.source?.lastPathComponent ?? "比赛录像")
                     .font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer()
+                if model.showingEditor {
+                    Button { showingBoardSettings.toggle() } label: { Label("记分牌", systemImage: "rectangle.inset.filled") }
+                        .controlSize(.small)
+                        .popover(isPresented: $showingBoardSettings) {
+                            ScoreboardPane(model: model).frame(width: 330, height: 470)
+                        }
+                }
                 if model.source != nil {
                     Text(formatTime(model.duration)).monospacedDigit().foregroundStyle(.secondary)
                 }
@@ -435,6 +444,13 @@ private struct StudioView: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(!model.playbackReady)
                     .help("空格播放或暂停")
+                    if model.showingEditor {
+                        Button(model.editorPane == .scope ? "完成选段" : "分析范围") {
+                            if model.editorPane == .scope { model.editorPane = previousTool }
+                            else { previousTool = model.editorPane; model.editorPane = .scope }
+                        }
+                        .controlSize(.small)
+                    }
                     Picker("播放速度", selection: Binding(get: { model.playbackRate }, set: { model.setPlaybackRate($0) })) {
                         ForEach(StudioModel.playbackRates, id: \.self) { rate in
                             Text(String(format: "%g×", rate)).tag(rate)
@@ -667,10 +683,8 @@ private struct StudioView: View {
             }
             .padding(10)
             .modifier(PanelStyle())
-            Picker("剪辑工具", selection: $model.editorPane) {
-                Text("分析范围").tag(EditorPane.scope)
+            Picker("剪辑工具", selection: Binding(get: { model.editorPane == .analysis ? EditorPane.analysis : .rallies }, set: { model.editorPane = $0 })) {
                 Text("回合").tag(EditorPane.rallies)
-                Text("记分牌").tag(EditorPane.scoreboard)
                 Text("比赛分析").tag(EditorPane.analysis)
             }
             .labelsHidden()
