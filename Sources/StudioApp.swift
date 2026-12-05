@@ -818,6 +818,23 @@ private struct StudioView: View {
         .disabled(model.operation != nil)
     }
 
+    private var gameButtons: some View {
+        ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
+            let active = model.reviewGame.id == game.id
+            Button {
+                if !active { model.showReviewGame(game.id) }
+            } label: {
+                Text("第\(index + 1)局")
+                    .font(.caption.weight(.semibold))
+                    .frame(minWidth: 46, minHeight: 23)
+                    .foregroundStyle(active ? gold : accent)
+                    .background(active ? accent : canvas, in: RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(active ? .isSelected : [])
+        }
+    }
+
     private var sidebar: some View {
         let review = model.clipMode == .allRallies ? model.audit(for: model.reviewGame) : nil
         let risky = Set((review?.duplicates ?? []).map(\.id) + (review?.crossingBoundary ?? []).map(\.id))
@@ -825,11 +842,9 @@ private struct StudioView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     if let review {
-                        Picker("当前局", selection: Binding(get: { model.reviewGame.id }, set: { model.showReviewGame($0) })) {
-                            ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
-                                Text("第 \(index + 1) 局").tag(game.id)
-                            }
-                        }.labelsHidden().fixedSize()
+                        if model.scoreboard.games.count <= 2 {
+                            HStack(spacing: 4) { gameButtons }
+                        }
                         Text("\(review.confirmed.left):\(review.confirmed.right)").monospacedDigit()
                     } else { Text("回合").font(.headline) }
                     Spacer()
@@ -847,6 +862,11 @@ private struct StudioView: View {
                                 rallyDetectionSettings
                             }.padding(14).frame(width: 310)
                         }
+                }
+                if review != nil, model.scoreboard.games.count > 2 {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 4)], alignment: .leading, spacing: 4) {
+                        gameButtons
+                    }
                 }
                 HStack {
                     Button("开始核对") { model.startRallyReview() }.disabled(model.firstRallyToReview == nil)
