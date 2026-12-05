@@ -128,6 +128,31 @@ struct TableLayout: Sendable {
         }
     }
 
+    fileprivate var poseBounds: ServePoseBounds? {
+        let left = Self.midpoint(points[leftEdge], points[(leftEdge + 1) % 4])
+        let right = Self.midpoint(points[rightEdge], points[(rightEdge + 1) % 4])
+        let horizontal = points.map(\.x)
+        let span = (horizontal.max() ?? 0) - (horizontal.min() ?? 0)
+        guard (0.20...0.55).contains(span), right.x - left.x >= span * 0.45,
+              abs(left.y - right.y) >= span * 0.14, frameAspect >= 1.15 else { return nil }
+        let nearOnLeft = left.y > right.y
+        let near = nearOnLeft ? left : right
+        let far = nearOnLeft ? right : left
+        let scale = span * frameAspect
+        func crop(_ x: CGFloat, _ top: CGFloat, _ width: CGFloat, _ height: CGFloat) -> CGRect {
+            func snap(_ v: CGFloat) -> CGFloat { (v * 200).rounded() / 200 }
+            let x = nearOnLeft ? x : 1 - x - width
+            return CGRect(x: snap(x), y: snap(1 - top - height), width: snap(width), height: snap(height))
+        }
+        let nearX = nearOnLeft ? near.x : 1 - near.x
+        let farX = nearOnLeft ? far.x : 1 - far.x
+        let nearCrop = crop(nearX - 0.787 * span, near.y - 0.555 * scale, 0.75 * span, 0.84 * scale)
+        let farCrop = crop(farX + 0.027 * span, far.y - 0.361 * scale, 0.63 * span, 0.694 * scale)
+        let frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        guard frame.contains(nearCrop), frame.contains(farCrop) else { return nil }
+        return ServePoseBounds(near: nearCrop, far: farCrop, nearOnLeft: nearOnLeft, aspect: frameAspect)
+    }
+
     private func scaled(_ point: CGPoint) -> CGPoint {
         CGPoint(x: point.x, y: point.y / frameAspect)
     }
@@ -160,7 +185,7 @@ struct RallySignal: Sendable {
     var fromSide: MatchSide?
 }
 
-private struct PlayerMotion {
+struct PlayerMotion {
     static let interval = 1.0 / 12
     let time: Double
     let near: Double
@@ -209,7 +234,7 @@ private struct PlayerActivity {
     }
 }
 
-private extension Array {
+extension Array {
     func firstIndex(atOrAfter time: Double, by key: KeyPath<Element, Double>) -> Int {
         var lower = startIndex
         var upper = endIndex
@@ -251,7 +276,8 @@ enum PointDetector {
         var inferred: [UUID: MatchSide] = [:]
         for (index, rally) in rallies.enumerated() {
             try Task.checkCancellation()
-            let scoringTime = rally.visualVerified || rally.lastImpact != nil ? rally.pointTime : rally.endWithoutReaction
+            let hasEndEstimate = rally.visualVerified || rally.motionEnd != nil || rally.lastImpact != nil
+            let scoringTime = hasEndEstimate ? rally.pointTime : rally.endWithoutReaction
             let start = max(rally.start, scoringTime - 3.2)
             let end = min(duration, scoringTime + 0.52)
             if end - start >= 0.38 {
@@ -274,6 +300,7 @@ enum PointDetector {
         table: TableCorners,
         gameStarts: [Double] = [],
         rallyGap: Double = RallyDetector.defaultRallyGap,
+        visualStarts: Bool = false,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
         guard let layout = table.layout else { return audio }
@@ -282,11 +309,18 @@ enum PointDetector {
         let (size, orientation) = try await video.load(.naturalSize, .preferredTransform)
         guard size.width > 0, size.height > 0 else { throw MediaError.cannotTrackVideo }
         let transform = DisplayTransform(source: size, rotation: orientation)
+        let serveBounds: ServePoseBounds?
+        if visualStarts {
+            guard orientation.isIdentity, let bounds = layout.poseBounds else { throw MediaError.unsupportedServeView }
+            serveBounds = bounds
+        } else {
+            serveBounds = nil
+        }
         let scopes = analysisScopes(duration: duration, ranges: ranges, gameStarts: gameStarts)
         let total = scopes.reduce(0) { $0 + $1.duration }
         var elapsed = 0.0
         var result: [Rally] = []
-        let playerBounds = softImpacts.isEmpty ? [] : layout.playerBounds
+        let playerBounds = softImpacts.isEmpty && !visualStarts ? [] : layout.playerBounds
         for scope in scopes {
             var signals: [RallySignal] = []
             var movement: [PlayerMotion] = []
@@ -297,22 +331,32 @@ enum PointDetector {
                 // Read across the batch boundary so launches and exits there are still visible.
                 let batch = try readVideo(asset, track: video, start: max(scope.start, start - 1.6),
                                           end: min(scope.end, end + 1.6), search: layout.searchBounds,
-                                          transform: transform, players: playerBounds)
+                                          transform: transform, players: playerBounds, trackBall: !visualStarts)
                 movement += batch.movement.filter { start <= $0.time && $0.time < end }
                 for trace in batch.traces {
                     let detected = rallySignals(in: trace, table: layout)
                     signals.append(contentsOf: detected.filter { start <= $0.time && $0.time < end })
                 }
                 elapsed += end - start
-                await progress(min(1, elapsed / total))
+                let motionFraction = visualStarts ? 0.30 : 1
+                await progress(min(1, (elapsed - (end - scope.start) * (1 - motionFraction)) / total))
                 start = end
             }
             let sound = audio.filter { scope.start <= $0.start && $0.end <= scope.end }
-            let activity = PlayerActivity(movement)
             let localImpacts = softImpacts[softImpacts.firstIndex(atOrAfter: scope.start, by: \.self)...]
                 .prefix { $0 < scope.end }
-            result += combineRallies(signals: signals, audio: sound, scope: scope, rallyGap: rallyGap,
-                                    activity: activity, softImpacts: localImpacts)
+            if let serveBounds {
+                let before = elapsed - scope.duration
+                let poses = try await ServeActivityDetector.readPoses(asset, track: video, scope: scope,
+                                                                     bounds: serveBounds) { fraction in
+                    await progress(min(1, (before + scope.duration * (0.30 + 0.70 * fraction)) / total))
+                }
+                result += ServeActivityDetector.find(poses: poses, movement: movement, sound: Array(localImpacts),
+                                                     scope: scope, bounds: serveBounds)
+            } else {
+                result += combineRallies(signals: signals, audio: sound, scope: scope, rallyGap: rallyGap,
+                                        activity: PlayerActivity(movement), softImpacts: localImpacts)
+            }
         }
         return result
     }
@@ -613,7 +657,7 @@ enum PointDetector {
 
     private static func readVideo(
         _ asset: AVURLAsset, track: AVAssetTrack, start: Double, end: Double,
-        search: CGRect, transform: DisplayTransform, players: [CGRect] = []
+        search: CGRect, transform: DisplayTransform, players: [CGRect] = [], trackBall: Bool = true
     ) throws -> (traces: [[BallSample]], movement: [PlayerMotion]) {
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(
@@ -647,7 +691,7 @@ enum PointDetector {
             let time = frame.presentationTimeStamp.seconds
             guard time.isFinite, time >= start, time <= end, time - lastTime >= 1 / 74,
                   let pixelBuffer = frame.imageBuffer, let gray = GrayFrame(pixelBuffer) else { continue }
-            if let previous, gray.width == previous.width, gray.height == previous.height {
+            if trackBall, let previous, gray.width == previous.width, gray.height == previous.height {
                 let spots = gray.movingDots(comparedWith: previous, transform: transform, search: search,
                                            sourceBounds: sourceBounds)
                 tracks.add(spots, at: time)

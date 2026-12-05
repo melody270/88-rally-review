@@ -505,6 +505,7 @@ struct StudioSmoke {
         model.setLossStage(.third, for: rally)
         model.autoAdvanceReview = false
         model.reactionSeconds = 1.8
+        model.useVisualServeDetection = true
         model.toggle(rally.id)
         guard model.exportClips(ids: nil).count == 1,
               model.exportClips(ids: [rally.id]).map(\.id) == [rally.id],
@@ -521,7 +522,8 @@ struct StudioSmoke {
               reopened.crop == model.crop, reopened.selection?.id == rally.id, reopened.selection?.lossStage == .third,
               reopened.selection?.isBoundaryConfirmed == true,
               !reopened.autoAdvanceReview,
-              reopened.playbackRate == 1.5, reopened.reactionSeconds == 1.8, reopened.scoreboard.rightProfile == profile,
+              reopened.playbackRate == 1.5, reopened.reactionSeconds == 1.8, reopened.useVisualServeDetection,
+              reopened.scoreboard.rightProfile == profile,
               reopened.timelineWindow == model.timelineWindow, abs(reopened.position - cue) < 0.1 else {
             throw StateError("opening a saved project restores crop, games, clips, scores, selection and timeline")
         }

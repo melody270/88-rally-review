@@ -11,6 +11,7 @@ struct MediaSmoke {
         try checkRallyGrouping()
         try checkRallyWithReturn()
         try checkLateHitAndLossStage()
+        try checkServeActivity()
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         FileHandle.standardError.write(Data("Fixtures: \(directory.path)\n".utf8))
         let silent = directory.appendingPathComponent("silent.mov")
@@ -435,6 +436,65 @@ struct MediaSmoke {
                                                scope: AnalysisRange(start: 0, end: 5))
         try check(clips.count == 1 && clips[0].visualEnd == 3.4 && clips[0].end > 3.7,
                   "a visible return keeps the exchange together past the apparent first finish")
+    }
+
+    static func checkServeActivity() throws {
+        let bounds = ServePoseBounds(near: .zero, far: .zero, nearOnLeft: true, aspect: 16.0 / 9)
+        let scope = AnalysisRange(start: 0, end: 8)
+        func pose(at time: Double, near: Bool, moving: Bool) -> ServeActivityDetector.Pose {
+            let x = near ? 0.15 : 0.64
+            let inward = near ? 1.0 : -1.0
+            let offset = moving && (1.1...4.4).contains(time) ?
+                0.044 * sin(8 * time + (near ? 0 : 1.4)) : 0
+            let y = time < 4.4 ? 0.49 : 0.44
+            func joint(_ toward: Double, _ height: Double) -> ServeActivityDetector.Joint {
+                ServeActivityDetector.Joint(x: x + inward * toward, y: height, confidence: 0.95)
+            }
+            return ServeActivityDetector.Pose(neck: joint(0.026, y + 0.035), head: joint(0.066, y),
+                root: joint(0, y + 0.15), leftWrist: joint(0.095 + offset, y + 0.1),
+                rightWrist: joint(0.10 - offset, y + 0.13), leftElbow: joint(0.05 + offset / 2, y + 0.12),
+                rightElbow: joint(0.055 - offset / 2, y + 0.13))
+        }
+        let moving = (0..<120).map { index in
+            let time = Double(index) / 15
+            return ServeActivityDetector.Frame(time: time, near: pose(at: time, near: true, moving: true),
+                                               far: pose(at: time, near: false, moving: true))
+        }
+        let waiting = moving.map { frame in
+            ServeActivityDetector.Frame(time: frame.time, near: pose(at: frame.time, near: true, moving: false),
+                                        far: pose(at: frame.time, near: false, moving: false))
+        }
+        let movement = (0..<96).map { index in
+            let time = Double(index) / 12
+            let playing = (1.25...4.35).contains(time)
+            return PlayerMotion(time: time, near: playing ? 0.29 : 0.04, far: playing ? 0.11 : 0.02)
+        }
+        let sound = [1.58, 2.3, 3.04, 3.78, 4.2, 5.7, 6.32]
+        let clips = ServeActivityDetector.find(poses: moving, movement: movement, sound: sound,
+                                               scope: scope, bounds: bounds)
+        try check(clips.count == 1 && clips[0].start < 1.5 && clips[0].end > 4 && clips[0].end < 5.4 &&
+                  clips[0].motionEnd == clips[0].end && clips[0].isAutomatic && !clips[0].visualVerified,
+                  "a visible exchange ends before isolated post-point sounds")
+        let noise = ServeActivityDetector.find(poses: waiting, movement: movement, sound: sound,
+                                               scope: scope, bounds: bounds)
+        try check(noise.isEmpty, "audio and general movement without a visual swing cannot open a rally")
+        let partial = movement.map { sample in
+            (2.25...3.18).contains(sample.time) ?
+                PlayerMotion(time: sample.time, near: 0.14, far: 0.038) : sample
+        }
+        let bridged = ServeActivityDetector.find(poses: moving, movement: partial, sound: [2.74],
+                                                 scope: scope, bounds: bounds)
+        let muted = ServeActivityDetector.find(poses: moving, movement: partial, sound: [],
+                                               scope: scope, bounds: bounds)
+        try check(bridged.count == 1 && bridged[0].start < 1.5 && bridged[0].end > 4 &&
+                  !muted.contains(where: { $0.start < 1.5 && $0.end > 4 }),
+                  "a sound links matching visible activity across a brief gap")
+        if var clip = clips.first {
+            let point = clip.pointTime
+            clip.extendForReaction(to: clip.end + 1.2)
+            try check(clip.pointTime == point && clip.defaultScoreTime > point,
+                      "the score changes after the inferred finish, while the reaction is still playing")
+        }
     }
 
     static func checkLateHitAndLossStage() throws {

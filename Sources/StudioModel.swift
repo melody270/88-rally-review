@@ -83,6 +83,7 @@ final class StudioModel: ObservableObject {
     @Published var rallyGap = RallyDetector.defaultRallyGap
     @Published var reactionSeconds = Rally.defaultReactionSeconds
     @Published var useVideoForRallies = false
+    @Published var useVisualServeDetection = false
     @Published private(set) var operation: String?
     @Published private(set) var progress = 0.0
     @Published private(set) var status = ""
@@ -485,6 +486,7 @@ final class StudioModel: ObservableObject {
                 pendingExportReview = nil
                 scoringTable = nil
                 reactionSeconds = Rally.defaultReactionSeconds
+                useVisualServeDetection = false
                 undoStack.removeAll()
                 redoStack.removeAll()
                 editorPane = .rallies
@@ -502,6 +504,7 @@ final class StudioModel: ObservableObject {
                     reviewGameStart = project.reviewGame
                     restore(project.edit)
                     useVideoForRallies = project.useVideo
+                    useVisualServeDetection = project.visualStarts ?? false
                     scoringTable = project.table
                     sensitivity = project.sensitivity
                     rallyGap = project.rallyGap
@@ -673,6 +676,7 @@ final class StudioModel: ObservableObject {
         let ranges = analysisRanges
         let gameStarts = scoreboard.gameStarts
         let table = useVideoForRallies ? scoringTable : nil
+        let visualStarts = table != nil && useVisualServeDetection
         operation = table == nil ? "分析击球声" : "分析画面与声音"
         progress = 0
         status = ""
@@ -691,20 +695,20 @@ final class StudioModel: ObservableObject {
                     candidates = try await PointDetector.findRallies(
                         source, duration: length, ranges: ranges, audio: audio.rallies,
                         softImpacts: audio.softImpacts, table: table,
-                        gameStarts: gameStarts, rallyGap: gap
+                        gameStarts: gameStarts, rallyGap: gap, visualStarts: visualStarts
                     ) { [weak self] fraction in await self?.setProgress(0.25 + fraction * 0.75) }
                 } else {
                     candidates = audio.rallies
                 }
                 try Task.checkCancellation()
-                await self?.applyAnalysis(candidates, checkedVideo: table != nil)
+                await self?.applyAnalysis(candidates, checkedVideo: table != nil, visualStarts: visualStarts)
             } catch {
                 await self?.endOperation(error)
             }
         }
     }
 
-    private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool) {
+    private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool, visualStarts: Bool) {
         let kept = rallies.filter(\.keepsTimingOnAnalysis)
         var unmatched = rallies.filter { !$0.keepsTimingOnAnalysis }
         let fresh = candidates.filter { candidate in
@@ -746,7 +750,10 @@ final class StudioModel: ObservableObject {
             applyModeSelection()
             editorPane = .rallies
         }
-        if checkedVideo {
+        if visualStarts {
+            status = fresh.isEmpty ? "没有找到满足动作条件的回合。请检查选段和球台标记。" :
+                "根据画面和击球声找到 \(fresh.count) 段回合候选。"
+        } else if checkedVideo {
             if candidates.isEmpty {
                 status = "未检出完整轨迹或清晰击球声。可查看球台标记，或手动添加片段。"
             } else {
@@ -1365,6 +1372,7 @@ final class StudioModel: ObservableObject {
         let reviewGame: Double
         let table: TableCorners?
         let useVideo: Bool
+        let visualStarts: Bool?
         let sensitivity: Double
         let rallyGap: Double
         let reactionSeconds: Double?
@@ -1402,7 +1410,8 @@ final class StudioModel: ObservableObject {
         guard let source else { throw ProjectError.invalid }
         let snapshot = Project(schema: 1, source: source, bookmark: sourceBookmark, edit: editSnapshot,
                                page: page, resumePage: resumePage, position: position, reviewGame: reviewGameStart,
-                               table: scoringTable, useVideo: useVideoForRallies, sensitivity: sensitivity,
+                               table: scoringTable, useVideo: useVideoForRallies, visualStarts: useVisualServeDetection,
+                               sensitivity: sensitivity,
                                rallyGap: rallyGap, reactionSeconds: reactionSeconds, playbackRate: playbackRate,
                                autoAdvanceReview: autoAdvanceReview,
                                timelineWindow: timelineWindow, savedFile: savedFile)
@@ -1540,7 +1549,7 @@ final class StudioModel: ObservableObject {
     }
 
     func needsRallyConfirmation(_ clip: Rally) -> Bool {
-        useVideoForRallies && clip.isAutomatic && !clip.isBoundaryConfirmed && !clip.visualVerified &&
+        useVideoForRallies && clip.isAutomatic && !clip.isBoundaryConfirmed && !clip.visualVerified && clip.motionEnd == nil &&
             (clip.softAudioRecovery == true || clip.impulseCount <= 2)
     }
 

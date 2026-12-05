@@ -19,6 +19,7 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var boundariesConfirmed: Bool?
     var softAudioRecovery: Bool?
     var reactionStart: Double?
+    var motionEnd: Double?
 
     static let minimumLength = 0.15
     static let defaultReactionSeconds = 1.2
@@ -26,9 +27,10 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var duration: Double { end - start }
     var endWithoutReaction: Double { max(start, min(end, reactionStart ?? end)) }
     var pointTime: Double {
-        max(start, min(endWithoutReaction, visualEnd ?? lastImpact.map { $0 + 0.18 } ?? endWithoutReaction - 0.18))
+        max(start, min(endWithoutReaction, visualEnd ?? motionEnd ?? lastImpact.map { $0 + 0.18 } ?? endWithoutReaction - 0.18))
     }
     var defaultScoreTime: Double {
+        if let motionEnd { return scoreTime(withinClip: motionEnd + 0.06) }
         let boundary = endWithoutReaction
         let finish = visualEnd.map { $0 + 0.06 } ?? lastImpact.map { $0 + 0.50 } ?? boundary - 0.20
         let tail = min(0.09, (boundary - start) / 3)
@@ -40,7 +42,7 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
         return min(end - tail, max(start, time))
     }
     var visualVerified: Bool { visualEnd != nil }
-    var isAutomatic: Bool { impulseCount > 0 || visualVerified }
+    var isAutomatic: Bool { impulseCount > 0 || visualVerified || motionEnd != nil }
     var isBoundaryConfirmed: Bool { boundariesConfirmed == true }
     var keepsTimingOnAnalysis: Bool { timingEdited || isBoundaryConfirmed || !isAutomatic }
 
@@ -83,11 +85,12 @@ struct AnalysisRange: Identifiable, Equatable, Codable, Sendable {
 }
 
 enum MediaError: LocalizedError {
-    case noVideo, noAudio, cannotReadAudio, cannotTrackVideo, cannotExport, noSelection
+    case noVideo, noAudio, cannotReadAudio, cannotTrackVideo, cannotExport, noSelection, unsupportedServeView
 
     var errorDescription: String? {
         switch self {
         case .noVideo: "没有读到可用的视频轨道。请试试其他 MP4 或 MOV 文件。"
+        case .unsupportedServeView: "「画面找发球」需要固定横拍侧视角，并将球台两端的选手都拍进去。请核对球台标记。"
         case .noAudio: "这段录像没有音轨。仍然可以播放视频并手动添加片段。"
         case .cannotReadAudio: "无法读取录像的音轨。可以尝试其他文件或手动添加片段。"
         case .cannotTrackVideo: "无法读取这段录像的画面用于判分。"

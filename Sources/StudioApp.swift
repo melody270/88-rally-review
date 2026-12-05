@@ -673,6 +673,12 @@ private struct StudioView: View {
                     }
                 }
                 .disabled(model.operation != nil)
+                if model.useVideoForRallies {
+                    Toggle("画面找发球", isOn: $model.useVisualServeDetection)
+                        .font(.callout)
+                        .disabled(model.operation != nil)
+                        .help("适合固定横拍侧视角。用两端选手的动作找发球和停拍，击球声只在回合进行中辅助。")
+                }
                 Toggle("给无比分录像补记分", isOn: Binding(
                     get: { model.supplementsScore }, set: { enabled in model.setSupplementScoring(enabled) }
                 ))
@@ -908,13 +914,15 @@ private struct StudioView: View {
                     .monospacedDigit().frame(width: 38, alignment: .trailing)
             }
             .help("录音较弱时可以提高灵敏度，球馆嘈杂时可以降低。")
-            HStack(spacing: 10) {
-                Text("回合间隔")
-                Slider(value: $model.rallyGap, in: RallyDetector.rallyGaps, step: 0.1)
-                    .accessibilityLabel("回合间隔")
-                Text(String(format: "%.1f 秒", model.rallyGap)).monospacedDigit().fixedSize()
+            if !model.useVideoForRallies || !model.useVisualServeDetection {
+                HStack(spacing: 10) {
+                    Text("回合间隔")
+                    Slider(value: $model.rallyGap, in: RallyDetector.rallyGaps, step: 0.1)
+                        .accessibilityLabel("回合间隔")
+                    Text(String(format: "%.1f 秒", model.rallyGap)).monospacedDigit().fixedSize()
+                }
+                .help("同一回合被切碎时调长，两球被连在一起时调短，再点「开始自动剪辑」。")
             }
-            .help("同一回合被切碎时调长，两球被连在一起时调短，再点「开始自动剪辑」。")
             HStack(spacing: 10) {
                 Text("回合后保留")
                 Slider(value: $model.reactionSeconds, in: Rally.reactionOptions, step: 0.1)

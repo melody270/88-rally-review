@@ -1,0 +1,380 @@
+import AVFoundation
+import CoreImage
+import Foundation
+import Vision
+
+struct ServePoseBounds: Sendable {
+    let near: CGRect
+    let far: CGRect
+    let nearOnLeft: Bool
+    let aspect: CGFloat
+}
+
+enum ServeActivityDetector {
+    struct Joint: Sendable {
+        let x: Double
+        let y: Double
+        let confidence: Float
+
+        func distance(from other: Self, aspect: Double) -> Double {
+            hypot((x - other.x) * aspect, y - other.y)
+        }
+    }
+
+    struct Pose: Sendable {
+        var neck: Joint?
+        var head: Joint?
+        var root: Joint?
+        var leftHip: Joint?
+        var rightHip: Joint?
+        var leftWrist: Joint?
+        var rightWrist: Joint?
+        var leftElbow: Joint?
+        var rightElbow: Joint?
+    }
+
+    struct Frame: Sendable {
+        let time: Double
+        let near: Pose
+        let far: Pose
+    }
+
+    private struct BodyFrame {
+        let time: Double
+        let arm: Double
+        let headHeight: Double?
+        let facingTable: Bool
+    }
+
+    private struct Stroke {
+        let time: Double
+        let strength: Double
+    }
+
+    private struct Motion {
+        let time: Double
+        let near: Double
+        let far: Double
+    }
+
+    private struct ActivityWindow {
+        let begin: Double
+        let end: Double
+        let activeStart: Double
+        let near: [Stroke]
+        let far: [Stroke]
+    }
+
+    static func readPoses(
+        _ asset: AVURLAsset, track: AVAssetTrack, scope: AnalysisRange, bounds: ServePoseBounds,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> [Frame] {
+        let reader = try AVAssetReader(asset: asset)
+        let start = max(0, scope.start - 0.10)
+        reader.timeRange = CMTimeRange(
+            start: CMTime(seconds: start, preferredTimescale: 60_000),
+            end: CMTime(seconds: scope.end + 0.10, preferredTimescale: 60_000)
+        )
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        ])
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw MediaError.cannotTrackVideo }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? MediaError.cannotTrackVideo }
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        let context = CIContext(options: [.cacheIntermediates: false])
+        let nearRequest = VNDetectHumanBodyPoseRequest()
+        let farRequest = VNDetectHumanBodyPoseRequest()
+        var samples: [Frame] = []
+        var lastTick = -1
+        var lastProgress = 0.0
+        while let buffer = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            let time = buffer.presentationTimeStamp.seconds
+            guard time.isFinite, let pixels = buffer.imageBuffer else { continue }
+            let tick = Int((time * 15).rounded())
+            guard tick > lastTick else { continue }
+            lastTick = tick
+            let image = CIImage(cvPixelBuffer: pixels)
+            let near = try pose(in: bounds.near, image: image, context: context, request: nearRequest)
+            let far = try pose(in: bounds.far, image: image, context: context, request: farRequest)
+            samples.append(Frame(time: time, near: near, far: far))
+            let fraction = min(1, max(0, (time - scope.start) / scope.duration))
+            if fraction - lastProgress >= 0.025 {
+                await progress(fraction)
+                lastProgress = fraction
+            }
+        }
+        try Task.checkCancellation()
+        guard reader.status == .completed else { throw reader.error ?? MediaError.cannotTrackVideo }
+        await progress(1)
+        return samples
+    }
+
+    private static func pose(in crop: CGRect, image: CIImage,
+                             context: CIContext, request: VNDetectHumanBodyPoseRequest) throws -> Pose {
+        let size = image.extent.size
+        let rect = CGRect(x: crop.minX * size.width, y: crop.minY * size.height,
+                          width: crop.width * size.width, height: crop.height * size.height).integral
+        guard let thumbnail = context.createCGImage(image, from: rect) else { return Pose() }
+        try VNImageRequestHandler(cgImage: thumbnail, options: [:]).perform([request])
+        var best: [VNHumanBodyPoseObservation.JointName: VNRecognizedPoint] = [:]
+        var bestScore = -Double.infinity
+        for person in request.results ?? [] {
+            guard let points = try? person.recognizedPoints(.all),
+                  let neck = points[.neck], let root = points[.root],
+                  neck.confidence > 0.2, root.confidence > 0.2 else { continue }
+            let score = neck.location.y - root.location.y - 0.35 * abs(0.49 - root.location.x)
+            if score > bestScore {
+                best = points
+                bestScore = score
+            }
+        }
+        func joint(_ name: VNHumanBodyPoseObservation.JointName) -> Joint? {
+            best[name].map { point in
+                Joint(x: crop.minX + point.location.x * crop.width,
+                      y: 1 - crop.minY - point.location.y * crop.height, confidence: point.confidence)
+            }
+        }
+        return Pose(neck: joint(.neck), head: joint(.nose), root: joint(.root),
+                    leftHip: joint(.leftHip), rightHip: joint(.rightHip),
+                    leftWrist: joint(.leftWrist), rightWrist: joint(.rightWrist),
+                    leftElbow: joint(.leftElbow), rightElbow: joint(.rightElbow))
+    }
+
+    static func find(poses: [Frame], movement: [PlayerMotion], sound: [Double],
+                     scope: AnalysisRange, bounds: ServePoseBounds) -> [Rally] {
+        guard poses.count >= 20, movement.count >= 12 else { return [] }
+        let direction: Double = bounds.nearOnLeft ? 1 : -1
+        let nearBody = bodyFrames(poses, using: \.near, aspect: bounds.aspect, direction: direction,
+                                  minLean: 0.40)
+        let farBody = bodyFrames(poses, using: \.far, aspect: bounds.aspect, direction: -direction,
+                                 minLean: 0.29)
+        let nearStrokes = strokes(in: nearBody, threshold: 0.39)
+        let farStrokes = strokes(in: farBody, threshold: 0.27)
+        let frameInterval = median(zip(poses, poses.dropFirst()).map { $1.time - $0.time }) ?? 1.0 / 15
+        let motion = movement.indices.map { i in
+            let local = movement[max(0, i - 2)...min(i + 2, movement.count - 1)]
+            return Motion(time: movement[i].time, near: local.map(\.near).max() ?? 0, far: local.map(\.far).max() ?? 0)
+        }
+        let windows = activityWindows(motion, sound: sound, near: nearStrokes, far: farStrokes)
+        var result: [Rally] = []
+        for (index, window) in windows.enumerated() {
+            let earlyNear = between(nearBody, window.activeStart - 0.60, window.activeStart + 1.05, by: \.time)
+            let earlyFar = between(farBody, window.activeStart - 0.60, window.activeStart + 1.05, by: \.time)
+                .filter(\.facingTable)
+            let farReadySeconds = Double(earlyFar.count) * frameInterval
+            let nearReadySeconds = Double(earlyNear.count(where: \.facingTable)) * frameInterval
+            let nearStrong = window.near.count { $0.strength >= 0.45 }
+            let farStrong = window.far.count { $0.strength >= 0.43 }
+            let exchange = min(nearStrong, farStrong) >= 2 && nearStrong + farStrong >= 6
+            let clearFarExchange = farStrong >= 4 && nearStrong >= 1
+            let earlyFarStroke = window.far.contains { $0.time <= window.activeStart + 2.05 && $0.strength >= 0.35 }
+            guard window.near.contains(where: { $0.strength >= 0.54 }) ||
+                    window.far.contains(where: { $0.strength >= 0.54 }),
+                  earlyFarStroke || (farReadySeconds >= 1 && nearStrong >= 3),
+                  nearReadySeconds >= 0.10 || window.near.count >= 2 || (nearStrong >= 1 && farStrong >= 3) else { continue }
+            let readyFar = farReadySeconds >= 0.34 ? earlyFar :
+                between(farBody, window.activeStart - 0.45, window.activeStart + 2.40, by: \.time).filter(\.facingTable)
+            guard farReadySeconds >= 0.34 ||
+                    ((exchange || clearFarExchange) && Double(readyFar.count) * frameInterval >= 0.38) else { continue }
+            let serve = (window.near + window.far).filter { stroke in
+                (window.activeStart - 0.95...window.activeStart + 0.8).contains(stroke.time) &&
+                    readyFar.contains { abs($0.time - stroke.time) < 0.58 }
+            }.map(\.time).min()
+            guard serve != nil || exchange || clearFarExchange else { continue }
+            let inferredStart = serve.map { min(window.begin, max(window.activeStart - 0.94, $0 - 0.34)) } ?? window.begin
+            let previousEnd = result.last?.end ?? scope.start
+            let start = max(previousEnd, inferredStart - 0.28)
+            let reset = visibleReset(near: nearBody, far: farBody, start: start, before: window.end)
+            var end = reset ?? window.end
+            if let near = window.near.last(where: { $0.strength >= 0.58 && (end - 0.23...end + 0.30).contains($0.time) }),
+               let far = window.far.last(where: { $0.strength >= 0.34 && (end - 0.23...end + 0.30).contains($0.time) }) {
+                end = min(window.end + 0.30, max(near.time, far.time) + 0.34)
+            }
+            if reset == nil {
+                let nextStart = index + 1 < windows.count ? windows[index + 1].begin - 0.03 : scope.end
+                end = continueThroughOcclusion(end, limit: min(nextStart, end + 2.55), sound: sound,
+                                               motion: motion, near: nearStrokes, far: farStrokes, farBody: farBody)
+            }
+            end = min(scope.end, end)
+            guard end - start >= 1.10 else { continue }
+            let impacts = Array(between(sound, start, end, by: \.self))
+            let strength = window.near.count + window.far.count
+            result.append(Rally(start: start, end: end,
+                                score: min(90, (end - start) * 5 + Double(strength) * 2.6),
+                                impulseCount: impacts.count, isHighlightCandidate: strength >= 4,
+                                lastImpact: impacts.last, detectedImpacts: impacts, motionEnd: end))
+        }
+        return result
+    }
+
+    private static func bodyFrames(_ poses: [Frame], using side: KeyPath<Frame, Pose>,
+                                   aspect: Double, direction: Double, minLean: Double) -> [BodyFrame] {
+        let body = poses.map { $0[keyPath: side] }
+        let lengths = body.compactMap { pose -> Double? in
+            guard let neck = pose.neck, let root = pose.root, min(neck.confidence, root.confidence) > 0.25 else { return nil }
+            return neck.distance(from: root, aspect: aspect)
+        }
+        let reference = max(0.09, median(lengths) ?? 0.13)
+        let heights = body.map { pose -> Double? in
+            if let head = pose.head, head.confidence > 0.37 { return head.y }
+            if let neck = pose.neck, neck.confidence > 0.43 { return neck.y - 0.039 }
+            return nil
+        }
+        return poses.indices.map { index in
+            let sample = body[index]
+            let head = median(heights[max(0, index - 2)...min(heights.count - 1, index + 2)].compactMap { $0 })
+            var arm = 0.0
+            if index >= 2, index + 2 < poses.count, poses[index + 1].time - poses[index - 1].time <= 0.23 {
+                let before = body[index - 1]
+                let after = body[index + 1]
+                let wrist = max(armSpeed(before.leftWrist, after.leftWrist, from: before.neck, to: after.neck,
+                                         aspect: aspect, reference: reference),
+                                armSpeed(before.rightWrist, after.rightWrist, from: before.neck, to: after.neck,
+                                         aspect: aspect, reference: reference))
+                let elbow = max(armSpeed(before.leftElbow, after.leftElbow, from: before.neck, to: after.neck,
+                                         aspect: aspect, reference: reference),
+                                armSpeed(before.rightElbow, after.rightElbow, from: before.neck, to: after.neck,
+                                         aspect: aspect, reference: reference))
+                arm = wrist * 0.72 + elbow * 0.28
+            }
+            return BodyFrame(time: poses[index].time, arm: arm, headHeight: head,
+                             facingTable: ready(sample, aspect: aspect, direction: direction, minLean: minLean))
+        }
+    }
+
+    private static func armSpeed(_ before: Joint?, _ after: Joint?, from oldNeck: Joint?, to newNeck: Joint?,
+                                 aspect: Double, reference: Double) -> Double {
+        guard let before, let after, let oldNeck, let newNeck,
+              min(before.confidence, after.confidence, oldNeck.confidence, newNeck.confidence) >= 0.27 else { return 0 }
+        let dx = after.x - before.x - 0.85 * (newNeck.x - oldNeck.x)
+        let dy = after.y - before.y - 0.85 * (newNeck.y - oldNeck.y)
+        let amount = hypot(dx * aspect, dy) / reference
+        return amount < 1.45 ? amount : 0
+    }
+
+    private static func ready(_ pose: Pose, aspect: Double, direction: Double, minLean: Double) -> Bool {
+        guard let head = pose.head, let neck = pose.neck, head.confidence > 0.4, neck.confidence > 0.28 else { return false }
+        let root: Joint
+        if let a = pose.leftHip, let b = pose.rightHip, min(a.confidence, b.confidence) > 0.28 {
+            root = Joint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, confidence: 1)
+        } else if let joint = pose.root, joint.confidence > 0.29 {
+            root = joint
+        } else {
+            return false
+        }
+        let torso = neck.distance(from: root, aspect: aspect)
+        guard torso > 0.045 else { return false }
+        let scale = direction * aspect / max(0.09, torso)
+        return (head.x - root.x) * scale >= minLean && (head.x - neck.x) * scale >= 0.15
+    }
+
+    private static func strokes(in body: [BodyFrame], threshold: Double) -> [Stroke] {
+        guard body.count >= 5 else { return [] }
+        return (2..<(body.count - 2)).compactMap { i in
+            let sample = body[i]
+            guard sample.arm >= threshold, body[(i - 2)...(i + 2)].allSatisfy({ $0.arm <= sample.arm }) else { return nil }
+            return Stroke(time: (sample.time * 100).rounded() / 100, strength: (sample.arm * 100).rounded() / 100)
+        }
+    }
+
+    private static func activityWindows(_ motion: [Motion], sound: [Double], near: [Stroke], far: [Stroke]) -> [ActivityWindow] {
+        var active = motion.map { $0.near >= 0.156 && $0.far >= 0.043 }
+        for gap in runs(active, value: false) where gap.lowerBound > 0 && gap.upperBound < motion.count {
+            let start = motion[gap.lowerBound]
+            let after = motion[gap.upperBound]
+            let duration = after.time - motion[gap.lowerBound - 1].time
+            guard duration <= 0.85 else { continue }
+            let bridged = !between(sound, start.time - 0.10, after.time + 0.10, by: \.self).isEmpty &&
+                motion[gap].contains { $0.near >= 0.156 * 0.87 } && motion[gap].contains { $0.far >= 0.043 * 0.80 }
+            if duration <= 0.47 || bridged {
+                for index in gap { active[index] = true }
+            }
+        }
+        return runs(active, value: true).compactMap { interval in
+            guard interval.count >= 12,
+                  let highNear = motion[interval].map(\.near).max(), let highFar = motion[interval].map(\.far).max(),
+                  highNear >= 0.264 || (highNear >= 0.210 && highFar >= 0.115) else { return nil }
+            let first = motion[interval.lowerBound].time
+            let last = motion[interval.upperBound - 1].time
+            let near = Array(between(near, first - 0.55, last + 0.20, by: \.time))
+            let far = Array(between(far, first - 0.55, last + 0.20, by: \.time))
+            guard !near.isEmpty, !far.isEmpty, near.count >= 2 || far.count >= 3 else { return nil }
+            let starts = near.flatMap { a in
+                far.compactMap { b in (0.12...1.05).contains(abs(b.time - a.time)) ? min(a.time, b.time) : nil }
+            }
+            guard let initiation = starts.min() else { return nil }
+            let begin = (min(first - 0.23, initiation - 0.34) * 100).rounded() / 100
+            return ActivityWindow(begin: begin, end: ((last + 0.47) * 100).rounded() / 100,
+                                  activeStart: (first * 100).rounded() / 100, near: near, far: far)
+        }
+    }
+
+    private static func visibleReset(near: [BodyFrame], far: [BodyFrame], start: Double, before end: Double) -> Double? {
+        for frame in between(near, start + 1.60, end - 0.10, by: \.time) {
+            let t = frame.time
+            func rise(_ body: [BodyFrame]) -> Double? {
+                let earlier = between(body, t - 0.60, t - 0.14, by: \.time).compactMap(\.headHeight)
+                let later = between(body, t + 0.08, t + 0.48, by: \.time).compactMap(\.headHeight)
+                guard earlier.count >= 3, later.count >= 3, let a = median(earlier), let b = median(later) else { return nil }
+                return a - b
+            }
+            guard let a = rise(near), let b = rise(far), a >= 0.022, b >= 0.019 else { continue }
+            let nearReply = between(near, t + 0.12, t + 0.73, by: \.time).contains { $0.arm >= 0.62 }
+            let farReply = between(far, t + 0.12, t + 0.73, by: \.time).contains { $0.arm >= 0.40 }
+            if !nearReply || !farReply { return t + 0.58 }
+        }
+        return nil
+    }
+
+    private static func continueThroughOcclusion(_ stop: Double, limit: Double, sound: [Double],
+                                                  motion: [Motion], near: [Stroke], far: [Stroke],
+                                                  farBody: [BodyFrame]) -> Double {
+        var end = stop
+        for time in between(sound, stop - 0.12, limit - 0.25, by: \.self) {
+            guard time <= end + 1.25 else { break }
+            let local = between(motion, time - 0.22, time + 0.22, by: \.time)
+            let nearMotion = local.map(\.near).max() ?? 0
+            let farMotion = local.map(\.far).max() ?? 0
+            let nearSwing = between(near, time - 0.19, time + 0.19, by: \.time).contains { $0.strength >= 0.41 }
+            let farSwing = between(far, time - 0.25, time + 0.25, by: \.time).contains { $0.strength >= 0.40 }
+            let farReady = between(farBody, time - 0.27, time + 0.15, by: \.time).contains(where: \.facingTable)
+            let occludedReply = (farSwing && farMotion >= 0.10) ||
+                (nearMotion >= 0.245 && farMotion >= 0.060 && farReady)
+            if (nearSwing && farMotion >= 0.052) || (farSwing && nearMotion >= 0.093) ||
+                (nearMotion >= 0.183 && farMotion >= 0.096) || occludedReply {
+                end = min(limit, max(end, time + 0.42))
+            }
+        }
+        return end
+    }
+
+    private static func runs(_ mask: [Bool], value: Bool) -> [Range<Int>] {
+        var result: [Range<Int>] = []
+        var begin: Int?
+        for (index, item) in mask.enumerated() {
+            if item == value {
+                if begin == nil { begin = index }
+            } else if let start = begin {
+                result.append(start..<index)
+                begin = nil
+            }
+        }
+        if let begin { result.append(begin..<mask.count) }
+        return result
+    }
+
+    private static func between<T>(_ items: [T], _ start: Double, _ end: Double,
+                                   by key: KeyPath<T, Double>) -> ArraySlice<T> {
+        items[items.firstIndex(atOrAfter: start, by: key)...].prefix { $0[keyPath: key] <= end }
+    }
+
+    private static func median(_ values: [Double]) -> Double? {
+        guard !values.isEmpty else { return nil }
+        let sorted = values.sorted()
+        let middle = sorted.count / 2
+        return sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
+    }
+}
