@@ -113,7 +113,7 @@ enum ReviewStroke: String, Codable, CaseIterable {
             choices = won ? ["摆短得分", "劈长得分", "挑打得分", "拧拉得分", "接发抢拉得分", "对方第三板抢攻失误"] :
                 ["接发下网", "接发出界", "漏接发球", "接发冒高被扣杀", "接发偏长被抢攻"]
         case .third, .fourth, .later:
-            choices = won ? ["拉球得分", "攻球得分", "搓球得分", "防守得分"] :
+            choices = won ? ["拉球得分", "攻球得分", "搓球得分", "防守得分"] + (self == .third ? ["对方第四板拉球失误"] : []) :
                 ["拉球失误", "攻球失误", "搓球失误", "防守失误", "被对方直接打穿"]
         case .opponentServe, .opponentError, .unclear: return []
         }
@@ -283,6 +283,44 @@ struct Scoreboard: Equatable, Codable, Sendable {
         }
         let changeAtFive = gameIndex == 2 * (format.winsRequired - 1) && max(score.left, score.right) >= 5
         return ((firstGameLeftPlayer == .right) != !gameIndex.isMultiple(of: 2)) != changeAtFive
+    }
+
+    struct ServiceTurn {
+        let player: MatchSide
+        let source: String
+    }
+
+    // Work on a single game's rallies, using the score BEFORE each point.
+    func serviceTurns(in rallies: [Rally]) -> [UUID: ServiceTurn] {
+        var turns: [UUID: ServiceTurn] = [:]
+        guard let first = rallies.first else { return turns }
+        var score = score(at: first.start)
+        var reliableCount = true
+        var parity: [UUID: Bool] = [:]
+        var anchors = Set<MatchSide>()
+        let includingManualScores = !manualEntries.isEmpty
+        for rally in rallies {
+            if includingManualScores { score = self.score(at: rally.start) }
+            let total = score.left + score.right
+            let reversed = (score.left >= 10 && score.right >= 10 ? total - 20 : total / 2) % 2 == 1
+            let swapped = swapsEnds(at: rally.start, score: score)
+            let direct = rally.serverOverride ?? rally.observedServeSide.map { swapped ? $0.opposite : $0 }
+            if let direct {
+                turns[rally.id] = ServiceTurn(player: direct, source: rally.serverOverride != nil ? "手动确认" : (rally.serveFramesReviewed == true ? "画面核对" : "画面识别"))
+                if reliableCount { anchors.insert(reversed ? direct.opposite : direct) }
+            }
+            if reliableCount { parity[rally.id] = reversed }
+            if isNonPoint(rally) || rally.excludedAsDuplicate { continue }
+            if let award = award(for: rally), !award.automatic {
+                if award.winner == .left { score.left += 1 } else { score.right += 1 }
+            } else { reliableCount = false }
+        }
+        if anchors.count == 1, let opener = anchors.first {
+            for (id, reversed) in parity where turns[id] == nil {
+                turns[id] = ServiceTurn(player: reversed ? opener.opposite : opener, source: "按比分推算")
+            }
+        }
+        return turns
     }
 
     mutating func adjustPoint(for side: MatchSide, by delta: Int, at time: Double) {

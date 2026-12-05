@@ -143,6 +143,24 @@ enum ServeActivityDetector {
                     leftElbow: joint(.leftElbow), rightElbow: joint(.rightElbow))
     }
 
+    static func tossSide(in poses: [Frame], bounds: ServePoseBounds) -> MatchSide? {
+        func raisedHand(_ side: KeyPath<Frame, Pose>) -> Double? {
+            var heights: [Double] = []
+            for frame in poses {
+                let body = frame[keyPath: side]
+                guard let neck = body.neck, let root = body.root,
+                      min(neck.confidence, root.confidence) >= 0.32, root.y - neck.y > 0.05 else { continue }
+                let wrists = [body.leftWrist, body.rightWrist].compactMap { $0 }.filter { $0.confidence > 0.38 }
+                if let high = wrists.map({ (neck.y - $0.y) / (root.y - neck.y) }).max() { heights.append(high) }
+            }
+            guard heights.count >= 5 else { return nil }
+            return heights.sorted(by: >)[1]
+        }
+        guard let near = raisedHand(\.near), let far = raisedHand(\.far),
+              max(near, far) >= 0.38, abs(near - far) >= 0.50 else { return nil }
+        return (near > far) == bounds.nearOnLeft ? .left : .right
+    }
+
     static func find(poses: [Frame], movement: [PlayerMotion], sound: [Double],
                      scope: AnalysisRange, bounds: ServePoseBounds) -> [Rally] {
         guard poses.count >= 20, movement.count >= 12 else { return [] }

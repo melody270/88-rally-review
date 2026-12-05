@@ -14,6 +14,9 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var visualEnd: Double?
     var detectedImpacts: [Double] = []
     var excludedAsDuplicate = false
+    var serveFramesReviewed: Bool?
+    var observedServeSide: MatchSide?
+    var serverOverride: MatchSide?
     var suggestedLossStage: LossStage?
     var lossStage: LossStage?
     var boundariesConfirmed: Bool?

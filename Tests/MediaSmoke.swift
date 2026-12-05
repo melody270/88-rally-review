@@ -17,6 +17,18 @@ struct MediaSmoke {
             board.openingScore = MatchScore(left: 4, right: 4)
             try check(board.timeline(for: clips).allSatisfy(\.swapped), "early games keep ends at five")
         }
+        var service = Scoreboard(format: .bestOfThree)
+        service.openingScore = MatchScore(left: 10, right: 10)
+        var opener = Rally(start: 0, end: 1, score: 0, impulseCount: 0)
+        opener.observedServeSide = .right
+        let replay = Rally(start: 2, end: 3, score: 0, impulseCount: 0)
+        let nextServe = Rally(start: 4, end: 5, score: 0, impulseCount: 0)
+        service.setWinner(.right, for: opener, automatic: false)
+        service.setNonPoint(replay, ignored: true)
+        let turns = service.serviceTurns(in: [opener, replay, nextServe])
+        try check(turns[opener.id]?.player == .right && turns[replay.id]?.player == .left &&
+                  turns[nextServe.id]?.player == .left, "deuce rotates after one point and a replay preserves service")
+        try check(ReviewStroke.third.scenarios(won: true).contains("对方第四板拉球失误"), "opponent misses a fourth-ball loop")
         try checkBestOfThree()
         try checkLongerSeries()
         try checkMarkedGames()

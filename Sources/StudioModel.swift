@@ -701,13 +701,17 @@ final class StudioModel: ObservableObject {
                 } catch MediaError.noAudio where table != nil {
                     audio = RallyDetector.AudioEvidence()
                 }
-                let candidates: [Rally]
+                var candidates: [Rally]
                 if let table {
                     candidates = try await PointDetector.findRallies(
                         source, duration: length, ranges: ranges, audio: audio.rallies,
                         softImpacts: audio.softImpacts, table: table,
                         gameStarts: gameStarts, rallyGap: gap, visualStarts: visualStarts
-                    ) { [weak self] fraction in await self?.setProgress(0.25 + fraction * 0.75) }
+                    ) { [weak self] fraction in await self?.setProgress(0.25 + fraction * 0.60) }
+                    let servers = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, serving: true) {
+                        [weak self] fraction in await self?.setProgress(0.85 + fraction * 0.15)
+                    }
+                    for i in candidates.indices { candidates[i].observedServeSide = servers[candidates[i].id] }
                 } else {
                     candidates = audio.rallies
                 }
@@ -735,6 +739,11 @@ final class StudioModel: ObservableObject {
                 let old = unmatched.remove(at: index)
                 candidate.id = old.id
                 candidate.lossStage = old.lossStage
+                candidate.serverOverride = old.serverOverride
+                if old.serveFramesReviewed == true || candidate.observedServeSide == nil {
+                    candidate.observedServeSide = old.observedServeSide
+                    candidate.serveFramesReviewed = old.serveFramesReviewed
+                }
                 if old.excludedAsDuplicate {
                     candidate.excludedAsDuplicate = true
                     candidate.included = false
@@ -1004,7 +1013,7 @@ final class StudioModel: ObservableObject {
         original.timingEdited = true
         original.boundariesConfirmed = nil
         original.suggestedLossStage = nil
-        if pointIsInFirst { original.end = cut } else { original.start = cut }
+        if pointIsInFirst { original.end = cut } else { original.start = cut; original.observedServeSide = nil; original.serveFramesReviewed = nil; original.serverOverride = nil }
         let added = Rally(start: pointIsInFirst ? cut : rally.start,
                           end: pointIsInFirst ? rally.end : cut,
                           score: 0, impulseCount: 0, included: rally.included, timingEdited: true)
@@ -1025,6 +1034,9 @@ final class StudioModel: ObservableObject {
         let nextID = next.id
         let earlierAward = scoreboard.award(for: current)
         let laterAward = scoreboard.award(for: next)
+        next.observedServeSide = current.observedServeSide
+        next.serveFramesReviewed = current.serveFramesReviewed
+        next.serverOverride = current.serverOverride
         next.start = current.start
         next.end = max(current.end, next.end)
         next.included = current.included || next.included
@@ -1288,6 +1300,36 @@ final class StudioModel: ObservableObject {
 
     func removeAward(_ award: PointAward) {
         recordEdit { scoreboard.removeAward(award.id) }
+    }
+
+    func setServer(_ player: MatchSide?, for rally: Rally) {
+        guard let i = rallies.firstIndex(where: { $0.id == rally.id }) else { return }
+        recordEdit { rallies[i].serverOverride = player }
+    }
+
+    func identifyServers() {
+        guard let source, let table = scoringTable, operation == nil else { return }
+        let clips = rallies(in: reviewGame)
+        guard !clips.isEmpty else { return }
+        let length = duration
+        operation = "识别本局发球方"
+        progress = 0
+        job = Task { [weak self] in
+            do {
+                let found = try await PointDetector.scan(source, duration: length, rallies: clips, table: table, serving: true) {
+                    [weak self] fraction in await self?.setProgress(fraction)
+                }
+                try Task.checkCancellation()
+                guard let self else { return }
+                self.recordEdit {
+                    for i in self.rallies.indices where self.rallies[i].observedServeSide == nil {
+                        self.rallies[i].observedServeSide = found[self.rallies[i].id]
+                    }
+                }
+                self.status = "本次从画面识别出 \(found.count) 球的发球方。"
+                self.endOperation()
+            } catch { self?.endOperation(error) }
+        }
     }
 
     func detectWinners(table: TableCorners) {

@@ -1060,6 +1060,18 @@ private struct StudioView: View {
     @ViewBuilder private func reviewActions(_ rally: Rally) -> some View {
         let step = model.reviewStep(for: rally)
         VStack(alignment: .leading, spacing: 6) {
+            let game = model.scoreboard.games.last { $0.start <= rally.pointTime } ?? model.reviewGame
+            let turn = model.scoreboard.serviceTurns(in: model.rallies(in: game))[rally.id]
+            Menu {
+                Button(model.scoreboard.leftName + "发球") { model.setServer(.left, for: rally) }
+                Button(model.scoreboard.rightName + "发球") { model.setServer(.right, for: rally) }
+                if rally.serverOverride != nil { Button("恢复识别结果") { model.setServer(nil, for: rally) } }
+                Divider()
+                Button("从画面识别本局发球方") { model.identifyServers() }
+                    .disabled(model.scoringTable == nil || model.operation != nil)
+            } label: {
+                Text(turn.map { ($0.player == .left ? model.scoreboard.leftName : model.scoreboard.rightName) + "发球 · " + $0.source } ?? "发球方待识别")
+            }.fixedSize()
             switch step {
             case .boundaries:
                 HStack {
@@ -1589,6 +1601,21 @@ private struct GameAuditPanel: View {
                 Text("第 \(model.gameNumber(at: game.start)) 局核对").font(.headline)
                 Text("已记分 \(audit.confirmed.left):\(audit.confirmed.right)")
                     .font(.callout.monospacedDigit())
+                let clips = model.rallies(in: game)
+                let turns = model.scoreboard.serviceTurns(in: clips)
+                Grid(alignment: .leading, horizontalSpacing: 12) {
+                    GridRow { Text("已判分回合"); Text("发球得分"); Text("接发得分") }
+                    ForEach([MatchSide.left, .right], id: \.self) { player in
+                        let classified = clips.filter { model.scoreboard.award(for: $0)?.automatic == false && turns[$0.id] != nil }
+                        let own = classified.filter { turns[$0.id]?.player == player }
+                        let other = classified.filter { turns[$0.id]?.player != player }
+                        GridRow {
+                            Text(player == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
+                            Text("\(own.count { model.scoreboard.award(for: $0)?.winner == player }) / \(own.count)")
+                            Text("\(other.count { model.scoreboard.award(for: $0)?.winner == player }) / \(other.count)")
+                        }
+                    }
+                }.font(.caption.monospacedDigit())
                 HStack {
                     jumpToPending("剪点", clips: audit.pendingBoundaries)
                     jumpToPending("判分", clips: audit.pending)

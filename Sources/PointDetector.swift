@@ -263,6 +263,7 @@ enum PointDetector {
         duration: Double,
         rallies: [Rally],
         table: TableCorners,
+        serving: Bool = false,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [UUID: MatchSide] {
         guard let layout = table.layout, !rallies.isEmpty else { return [:] }
@@ -278,12 +279,23 @@ enum PointDetector {
             try Task.checkCancellation()
             let hasEndEstimate = rally.visualVerified || rally.motionEnd != nil || rally.lastImpact != nil
             let scoringTime = hasEndEstimate ? rally.pointTime : rally.endWithoutReaction
-            let start = max(rally.start, scoringTime - 3.2)
-            let end = min(duration, scoringTime + 0.52)
+            let start = serving ? max(0, rally.start - 0.45) : max(rally.start, scoringTime - 3.2)
+            let end = serving ? min(rally.end, rally.start + 2.3) : min(duration, scoringTime + 0.52)
             if end - start >= 0.38 {
                 let traces = try readTrajectories(asset, track: video, start: start, end: end,
                                                   search: layout.searchBounds, transform: transform)
-                let possible = Set(traces.compactMap { winner(in: $0, table: layout, rallyEnd: scoringTime) })
+                var possible: Set<MatchSide>
+                if serving {
+                    possible = Set(traces.flatMap { rallySignals(in: $0, table: layout) }
+                        .filter { $0.kind == .serve }.compactMap(\.fromSide))
+                    if rotation.isIdentity, let bounds = layout.poseBounds {
+                        let scope = AnalysisRange(start: max(0, rally.start - 0.15), end: min(rally.end, rally.start + 1.55))
+                        let poses = try await ServeActivityDetector.readPoses(asset, track: video, scope: scope, bounds: bounds) { _ in }
+                        if let side = ServeActivityDetector.tossSide(in: poses, bounds: bounds) { possible.insert(side) }
+                    }
+                } else {
+                    possible = Set(traces.compactMap { winner(in: $0, table: layout, rallyEnd: scoringTime) })
+                }
                 if possible.count == 1 { inferred[rally.id] = possible.first }
             }
             await progress(Double(index + 1) / Double(rallies.count))
@@ -375,7 +387,7 @@ enum PointDetector {
             result.append(RallySignal(time: b.time, kind: .crossing, fromSide: table.side(at: a.point)))
         }
         if let crossing = crossings.first, let serve = serveTime(in: samples, crossing: crossing, table: table) {
-            result.append(RallySignal(time: serve, kind: .serve))
+            result.append(RallySignal(time: serve, kind: .serve, fromSide: table.side(at: samples[crossing - 1].point)))
         }
         if let finish = visibleFinish(in: samples, table: table, near: nil) {
             result.append(RallySignal(time: finish.time, kind: .finish))
