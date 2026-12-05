@@ -202,7 +202,7 @@ final class StudioModel: ObservableObject {
 
     func selectedSpans(for game: GameMark) -> [AnalysisRange] {
         let span = gameRange(game)
-        guard scopedGameSetup else { return [span] }
+        guard !analysisRanges.isEmpty else { return [span] }
         return analysisRanges.compactMap {
             let a = max(span.start,$0.start), b = min(span.end,$0.end)
             return a < b ? AnalysisRange(start:a,end:b) : nil
@@ -213,7 +213,14 @@ final class StudioModel: ObservableObject {
             (!scopedGameSetup || analysisRanges.contains { $0.start <= position && position < $0.end }) &&
             !scoreboard.games.contains { abs($0.start - position) < 0.5 }
     }
-    var reviewGame: GameMark { scoreboard.games.first { $0.id == reviewGameStart } ?? scoreboard.games[0] }
+    var selectedGames: [GameMark] {
+        scoreboard.games.filter { !selectedSpans(for: $0).isEmpty }
+    }
+
+    var reviewGame: GameMark {
+        let games = selectedGames
+        return games.first { $0.id == reviewGameStart } ?? games.first ?? scoreboard.games[0]
+    }
     var visibleRallies: [Rally] { clipMode == .allRallies ? rallies(in: reviewGame) : rallies }
     var sourceSize: CGSize { videoInfo?.geometry.rotated(scoreboard.turns).uprightBounds.size ?? .zero }
     var cropSize: CGSize { videoInfo?.geometry.rotated(scoreboard.turns).renderSize(for: crop) ?? .zero }
@@ -460,9 +467,9 @@ final class StudioModel: ObservableObject {
     }
 
     func showReviewGame(_ start: Double) {
-        guard let game = scoreboard.games.first(where: { $0.id == start }) else { return }
+        guard let game = selectedGames.first(where: { $0.id == start }) else { return }
         reviewGameStart = game.id
-        if let first = rallies(in: game).first { select(first) } else { selectedID = nil; seek(to: game.start) }
+        if let first = rallies(in: game).first { select(first) } else { selectedID = nil; seek(to: selectedSpans(for: game).first?.start ?? game.start) }
     }
 
     func setGameExpected(_ points: GamePoints?, for game: GameMark) {

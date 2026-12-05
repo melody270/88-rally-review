@@ -950,12 +950,12 @@ private struct StudioView: View {
     }
 
     private var gameButtons: some View {
-        ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
+        ForEach(model.selectedGames) { game in
             let active = model.reviewGame.id == game.id
             Button {
                 if !active { model.showReviewGame(game.id) }
             } label: {
-                Text("第\(index + 1)局")
+                Text("第\(model.gameNumber(at: game.start))局")
                     .font(.caption.weight(.semibold))
                     .frame(minWidth: 46, minHeight: 23)
                     .foregroundStyle(active ? gold : accent)
@@ -973,7 +973,7 @@ private struct StudioView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     if let review {
-                        if model.scoreboard.games.count <= 2 {
+                        if model.selectedGames.count <= 2 {
                             HStack(spacing: 4) { gameButtons }
                         }
                         Text("\(review.confirmed.left):\(review.confirmed.right)").monospacedDigit()
@@ -995,7 +995,7 @@ private struct StudioView: View {
                             }.padding(14).frame(width: 310)
                         }
                 }
-                if review != nil, model.scoreboard.games.count > 2 {
+                if review != nil, model.selectedGames.count > 2 {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 4)], alignment: .leading, spacing: 4) {
                         gameButtons
                     }
