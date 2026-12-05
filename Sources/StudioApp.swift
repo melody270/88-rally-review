@@ -102,6 +102,7 @@ private struct StudioView: View {
     @State private var showingGameAudit = false
     @State private var showingSteps = false
     @State private var showingClipSettings = false
+    @AppStorage("showRallyTechniqueColumn") private var showRallyTechniqueColumn = false
     @State private var showingDetectionSettings = false
     @State private var showingExportPicker = false
     @State private var showingProfiles = false
@@ -854,6 +855,7 @@ private struct StudioView: View {
                         .buttonStyle(.borderless).accessibilityLabel("回合设置")
                         .popover(isPresented: $showingDetectionSettings) {
                             VStack(alignment: .leading, spacing: 10) {
+                                Toggle("列表显示得失分点", isOn: $showRallyTechniqueColumn)
                                 Toggle("完成后自动下一球", isOn: $model.autoAdvanceReview)
                                 if let review {
                                     Button("生成本局判分建议") { showingDetectionSettings = false; model.requestTableCalibration(game: model.reviewGame) }
@@ -986,9 +988,11 @@ private struct StudioView: View {
     private func rallyColumns<Cell: View>(_ index: String, note: String, symbol: String?, @ViewBuilder cell: (MatchSide) -> Cell) -> some View {
         HStack(spacing: 4) {
             Text(index).monospacedDigit().frame(width: 30)
-            cell(.left).frame(width: 52)
-            cell(.right).frame(width: 52)
-            Text(note).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+            cell(.left).frame(width: showRallyTechniqueColumn ? 52 : nil).frame(maxWidth: showRallyTechniqueColumn ? nil : .infinity)
+            cell(.right).frame(width: showRallyTechniqueColumn ? 52 : nil).frame(maxWidth: showRallyTechniqueColumn ? nil : .infinity)
+            if showRallyTechniqueColumn {
+                Text(note).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+            }
             Group {
                 if let symbol { Image(systemName: symbol).font(.caption2) } else { Color.clear }
             }.frame(width: 12, height: 12)
