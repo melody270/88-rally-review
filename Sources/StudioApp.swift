@@ -1069,40 +1069,31 @@ private struct StudioView: View {
         let previous = model.adjacentRally(offset: -1)
         let next = model.adjacentRally(offset: 1)
         return VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                if let number = model.visibleRallies.firstIndex(where: { $0.id == rally.id }) {
+                    Text("第\(number + 1)球").font(.headline).foregroundStyle(accent)
+                }
+                Spacer()
+                Text(formatTime(rally.start, precise: true) + " – " + formatTime(rally.end, precise: true))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
             reviewActions(rally)
             Divider()
             HStack {
-                Button {
-                    if let previous { model.select(previous) }
-                } label: { Image(systemName: "chevron.left") }
-                    .disabled(previous == nil)
-                    .accessibilityLabel("上一段")
-                Button("预览整段") { model.preview(rally) }
+                Button { if let previous { model.select(previous) } } label: { Image(systemName: "chevron.left") }
+                    .disabled(previous == nil).accessibilityLabel("上一球")
+                Button { model.preview(rally) } label: { Label("预览本球", systemImage: "play.fill") }
                     .disabled(!model.playbackReady)
-                Button {
-                    if let next { model.select(next) }
-                } label: { Image(systemName: "chevron.right") }
-                    .disabled(next == nil)
-                    .accessibilityLabel("下一段")
+                Button { if let next { model.select(next) } } label: { Image(systemName: "chevron.right") }
+                    .disabled(next == nil).accessibilityLabel("下一球")
                 Spacer()
-                Button { model.deleteSelection() } label: { Image(systemName: "trash") }
-                    .buttonStyle(.borderless)
-                    .help("删除片段（Delete）")
-                    .accessibilityLabel("删除片段")
-            }
-            HStack {
-                Text(formatTime(rally.start, precise: true) + " – " + formatTime(rally.end, precise: true))
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                Spacer()
-                if model.gapForMissingRally != nil {
-                    Button("补漏球") { model.insertMissingRally() }
-                        .controlSize(.small).help("在这一球和下一球之间添加待核对的回合")
-                }
-                if model.canMergeSelection {
-                    Button("合并下一段") { model.mergeSelectionWithNext() }
-                        .controlSize(.small).help("同一球被切成两段时使用")
-                }
-            }
+                Menu("片段操作") {
+                    Button("补漏球") { model.insertMissingRally() }.disabled(model.gapForMissingRally == nil)
+                    Button("合并下一段") { model.mergeSelectionWithNext() }.disabled(!model.canMergeSelection)
+                    Divider()
+                    Button("删除本段", role: .destructive) { model.deleteSelection() }
+                }.menuStyle(.borderlessButton).fixedSize()
+            }.controlSize(.small)
             DisclosureGroup("剪点微调") {
                 VStack(alignment: .leading, spacing: 7) {
                     boundary("入点", seconds: rally.start, start: true)
@@ -1126,7 +1117,9 @@ private struct StudioView: View {
         VStack(alignment: .leading, spacing: 6) {
             let game = model.scoreboard.games.last { $0.start <= rally.pointTime } ?? model.reviewGame
             let turn = model.scoreboard.serviceTurns(in: model.rallies(in: game))[rally.id]
-            Menu {
+            HStack(spacing: 5) {
+                servicePaddle
+                Menu {
                 Button(model.scoreboard.leftName + "发球") { model.setServer(.left, for: rally) }
                 Button(model.scoreboard.rightName + "发球") { model.setServer(.right, for: rally) }
                 if rally.serverOverride != nil { Button("恢复识别结果") { model.setServer(nil, for: rally) } }
@@ -1134,8 +1127,15 @@ private struct StudioView: View {
                 Button("从画面识别本局发球方") { model.identifyServers() }
                     .disabled(model.scoringTable == nil || model.operation != nil)
             } label: {
-                Text(turn.map { ($0.player == .left ? model.scoreboard.leftName : model.scoreboard.rightName) + "发球 · " + $0.source } ?? "发球方待识别")
-            }.fixedSize()
+                Text(turn.map { ($0.player == .left ? model.scoreboard.leftName : model.scoreboard.rightName) + "发球" } ?? "待识别")
+            }.menuStyle(.borderlessButton).help(turn?.source ?? "选择或识别发球方")
+                if let award = model.scoreboard.award(for: rally), !award.automatic {
+                    Divider().frame(height: 16)
+                    RallyScoreActions(model: model, rally: rally)
+                }
+            }
+            .foregroundStyle(accent).padding(.horizontal, 8).frame(height: 33)
+            .background(canvas, in: RoundedRectangle(cornerRadius: 6))
             switch step {
             case .boundaries:
                 HStack {
@@ -1152,7 +1152,7 @@ private struct StudioView: View {
                     Button("恢复计分") { model.setNonPoint(rally, ignored: false) }
                 }
             case .winner, .lossStage, .complete:
-                RallyScoreActions(model: model, rally: rally)
+                if step == .winner { RallyScoreActions(model: model, rally: rally) }
                 if step != .winner, let award = model.scoreboard.award(for: rally) {
                     if let player = model.scoreboard.markedPlayer {
                         strokeEditor(rally, award: award, player: player)
@@ -1162,8 +1162,11 @@ private struct StudioView: View {
                 }
             }
             if step == .complete || step == .nonPoint, let next = model.nextRallyToReview {
-                Button("下一球待核对", systemImage: "arrow.right") { model.select(next) }
-                    .buttonStyle(.link)
+                Button { model.select(next) } label: {
+                    HStack { Text("核对下一球"); Spacer(); Image(systemName: "arrow.right") }
+                        .padding(.horizontal, 8).frame(height: 25)
+                        .foregroundStyle(.white).background(accent, in: RoundedRectangle(cornerRadius: 5))
+                }.buttonStyle(.plain)
             }
         }
         .font(.caption)
@@ -1177,7 +1180,7 @@ private struct StudioView: View {
         let previousStage = won ? nil : rally.lossStage.map(ReviewStroke.from)
         let stage = entry?.stroke ?? previousStage
         return VStack(alignment: .leading, spacing: 6) {
-            Text(name + (won ? "得分点" : "失分点")).font(.headline)
+            Text(name + (won ? "得分点" : "失分点")).font(.subheadline.weight(.semibold)).foregroundStyle(accent)
             if let stage {
                 HStack {
                     Menu(stage.rawValue) {
@@ -1613,16 +1616,15 @@ private struct RallyScoreActions: View {
         VStack(alignment: .leading, spacing: 6) {
             if let award, !award.automatic {
                 let name = award.winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName
-                HStack {
-                    Label("② 已记分 · \(name)得分", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.semibold)).foregroundStyle(accent)
-                    Spacer()
-                    Menu("改判") {
+                HStack(spacing: 4) {
+                    Text("+1").font(.caption.bold()).foregroundStyle(accent)
+                        .padding(.horizontal, 4).background(gold, in: RoundedRectangle(cornerRadius: 3))
+                    Menu(name + "得分") {
                         scoreButton(model.scoreboard.leftName, side: .left, award: award)
                         scoreButton(model.scoreboard.rightName, side: .right, award: award)
                         Button("撤销这个得分") { model.removeAward(award) }
                         Button("这球不计分") { model.setNonPoint(rally, ignored: true) }
-                    }.fixedSize()
+                    }.menuStyle(.borderlessButton).help("已确认得分，点此改判")
                 }
             } else if ignored {
                 Button("恢复计分") { model.setNonPoint(rally, ignored: false) }
