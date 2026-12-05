@@ -1110,9 +1110,9 @@ private struct StudioView: View {
                         }
                     }.fixedSize()
                     if !stage.scenarios(won: won).isEmpty {
-                        Menu(entry?.scenario ?? "选择场景") {
+                        Menu(entry?.scenario.map(ReviewStroke.sceneLabel) ?? "选择场景") {
                             ForEach(stage.scenarios(won: won), id: \.self) { scene in
-                                Button(scene) { model.reviewStroke(stage, scenario: scene, for: rally) }
+                                Button(ReviewStroke.sceneLabel(scene)) { model.reviewStroke(stage, scenario: scene, for: rally) }
                             }
                         }
                     } else if entry == nil {

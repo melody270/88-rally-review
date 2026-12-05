@@ -100,13 +100,17 @@ enum ReviewStroke: String, Codable, CaseIterable {
         [.serve, .receive, .third, .fourth, .later] + (won ? [.opponentServe, .opponentError] : []) + [.unclear]
     }
 
+    static func sceneLabel(_ scene: String) -> String {
+        scene == "只记拍次" ? "场景不确定" : scene
+    }
+
     func scenarios(won: Bool) -> [String] {
         let choices: [String]
         switch self {
         case .serve:
             choices = won ? ["对方接发下网", "对方接发出界", "对方漏接发球"] : ["发球下网", "发球出台", "发球违例", "发球被抢攻得分"]
         case .receive:
-            choices = won ? ["摆短得分", "劈长得分", "挑打得分", "拧拉得分", "接发抢拉得分"] :
+            choices = won ? ["摆短得分", "劈长得分", "挑打得分", "拧拉得分", "接发抢拉得分", "对方第三板抢攻失误"] :
                 ["接发下网", "接发出界", "漏接发球", "接发冒高被扣杀", "接发偏长被抢攻"]
         case .third, .fourth, .later:
             choices = won ? ["拉球得分", "攻球得分", "搓球得分", "防守得分"] :
