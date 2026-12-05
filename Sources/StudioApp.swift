@@ -2521,6 +2521,11 @@ private struct ScoreboardPane: View {
                         Text(model.scoreboard.rightName).tag(Optional(MatchSide.right))
                     }
                     .controlSize(.small)
+                    Picker("比分动画", selection: Binding(get: { model.scoreboard.fadesScoreChanges ?? true }, set: { model.setScoreFade($0) })) {
+                        Text("直接切换").tag(false)
+                        Text("轻柔淡变").tag(true)
+                    }
+                    .pickerStyle(.segmented)
                     Stepper(value: Binding(get: { model.scoreboard.sizeFactor }, set: { model.setScoreboardSize($0) }),
                             in: Scoreboard.sizes, step: 0.05) {
                         Text("记分牌大小 \(Int((model.scoreboard.sizeFactor * 100).rounded()))%")
@@ -2932,16 +2937,21 @@ private final class PlaybackScoreOverlay: NSView {
                            score: swapped ? MatchScore(left: score.right, right: score.left, leftGames: score.rightGames, rightGames: score.leftGames) : score,
                            format: board.format, placement: board.position, server: server)
         if artwork != next {
-            if let artwork, artwork.score != next.score, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                let animation = CATransition()
-                animation.type = .push
-                animation.subtype = .fromRight
-                animation.duration = 0.16
-                animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                badge.layer?.add(animation, forKey: "scoreChange")
-            }
+            let previous = artwork
             artwork = next
-            badge.layer?.contents = board.badge(score: score, swapped: swapped, server: server)
+            badge.frame = displayedScoreRect
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if let layer = badge.layer {
+                layer.sublayers?.filter { $0.name == "previousDigits" }.forEach { $0.removeFromSuperlayer() }
+                layer.contents = board.badge(score: score, swapped: swapped, server: server)
+                if let previous, previous.score != next.score, previous.left == next.left, previous.right == next.right,
+                   previous.format == next.format, previous.placement == next.placement,
+                   !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    ScoreboardRendering.fadeDigits(on: layer, board: board, previous: previous.score, swapped: false, start: 0)
+                }
+            }
+            CATransaction.commit()
             setAccessibilityElement(true)
             setAccessibilityRole(.image)
             let leftGames = next.format.showsGames ? "\(next.score.leftGames) 局，" : ""

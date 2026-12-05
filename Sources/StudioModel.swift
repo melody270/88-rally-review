@@ -1219,6 +1219,10 @@ final class StudioModel: ObservableObject {
         recordEdit { scoreboard.position = placement }
     }
 
+    func setScoreFade(_ enabled: Bool) {
+        recordEdit { scoreboard.fadesScoreChanges = enabled }
+    }
+
     func setScoreboardSize(_ size: CGFloat) {
         recordEdit { scoreboard.sizeFactor = min(Scoreboard.sizes.upperBound, max(Scoreboard.sizes.lowerBound, size)) }
     }

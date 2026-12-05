@@ -219,6 +219,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         var changes: [ManualChange]
     }
 
+    var fadesScoreChanges: Bool?
     var enabled = false
     var leftName = "选手 A"
     var rightName = "选手 B"
@@ -543,6 +544,32 @@ enum ScoreboardRendering {
         format.showsGames ? CGSize(width: 320, height: 96) : CGSize(width: 276, height: 76)
     }
 
+    static func fadeDigits(on layer: CALayer, board: Scoreboard, previous: MatchScore, swapped: Bool,
+                           start: CFTimeInterval, duration: CFTimeInterval = 0.16, scale: CGFloat = 2) {
+        guard board.fadesScoreChanges != false, duration > 0,
+              let image = board.badge(score: previous, swapped: swapped, pixelScale: scale) else { return }
+        let strip = board.position == .topCenter
+        let size = strip ? stripSize : artboard(for: board.format)
+        let width: CGFloat = strip ? 150 : (board.format.showsGames ? 116 : 65)
+        let x = strip ? (size.width - width) / 2 : size.width - width
+        let frame = CGRect(x: x / size.width, y: 0, width: width / size.width, height: 1)
+        let crop = frame.applying(CGAffineTransform(scaleX: CGFloat(image.width), y: CGFloat(image.height)))
+        guard let digits = image.cropping(to: crop) else { return }
+        let cover = CALayer()
+        cover.name = "previousDigits"
+        cover.frame = frame.applying(CGAffineTransform(scaleX: layer.bounds.width, y: layer.bounds.height))
+        cover.contents = digits
+        cover.opacity = 0
+        layer.addSublayer(cover)
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        fade.beginTime = start
+        fade.duration = duration
+        fade.isRemovedOnCompletion = false
+        cover.add(fade, forKey: "fade")
+    }
+
     static func addOverlay(
         _ board: Scoreboard,
         ranges: [CMTimeRange],
@@ -581,14 +608,9 @@ enum ScoreboardRendering {
                 animation.toValue = 1
                 animation.isRemovedOnCompletion = false
                 score.add(animation, forKey: "score")
-                if index > 0 && cues[index - 1].score != cue.score {
-                    let slide = CABasicAnimation(keyPath: "transform.translation.x")
-                    slide.beginTime = animation.beginTime
-                    slide.duration = min(0.12, animation.duration / 3)
-                    slide.fromValue = frame.width * 0.28
-                    slide.toValue = 0
-                    slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    score.add(slide, forKey: "slideIn")
+                if index > 0, cues[index - 1].swapped == cue.swapped, cues[index - 1].score != cue.score {
+                    fadeDigits(on: score, board: board, previous: cues[index - 1].score, swapped: cue.swapped,
+                               start: animation.beginTime, duration: min(0.16, animation.duration), scale: pixelScale)
                 }
             }
             badge.addSublayer(score)
