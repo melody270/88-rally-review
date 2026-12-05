@@ -38,9 +38,19 @@ extension UTType {
 struct GameAudit {
     let confirmed: GamePoints
     let pending: [Rally]
+    let pendingLoss: [Rally]
+    let pendingBoundaries: [Rally]
     let duplicates: [Rally]
     let crossingBoundary: [Rally]
     let gaps: [AnalysisRange]
+}
+
+enum RallyReviewStep: String {
+    case boundaries = "剪点待确认"
+    case winner = "得分待确认"
+    case lossStage = "失分拍次待确认"
+    case complete = "已核对"
+    case nonPoint = "不计分"
 }
 
 @MainActor
@@ -58,7 +68,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var analysisRanges: [AnalysisRange] = []
     @Published private(set) var rangeStart: Double?
     @Published private(set) var focusedRangeStart: Double?
-    @Published private(set) var scoreboard = Scoreboard(format: .bestOfThree)
+    @Published private(set) var scoreboard = Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true)
     @Published private(set) var supplementsScore = false
     @Published private(set) var calibrationRequest: UUID?
     private(set) var calibrationAction: CalibrationAction = .scorePoints
@@ -134,23 +144,19 @@ final class StudioModel: ObservableObject {
     var canRedo: Bool { page != .importVideo && operation == nil && !redoStack.isEmpty }
     var liveScore: MatchScore { scoreboard.score(at: position) }
     var unconfirmedScores: Int {
-        guard (supplementsScore || clipMode == .allRallies), scoreboard.enabled,
-              let end = rallies.filter(\.included).map(\.end).max() else { return 0 }
-        return rallies.count { rally in
-            rally.start < end && !(clipMode == .allRallies ? scoreboard.isConfirmed(rally) : scoreboard.isReviewed(rally))
-        }
+        unconfirmedScores(for: exportClips(ids: nil))
     }
     var pendingScoreExport: ExportMode? { pendingExportReview?.mode }
     var exportReviewNotice: String? { exportReviewNotice(for: exportClips(ids: nil)) }
 
     private func exportReviewNotice(for selection: [Rally]) -> String? {
         var notes: [String] = []
-        if let end = selection.map(\.end).max(), (supplementsScore || clipMode == .allRallies), scoreboard.enabled {
-            let unresolved = rallies.count { rally in
-                rally.start < end && !(clipMode == .allRallies ? scoreboard.isConfirmed(rally) : scoreboard.isReviewed(rally))
-            }
-            if unresolved > 0 { notes.append("\(unresolved) 段得分待确认") }
-        }
+        let boundaries = selection.count { reviewStep(for: $0) == .boundaries }
+        let scores = unconfirmedScores(for: selection)
+        let stages = selection.count { reviewStep(for: $0) == .lossStage }
+        if boundaries > 0 { notes.append("\(boundaries) 段剪点待确认") }
+        if scores > 0 { notes.append("\(scores) 段得分待确认") }
+        if scoreboard.enabled && stages > 0 { notes.append("\(stages) 段失分拍次待确认") }
         if clipMode == .allRallies {
             let games = Set(selection.map { scoreboard.gameID(at: $0.pointTime) })
             let ids = Set(selection.map(\.id))
@@ -165,6 +171,11 @@ final class StudioModel: ObservableObject {
             }
         }
         return notes.isEmpty ? nil : notes.joined(separator: "，")
+    }
+
+    private func unconfirmedScores(for selection: [Rally]) -> Int {
+        guard scoreboard.enabled, let end = selection.map(\.end).max() else { return 0 }
+        return rallies.count { $0.start < end && !scoreboard.isConfirmed($0) }
     }
     var canFinishRange: Bool {
         guard let start = rangeStart else { return false }
@@ -323,11 +334,35 @@ final class StudioModel: ObservableObject {
         recordEdit { scoreboard.games[index].expected = points }
     }
 
+    func reviewStep(for rally: Rally) -> RallyReviewStep {
+        if scoreboard.isNonPoint(rally) { return .nonPoint }
+        if !rally.isBoundaryConfirmed { return .boundaries }
+        if !scoreboard.isConfirmed(rally) { return .winner }
+        return rally.lossStage == nil ? .lossStage : .complete
+    }
+
+    var nextRallyToReview: Rally? {
+        let clips = visibleRallies
+        let after = clips.firstIndex { $0.id == selectedID }.map { $0 + 1 } ?? 0
+        return (clips[after...] + clips[..<after]).first {
+            let step = reviewStep(for: $0)
+            return $0.id != selectedID && step != .complete && step != .nonPoint
+        }
+    }
+
+    func confirmBoundaries(for rally: Rally) {
+        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }),
+              !rallies[index].excludedAsDuplicate else { return }
+        recordEdit { rallies[index].boundariesConfirmed = true }
+    }
+
     func audit(for game: GameMark) -> GameAudit {
         let clips = rallies(in: game)
         let active = clips.filter { !scoreboard.isNonPoint($0) }
         let range = gameRange(game)
-        let pending = active.filter { !scoreboard.isConfirmed($0) }
+        let pending = active.filter { reviewStep(for: $0) == .winner }
+        let pendingLoss = active.filter { reviewStep(for: $0) == .lossStage }
+        let pendingBoundaries = active.filter { !$0.isBoundaryConfirmed }
         var confirmed = game.start == 0 ? GamePoints(left: scoreboard.openingScore.left,
                                                      right: scoreboard.openingScore.right) : GamePoints()
         for clip in active {
@@ -359,7 +394,8 @@ final class StudioModel: ObservableObject {
             if scope.end - cursor >= 8 { result.append(AnalysisRange(start: cursor, end: scope.end)) }
             return result
         }
-        return GameAudit(confirmed: confirmed, pending: pending, duplicates: active.filter { repeated.contains($0.id) },
+        return GameAudit(confirmed: confirmed, pending: pending, pendingLoss: pendingLoss, pendingBoundaries: pendingBoundaries,
+                         duplicates: active.filter { repeated.contains($0.id) },
                          crossingBoundary: active.filter { $0.start < range.start || $0.end > range.end }, gaps: gaps)
     }
 
@@ -368,7 +404,7 @@ final class StudioModel: ObservableObject {
         if source?.standardizedFileURL == url.standardizedFileURL {
             continueEditing()
         } else if !rallies.isEmpty || !rejectedRallies.isEmpty || !analysisRanges.isEmpty || rangeStart != nil ||
-                    crop != .full || scoreboard != Scoreboard(format: .bestOfThree) || projectURL != nil {
+                    crop != .full || scoreboard != Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true) || projectURL != nil {
             pendingReplacement = url
         } else {
             importVideo(url)
@@ -407,7 +443,7 @@ final class StudioModel: ObservableObject {
                 analysisRanges = []
                 rangeStart = nil
                 focusedRangeStart = nil
-                scoreboard = Scoreboard(format: .bestOfThree)
+                scoreboard = Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true)
                 timelineWindow = nil
                 reviewGameStart = 0
                 supplementsScore = false
@@ -658,14 +694,14 @@ final class StudioModel: ObservableObject {
             if selection == nil { selectedID = rallies.first?.id }
             if let selection { reviewGameStart = scoreboard.gameID(at: selection.pointTime) }
             applyModeSelection()
-            editorPane = supplementsScore && !rallies.isEmpty && clipMode != .allRallies ? .scoreboard : .rallies
+            editorPane = .rallies
         }
         if checkedVideo {
             if candidates.isEmpty {
                 status = "未检出完整轨迹或清晰击球声。可查看球台标记，或手动添加片段。"
             } else {
                 let verified = fresh.count(where: \.visualVerified)
-                status = "画面确认 \(verified) 段，另有 \(fresh.count - verified) 段声音候选待核对。"
+                status = "画面候选 \(verified) 段，声音候选 \(fresh.count - verified) 段。请先核对回合边界。"
             }
         } else if candidates.isEmpty {
             status = "没有找到清晰的击球声。可以提高灵敏度，或手动添加片段。"
@@ -684,7 +720,6 @@ final class StudioModel: ObservableObject {
         guard operation == nil, mode != clipMode else { return }
         recordEdit {
             clipMode = mode
-            scoreboard.onlyConfirmedPoints = mode == .allRallies
             if mode == .allRallies, let selection { reviewGameStart = scoreboard.gameID(at: selection.pointTime) }
             applyModeSelection()
         }
@@ -821,6 +856,8 @@ final class StudioModel: ObservableObject {
             rallies[index].start = bounds.start
             rallies[index].end = bounds.end
             rallies[index].timingEdited = true
+            rallies[index].boundariesConfirmed = nil
+            rallies[index].suggestedLossStage = nil
             scoreboard.updateReviewTime(for: rallies[index])
             if id == selectedID { reviewGameStart = scoreboard.gameID(at: rallies[index].pointTime) }
             rallies.sort { $0.start < $1.start }
@@ -833,6 +870,8 @@ final class StudioModel: ObservableObject {
         let pointIsInFirst = rally.pointTime <= cut
         var original = rally
         original.timingEdited = true
+        original.boundariesConfirmed = nil
+        original.suggestedLossStage = nil
         if pointIsInFirst { original.end = cut } else { original.start = cut }
         let added = Rally(start: pointIsInFirst ? cut : rally.start,
                           end: pointIsInFirst ? rally.end : cut,
@@ -858,6 +897,7 @@ final class StudioModel: ObservableObject {
         next.end = max(current.end, next.end)
         next.included = current.included || next.included
         next.timingEdited = true
+        next.boundariesConfirmed = nil
         next.suggestedLossStage = nil
         if next.lossStage == nil { next.lossStage = current.lossStage }
         recordEdit {
@@ -902,7 +942,7 @@ final class StudioModel: ObservableObject {
         recordEdit {
             supplementsScore = enabled
             scoreboard.enabled = enabled
-            if enabled && !rallies.isEmpty { editorPane = .scoreboard }
+            if enabled && !rallies.isEmpty { editorPane = .rallies }
         }
         if enabled && !rallies.isEmpty { startSupplementScoring() }
     }
@@ -995,7 +1035,9 @@ final class StudioModel: ObservableObject {
     }
 
     func setLossStage(_ stage: LossStage?, for rally: Rally) {
-        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }) else { return }
+        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }),
+              rallies[index].isBoundaryConfirmed, !scoreboard.isNonPoint(rallies[index]),
+              scoreboard.award(for: rallies[index])?.automatic == false else { return }
         recordEdit { rallies[index].lossStage = stage }
     }
 
@@ -1041,12 +1083,13 @@ final class StudioModel: ObservableObject {
     }
 
     func moveRallyScore(_ rally: Rally, to seconds: Double) {
-        guard operation == nil, seconds.isFinite, let clip = rallies.first(where: { $0.id == rally.id }) else { return }
+        guard operation == nil, seconds.isFinite, let clip = rallies.first(where: { $0.id == rally.id }),
+              clip.isBoundaryConfirmed, scoreboard.award(for: clip)?.automatic == false else { return }
         recordEdit { scoreboard.moveAward(for: clip, to: seconds) }
     }
 
     func markWinner(_ winner: MatchSide, for rally: Rally) {
-        guard operation == nil else { return }
+        guard operation == nil, let rally = rallies.first(where: { $0.id == rally.id }), rally.isBoundaryConfirmed else { return }
         recordEdit {
             restoreDuplicate(rally)
             scoreboard.enabled = true
@@ -1060,6 +1103,11 @@ final class StudioModel: ObservableObject {
         pausePlayback()
         let clip = rally(at: seconds)
         if let clip { select(clip, at: seconds) }
+        if let clip, !clip.isBoundaryConfirmed {
+            editorPane = .rallies
+            status = "先确认这一球的起点和终点，再记分。"
+            return
+        }
         recordEdit {
             scoreboard.enabled = true
             if let clip {
@@ -1116,16 +1164,14 @@ final class StudioModel: ObservableObject {
             scoreboard.applyInferred(points, to: candidates)
             if !points.isEmpty {
                 scoreboard.enabled = true
-                editorPane = clipMode == .allRallies ? .rallies : .scoreboard
+                editorPane = .rallies
             }
         }
         if points.isEmpty {
             status = "这些回合没看清球的落台和出界，可手动确认得分方。"
         } else {
             let unresolved = candidates.count { !scoreboard.isReviewed($0) }
-            status = clipMode == .allRallies
-                ? "已建议 \(points.count) 段得分方，另有 \(unresolved) 段需手动判分。"
-                : "自动判分 \(points.count) 个回合，\(unresolved) 个待确认。"
+            status = "已生成 \(points.count) 条得分建议，另有 \(unresolved) 段需手动判分。"
         }
         endOperation()
     }
@@ -1349,6 +1395,7 @@ final class StudioModel: ObservableObject {
             if showingEditor { updatePlaybackCrop() }
         }
         scoreboard = edit.scoreboard
+        scoreboard.onlyConfirmedPoints = true
         if let selection {
             reviewGameStart = scoreboard.gameID(at: selection.pointTime)
         } else if !scoreboard.games.contains(where: { $0.id == reviewGameStart }) {
@@ -1380,9 +1427,14 @@ final class StudioModel: ObservableObject {
 
     func dismissScoreExport() { pendingExportReview = nil }
 
-    func reviewScoresBeforeExport() {
+    func reviewScoresBeforeExport(_ review: ScoreExportReview? = nil) {
+        let clips = review?.clips ?? pendingExportReview?.clips ?? []
         dismissScoreExport()
-        editorPane = clipMode == .allRallies ? .rallies : .scoreboard
+        editorPane = .rallies
+        if let first = clips.first(where: {
+            let step = reviewStep(for: $0)
+            return step != .complete && step != .nonPoint
+        }) { select(first) }
     }
 
     func confirmScoreExport(_ review: ScoreExportReview) {

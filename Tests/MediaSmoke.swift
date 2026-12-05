@@ -446,7 +446,7 @@ struct MediaSmoke {
         let distinct = PointDetector.combineRallies(signals: [RallySignal(time: 4.8, kind: .serve)],
                                                    audio: [start, tail], scope: scope)
         try check(distinct.count == 2, "a visible new serve keeps separate points")
-        for (index, stage) in LossStage.allCases.enumerated() {
+        for (index, stage) in LossStage.allCases.filter({ $0 != .unclear }).enumerated() {
             let crossings = (0...index).map { hit in
                 RallySignal(time: 1.4 + Double(hit) * 0.46, kind: .crossing, fromSide: hit.isMultiple(of: 2) ? .left : .right)
             }

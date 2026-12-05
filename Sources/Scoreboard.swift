@@ -165,7 +165,10 @@ struct Scoreboard: Equatable, Codable, Sendable {
     private(set) var awards: [PointAward] = []
     private var nonPoints: [UUID: Double] = [:]
 
-    init(format: MatchFormat = .singleGame) { self.format = format }
+    init(format: MatchFormat = .singleGame, onlyConfirmedPoints: Bool = false) {
+        self.format = format
+        self.onlyConfirmedPoints = onlyConfirmedPoints
+    }
 
     var gameStarts: [Double] { games.dropFirst().map(\.start) }
     func gameID(at time: Double) -> Double { games.last { $0.start <= time }?.id ?? 0 }

@@ -357,7 +357,7 @@ enum PointDetector {
         }
         guard let first = crossings.first, let last = crossings.last,
               first.time - serve <= 1.05, finish - last.time <= 1.05 else { return nil }
-        return LossStage.allCases[min(crossings.count, LossStage.allCases.count) - 1]
+        return LossStage.allCases[min(crossings.count, 5) - 1]
     }
 
     private static func distinctTimes(_ signals: [RallySignal], kind: RallySignal.Kind, separation: Double) -> [Double] {

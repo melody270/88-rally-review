@@ -123,6 +123,7 @@ struct StudioSmoke {
         model.redoEdit()
         guard model.liveScore.left == 1 else { throw StateError("redo point") }
         let marked = model.rallies[0]
+        model.confirmBoundaries(for: marked)
         model.markWinner(.right, for: marked)
         guard model.scoreboard.award(for: marked)?.winner == .right else { throw StateError("record point winner") }
         model.undoEdit()
@@ -172,15 +173,15 @@ struct StudioSmoke {
         model.setOpeningScore(left: 6, right: 4)
         model.analyze()
         try await waitForIdle(model)
-        guard model.supplementsScore, model.scoreboard.enabled, model.editorPane == .scoreboard,
+        guard model.supplementsScore, model.scoreboard.enabled, model.editorPane == .rallies,
               model.calibrationRequest != nil, model.unconfirmedScores == 1 else {
             throw StateError("raw-video mode enters scoring setup after analysis")
         }
         model.requestExport(.combined)
         guard model.pendingScoreExport == .combined else { throw StateError("incomplete score prompts before export") }
         model.reviewScoresBeforeExport()
-        guard model.pendingScoreExport == nil, model.editorPane == .scoreboard else {
-            throw StateError("review prompt returns to scoreboard")
+        guard model.pendingScoreExport == nil, model.editorPane == .rallies, model.selection != nil else {
+            throw StateError("review prompt opens a rally to review")
         }
         let table = TableCorners(points: [
             CGPoint(x: 0.22, y: 0.44), CGPoint(x: 0.77, y: 0.44),
@@ -191,9 +192,16 @@ struct StudioSmoke {
         guard let detected = model.scoreboard.awards.first, detected.automatic,
               detected.winner == .left, model.scoreboard.enabled,
               model.scoreboard.score(at: 0) == MatchScore(left: 6, right: 4),
-              model.scoreboard.score(at: 10) == MatchScore(left: 7, right: 4),
-              model.unconfirmedScores == 0 else {
-            throw StateError("automatic scoring populates the scoreboard from the raw video")
+              model.scoreboard.score(at: 10) == MatchScore(left: 6, right: 4),
+              model.unconfirmedScores == 1, model.scoreboard.onlyConfirmedPoints,
+              let candidate = model.rallies.first else {
+            throw StateError("automatic scoring in highlights stays a suggestion")
+        }
+        model.markWinner(.right, for: candidate)
+        model.setLossStage(.receive, for: candidate)
+        guard model.scoreboard.award(for: candidate)?.automatic == true, model.selection?.lossStage == nil,
+              model.reviewStep(for: candidate) == .boundaries else {
+            throw StateError("reviewing the boundaries comes before scoring or picking a stroke")
         }
         model.undoEdit()
         guard model.scoreboard.awards.isEmpty, model.unconfirmedScores == 1,
@@ -204,6 +212,7 @@ struct StudioSmoke {
             throw StateError("ignored practice or false-positive clip does not change score or block export")
         }
         model.setNonPoint(rawRally, ignored: false)
+        model.confirmBoundaries(for: rawRally)
         model.markWinner(.right, for: rawRally)
         guard model.scoreboard.score(at: 10) == MatchScore(left: 6, right: 5),
               model.unconfirmedScores == 0 else { throw StateError("manual review can correct a point") }
@@ -219,9 +228,17 @@ struct StudioSmoke {
         }
         model.markWinner(suggestion.winner, for: rawRally)
         guard model.audit(for: model.reviewGame).pending.isEmpty,
+              model.audit(for: model.reviewGame).pendingLoss.map(\.id) == [rawRally.id],
               model.scoreboard.score(at: 10) == MatchScore(left: 7, right: 4) else {
             throw StateError("accepting an automatic suggestion adds its point to the scoreboard")
         }
+        model.setLossStage(.unclear, for: rawRally)
+        guard let reviewed = model.selection, model.reviewStep(for: reviewed) == .complete else {
+            throw StateError("an explicitly unclear stroke completes the review")
+        }
+        model.trimRally(reviewed.id, to: AnalysisRange(start: reviewed.start, end: reviewed.end - 0.15))
+        guard let trimmedReview = model.selection, model.reviewStep(for: trimmedReview) == .boundaries,
+              trimmedReview.lossStage == .unclear else { throw StateError("editing requires reconfirmation and keeps the saved label") }
 
         let coverageModel = StudioModel()
         coverageModel.requestImport(directory.appendingPathComponent("short-match.mp4"))
@@ -265,6 +282,7 @@ struct StudioSmoke {
         guard coverageModel.selection?.id == firstClip.id, coverageModel.rallies.count == 4 else {
             throw StateError("undo restores the unsplit rally")
         }
+        coverageModel.confirmBoundaries(for: firstClip)
         coverageModel.markWinner(.left, for: firstClip)
         coverageModel.mergeSelectionWithNext()
         guard coverageModel.rallies.count == 3, coverageModel.selection?.id == secondClip.id,
@@ -284,6 +302,7 @@ struct StudioSmoke {
         let middle = coverageModel.rallies[1]
         let following = coverageModel.rallies[2]
         coverageModel.select(middle)
+        coverageModel.confirmBoundaries(for: middle)
         coverageModel.markWinner(.left, for: middle)
         let movedTime = middle.end - 0.25
         coverageModel.moveRallyScore(middle, to: movedTime)
@@ -381,6 +400,7 @@ struct StudioSmoke {
         model.timelineWindow = AnalysisRange(start: 5.2, end: 10.4)
         let cue = bounds.end - 0.35
         model.scrubTimeline(to: cue)
+        model.confirmBoundaries(for: rally)
         model.scoreAtPlayhead(.right)
         guard model.selection?.id == rally.id,
               model.scoreboard.award(for: rally)?.time == cue,
@@ -406,6 +426,7 @@ struct StudioSmoke {
         guard reopened.page == .editor, reopened.reviewGame.id == 5, reopened.projectURL == destination,
               reopened.rallies == model.rallies, reopened.scoreboard == model.scoreboard,
               reopened.crop == model.crop, reopened.selection?.id == rally.id, reopened.selection?.lossStage == .third,
+              reopened.selection?.isBoundaryConfirmed == true,
               reopened.playbackRate == 1.5, reopened.scoreboard.rightProfile == profile,
               reopened.timelineWindow == model.timelineWindow, abs(reopened.position - cue) < 0.1 else {
             throw StateError("opening a saved project restores crop, games, clips, scores, selection and timeline")
@@ -448,6 +469,8 @@ struct StudioSmoke {
         }
         model.showReviewGame(games[1].id)
         guard model.visibleRallies.map(\.id) == [second.id] else { throw StateError("game-specific clip list") }
+        model.confirmBoundaries(for: first)
+        model.confirmBoundaries(for: second)
         model.markWinner(.left, for: first)
         model.markWinner(.right, for: second)
         guard model.audit(for: games[0]).confirmed == GamePoints(left: 1),

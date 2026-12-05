@@ -16,6 +16,7 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var excludedAsDuplicate = false
     var suggestedLossStage: LossStage?
     var lossStage: LossStage?
+    var boundariesConfirmed: Bool?
 
     static let minimumLength = 0.15
     var duration: Double { end - start }
@@ -31,7 +32,8 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     }
     var visualVerified: Bool { visualEnd != nil }
     var isAutomatic: Bool { impulseCount > 0 || visualVerified }
-    var keepsTimingOnAnalysis: Bool { timingEdited || !isAutomatic }
+    var isBoundaryConfirmed: Bool { boundariesConfirmed == true }
+    var keepsTimingOnAnalysis: Bool { timingEdited || isBoundaryConfirmed || !isAutomatic }
 }
 
 enum LossStage: String, CaseIterable, Codable, Sendable {
@@ -40,6 +42,7 @@ enum LossStage: String, CaseIterable, Codable, Sendable {
     case third = "发球后第三板 ③"
     case fourth = "接发后第四板 ④"
     case fifthOrLater = "第五板及以后"
+    case unclear = "看不清拍次"
 }
 
 struct AnalysisRange: Identifiable, Equatable, Codable, Sendable {
