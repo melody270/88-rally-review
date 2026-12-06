@@ -381,7 +381,8 @@ enum PointDetector {
                                               activity: activity, softImpacts: localImpacts)
                 let covered = reviewCoverage(detected, scope: scope, signals: signals, movement: movement,
                                              softImpacts: localImpacts)
-                result += recoverVisualGaps(covered, scope: scope, signals: signals, movement: movement)
+                let recovered = recoverVisualGaps(covered, scope: scope, signals: signals, movement: movement)
+                result += splitAtVisualResets(recovered, signals: signals, movement: movement)
             }
         }
         return result
@@ -428,6 +429,54 @@ enum PointDetector {
             }
         }
         return result.sorted { $0.start < $1.start }
+    }
+
+    private static func splitAtVisualResets(_ rallies: [Rally], signals: [RallySignal],
+                                             movement: [PlayerMotion]) -> [Rally] {
+        rallies.flatMap { rally -> [Rally] in
+            guard rally.softAudioRecovery == true, rally.duration >= 8,
+                  rally.detectedImpacts.count >= 6 else { return [rally] }
+            let samples = Array(movement[movement.firstIndex(atOrAfter: rally.start, by: \.time)...]
+                .prefix { $0.time < rally.end })
+            var breaks: [AnalysisRange] = []
+            var quietStart: Double?
+            var previous: Double?
+            for sample in samples {
+                if let last = previous, sample.time - last > 0.22 { quietStart = nil }
+                previous = sample.time
+                if sample.near < 0.022 && sample.far < 0.045 {
+                    if quietStart == nil { quietStart = sample.time }
+                    continue
+                }
+                if let start = quietStart, sample.time - start >= 0.90,
+                   !signals.contains(where: { $0.kind == .crossing && start <= $0.time && $0.time < sample.time }) {
+                    let before = samples.firstIndex(atOrAfter: start - 1.2, by: \.time)
+                    let after = samples.firstIndex(atOrAfter: sample.time, by: \.time)
+                    if samples[before...].prefix(while: { $0.time < start }).contains(where: { $0.far >= 0.10 }),
+                       samples[after...].prefix(while: { $0.time < sample.time + 1.25 }).contains(where: { $0.far >= 0.10 }) {
+                        breaks.append(AnalysisRange(start: start, end: sample.time))
+                    }
+                }
+                quietStart = nil
+            }
+            var segments: [Rally] = []
+            var start = rally.start
+            func segment(_ start: Double, _ end: Double) -> Rally? {
+                let impacts = rally.detectedImpacts.filter { start <= $0 && $0 <= end }
+                guard impacts.count >= 3, let last = impacts.last else { return nil }
+                return Rally(start: start, end: end, score: 0, impulseCount: impacts.count,
+                             isHighlightCandidate: false, included: false, lastImpact: last,
+                             detectedImpacts: impacts, softAudioRecovery: true)
+            }
+            for pause in breaks {
+                guard let clip = segment(start, pause.start),
+                      segment(pause.end, rally.end) != nil else { continue }
+                segments.append(clip)
+                start = pause.end
+            }
+            guard !segments.isEmpty, let tail = segment(start, rally.end) else { return [rally] }
+            return segments + [tail]
+        }
     }
 
     private static func recoverVisualGaps(_ rallies: [Rally], scope: AnalysisRange,
