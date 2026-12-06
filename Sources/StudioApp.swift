@@ -1365,25 +1365,21 @@ private struct StudioView: View {
         let next = model.adjacentRally(offset: 1)
         return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 5) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        if let number = model.visibleRallies.firstIndex(where: { $0.id == rally.id }) {
-                            Text("第\(number + 1)球").font(.headline).foregroundStyle(accent)
-                                .fixedSize()
-                        }
-                        if model.clipMode == .allRallies, model.reviewStep(for: rally) == .boundaries {
-                            Button("确认完整") { model.confirmBoundaries(for: rally) }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.mini)
-                                .fixedSize()
-                                .accessibilityLabel("确认片段完整")
-                                .help("确认发球到结束都在片段内")
-                        }
+                HStack(spacing: 5) {
+                    if let number = model.visibleRallies.firstIndex(where: { $0.id == rally.id }) {
+                        Text("第\(number + 1)球").font(.headline).foregroundStyle(accent)
+                            .fixedSize()
                     }
-                    Text(formatTime(model.navigationOffset(at: rally.start)) + " – " +
-                         formatTime(model.navigationOffset(at: rally.end)))
-                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: true, vertical: false)
+                    if model.clipMode == .allRallies, model.reviewStep(for: rally) == .boundaries {
+                        Button { model.confirmBoundaries(for: rally) } label: {
+                            Text("确认完整").font(.caption.weight(.semibold))
+                                .padding(.horizontal, 3).frame(minHeight: 25)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .fixedSize()
+                        .accessibilityLabel("确认片段完整")
+                        .help("确认发球到结束都在片段内")
+                    }
                 }
                 Spacer(minLength: 3)
                 HStack(spacing: 4) {
