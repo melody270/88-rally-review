@@ -1539,26 +1539,51 @@ private struct ExportClipsPicker: View {
     @State private var selection: Set<UUID> = []
     @State private var highlightFilter: HighlightFilter = .all
 
+    @State private var anchor: UUID?
+
+    private var visibleExportIDs: [UUID] {
+        model.scoreboard.games.flatMap { game in
+            model.rallies(in: game).filter {
+                model.canExportRally($0) && highlightFilter.includes($0, board: model.scoreboard)
+            }.map(\.id)
+        }
+    }
+
+    private func toggle(_ id: UUID) {
+        let ids = visibleExportIDs
+        if NSEvent.modifierFlags.contains(.shift), let anchor,
+           let first = ids.firstIndex(of: anchor), let last = ids.firstIndex(of: id) {
+            selection.formUnion(ids[min(first, last)...max(first, last)])
+        } else {
+            if selection.remove(id) == nil { selection.insert(id) }
+            anchor = id
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("挑选要导出的片段").font(.title3.weight(.semibold))
             HStack {
                 Text("已选 \(selection.count) 段").monospacedDigit()
                 Spacer()
+                Button("全选当前列表") { selection.formUnion(visibleExportIDs) }
+                    .keyboardShortcut("a", modifiers: .command).disabled(visibleExportIDs.isEmpty)
                 Button("沿用成片勾选") { selection = Set(model.exportClips(ids: nil).map(\.id)) }
-                Button("清空") { selection = [] }.disabled(selection.isEmpty)
+                Button("清空") { selection = []; anchor = nil }.disabled(selection.isEmpty)
             }
             highlightTypePicker($highlightFilter)
+                .onChange(of: highlightFilter) { anchor = nil }
+            Text("点击勾选多段 · Shift 连选 · ⌘A 全选当前列表")
+                .font(.caption).foregroundStyle(.secondary)
             List {
                 ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
                     let clips = model.rallies(in: game).filter { !$0.excludedAsDuplicate }
                     if !clips.isEmpty {
                         Section("第 \(index + 1) 局") {
                             ForEach(Array(clips.enumerated()).filter { highlightFilter.includes($0.element, board: model.scoreboard) }, id: \.element.id) { number, clip in
-                                Toggle(isOn: Binding(get: { selection.contains(clip.id) }, set: { checked in
-                                    if checked { selection.insert(clip.id) } else { selection.remove(clip.id) }
-                                })) {
+                                Button { toggle(clip.id) } label: {
                                     HStack {
+                                        Image(systemName: selection.contains(clip.id) ? "checkmark.square.fill" : "square")
                                         Text("第 \(number + 1) 段")
                                         if let type = HighlightFilter.kind(of: clip, board: model.scoreboard) {
                                             Label(type.rawValue, systemImage: "star.fill").font(.caption).foregroundStyle(amberInk)
@@ -1569,7 +1594,11 @@ private struct ExportClipsPicker: View {
                                             Text("已判分").font(.caption).foregroundStyle(accent)
                                         }
                                     }
+                                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(selection.contains(clip.id) ? .isSelected : [])
+                                .disabled(!model.canExportRally(clip))
                             }
                         }
                     }
@@ -1586,7 +1615,10 @@ private struct ExportClipsPicker: View {
         .padding(18)
         .frame(width: 540, height: 450)
         .onAppear {
-            if let clip = model.selection, !clip.excludedAsDuplicate { selection = [clip.id] }
+            if let clip = model.selection, model.canExportRally(clip) {
+                selection = [clip.id]
+                anchor = clip.id
+            }
         }
     }
 }
