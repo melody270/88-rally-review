@@ -543,7 +543,7 @@ private struct StudioView: View {
 
     private var timeline: some View {
         let length = max(0.001, model.navigationDuration)
-        let next = model.gameNumber(at:model.position) + 1
+        let next = model.selectedGameNumber(at:model.position) + 1
         let marked = model.scoreboard.games.first { game in
             guard let start = model.selectedSpans(for:game).first?.start else { return false }
             return abs(start - model.position) < 0.5
@@ -560,7 +560,7 @@ private struct StudioView: View {
                 let x = min(max(0,width-18),max(0,width * model.navigationOffset(at:model.position)/length - 9))
                 ZStack(alignment:.leading) {
                     RoundedRectangle(cornerRadius:7).fill(canvas)
-                    ForEach(Array(model.scoreboard.games.enumerated()),id:\.element.id) { index,game in
+                    ForEach(Array(model.selectedGames.enumerated()),id:\.element.id) { index,game in
                         if let span = model.selectedSpans(for:game).first {
                             let offset = model.navigationOffset(at:span.start)
                             Label("\(index+1)", systemImage:"flag.fill")
@@ -587,7 +587,7 @@ private struct StudioView: View {
                 }
             HStack {
                 if let marked {
-                    Label("第 \(model.gameNumber(at:marked.start)) 局起点已标好",systemImage:"checkmark.circle.fill")
+                    Label("第 \(model.selectedGameNumber(at:marked.start)) 局起点已标好",systemImage:"checkmark.circle.fill")
                 } else if !model.canMarkGame {
                     Text("把黄线拖到片段中间")
                 } else {
@@ -699,7 +699,7 @@ private struct StudioView: View {
     private var gameMarkerSidebar: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("标记分局").font(.title3.weight(.semibold))
-            let games = model.scoreboard.games.enumerated().filter { !model.selectedSpans(for:$0.element).isEmpty }
+            let games = Array(model.selectedGames.enumerated())
             gameStep(1,"选赛制")
             Picker("赛制", selection: Binding(
                 get: { model.scoreboard.format }, set: { model.setMatchFormat($0) }
@@ -729,7 +729,7 @@ private struct StudioView: View {
                     Button("清除第一球标记") { model.setOpeningServe(nil) }
                 }
             } label: {
-                Label("标记第 \(model.gameNumber(at: current.start)) 局第一球 · 选择首发", systemImage: "flag.fill")
+                Label("标记第 \(model.selectedGameNumber(at: current.start)) 局第一球 · 选择首发", systemImage: "flag.fill")
             }
             .disabled(!canMarkOpening || model.operation != nil)
             ScrollView {
@@ -759,7 +759,7 @@ private struct StudioView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            if index > 0 {
+                            if game.start > 0 {
                                 Button { model.removeGameMark(game) } label: { Image(systemName: "xmark.circle") }
                                     .buttonStyle(.borderless)
                                     .accessibilityLabel("移除第 \(index + 1) 局起点")
@@ -984,7 +984,7 @@ private struct StudioView: View {
             Button {
                 if !active { model.showReviewGame(game.id) }
             } label: {
-                Text("第\(model.gameNumber(at: game.start))局")
+                Text("第\(model.selectedGameNumber(at: game.start))局")
                     .font(.caption.weight(.semibold))
                     .frame(minWidth: 46, minHeight: 23)
                     .foregroundStyle(active ? gold : accent)
@@ -2036,7 +2036,7 @@ private struct GameAuditPanel: View {
         let expected = game.expected
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                Text("第 \(model.gameNumber(at: game.start)) 局核对").font(.headline)
+                Text("第 \(model.selectedGameNumber(at: game.start)) 局核对").font(.headline)
                 Text("已记分 \(audit.confirmed.left):\(audit.confirmed.right)")
                     .font(.callout.monospacedDigit())
                 let clips = model.rallies(in: game)

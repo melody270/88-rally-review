@@ -465,6 +465,11 @@ final class StudioModel: ObservableObject {
         if reviewGameStart == game.id { reviewGameStart = 0 }
     }
 
+    func selectedGameNumber(at time: Double) -> Int {
+        let gameID = scoreboard.gameID(at: time)
+        return selectedGames.firstIndex { $0.id == gameID }.map { $0 + 1 } ?? 1
+    }
+
     func gameNumber(at time: Double) -> Int {
         scoreboard.games.lastIndex { $0.start <= time }.map { $0 + 1 } ?? 1
     }
