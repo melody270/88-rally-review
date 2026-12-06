@@ -78,7 +78,6 @@ final class StudioModel: ObservableObject {
     @Published private(set) var reviewGameStart: Double = 0
     @Published var timelineWindow: AnalysisRange?
     @Published var autoAdvanceReview = true
-    @Published var reviewPointReasons = false
     @Published private(set) var projectURL: URL?
     @Published var sensitivity = 0.50
     @Published var rallyGap = RallyDetector.defaultRallyGap
@@ -243,7 +242,7 @@ final class StudioModel: ObservableObject {
         let stages = selection.count { reviewStep(for: $0) == .lossStage }
         if boundaries > 0 { notes.append("\(boundaries) 段剪点待确认") }
         if scores > 0 { notes.append("\(scores) 段得分待确认") }
-        if (scoreboard.enabled || scoreboard.sourceRegion != nil) && stages > 0 { notes.append("\(stages) 段失分拍次待确认") }
+        if (scoreboard.enabled || scoreboard.sourceRegion != nil) && stages > 0 { notes.append("\(stages) 段得失分原因待确认") }
         if clipMode == .allRallies {
             let games = Set(selection.map { scoreboard.gameID(at: $0.pointTime) })
             let ids = Set(selection.map(\.id))
@@ -536,13 +535,15 @@ final class StudioModel: ObservableObject {
     func reviewStep(for rally: Rally) -> RallyReviewStep {
         if scoreboard.isNonPoint(rally) { return .nonPoint }
         if !rally.isBoundaryConfirmed { return .boundaries }
-        if !scoreboard.isConfirmed(rally) { return .winner }
-        guard reviewPointReasons else { return .complete }
-        if let player = scoreboard.markedPlayer, let award = scoreboard.award(for: rally) {
-            let complete = award.strokeReviews?[player.rawValue]?.complete(won: player == award.winner) == true
-            return complete ? .complete : .lossStage
-        }
-        return rally.lossStage == nil ? .lossStage : .complete
+        guard let award = scoreboard.award(for: rally), !award.automatic else { return .winner }
+        guard clipMode == .allRallies else { return .complete }
+        let player = pointReasonPlayer(for: award)
+        let complete = award.strokeReviews?[player.rawValue]?.complete(won: player == award.winner) == true
+        return complete ? .complete : .lossStage
+    }
+
+    func pointReasonPlayer(for award: PointAward) -> MatchSide {
+        scoreboard.markedPlayer ?? award.winner.opposite
     }
 
     func needsReview(_ rally: Rally) -> Bool {
@@ -716,7 +717,6 @@ final class StudioModel: ObservableObject {
                 scoreboard = Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true)
                 timelineWindow = nil
                 reviewGameStart = 0
-                reviewPointReasons = project?.reviewPointReasons ?? false
                 supplementsScore = false
                 calibrationRequest = nil
                 pendingExportReview = nil
@@ -1582,24 +1582,17 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    func setLossStage(_ stage: LossStage?, for rally: Rally) {
-        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }),
-              rallies[index].isBoundaryConfirmed, !scoreboard.isNonPoint(rallies[index]),
-              scoreboard.award(for: rallies[index])?.automatic == false else { return }
-        let wasPending = rallies[index].lossStage == nil
-        recordEdit { rallies[index].lossStage = stage }
-        if reviewPointReasons, wasPending, stage != nil { advanceIfReviewed(rally) }
-    }
-
     func reviewStroke(_ stroke: ReviewStroke, scenario: String? = nil, for rally: Rally) {
-        guard operation == nil, let player = scoreboard.markedPlayer, rally.isBoundaryConfirmed,
-              let award = scoreboard.award(for: rally), !award.automatic else { return }
+        guard operation == nil, let rally = rallies.first(where: { $0.id == rally.id }),
+              rally.isBoundaryConfirmed, let award = scoreboard.award(for: rally), !award.automatic else { return }
+        let player = pointReasonPlayer(for: award)
         let won = award.winner == player
+        let wasPending = reviewStep(for: rally) == .lossStage
         guard ReviewStroke.stages(won: won).contains(stroke),
               scenario.map(stroke.scenarios(won: won).contains) ?? true else { return }
         let entry = StrokeReview(stroke: stroke, scenario: scenario)
         recordEdit { scoreboard.setStrokeReview(entry, for: rally.id, player: player) }
-        if reviewPointReasons, entry.complete(won: won) { advanceIfReviewed(rally) }
+        if wasPending, entry.complete(won: won) { advanceIfReviewed(rally) }
     }
 
     func setWinningPlay(_ play: WinningPlay?, for rally: Rally) {
@@ -1673,7 +1666,7 @@ final class StudioModel: ObservableObject {
             scoreboard.enabled = scoreboard.sourceRegion == nil
             scoreboard.setWinner(winner, for: rally, automatic: false)
         }
-        if wasPending { advanceIfReviewed(rally) }
+        if wasPending, clipMode == .highlights { advanceIfReviewed(rally) }
     }
 
     func scoreAtPlayhead(_ side: MatchSide) {
@@ -1698,7 +1691,7 @@ final class StudioModel: ObservableObject {
                 scoreboard.adjustPoint(for: side, by: 1, at: seconds)
             }
         }
-        if let clip, wasPending { advanceIfReviewed(clip) }
+        if let clip, wasPending, clipMode == .highlights { advanceIfReviewed(clip) }
     }
 
     func removeAward(_ award: PointAward) {
@@ -1862,7 +1855,6 @@ final class StudioModel: ObservableObject {
         let reactionSeconds: Double?
         let playbackRate: Float?
         let autoAdvanceReview: Bool?
-        let reviewPointReasons: Bool?
         let timelineWindow: AnalysisRange?
         var libraryID: UUID?
         let savedFile: URL?
@@ -1897,7 +1889,7 @@ final class StudioModel: ObservableObject {
                                table: scoringTable, useVideo: useVideoForRallies, visualStarts: useVisualServeDetection,
                                sensitivity: sensitivity,
                                rallyGap: rallyGap, reactionSeconds: reactionSeconds, playbackRate: playbackRate,
-                               autoAdvanceReview: autoAdvanceReview, reviewPointReasons: reviewPointReasons,
+                               autoAdvanceReview: autoAdvanceReview,
                                timelineWindow: timelineWindow, libraryID: libraryID, savedFile: savedFile)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
