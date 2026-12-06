@@ -254,6 +254,21 @@ private struct StudioView: View {
             }
             Spacer()
             Menu {
+                if model.page != .importVideo {
+                    Button("返回项目首页") { model.returnToImport() }
+                        .keyboardShortcut("h", modifiers: [.command, .shift])
+                }
+                Menu("最近项目") {
+                    ForEach(model.recentProjects.prefix(12)) { item in
+                        let suffix = item.ranges.first.map { " · " + formatTime($0.start) } ?? ""
+                        Button(item.title + suffix) { model.openProject(item.id, recovering: true) }
+                    }
+                    if model.recentProjects.count > 12, model.page != .importVideo {
+                        Divider()
+                        Button("查看全部项目") { model.returnToImport() }
+                    }
+                }
+                .disabled(model.recentProjects.isEmpty)
                 Button("打开项目…") { model.chooseProjectToOpen() }
                 Button("保存项目…") { model.chooseProjectDestination() }
                     .disabled(model.source == nil)
@@ -266,6 +281,9 @@ private struct StudioView: View {
                 Button("比赛与选手资料…") { showingProfiles = true }
                     .disabled(model.source == nil)
             } label: { Label("项目", systemImage: "doc") }
+            .onAppear { model.loadProjectHistory() }
+            .onChange(of: model.source) { model.loadProjectHistory() }
+            .onChange(of: model.projectURL) { model.loadProjectHistory() }
             .fixedSize()
             .disabled(model.operation != nil)
             if model.showingEditor {
