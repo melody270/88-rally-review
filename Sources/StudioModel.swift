@@ -1941,7 +1941,7 @@ final class StudioModel: ObservableObject {
             return
         }
         let board = scoreboard
-        let cards = analysis ? MatchAnalysis(board: board, rallies: selection, games: selectedGames).videoCards(board: board) : []
+        let cards = analysis ? MatchAnalysis(board: board, rallies: selection, games: selectedGames, scoreContext: rallies).videoCards(board: board) : []
         if analysis && cards.isEmpty { errorMessage = "生成分析片尾失败"; return }
         let turns = board.serviceSpans(for: rallies)
         let crop = crop

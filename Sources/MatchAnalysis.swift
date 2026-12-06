@@ -7,10 +7,38 @@ struct MatchAnalysis {
         var won = 0
         var total = 0
         var label: String { total == 0 ? "—" : "\(won)/\(total) · \(Int((100 * Double(won) / Double(total)).rounded()))%" }
+        var scoreline: String { total == 0 ? "—" : "\(won):\(total - won)" }
         mutating func add(_ win: Bool) {
             total += 1
             if win { won += 1 }
         }
+    }
+
+    enum Phase: String, CaseIterable {
+        case opening = "开局", middle = "中段", late = "后段"
+    }
+
+    struct GameFlow {
+        struct Run {
+            let player: MatchSide
+            let before: GamePoints
+            var after: GamePoints
+            var count = 1
+        }
+
+        var phases: [Phase: Rate] = [:]
+        var close = Rate()
+        var conversions: [MatchSide: Rate] = [:]
+        var longest: Run?
+        var missingContext = 0
+
+        static let keyDefinition = "开局为前 6 分，任一方到 8 分后进入后段。8 分后分差不超过 2 分算胶着分。"
+    }
+
+    private struct ActiveFinish {
+        var won = 0
+        var lost = 0
+        var labeled = 0
     }
 
     struct Technique: Hashable {
@@ -68,6 +96,8 @@ struct MatchAnalysis {
         }
     }
     var gameTechniques: [Double: [MatchSide: Player]] = [:]
+    private(set) var gameFlows: [Double: GameFlow] = [:]
+    private var activeFinishesByGame: [Double: [MatchSide: ActiveFinish]] = [:]
     let games: [GameMark]
 
     var scoredGames: [(id: Double, number: Int, sequence: [MatchSide])] {
@@ -116,14 +146,21 @@ struct MatchAnalysis {
     var pending = 0
     var points: Int { players.values.reduce(0) { $0 + $1.points } }
 
-    init(board: Scoreboard, rallies: [Rally], games: [GameMark], game: Double? = nil) {
+    init(board: Scoreboard, rallies: [Rally], games: [GameMark], game: Double? = nil, scoreContext: [Rally]? = nil) {
         self.games = games
         let groups = Dictionary(grouping: rallies.filter { !$0.excludedAsDuplicate }) { board.gameID(at: $0.pointTime) }
+        let context = scoreContext.map {
+            Dictionary(grouping: $0.filter { !$0.excludedAsDuplicate }) { board.gameID(at: $0.pointTime) }
+        } ?? groups
+        let corrections = Dictionary(grouping: board.cues) { board.gameID(at: $0.time) }
         for mark in games where game == nil || game == mark.id {
             let id = mark.id
             guard let group = groups[id] else { continue }
             let ordered = group.sorted { $0.start < $1.start }
             let turns = board.serviceTurns(in: ordered)
+            let opening = id == 0 ? GamePoints(left: board.openingScore.left, right: board.openingScore.right) : GamePoints()
+            gameFlows[id] = Self.flow(in: context[id] ?? group, board: board, opening: opening,
+                                      corrections: corrections[id] ?? [], included: Set(group.map(\.id)))
             for rally in ordered where !board.isNonPoint(rally) {
                 guard let award = board.award(for: rally), !award.automatic else { pending += 1; continue }
                 sequences[id, default: []].append(award.winner)
@@ -139,8 +176,18 @@ struct MatchAnalysis {
                     if review == nil, side == board.markedPlayer, !won, let stage = rally.lossStage {
                         review = StrokeReview(stroke: .from(stage), scenario: nil)
                     }
+                    let scene = review?.scenario.map(ReviewStroke.canonicalScenario)
+                    let opponentScene = award.strokeReviews?[side.opposite.rawValue]?.scenario.map(ReviewStroke.canonicalScenario)
+                    let attackMentionedByOpponent = won && opponentScene.map(Self.opponentAttackScenes.contains) == true
+                    if (scene != nil && scene != "只记拍次") || attackMentionedByOpponent {
+                        var finish = activeFinishesByGame[id]?[side] ?? ActiveFinish()
+                        finish.labeled += 1
+                        if scene.map(Self.activeFinishes.contains) == true || attackMentionedByOpponent {
+                            if won { finish.won += 1 } else { finish.lost += 1 }
+                        }
+                        activeFinishesByGame[id, default: [:]][side] = finish
+                    }
                     guard let review, review.stroke != .unclear else { continue }
-                    let scene = review.scenario.map(ReviewStroke.canonicalScenario)
                     let technique = Technique(stage: review.stroke, scene: scene == "只记拍次" ? nil : scene)
                     if won { gameTechniques[id,default: [:]][side,default:Player()].wins[technique,default:0] += 1 }
                     else { gameTechniques[id,default: [:]][side,default:Player()].losses[technique,default:0] += 1 }
@@ -149,6 +196,145 @@ struct MatchAnalysis {
                 }
             }
         }
+    }
+}
+
+extension MatchAnalysis {
+    private static let activeFinishes: Set<String> = [
+        "挑打得分", "拧拉得分", "接发抢拉得分", "拉球得分", "攻球得分", "拉球失误", "攻球失误", "抢攻失误"
+    ]
+    private static let opponentAttackScenes: Set<String> = [
+        "发球被抢攻得分", "接发过长或冒高，被抢攻", "被对方直接打穿"
+    ]
+
+    private static func flow(in context: [Rally], board: Scoreboard, opening: GamePoints,
+                             corrections: [ScoreCue], included: Set<UUID>) -> GameFlow {
+        var result = GameFlow()
+        var score = opening
+        var reconciled = true
+        var run: GameFlow.Run?
+        var cues = corrections[...]
+        for rally in context.sorted(by: { $0.pointTime < $1.pointTime }) where !board.isNonPoint(rally) {
+            while let cue = cues.first, cue.time < rally.pointTime {
+                score = GamePoints(left: cue.score.left, right: cue.score.right)
+                reconciled = true
+                run = nil
+                cues.removeFirst()
+            }
+            guard let award = board.award(for: rally), !award.automatic else {
+                reconciled = false
+                run = nil
+                continue
+            }
+            let includedPoint = included.contains(rally.id)
+            guard reconciled else {
+                if includedPoint { result.missingContext += 1 }
+                continue
+            }
+            let before = score
+            let winner = award.winner
+            let lead = max(before.left, before.right)
+            let margin = abs(before.left - before.right)
+            if winner == .left { score.left += 1 } else { score.right += 1 }
+            guard includedPoint else { run = nil; continue }
+            let phase: Phase = before.left + before.right < 6 ? .opening : (lead < 8 ? .middle : .late)
+            result.phases[phase, default: Rate()].add(winner == .left)
+            if lead >= 8, margin <= 2 { result.close.add(winner == .left) }
+            if lead >= 10, margin > 0, lead == 10 || margin == 1 {
+                let holder: MatchSide = before.left > before.right ? .left : .right
+                result.conversions[holder, default: Rate()].add(winner == holder)
+            }
+            if var current = run, current.player == winner {
+                current.count += 1
+                current.after = score
+                run = current
+            } else {
+                run = GameFlow.Run(player: winner, before: before, after: score)
+            }
+            if let run, run.count > (result.longest?.count ?? 0) { result.longest = run }
+        }
+        return result
+    }
+
+    func openingShift(board: Scoreboard) -> String? {
+        let samples = scoredGames.compactMap { game -> (Int, Int)? in
+            guard let rate = gameFlows[game.id]?.phases[.opening], rate.total == 6 else { return nil }
+            return (game.number, rate.won)
+        }
+        guard let first = samples.first, let last = samples.last, abs(last.1 - first.1) >= 2 else { return nil }
+        let side: MatchSide = last.1 > first.1 ? .left : .right
+        let early = side == .left ? first.1 : 6 - first.1
+        let late = side == .left ? last.1 : 6 - last.1
+        return "\(name(side, board: board))的开局得分从第\(first.0)局的 \(early)/6 升到第\(last.0)局的 \(late)/6。"
+    }
+
+    func activeFinishLine(_ side: MatchSide, game id: Double, board: Scoreboard) -> String {
+        let playerName = name(side, board: board)
+        guard let finish = activeFinishesByGame[id]?[side], finish.labeled > 0 else { return "\(playerName) · 场景待标" }
+        return "\(playerName) \(finish.won) 得 \(finish.lost) 失 · 已知场景 \(finish.labeled)/\(sequences[id]?.count ?? 0)"
+    }
+
+    func flowNotes(_ flow: GameFlow, board: Scoreboard) -> [String] {
+        var notes = [flow.close.total == 0 ? "胶着分 —" : "胶着分 \(flow.close.scoreline)"]
+        let conversions = [MatchSide.left, .right].compactMap { side -> String? in
+            guard let rate = flow.conversions[side], rate.total > 0 else { return nil }
+            return "\(name(side, board: board)) \(rate.won)/\(rate.total)"
+        }
+        if !conversions.isEmpty { notes.append("局点兑现 " + conversions.joined(separator: " · ")) }
+        if let run = flow.longest, run.count >= 3 {
+            notes.append("\(name(run.player, board: board))连得 \(run.count) 分 · \(run.before.left):\(run.before.right) → \(run.after.left):\(run.after.right)")
+        }
+        if flow.missingContext > 0 { notes.append("比分待核对 \(flow.missingContext) 球未分段") }
+        return notes
+    }
+
+    private func name(_ side: MatchSide, board: Scoreboard) -> String {
+        side == .left ? board.leftName : board.rightName
+    }
+}
+
+private struct MatchFlowSection: View {
+    let report: MatchAnalysis
+    let board: Scoreboard
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if let shift = report.openingShift(board: board) { Text(shift).fontWeight(.semibold) }
+            Text("比分顺序 \(board.leftName) : \(board.rightName) · \(MatchAnalysis.GameFlow.keyDefinition)")
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach(report.scoredGames, id: \.id) { game in
+                if let flow = report.gameFlows[game.id] {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("第 \(game.number) 局").font(.subheadline.bold())
+                        HStack(spacing: 5) {
+                            ForEach(MatchAnalysis.Phase.allCases, id: \.self) { phase in
+                                let rate = flow.phases[phase] ?? MatchAnalysis.Rate()
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(phase.rawValue).font(.caption).foregroundStyle(.secondary)
+                                    Text(rate.scoreline).font(.headline.monospacedDigit())
+                                }
+                                .padding(6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 4))
+                            }
+                        }
+                        ForEach(report.flowNotes(flow, board: board), id: \.self) { Text($0).monospacedDigit() }
+                        Text("主动出手 · 已标终板").font(.caption.bold()).padding(.top, 2)
+                        ForEach([MatchSide.left, .right], id: \.self) { side in
+                            Text(report.activeFinishLine(side, game: game.id, board: board)).foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+            Text("主动出手按已标终板统计，包括挑打、拧拉、拉攻和明确被对方抢攻的球。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -196,6 +382,8 @@ struct MatchAnalysisPane: View {
                             Text("\(right.points)").font(.system(size: 28, weight: .bold)).monospacedDigit()
                         }.foregroundStyle(Color(red: 1, green: 0.83, blue: 0.47))
                     }.padding(12).foregroundStyle(.white).background(navy, in: RoundedRectangle(cornerRadius: 8))
+                    Text("逐局变化").font(.headline)
+                    MatchFlowSection(report: report, board: board)
                     Text("发接发效率").font(.headline)
                     ForEach([MatchSide.left, .right], id: \.self) { side in
                         let player = report.players[side] ?? .init()
@@ -356,8 +544,14 @@ extension MatchAnalysis {
                 scores[winner == .left ? 0 : 1] += 1
                 for k in 0..<2 { paths[k] += "H\(24 + 550 * (j + 1) / sequence.count)V\(110 - 92 * scores[k] / peak)" }
             }
+            let detail = gameFlows[game.id].map { flow in
+                let phases = Phase.allCases.map { "\($0.rawValue) \((flow.phases[$0] ?? Rate()).scoreline)" }.joined(separator: "　")
+                let notes = flowNotes(flow, board: board) + ["主动出手 · 已标终板"] +
+                    sides.map { activeFinishLine($0, game: game.id, board: board) }
+                return "<p><b>\(phases)</b></p>" + notes.map { "<small>\(escape($0))</small><br>" }.joined()
+            } ?? ""
             trends += """
-            <article><header><h3>第 \(game.number) 局</h3><b>\(left) : \(right)</b></header><svg viewBox="0 0 600 137" role="img" aria-label="已确认回合累计得分走势"><path d="M24 18H574 M24 110H574" stroke="#dae3e9"/><text x="0" y="23">\(peak)</text><text x="9" y="114">0</text><text x="24" y="133">开局</text><text x="574" y="133" text-anchor="end">第 \(sequence.count) 球</text><path class="a" d="\(paths[0])"/><path class="b" d="\(paths[1])"/></svg></article>
+            <article><header><h3>第 \(game.number) 局</h3><b>\(left) : \(right)</b></header><svg viewBox="0 0 600 137" role="img" aria-label="已确认回合累计得分走势"><path d="M24 18H574 M24 110H574" stroke="#dae3e9"/><text x="0" y="23">\(peak)</text><text x="9" y="114">0</text><text x="24" y="133">开局</text><text x="574" y="133" text-anchor="end">第 \(sequence.count) 球</text><path class="a" d="\(paths[0])"/><path class="b" d="\(paths[1])"/></svg>\(detail)</article>
             """
         }
         func row(_ name: String, _ value: Int, _ maxValue: Int, _ label: String, gold: Bool) -> String {
@@ -387,7 +581,7 @@ extension MatchAnalysis {
         return """
         <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>\(names[0]) 对 \(names[1]) · \(escape(scope))复盘</title>
         <style>*{box-sizing:border-box}body{margin:0;background:#edf1f4;color:#142d44;font:15px/1.6 -apple-system,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}main{max-width:1040px;margin:auto;padding:32px 22px}.hero{background:#112b45;color:white;border-top:4px solid #efbe58;border-radius:12px;padding:26px 32px}.hero strong{color:#ffda82}h1{font-size:clamp(26px,5vw,48px);line-height:1.25;margin:10px 0}h2{font-size:23px;margin:24px 0 6px}article{background:white;padding:20px;border:1px solid #d9e2e9;border-radius:12px;min-width:0}article h2,header h3{margin:0}header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:12px}small{color:#576c7c}.hero small{color:#dde7ef}h3{font-size:16px}h4{margin:12px 0 3px}svg{width:100%;display:block}svg text{font:12px sans-serif;fill:#506477}.a,.b{stroke:#28567b;stroke-width:3;fill:none}.b{stroke:#bb821a;stroke-dasharray:6 3}.row{font-size:13px}.row i{flex:1;height:7px;border-radius:6px;background:#eef1f4;overflow:hidden}.row em{display:block;background:#28567b;height:100%}.row em.gold{background:#ce982d}aside{background:#fff5da;padding:12px;margin-top:16px;border-radius:6px}@media(max-width:700px){.grid{grid-template-columns:1fr}main{padding:12px}}@media print{*{-webkit-print-color-adjust:exact}body{font-size:12px;background:white}.grid{grid-template-columns:1fr 1fr}main>h2:last-of-type{break-before:page}h4{margin-top:5px}article{padding:12px}main{padding:0}*{print-color-adjust:exact}article{break-inside:avoid}}</style>
-        <main><div class="hero"><small>88 复盘台　／　\(escape(scope))技术报告</small><h1>\(names[0])　<strong>\(stats[0].points) : \(stats[1].points)</strong>　\(names[1])</h1>累计得分 · 已确认 \(points) 球 · 待判 \(pending) 球</div><h2>逐球走势</h2><small>\(names[0]) 蓝色实线　／　\(names[1]) 金色虚线　·　按已确认得分累计</small><div class="grid">\(trends)</div><h2>双方技术表现</h2><div class="grid">\(profiles)</div></main></html>
+        <main><div class="hero"><small>88 复盘台　／　\(escape(scope))技术报告</small><h1>\(names[0])　<strong>\(stats[0].points) : \(stats[1].points)</strong>　\(names[1])</h1>累计得分 · 已确认 \(points) 球 · 待判 \(pending) 球</div><h2>逐球走势与局势变化</h2><small>\(names[0]) 蓝色实线　／　\(names[1]) 金色虚线　·　按已确认得分累计。\(GameFlow.keyDefinition)</small><p><b>\(escape(openingShift(board: board) ?? ""))</b></p><div class="grid">\(trends)</div><h2>双方技术表现</h2><div class="grid">\(profiles)</div></main></html>
         """
     }
 }
@@ -425,6 +619,7 @@ extension MatchAnalysis {
         enum Page {
             case stages([StageGame], [ReviewStroke])
             case service([StageGame])
+            case flow([StageGame])
             case training
         }
         var pages: [Page] = []
@@ -436,6 +631,9 @@ extension MatchAnalysis {
             if allGames.count > 2, pair.contains(where: { gameRates[$0.id]?[side] != nil }) {
                 pages.append(.service(pair))
             }
+        }
+        for start in stride(from: 0, to: allGames.count, by: 2) {
+            pages.append(.flow(Array(allGames.dropFirst(start).prefix(2))))
         }
         pages.append(.training)
         func rates(_ game: StageGame) -> String {
@@ -459,6 +657,28 @@ extension MatchAnalysis {
                 case .service(let rounds):
                     Text("发接发变化").font(.system(size:56,weight:.heavy))
                     ForEach(rounds,id:\.number) { Text(rates($0)).font(.system(size:36,weight:.medium)) }
+                case .flow(let rounds):
+                    Text("局势与关键分").font(.system(size:52,weight:.heavy))
+                    HStack(alignment: .top, spacing: 20) {
+                        ForEach(rounds, id: \.number) { game in
+                            if let flow = gameFlows[game.id] {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("第\(game.number)局").font(.system(size:33, weight:.bold)).foregroundStyle(yellow)
+                                    Text(Phase.allCases.map { "\($0.rawValue) \((flow.phases[$0] ?? Rate()).scoreline)" }.joined(separator: "　"))
+                                        .font(.system(size:26, weight:.semibold)).monospacedDigit()
+                                    ForEach(flowNotes(flow, board: board), id: \.self) { Text($0) }
+                                    Text("主动出手 · 已标终板").foregroundStyle(yellow)
+                                    ForEach([MatchSide.left, .right], id: \.self) { side in
+                                        Text(activeFinishLine(side, game: game.id, board: board))
+                                    }
+                                }
+                                .font(.system(size:23, weight:.medium)).fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    Text("比分顺序 \(board.leftName) : \(board.rightName) · \(GameFlow.keyDefinition)")
+                        .font(.system(size:18, weight:.medium)).foregroundStyle(.white.opacity(0.82))
                 case .stages(let rounds,let stages):
                     Text("关键得失分").font(.system(size:56,weight:.heavy))
                     StageComparison(games:rounds,stages:stages).font(.system(size:29,weight:.medium))
@@ -526,6 +746,9 @@ extension MatchAnalysis {
                         }
                     }.frame(height:85)
                 }
+                Divider()
+                section("逐局变化")
+                MatchFlowSection(report: self, board: board)
                 Divider()
                 section(name + "的发接发")
                 ForEach(changes(side:side),id:\.self) { Text($0).font(.system(size:16,weight:.medium)).fixedSize(horizontal:false,vertical:true) }
