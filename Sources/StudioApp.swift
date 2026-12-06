@@ -1091,22 +1091,30 @@ private struct StudioView: View {
                         result.merge(model.scoreboard.serviceTurns(in: model.rallies(in: game))) { first, _ in first }
                     }
                 }
-                rallyColumns("回合", note: (model.scoreboard.markedPlayer.map { $0 == .left ? model.scoreboard.leftName : model.scoreboard.rightName } ?? "选手") + "得失分点", symbol: nil) { side in
-                    Text(side == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
+                if model.clipMode == .allRallies {
+                    rallyColumns("回合", note: (model.scoreboard.markedPlayer.map { $0 == .left ? model.scoreboard.leftName : model.scoreboard.rightName } ?? "选手") + "得失分点", symbol: nil) { side in
+                        Text(side == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
+                    }
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
                 }
-                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                    .padding(.horizontal, 6).padding(.vertical, 3)
                 ScrollViewReader { reader in
                     ScrollView {
                         LazyVStack(spacing: 2) {
                             ForEach(rows, id: \.element.id) { index, rally in
-                                row(rally, number: index + 1, needsReview: risky.contains(rally.id), turn: turns[rally.id], rowIDs: rowIDs)
-                                    .id(rally.id)
+                                Group {
+                                    if model.clipMode == .highlights {
+                                        highlightRow(rally, number: index + 1, rowIDs: rowIDs)
+                                    } else {
+                                        row(rally, number: index + 1, needsReview: risky.contains(rally.id),
+                                            turn: turns[rally.id], rowIDs: rowIDs)
+                                    }
+                                }.id(rally.id)
                             }
                         }
                         .padding(.horizontal, 6)
                     }
-                    .frame(maxHeight: CGFloat(min(6, rows.count)) * 26)
+                    .frame(maxHeight: CGFloat(min(6, rows.count)) * (model.clipMode == .highlights ? 43 : 26))
                     .onAppear { if let id = model.selectedID { reader.scrollTo(id, anchor: .center) } }
                     .onChange(of: model.selectedID) { _, id in
                         if let id { reader.scrollTo(id) }
@@ -1201,6 +1209,43 @@ private struct StudioView: View {
         }.frame(width: 18, height: 18)
     }
 
+    private func highlightRow(_ rally: Rally, number: Int, rowIDs: [UUID]) -> some View {
+        let confirmed = rally.highlightReview == true
+        let selected = selectedRallyIDs.contains(rally.id) || model.selectedID == rally.id
+        let kind = HighlightFilter.kind(of: rally, board: model.scoreboard)
+        return HStack(spacing: 6) {
+            Button { selectRallyRow(rally, in: rowIDs) } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("第 \(number) 段").font(.callout.weight(.semibold))
+                    Text(formatTime(model.navigationOffset(at: rally.start)) + " – " +
+                         formatTime(model.navigationOffset(at: rally.end)))
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button(confirmed ? "已确认" : "确认") {
+                model.reviewHighlight(rally.id, as: confirmed ? nil : true)
+            }
+            .help(confirmed ? "撤销精彩球确认" : "确认这段为精彩球")
+            Button(role: .destructive) {
+                model.select(rally)
+                model.deleteSelection()
+            } label: {
+                Image(systemName: "trash")
+            }
+            .accessibilityLabel("删除第 \(number) 段")
+            .help("删除误识别片段 · 可撤销")
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 7)
+        .frame(minHeight: 40)
+        .background(selected ? gold.opacity(0.24) : canvas, in: RoundedRectangle(cornerRadius: 5))
+        .contextMenu { highlightReviewActions(rally) }
+        .accessibilityHint(kind?.rawValue ?? "回合片段")
+    }
+
     private func row(_ rally: Rally, number: Int, needsReview: Bool, turn: Scoreboard.ServiceTurn?, rowIDs: [UUID]) -> some View {
         let board = model.scoreboard
         func name(_ side: MatchSide) -> String { side == .left ? board.leftName : board.rightName }
@@ -1290,7 +1335,7 @@ private struct StudioView: View {
                 Text(formatTime(model.navigationOffset(at:rally.start), precise: true) + " – " + formatTime(model.navigationOffset(at:rally.end), precise: true))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            reviewActions(rally)
+            if model.clipMode == .allRallies { reviewActions(rally) }
             Divider()
             HStack {
                 Button { if let previous { model.select(previous) } } label: { Image(systemName: "chevron.left") }
