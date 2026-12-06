@@ -111,6 +111,7 @@ struct MatchAnalysis {
         let id: Double
         let number: Int
         let stats: Player
+        var hasLabels: Bool { !stats.wins.isEmpty || !stats.losses.isEmpty }
         func tally(_ stage: ReviewStroke) -> (won: Int, lost: Int) {
             (stats.wins.filter { $0.key.stage == stage }.values.reduce(0,+),
              stats.losses.filter { $0.key.stage == stage }.values.reduce(0,+))
@@ -124,6 +125,13 @@ struct MatchAnalysis {
         games.enumerated().compactMap { index, game in
             sequences[game.id].map { (game.id, index + 1, $0) }
         }
+    }
+
+    var trendScale: Int {
+        max(11, scoredGames.map { game in
+            let left = game.sequence.count { $0 == .left }
+            return max(left, game.sequence.count - left)
+        }.max() ?? 0)
     }
 
     var flowRows: [FlowRow] {
@@ -140,6 +148,15 @@ struct MatchAnalysis {
         scoredGames.map { game in
             StageGame(id: game.id, number: game.number, stats: gameTechniques[game.id]?[side] ?? Player())
         }
+    }
+
+    static func stageScale(_ games: [StageGame]) -> Int {
+        max(1, games.flatMap { game in
+            ReviewStroke.allCases.map { stage in
+                let counts = game.tally(stage)
+                return max(counts.won, counts.lost)
+            }
+        }.max() ?? 0)
     }
 
     static func stageChange(_ first: StageGame, _ second: StageGame) -> String? {
@@ -451,20 +468,31 @@ private struct ServiceRateTable: View {
 private struct PointColorLegend: View {
     let blue: Color
     let yellow: Color
+    var blueLabel = "得分"
+    var yellowLabel = "失分"
+    var dashedYellow = false
+    var font: Font = .caption.weight(.medium)
 
     var body: some View {
         HStack(spacing: 10) {
             HStack(spacing: 4) {
                 Capsule().fill(blue).frame(width: 12, height: 6).accessibilityHidden(true)
-                Text("得分")
+                Text(blueLabel).lineLimit(1)
             }
             HStack(spacing: 4) {
-                Capsule().fill(yellow).frame(width: 12, height: 6).accessibilityHidden(true)
-                Text("失分")
+                if dashedYellow {
+                    HStack(spacing: 2) {
+                        Capsule().fill(yellow).frame(width: 5, height: 3)
+                        Capsule().fill(yellow).frame(width: 5, height: 3)
+                    }.accessibilityHidden(true)
+                } else {
+                    Capsule().fill(yellow).frame(width: 12, height: 6).accessibilityHidden(true)
+                }
+                Text(yellowLabel).lineLimit(1)
             }
         }
-        .font(.caption.weight(.medium))
-        .fixedSize()
+        .font(font)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -523,8 +551,10 @@ struct MatchAnalysisPane: View {
                         ServiceRateTable(rows: report.serviceRows(side: side)).font(.caption)
                     }
                     Text("分局走势 · 已确认得分").font(.headline)
+                    PointColorLegend(blue: navy, yellow: ochre, blueLabel: board.leftName,
+                                     yellowLabel: board.rightName, dashedYellow: true)
                     ForEach(report.scoredGames, id: \.id) { game in
-                        trend(game.sequence, title: "第 \(game.number) 局")
+                        trend(game.sequence, title: "第 \(game.number) 局", scale: report.trendScale)
                     }
                     Text("轮次按得分 / 已知发球方的回合数计算。").font(.caption).foregroundStyle(.secondary)
                     ForEach([MatchSide.left, .right], id: \.self) { side in
@@ -540,9 +570,9 @@ struct MatchAnalysisPane: View {
                             stageProfile(player)
                         }
                         let rounds = report.stageGames(side)
-                        if !rounds.isEmpty {
+                        if rounds.contains(where: \.hasLabels) {
                             Text("逐局拍次对比").bold()
-                            ScrollView(.horizontal) { StageComparison(games:rounds) }
+                            StageComparison(games: rounds, blue: navy, yellow: ochre).font(.caption)
                             if rounds.count >= 2, let change = MatchAnalysis.stageChange(rounds[rounds.count-2], rounds[rounds.count-1]) { Text(change).font(.caption.bold()) }
                         }
                         observations(player, won: true)
@@ -603,7 +633,7 @@ struct MatchAnalysisPane: View {
         }.font(.caption)
     }
 
-    private func trend(_ sequence: [MatchSide], title: String) -> some View {
+    private func trend(_ sequence: [MatchSide], title: String, scale: Int) -> some View {
         var left = [0], right = [0]
         for winner in sequence {
             left.append((left.last ?? 0) + (winner == .left ? 1 : 0))
@@ -618,7 +648,7 @@ struct MatchAnalysisPane: View {
                     LineMark(x: .value("已确认回合", i), y: .value("得分", right[i]), series: .value("选手", "右"))
                         .foregroundStyle(ochre).lineStyle(StrokeStyle(lineWidth: 2, dash: [5, 2])).interpolationMethod(.stepEnd)
                 }
-            }.frame(height: 100)
+            }.chartYScale(domain: 0...scale).frame(height: 100)
         }
     }
 
@@ -652,8 +682,13 @@ struct MatchAnalysisPane: View {
         if ranked.isEmpty {
             Text(won ? "暂无已标注的得分技术" : "暂无已标注的失分技术").foregroundStyle(.secondary)
         } else {
-            ForEach(ranked, id: \.key) { entry in
-                HStack { Text(entry.key.label); Spacer(); Text("\(entry.value) 分").monospacedDigit() }
+            let color = won ? navy : ochre
+            let scale = ranked[0].value
+            TechniqueBars(entries: Array(ranked.prefix(4)), scale: scale, color: color)
+            if ranked.count > 4 {
+                DisclosureGroup("查看其余 \(ranked.count - 4) 项") {
+                    TechniqueBars(entries: Array(ranked.dropFirst(4)), scale: scale, color: color).padding(.top, 5)
+                }.font(.caption)
             }
         }
     }
@@ -672,7 +707,7 @@ extension MatchAnalysis {
             let sequence = game.sequence
             let left = sequence.filter { $0 == .left }.count
             let right = sequence.count - left
-            let peak = max(1, left, right)
+            let peak = trendScale
             var paths = ["M24 110", "M24 110"], scores = [0, 0]
             for (j, winner) in sequence.enumerated() {
                 scores[winner == .left ? 0 : 1] += 1
@@ -703,6 +738,34 @@ extension MatchAnalysis {
             let legend = rows.contains { $0.serve.change != nil || $0.receive.change != nil } ? "<small>\(ServiceRow.changeLegend)</small>" : ""
             return "<table style='width:100%;text-align:left;border-spacing:8px 4px'><thead><tr><th>局数</th><th>发球得分率</th><th>接发得分率</th></tr></thead><tbody>\(entries)</tbody></table>\(legend)"
         }
+        func stageChart(_ rounds: [StageGame]) -> String {
+            guard rounds.contains(where: \.hasLabels) else { return "" }
+            let scale = Self.stageScale(rounds)
+            let active = ReviewStroke.allCases.filter { stage in rounds.contains { let tally = $0.tally(stage); return tally.won + tally.lost > 0 } }
+            var tables = ""
+            for start in stride(from: 0, to: rounds.count, by: 4) {
+                let games = Array(rounds.dropFirst(start).prefix(4))
+                let headings = games.map { "<th scope='col'>第\($0.number)局</th>" }.joined()
+                let rows = active.map { stage in
+                    let cells = games.map { game -> String in
+                        guard game.hasLabels else { return "<td aria-label='未标拍次'>—</td>" }
+                        let count = game.tally(stage)
+                        return """
+                        <td aria-label="得\(count.won)分，失\(count.lost)分">
+                          <div class="stage-split" aria-hidden="true">
+                            <span>\(count.won)<i><em style="width:\(100 * count.won / scale)%"></em></i></span>
+                            <span>\(count.lost)<i><em style="width:\(100 * count.lost / scale)%"></em></i></span>
+                          </div>
+                        </td>
+                        """
+                    }.joined()
+                    return "<tr><th scope='row'>\(escape(stage.rawValue))</th>\(cells)</tr>"
+                }.joined()
+                tables += "<table class='stage-chart'><thead><tr><th>结束拍次</th>\(headings)</tr></thead><tbody>\(rows)</tbody></table>"
+            }
+            let emptyLegend = rounds.contains(where: { !$0.hasLabels }) ? "<small>— 表示该局未标拍次</small>" : ""
+            return "<h3>逐局拍次对比</h3><small class='point-colors'><span>得分</span><span>失分</span></small>\(tables)\(emptyLegend)"
+        }
         var profiles = ""
         for (i, p) in stats.enumerated() {
             var bars = ""
@@ -718,38 +781,135 @@ extension MatchAnalysis {
                 distribution += "<h4>\(escape(stage.rawValue))</h4>" + row("得分", won, peak, "\(won)", gold: false) + row("失分", lost, peak, "\(lost)", gold: true)
             }
             var notes = ""
-            for (title, entries) in [("得分场景", p.wins), ("失分场景", p.losses)] {
-                notes += "<h4>\(title)</h4>" + (entries.isEmpty ? "暂无标注" : p.ranked(entries).map { "\(escape($0.key.label)) <b>\($0.value) 分</b>" }.joined(separator: "<br>"))
+            for (title, entries, gold) in [("得分场景", p.wins, false), ("失分场景", p.losses, true)] {
+                let ranked = p.ranked(entries)
+                let entriesHTML = ranked.map { entry in
+                    row(escape(entry.key.label), entry.value, ranked[0].value, "\(entry.value) 分", gold: gold)
+                }.joined()
+                notes += "<h4>\(title)</h4>" + (ranked.isEmpty ? "暂无标注" : "<div class='scene-bars'>\(entriesHTML)</div>")
             }
             let drill = p.ranked(p.losses).first.map { "\(escape($0.key.label)) · \($0.value) 分。\($0.key.drill)" } ?? "补充失分拍次后生成训练建议。"
-            profiles += "<article><h2>\(names[i])</h2><h3>发接发效率</h3>\(bars)\(rateTable(serviceRows(side: sides[i])))<h3>拍次分布</h3>\(distribution.isEmpty ? "暂无标注" : distribution)\(notes)<aside><b>训练重点</b><br>\(drill)</aside></article>"
+            profiles += "<article><h2>\(names[i])</h2><h3>发接发效率</h3>\(bars)\(rateTable(serviceRows(side: sides[i])))<h3>拍次分布</h3>\(distribution.isEmpty ? "暂无标注" : distribution)\(stageChart(stageGames(sides[i])))\(notes)<aside><b>训练重点</b><br>\(drill)</aside></article>"
         }
         return """
         <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>\(names[0]) 对 \(names[1]) · \(escape(scope))复盘</title>
         <style>*{box-sizing:border-box}body{margin:0;background:#edf1f4;color:#142d44;font:15px/1.6 -apple-system,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}main{max-width:1040px;margin:auto;padding:32px 22px}.hero{background:#112b45;color:white;border-top:4px solid #efbe58;border-radius:12px;padding:26px 32px}.hero strong{color:#ffda82}h1{font-size:clamp(26px,5vw,48px);line-height:1.25;margin:10px 0}h2{font-size:23px;margin:24px 0 6px}article{background:white;padding:20px;border:1px solid #d9e2e9;border-radius:12px;min-width:0}article h2,header h3{margin:0}header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:12px}small{color:#576c7c}.hero small{color:#dde7ef}h3{font-size:16px}h4{margin:12px 0 3px}svg{width:100%;display:block}svg text{font:12px sans-serif;fill:#506477}.a,.b{stroke:#28567b;stroke-width:3;fill:none}.b{stroke:#bb821a;stroke-dasharray:6 3}.row{font-size:13px}.row i{flex:1;height:7px;border-radius:6px;background:#eef1f4;overflow:hidden}.row em{display:block;background:#28567b;height:100%}.row em.gold{background:#ce982d}aside{background:#fff5da;padding:12px;margin-top:16px;border-radius:6px}@media(max-width:700px){.grid{grid-template-columns:1fr}main{padding:12px}}@media print{*{-webkit-print-color-adjust:exact}body{font-size:12px;background:white}.grid{grid-template-columns:1fr 1fr}main>h2:last-of-type{break-before:page}h4{margin-top:5px}article{padding:12px}main{padding:0}*{print-color-adjust:exact}article{break-inside:avoid}}</style>
+        <style>
+        .stage-chart { width:100%; font-size:12px; border-spacing:4px 5px; margin-bottom:12px; }
+        .stage-chart th:first-child { text-align:left; }
+        .stage-chart td { text-align:center; }
+        .stage-split { display:grid; grid-template-columns:1fr 1fr; gap:3px; }
+        .stage-split i { display:block; height:4px; background:#eef1f4; border-radius:3px; }
+        .stage-split em { display:block; height:4px; border-radius:3px; background:#28567b; margin-left:auto; }
+        .stage-split span:last-child em { background:#ce982d; margin-left:0; }
+        .point-colors span { margin-right:10px; }
+        .point-colors span::before { display:inline-block; width:12px; height:5px; margin-right:4px; border-radius:3px; background:#28567b; content:''; }
+        .point-colors span:last-child::before { background:#ce982d; }
+        .scene-bars .row { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 6px; margin-bottom:6px; }
+        .scene-bars .row strong { grid-column:2; grid-row:1; }
+        .scene-bars .row i { grid-column:1/-1; grid-row:2; height:4px; }
+        </style>
         <main><div class="hero"><small>88 复盘台　／　\(escape(scope))技术报告</small><h1>\(names[0])　<strong>\(stats[0].points) : \(stats[1].points)</strong>　\(names[1])</h1>累计得分 · 已确认 \(points) 球 · 待判 \(pending) 球</div><h2>逐局变化</h2><small>各阶段得分 \(names[0]) : \(names[1])。\(GameFlow.keyDefinition)</small><p><b>\(escape(openingShift(board: board) ?? ""))</b></p>\(flowTable)<h2>逐球走势</h2><small>\(names[0]) 蓝色实线　／　\(names[1]) 金色虚线</small><div class="grid">\(trends)</div><h2>双方技术表现</h2><div class="grid">\(profiles)</div></main></html>
         """
     }
 }
 
+private struct TechniqueBars: View {
+    let entries: [(key: MatchAnalysis.Technique, value: Int)]
+    let scale: Int
+    let color: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(entries, id: \.key) { entry in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(entry.key.label).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 6)
+                        Text("\(entry.value) 分").fontWeight(.semibold).monospacedDigit().fixedSize()
+                    }
+                    GeometryReader { geometry in
+                        Capsule().fill(color.opacity(0.13))
+                            .overlay(alignment: .leading) {
+                                Capsule().fill(color).frame(width: geometry.size.width * CGFloat(entry.value) / CGFloat(max(1, scale)))
+                            }
+                    }.frame(height: 4).accessibilityHidden(true)
+                }.font(.caption)
+            }
+        }
+    }
+}
+
 private struct StageComparison: View {
     let games: [MatchAnalysis.StageGame]
+    let blue: Color
+    let yellow: Color
     var stages = ReviewStroke.allCases
+    var scale: Int? = nil
+    var cellWidth: CGFloat = 47
+    var barHeight: CGFloat = 5
+    var legendFont: Font = .caption.weight(.medium)
+
     var body: some View {
-        Grid(alignment:.leading,horizontalSpacing:15,verticalSpacing:4) {
-            GridRow {
-                Text("结束拍次")
-                ForEach(games,id:\.number) { Text("第\($0.number)局").bold() }
-            }
-            ForEach(stages.filter { stage in games.contains { let t = $0.tally(stage); return t.won + t.lost > 0 } },id:\.self) { stage in
-                GridRow {
-                    Text(stage.rawValue)
-                    ForEach(games,id:\.number) { game in
-                        let t = game.tally(stage)
-                        Text("\(t.won) 得　\(t.lost) 失").monospacedDigit()
+        let visible = stages.filter { stage in games.contains { let count = $0.tally(stage); return count.won + count.lost > 0 } }
+        let peak = scale ?? MatchAnalysis.stageScale(games)
+        if visible.isEmpty {
+            Text("暂无拍次标注").foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                PointColorLegend(blue: blue, yellow: yellow, font: legendFont)
+                ForEach(Array(stride(from: 0, to: games.count, by: 4)), id: \.self) { start in
+                    let columns = Array(games.dropFirst(start).prefix(4))
+                    Grid(horizontalSpacing: 6, verticalSpacing: 5) {
+                        GridRow {
+                            Text("结束拍次").gridColumnAlignment(.leading)
+                            ForEach(columns, id: \.number) { Text("第\($0.number)局").frame(width: cellWidth) }
+                        }.fontWeight(.semibold)
+                        Divider()
+                        ForEach(visible, id: \.self) { stage in
+                            GridRow {
+                                Text(stage.rawValue).lineLimit(1)
+                                ForEach(columns, id: \.number) { game in
+                                    cell(game, stage: stage, peak: peak)
+                                }
+                            }
+                        }
                     }
+                    .fontDesign(.rounded)
+                    .padding(.horizontal, 4).padding(.vertical, 6)
+                    .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 5))
+                }
+                if games.contains(where: { !$0.hasLabels }) {
+                    Text("— 表示该局未标拍次").font(legendFont).foregroundStyle(.secondary)
                 }
             }
+        }
+    }
+
+    @ViewBuilder private func cell(_ game: MatchAnalysis.StageGame, stage: ReviewStroke, peak: Int) -> some View {
+        let counts = game.tally(stage)
+        if game.hasLabels {
+            HStack(spacing: 3) {
+                bar(counts.won, color: blue, peak: peak, alignment: .trailing)
+                bar(counts.lost, color: yellow, peak: peak, alignment: .leading)
+            }
+            .frame(width: cellWidth)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("第\(game.number)局，\(stage.rawValue)，得\(counts.won)分，失\(counts.lost)分")
+        } else {
+            Text("—").foregroundStyle(.secondary).frame(width: cellWidth)
+                .accessibilityLabel("第\(game.number)局未标拍次")
+        }
+    }
+
+    private func bar(_ count: Int, color: Color, peak: Int, alignment: Alignment) -> some View {
+        let width = (cellWidth - 3) / 2
+        return VStack(spacing: 2) {
+            Text("\(count)").monospacedDigit().foregroundStyle(count == 0 ? .secondary : .primary)
+            Capsule().fill(color.opacity(0.14)).frame(width: width, height: barHeight)
+                .overlay(alignment: alignment) {
+                    Capsule().fill(color).frame(width: width * CGFloat(count) / CGFloat(max(1, peak)))
+                }
         }
     }
 }
@@ -761,6 +921,8 @@ extension MatchAnalysis {
         let losses = Dictionary(grouping: player.losses, by: { $0.key.stage }).mapValues { $0.reduce(0) { $0 + $1.value } }
         let peak = ReviewStroke.allCases.filter { losses[$0] != nil }.max { losses[$0,default:0] < losses[$1,default:0] }
         let allGames = stageGames(side)
+        let widestStageBar = Self.stageScale(allGames)
+        let chartBlue = Color(red: 0.42, green: 0.69, blue: 0.96)
         let service = serviceRows(side: side)
         let pairs = allGames.count < 2 ? [allGames] : zip(allGames,allGames.dropFirst()).map { [$0,$1] }
         enum Page {
@@ -812,7 +974,9 @@ extension MatchAnalysis {
                         .fixedSize(horizontal: false, vertical: true)
                 case .stages(let rounds,let stages):
                     Text("关键得失分").font(.system(size:56,weight:.heavy))
-                    StageComparison(games:rounds,stages:stages).font(.system(size:29,weight:.medium))
+                    StageComparison(games: rounds, blue: chartBlue, yellow: yellow, stages: stages,
+                                    scale: widestStageBar, cellWidth: 135, barHeight: 7, legendFont: .system(size: 20))
+                        .font(.system(size: 24, weight: .medium))
                     if rounds.count == 2, let change = Self.stageChange(rounds[0],rounds[1]) {
                         Text(change).font(.system(size:31,weight:.bold)).foregroundStyle(yellow)
                     }
@@ -840,6 +1004,7 @@ extension MatchAnalysis {
         let peak = stages.map { max($0.1,$0.2) }.max() ?? 1
         let weak = stages.max { $0.2 < $1.2 }
         let games = scoredGames
+        let scoreScale = trendScale
         func section(_ title:String) -> some View {
             Text(title).font(.system(size:27,weight:.bold)).frame(maxWidth:.infinity,alignment:.leading)
         }
@@ -856,14 +1021,15 @@ extension MatchAnalysis {
             }.foregroundStyle(.white).padding(30).background(navy)
             VStack(alignment:.leading,spacing:18) {
                 section("逐局比分走势")
-                Text("金色虚线  \(name)　　 蓝色实线  \(other)").font(.callout)
+                PointColorLegend(blue: navy, yellow: Color(red:0.75,green:0.51,blue:0.09),
+                                 blueLabel: other, yellowLabel: name, dashedYellow: true)
                 ForEach(games,id:\.id) { item in
                     let seq = item.sequence
                     let won = seq.filter { $0 == side }.count
                     HStack { Text("第 \(item.number) 局").bold(); Spacer();Text("\(won) : \(seq.count-won)").font(.title2.bold()).monospacedDigit() }
                     Canvas { ctx, size in
-                        let y: (Int) -> CGFloat = { size.height-3-(size.height-6)*CGFloat($0)/CGFloat(max(1,won,seq.count-won)) }
-                        for n in [0,5,10] where n <= max(won,seq.count-won) {
+                        let y: (Int) -> CGFloat = { size.height-3-(size.height-6)*CGFloat($0)/CGFloat(scoreScale) }
+                        for n in stride(from: 0, through: scoreScale, by: 5) {
                             var line = Path();line.move(to:.init(x:0,y:y(n)));line.addLine(to:.init(x:size.width,y:y(n)))
                             ctx.stroke(line,with:.color(.gray.opacity(0.25)),lineWidth:1)
                         }
@@ -913,6 +1079,10 @@ extension MatchAnalysis {
                 Divider()
                 section("每局得失分对照")
                 let rounds = stageGames(side)
+                if rounds.contains(where: \.hasLabels) {
+                    StageComparison(games: rounds, blue: navy, yellow: gold, cellWidth: 64, barHeight: 6)
+                        .font(.system(size: 14))
+                }
                 ForEach(rounds.indices,id:\.self) { i in
                     let g = rounds[i]
                     Text("第\(g.number)局").font(.title2.bold())
@@ -932,9 +1102,8 @@ extension MatchAnalysis {
                 }
                 Divider()
                 section("能拿分的球")
-                ForEach(player.ranked(player.wins).prefix(4),id:\.key) { entry in
-                    HStack { Text(entry.key.label);Spacer();Text("\(entry.value) 分").bold() }
-                }
+                let rankedWins = player.ranked(player.wins)
+                TechniqueBars(entries: Array(rankedWins.prefix(4)), scale: rankedWins.first?.value ?? 1, color: navy)
                 if player.wins.isEmpty { Text("暂无得分场景标注") }
             }.padding(30)
             if let weak, let drill = player.ranked(player.losses).first(where: { $0.key.stage == weak.0 }) {
