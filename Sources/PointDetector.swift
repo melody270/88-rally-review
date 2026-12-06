@@ -135,6 +135,30 @@ struct TableLayout: Sendable {
         }
     }
 
+    // A wide region follows the closer player through a stroke. At the distant
+    // end, sample the area around the receiver and the table rather than spectators.
+    fileprivate var exchangeBounds: [CGRect] {
+        let left = Self.midpoint(points[leftEdge], points[(leftEdge + 1) % 4])
+        let right = Self.midpoint(points[rightEdge], points[(rightEdge + 1) % 4])
+        let xs = points.map(\.x)
+        let span = (xs.max() ?? 0) - (xs.min() ?? 0)
+        guard span >= 0.18, right.x - left.x >= span * 0.52 else { return [] }
+        let leftWidth = scaled(points[(leftEdge + 1) % 4] - points[leftEdge]).distance(to: .zero)
+        let rightWidth = scaled(points[(rightEdge + 1) % 4] - points[rightEdge]).distance(to: .zero)
+        // Perspective is a better indicator than the vertical ordering on tilted tables.
+        let nearOnLeft = max(leftWidth, rightWidth) >= min(leftWidth, rightWidth) * 1.08
+            ? leftWidth > rightWidth : left.y > right.y
+        let near = nearOnLeft ? left : right
+        let far = nearOnLeft ? right : left
+        let height = span * frameAspect
+        return [
+            CGRect(x: near.x - span * (nearOnLeft ? 0.51 : 0.20), y: near.y - height * 0.31,
+                   width: span * 0.71, height: height * 0.60),
+            CGRect(x: far.x - span * (nearOnLeft ? 0.165 : 0.145), y: far.y - height * 0.305,
+                   width: span * 0.31, height: height * 0.40),
+        ]
+    }
+
     fileprivate var poseBounds: ServePoseBounds? {
         let left = Self.midpoint(points[leftEdge], points[(leftEdge + 1) % 4])
         let right = Self.midpoint(points[rightEdge], points[(rightEdge + 1) % 4])
@@ -344,10 +368,12 @@ enum PointDetector {
         var elapsed = 0.0
         var result: [Rally] = []
         let playerBounds = softImpacts.isEmpty && openingServes.isEmpty && !visualStarts ? [] : layout.playerBounds
+        let exchangeBounds = layout.exchangeBounds
         for scope in scopes {
             let opening = openingServes.first { scope.start <= $0 && $0 < scope.end }
             var signals: [RallySignal] = []
             var movement: [PlayerMotion] = []
+            var exchangeMotion: [PlayerMotion] = []
             var start = scope.start
             while start < scope.end {
                 try Task.checkCancellation()
@@ -356,8 +382,10 @@ enum PointDetector {
                 let batch = try readVideo(asset, track: video, start: max(scope.start, start - 1.6),
                                           end: min(scope.end, end + 1.6), search: layout.searchBounds,
                                           transform: transform, players: playerBounds,
-                                          trackBall: !visualStarts || opening.map { start < $0 + 30 } == true)
+                                          exchangePlayers: exchangeBounds,
+                                          trackBall: !exchangeBounds.isEmpty || !visualStarts || opening.map { start < $0 + 30 } == true)
                 movement += batch.movement.filter { start <= $0.time && $0.time < end }
+                exchangeMotion += batch.exchangeMotion.filter { start <= $0.time && $0.time < end }
                 for trace in batch.traces {
                     let detected = rallySignals(in: trace, table: layout)
                     signals.append(contentsOf: detected.filter { start <= $0.time && $0.time < end })
@@ -393,13 +421,180 @@ enum PointDetector {
                 detected = checkUnverifiedCuts(split, scope: scope, signals: signals,
                                                movement: movement, softImpacts: localImpacts)
             }
-            if let opening {
+            if let exchanges = recoverExchanges(in: scope, movement: exchangeMotion, signals: signals,
+                                                impacts: Array(localImpacts), detected: detected) {
+                result += exchanges
+            } else if let opening {
                 result += recoverMarkedOpening(detected, at: opening, scope: scope, signals: signals, movement: movement)
             } else {
                 result += detected
             }
         }
         return result
+    }
+
+    private static func recoverExchanges(in scope: AnalysisRange, movement: [PlayerMotion],
+                                         signals: [RallySignal], impacts: [Double], detected: [Rally]) -> [Rally]? {
+        guard scope.duration >= 24, movement.count > Int(scope.duration * 8) else { return nil }
+        let directional = signals.filter { $0.kind == .crossing }.sorted { $0.time < $1.time }
+        let crossings = distinctTimes(directional, kind: .crossing, separation: 0.16)
+        let windows = exchangeWindows(movement: movement, near: 0.080, far: 0.072, minimum: 1.7)
+        func proof(in window: AnalysisRange) -> (passes: ArraySlice<Double>, hits: ArraySlice<Double>, match: Bool) {
+            let motion = movement[movement.firstIndex(atOrAfter: window.start, by: \.time)...]
+                .prefix { $0.time <= window.end }
+            let passes = crossings[crossings.firstIndex(atOrAfter: window.start - 0.16, by: \.self)...]
+                .prefix { $0 <= window.end + 0.16 }
+            let hits = impacts[impacts.firstIndex(atOrAfter: window.start - 0.24, by: \.self)...]
+                .prefix { $0 <= window.end + 0.20 }
+            let nearPeak = motion.map(\.near).max() ?? 0
+            guard let farPeak = motion.max(by: { $0.far < $1.far }) else { return (passes, hits, false) }
+            if passes.count >= 2 {
+                // Two nearly coincident, same-direction traces often follow a
+                // loose ball being returned while the players reset.
+                let directions = directional[directional.firstIndex(atOrAfter: window.start - 0.16, by: \.time)...]
+                    .prefix { $0.time <= window.end + 0.16 }
+                let changesSide = Set(directions.compactMap(\.fromSide)).count > 1
+                let spread = (passes.last ?? 0) - (passes.first ?? 0)
+                if (spread >= 0.27 || (spread >= 0.20 && changesSide && hits.count >= 2)) &&
+                    (passes.count >= 3 || changesSide || !hits.isEmpty || window.duration >= 3) {
+                    return (passes, hits, true)
+                }
+            }
+            if passes.count == 1, nearPeak >= 0.15,
+               (passes.first ?? 0) >= window.start + (hits.isEmpty ? 0.05 : -0.10) {
+                return (passes, hits, true)
+            }
+            guard let firstHit = hits.first, let lastHit = hits.last, nearPeak >= 0.14 else {
+                return (passes, hits, false)
+            }
+            if hits.count == 1, (1.65...2.55).contains(window.duration) {
+                let concentrated = nearPeak >= 0.16 && (0.12...0.24).contains(farPeak.far) &&
+                    abs(farPeak.time - firstHit) <= 0.55
+                return (passes, hits, concentrated)
+            }
+            let rhythmic = window.duration >= 2.6 && lastHit - firstHit >= 0.58 &&
+                firstHit <= window.start + min(2.7, window.duration * 0.56) && lastHit >= farPeak.time - 0.20
+            return (passes, hits, rhythmic)
+        }
+
+        var supported = windows.enumerated().flatMap { index, window -> [AnalysisRange] in
+            if let (reset, earlierExchange) = exchangeReset(in: window, motion: movement, hits: impacts, crossings: crossings) {
+                let next = AnalysisRange(start: reset.end, end: window.end)
+                if earlierExchange { return [AnalysisRange(start: window.start, end: reset.start), next] }
+                return [next]
+            }
+            let evidence = proof(in: window)
+            if window.duration <= 2.1, evidence.hits.count <= 1, !evidence.passes.isEmpty,
+               index > 0, index + 1 < windows.count, window.start - windows[index - 1].end < 1.35,
+               windows[index + 1].start - window.end < 2.25 { return [] }
+            return evidence.match ? [window] : []
+        }
+        for window in exchangeWindows(movement: movement, near: 0.065, far: 0.060, minimum: 1.7) {
+            guard !supported.contains(where: { $0.start - 0.50 < window.end && window.start < $0.end + 0.50 }) else { continue }
+            let motion = movement[movement.firstIndex(atOrAfter: window.start, by: \.time)...].prefix { $0.time <= window.end }
+            guard motion.count(where: { max($0.near, $0.far) > 0.44 }) < 2 else { continue }
+            let evidence = proof(in: window)
+            if evidence.match, evidence.passes.count >= 2, evidence.hits.count >= 2 { supported.append(window) }
+        }
+        supported.sort { $0.start < $1.start }
+        // Keep the existing trajectory path when the camera does not show a
+        // recurring two-player exchange pattern in this portion of the video.
+        guard supported.count >= max(4, detected.count / 2) else { return nil }
+        let precise = detected.filter(\.visualVerified)
+        let starts = supported.enumerated().map { i, window in
+            let previousEnd = i > 0 ? supported[i - 1].end + 0.15 : scope.start
+            return max(scope.start, window.start - 1.65, min(window.start, previousEnd))
+        }
+        var result: [Rally] = []
+        for (i, window) in supported.enumerated() {
+            let start = starts[i]
+            let next = i + 1 < starts.count ? starts[i + 1] : scope.end
+            let evidence = proof(in: window)
+            var finish = min(window.end, next)
+            if evidence.hits.count >= 3 {
+                // Extend a continuing exchange by soft impacts only while
+                // both player regions are still responding.
+                for hit in impacts[impacts.firstIndex(atOrAfter: finish, by: \.self)...]
+                    .prefix(while: { $0 <= min(window.end + 2.0, next - 0.3) }) {
+                    guard hit - finish <= 1.35 else { break }
+                    let around = movement[movement.firstIndex(atOrAfter: hit - 0.25, by: \.time)...]
+                        .prefix { $0.time <= hit + 0.25 }
+                    if around.contains(where: { $0.near >= 0.08 && $0.far >= 0.045 }) { finish = hit }
+                }
+            }
+            let end = min(scope.end, finish + 0.6, next)
+            guard end - start >= Rally.minimumLength else { continue }
+            if let tracked = precise.first(where: { start <= $0.pointTime && $0.pointTime <= end }) {
+                if !result.contains(where: { $0.id == tracked.id }) { result.append(tracked) }
+                continue
+            }
+            let hits = impacts[impacts.firstIndex(atOrAfter: start, by: \.self)...].prefix { $0 <= finish }
+            let passCount = evidence.passes.count
+            let longExchange = finish - window.start >= 4.5 && passCount >= 3
+            result.append(Rally(start: start, end: end, score: min(85, (finish - window.start) * 5 + Double(passCount) * 3),
+                                impulseCount: hits.count, isHighlightCandidate: longExchange,
+                                lastImpact: hits.last, detectedImpacts: Array(hits), softAudioRecovery: passCount < 2,
+                                reactionStart: finish, motionEnd: finish))
+        }
+        return (result + precise.filter { tracked in
+            !result.contains { $0.start <= tracked.pointTime && tracked.pointTime <= $0.end }
+        }).sorted { $0.start < $1.start }
+    }
+
+    private static func exchangeWindows(movement: [PlayerMotion], near: Double, far: Double,
+                                        minimum: Double) -> [AnalysisRange] {
+        var windows: [AnalysisRange] = []
+        var start: Double?
+        var last = 0.0
+        for i in movement.indices {
+            let sample = movement[i]
+            let nearby = movement[max(0, i - 2)...min(i + 2, movement.count - 1)]
+                .filter { abs($0.time - sample.time) <= 0.20 }
+            guard nearby.contains(where: { $0.near >= near }),
+                  nearby.contains(where: { $0.far >= far }) else { continue }
+            if let first = start, sample.time - last > 0.86 {
+                if last - first >= minimum { windows.append(AnalysisRange(start: first, end: last)) }
+                start = nil
+            }
+            if start == nil { start = sample.time }
+            last = sample.time
+        }
+        if let start, last - start >= minimum { windows.append(AnalysisRange(start: start, end: last)) }
+        return windows
+    }
+
+    private static func exchangeReset(in window: AnalysisRange, motion: [PlayerMotion],
+                                      hits: [Double], crossings: [Double]) -> (AnalysisRange, Bool)? {
+        guard window.duration >= 5 else { return nil }
+        let inside = motion[motion.firstIndex(atOrAfter: window.start + 1.6, by: \.time)...]
+            .prefix { $0.time <= window.end - 1.6 }
+        var quietStart: Double?
+        for sample in inside {
+            if sample.far <= 0.055 || (sample.far <= 0.075 && sample.near <= 0.06) {
+                if quietStart == nil { quietStart = sample.time }
+                continue
+            }
+            guard let lead = quietStart else { continue }
+            quietStart = nil
+            guard sample.time - lead >= 0.29 else { continue }
+            let before = hits.filter { window.start - 0.3 <= $0 && $0 <= lead - 0.26 }
+            let after = crossings.filter { sample.time + 0.5 <= $0 && $0 <= window.end + 0.14 }
+            let laterHits = hits.filter { sample.time + 0.60 <= $0 && $0 <= window.end + 0.20 }
+            let laterPair = zip(laterHits, laterHits.dropFirst()).contains { (0.28...1.45).contains($1 - $0) }
+            guard (after.count >= 2 || laterPair),
+                  !crossings.contains(where: { lead - 0.3 < $0 && $0 <= sample.time }),
+                  let lastHit = before.last else { continue }
+            let renewed = min(after.first ?? .infinity, laterHits.first ?? .infinity)
+            guard renewed - lastHit >= 2.05 else { continue }
+            let rhythm = before.prefix { $0 <= lead - 0.55 }
+            let priorPair = zip(rhythm, rhythm.dropFirst()).contains { (0.55...1.36).contains($1 - $0) }
+            let priorPass = crossings.contains { lead - 1.3 <= $0 && $0 <= lead - 0.30 && abs($0 - lastHit) <= 0.55 }
+            let earlierExchange = priorPair || priorPass
+            guard earlierExchange || sample.time - lead >= 0.46 && after.count >= 2 else { continue }
+            let finish = priorPair ? (rhythm.last ?? lastHit) : lastHit
+            return (AnalysisRange(start: (lead + finish) / 2, end: sample.time), earlierExchange)
+        }
+        return nil
     }
 
     private static func recoverMarkedOpening(_ rallies: [Rally], at opening: Double, scope: AnalysisRange,
@@ -1088,8 +1283,9 @@ enum PointDetector {
 
     private static func readVideo(
         _ asset: AVURLAsset, track: AVAssetTrack, start: Double, end: Double,
-        search: CGRect, transform: DisplayTransform, players: [CGRect] = [], trackBall: Bool = true
-    ) throws -> (traces: [[BallSample]], movement: [PlayerMotion]) {
+        search: CGRect, transform: DisplayTransform, players: [CGRect] = [],
+        exchangePlayers: [CGRect] = [], trackBall: Bool = true
+    ) throws -> (traces: [[BallSample]], movement: [PlayerMotion], exchangeMotion: [PlayerMotion]) {
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(
             start: CMTime(seconds: start, preferredTimescale: 60_000),
@@ -1108,15 +1304,21 @@ enum PointDetector {
         var lastTime = -1.0
         var tracks = BallTracks()
         let sourceBounds = transform.sourceBounds(for: search)
-        let playerBounds = players.map { transform.sourceBounds(for: $0) }
-        let measureMovement = playerBounds.count == 2 && zip(players, playerBounds).allSatisfy { original, clipped in
-            !clipped.isEmpty && clipped.width * clipped.height >= original.width * original.height * 0.70
+        func visibleBounds(for areas: [CGRect]) -> [CGRect] {
+            let boxes = areas.map { transform.sourceBounds(for: $0) }
+            guard boxes.count == 2, zip(areas, boxes).allSatisfy({ original, clipped in
+                !clipped.isEmpty && clipped.width * clipped.height >= original.width * original.height * 0.70
+            }) else { return [] }
+            return boxes
         }
+        let playerBounds = visibleBounds(for: players)
+        let exchangeBounds = visibleBounds(for: exchangePlayers)
         let nearIndex = players.count == 2 && players[0].height < players[1].height ? 1 : 0
         let background = transform.sourceBounds(for: CGRect(x: 0.08, y: 0.04, width: 0.84, height: 0.16))
         var motionFrame: GrayFrame?
         var motionTick = -1
         var movement: [PlayerMotion] = []
+        var exchanges: [PlayerMotion] = []
         while let frame = output.copyNextSampleBuffer() {
             try Task.checkCancellation()
             let time = frame.presentationTimeStamp.seconds
@@ -1128,14 +1330,21 @@ enum PointDetector {
                 tracks.add(spots, at: time)
             }
             let tick = Int((time / PlayerMotion.interval).rounded())
-            if measureMovement && tick != motionTick {
+            if (!playerBounds.isEmpty || !exchangeBounds.isEmpty) && tick != motionTick {
                 if let motionFrame, tick == motionTick + 1,
                    gray.width == motionFrame.width, gray.height == motionFrame.height {
                     let jitter = gray.changedFraction(from: motionFrame, in: background)
                     if jitter < 0.09 {
-                        let near = gray.changedFraction(from: motionFrame, in: playerBounds[nearIndex])
-                        let far = gray.changedFraction(from: motionFrame, in: playerBounds[1 - nearIndex])
-                        movement.append(PlayerMotion(time: time, near: near, far: far))
+                        if !playerBounds.isEmpty {
+                            let near = gray.changedFraction(from: motionFrame, in: playerBounds[nearIndex])
+                            let far = gray.changedFraction(from: motionFrame, in: playerBounds[1 - nearIndex])
+                            movement.append(PlayerMotion(time: time, near: near, far: far))
+                        }
+                        if !exchangeBounds.isEmpty {
+                            let near = gray.changedFraction(from: motionFrame, in: exchangeBounds[0])
+                            let far = gray.changedFraction(from: motionFrame, in: exchangeBounds[1])
+                            exchanges.append(PlayerMotion(time: time, near: near, far: far))
+                        }
                     }
                 }
                 motionFrame = gray
@@ -1146,7 +1355,7 @@ enum PointDetector {
         }
         try Task.checkCancellation()
         guard reader.status == .completed else { throw reader.error ?? MediaError.cannotTrackVideo }
-        return (tracks.finished + tracks.active.filter { $0.count >= 11 }, movement)
+        return (tracks.finished + tracks.active.filter { $0.count >= 11 }, movement, exchanges)
     }
 }
 
