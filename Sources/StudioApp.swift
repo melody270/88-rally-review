@@ -1867,9 +1867,15 @@ private struct ExportClipsPicker: View {
 
     @State private var anchor: UUID?
 
+    private var gameSections: [(game: GameMark, clips: [Rally])] {
+        model.selectedGames.map { game in
+            (game, model.rallies(in: game).filter { !$0.excludedAsDuplicate })
+        }
+    }
+
     private var visibleExportIDs: [UUID] {
-        model.scoreboard.games.flatMap { game in
-            model.rallies(in: game).filter {
+        gameSections.flatMap { section in
+            section.clips.filter {
                 model.canExportRally($0) && filter.includes($0, board: model.scoreboard)
             }.map(\.id)
         }
@@ -1887,14 +1893,16 @@ private struct ExportClipsPicker: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let sections = gameSections
+        let listedIDs = Set(sections.flatMap { $0.clips.map(\.id) })
+        return VStack(alignment: .leading, spacing: 12) {
             Text("挑选要导出的片段").font(.title3.weight(.semibold))
             HStack {
                 Text("已选 \(selection.count) 段").monospacedDigit()
                 Spacer()
                 Button("全选当前列表") { selection.formUnion(visibleExportIDs) }
                     .keyboardShortcut("a", modifiers: .command).disabled(visibleExportIDs.isEmpty)
-                Button("沿用成片勾选") { selection = Set(model.exportClips(ids: nil).map(\.id)) }
+                Button("沿用成片勾选") { selection = Set(model.exportClips(ids: nil).map(\.id)).intersection(listedIDs) }
                 Button("清空") { selection = []; anchor = nil }.disabled(selection.isEmpty)
             }
             Menu {
@@ -1906,38 +1914,40 @@ private struct ExportClipsPicker: View {
             Text("点击勾选多段 · Shift 连选 · ⌘A 全选当前列表")
                 .font(.caption).foregroundStyle(.secondary)
             List {
-                ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
-                    let clips = model.rallies(in: game).filter { !$0.excludedAsDuplicate }
-                    if !clips.isEmpty {
-                        Section("第 \(index + 1) 局") {
-                            ForEach(Array(clips.enumerated()).filter { filter.includes($0.element, board: model.scoreboard) }, id: \.element.id) { number, clip in
-                                Button { toggle(clip.id) } label: {
-                                    HStack {
-                                        Image(systemName: selection.contains(clip.id) ? "checkmark.square.fill" : "square")
-                                        Text("第 \(number + 1) 段")
-                                        RallyMarkBadge(rally: clip)
-                                        if let type = HighlightFilter.kind(of: clip, board: model.scoreboard) {
-                                            Label(type.rawValue, systemImage: "star.fill").font(.caption).foregroundStyle(amberInk)
-                                        }
-                                        Text(formatTime(model.navigationOffset(at:clip.start)) + " – " + formatTime(model.navigationOffset(at:clip.end)))
-                                            .monospacedDigit().foregroundStyle(.secondary)
-                                        if case .technique(let technique) = filter,
-                                           let entry = model.scoreboard.recordedTechnique(for: clip, won: technique.won) {
-                                            Text(entry.scenario.map(ReviewStroke.sceneLabel) ?? entry.stroke.rawValue)
-                                                .font(.caption).foregroundStyle(accent).lineLimit(1)
-                                        } else if model.scoreboard.isNoServeSegment(clip) {
-                                            Text("无发球").font(.caption).foregroundStyle(.secondary)
-                                        } else if model.scoreboard.award(for: clip)?.automatic == false {
-                                            Text("已判分").font(.caption).foregroundStyle(accent)
-                                        }
+                ForEach(Array(sections.enumerated()), id: \.element.game.id) { index, section in
+                    let rows = Array(section.clips.enumerated()).filter { filter.includes($0.element, board: model.scoreboard) }
+                    Section("第 \(index + 1) 局") {
+                        if rows.isEmpty {
+                            Text(section.clips.isEmpty ? "本局还没有片段" : "本局没有符合筛选条件的片段")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        ForEach(rows, id: \.element.id) { number, clip in
+                            Button { toggle(clip.id) } label: {
+                                HStack {
+                                    Image(systemName: selection.contains(clip.id) ? "checkmark.square.fill" : "square")
+                                    Text("第 \(number + 1) 段")
+                                    RallyMarkBadge(rally: clip)
+                                    if let type = HighlightFilter.kind(of: clip, board: model.scoreboard) {
+                                        Label(type.rawValue, systemImage: "star.fill").font(.caption).foregroundStyle(amberInk)
                                     }
-                                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                    Text(formatTime(model.navigationOffset(at:clip.start)) + " – " + formatTime(model.navigationOffset(at:clip.end)))
+                                        .monospacedDigit().foregroundStyle(.secondary)
+                                    if case .technique(let technique) = filter,
+                                       let entry = model.scoreboard.recordedTechnique(for: clip, won: technique.won) {
+                                        Text(entry.scenario.map(ReviewStroke.sceneLabel) ?? entry.stroke.rawValue)
+                                            .font(.caption).foregroundStyle(accent).lineLimit(1)
+                                    } else if model.scoreboard.isNoServeSegment(clip) {
+                                        Text("无发球").font(.caption).foregroundStyle(.secondary)
+                                    } else if model.scoreboard.award(for: clip)?.automatic == false {
+                                        Text("已判分").font(.caption).foregroundStyle(accent)
+                                    }
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityHint(clip.markDescription)
-                                .accessibilityAddTraits(selection.contains(clip.id) ? .isSelected : [])
-                                .disabled(!model.canExportRally(clip))
+                                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityHint(clip.markDescription)
+                            .accessibilityAddTraits(selection.contains(clip.id) ? .isSelected : [])
+                            .disabled(!model.canExportRally(clip))
                         }
                     }
                 }
@@ -1954,7 +1964,8 @@ private struct ExportClipsPicker: View {
         .frame(width: 540, height: 450)
         .onAppear {
             filter = initialFilter
-            if let clip = model.selection, model.canExportRally(clip), initialFilter.includes(clip, board: model.scoreboard) {
+            if let clip = model.selection, listedIDs.contains(clip.id), model.canExportRally(clip),
+               initialFilter.includes(clip, board: model.scoreboard) {
                 selection = [clip.id]
                 anchor = clip.id
             }
