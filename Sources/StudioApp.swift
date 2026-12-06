@@ -1388,22 +1388,19 @@ private struct StudioView: View {
                 Spacer(minLength: 3)
                 HStack(spacing: 4) {
                     Button { if let previous { model.select(previous) } } label: {
-                        Image(systemName: "backward.end.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .frame(width: 29, height: 28)
+                        RallyControlLabel(title: "上一球", symbol: "backward.end.fill")
+                            .frame(minWidth: 29)
                     }
                     .disabled(previous == nil).accessibilityLabel("上一球").help("上一球")
                     Button { model.preview(rally) } label: {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                            .frame(width: 32, height: 30)
+                        RallyControlLabel(title: "播放", symbol: "play.fill")
+                            .frame(minWidth: 29)
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!model.playbackReady).accessibilityLabel("预览本球").help("预览本球")
                     Button { if let next { model.select(next) } } label: {
-                        Image(systemName: "forward.end.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .frame(width: 29, height: 28)
+                        RallyControlLabel(title: "下一球", symbol: "forward.end.fill")
+                            .frame(minWidth: 29)
                     }
                     .disabled(next == nil).accessibilityLabel("下一球").help("下一球")
                 }
@@ -2014,6 +2011,23 @@ private struct RallyLoadingView: View {
     }
 }
 
+private struct RallyControlLabel: View {
+    let title: String
+    let symbol: String
+
+    var body: some View {
+        VStack(spacing: 3) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.system(size: 9, weight: .medium))
+                .lineLimit(1)
+        }
+        .frame(minHeight: 34)
+    }
+}
+
 private struct RallyScoreActions: View {
     @ObservedObject var model: StudioModel
     let rally: Rally
@@ -2044,15 +2058,27 @@ private struct RallyScoreActions: View {
                     let name = award.winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName
                     Text("系统建议：\(name)得分，请点选确认。").font(.caption).foregroundStyle(.secondary)
                 }
-                HStack {
-                    scoreButton(model.scoreboard.leftName, side: .left, award: award)
-                    scoreButton(model.scoreboard.rightName, side: .right, award: award)
-                    Spacer()
-                    Button("不计分") { model.setNonPoint(rally, ignored: true) }
+                HStack(spacing: 5) {
+                    scoreTile(model.scoreboard.leftName, side: .left, suggested: award?.winner == .left)
+                    scoreTile(model.scoreboard.rightName, side: .right, suggested: award?.winner == .right)
+                    Button { model.setNonPoint(rally, ignored: true) } label: {
+                        RallyControlLabel(title: "不计分", symbol: "minus")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
                 }
             }
         }
         .controlSize(.small)
+    }
+
+    private func scoreTile(_ name: String, side: MatchSide, suggested: Bool) -> some View {
+        Button { model.markWinner(side, for: rally) } label: {
+            RallyControlLabel(title: name + "得分", symbol: "plus")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .tint(suggested ? accent : nil)
     }
 
     private func scoreButton(_ name: String, side: MatchSide, award: PointAward?) -> some View {
