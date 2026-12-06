@@ -151,6 +151,25 @@ struct StrokeReview: Codable, Equatable {
     }
 }
 
+struct RallyTechniqueFilter: Equatable {
+    let won: Bool
+    var stroke: ReviewStroke? = nil
+    var scenario: String? = nil
+
+    var title: String {
+        let result = won ? "得分" : "失分"
+        if let scenario { return result + " · " + ReviewStroke.sceneLabel(scenario) }
+        if let stroke { return result + " · " + stroke.rawValue }
+        return "全部" + result + "点"
+    }
+
+    func includes(_ rally: Rally, board: Scoreboard) -> Bool {
+        guard let entry = board.recordedTechnique(for: rally, won: won),
+              stroke == nil || stroke == entry.stroke else { return false }
+        return scenario == nil || entry.scenario.map(ReviewStroke.canonicalScenario) == scenario
+    }
+}
+
 struct PointAward: Equatable, Identifiable, Codable, Sendable {
     let id: UUID
     var time: Double
@@ -261,6 +280,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
     private var manualEntries: [ManualEntry] = []
     private(set) var awards: [PointAward] = []
     private var nonPoints: [UUID: Double] = [:]
+    private var noServeSegments: Set<UUID>?
 
     init(format: MatchFormat = .singleGame, onlyConfirmedPoints: Bool = false) {
         if onlyConfirmedPoints { position = .topCenter }
@@ -318,6 +338,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         var anchors = Set<MatchSide>()
         let includingManualScores = !manualEntries.isEmpty
         for rally in rallies {
+            if rally.excludedAsDuplicate || isNoServeSegment(rally) { continue }
             if includingManualScores { score = self.score(at: rally.start) }
             let total = score.left + score.right
             let reversed = (score.left >= 10 && score.right >= 10 ? total - 20 : total / 2) % 2 == 1
@@ -328,7 +349,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
                 if reliableCount { anchors.insert(reversed ? direct.opposite : direct) }
             }
             if reliableCount { parity[rally.id] = reversed }
-            if isNonPoint(rally) || rally.excludedAsDuplicate { continue }
+            if isNonPoint(rally) { continue }
             if let award = award(for: rally), !award.automatic {
                 if award.winner == .left { score.left += 1 } else { score.right += 1 }
             } else { reliableCount = false }
@@ -396,6 +417,22 @@ struct Scoreboard: Equatable, Codable, Sendable {
         nonPoints[rally.id] != nil
     }
 
+    func isNoServeSegment(_ rally: Rally) -> Bool {
+        noServeSegments?.contains(rally.id) == true
+    }
+
+    func recordedTechnique(for rally: Rally, won: Bool) -> StrokeReview? {
+        guard rally.isBoundaryConfirmed, !rally.excludedAsDuplicate, !isNonPoint(rally),
+              let award = award(for: rally), !award.automatic else { return nil }
+        let player = markedPlayer ?? (won ? award.winner : award.winner.opposite)
+        guard (player == award.winner) == won else { return nil }
+        if let review = award.strokeReviews?[player.rawValue] {
+            return review.complete(won: won) ? review : nil
+        }
+        if !won, let stage = rally.lossStage { return StrokeReview(stroke: .from(stage), scenario: nil) }
+        return nil
+    }
+
     func isReviewed(_ rally: Rally) -> Bool { isNonPoint(rally) || award(for: rally) != nil }
     func isConfirmed(_ rally: Rally) -> Bool { isNonPoint(rally) || award(for: rally)?.automatic == false }
 
@@ -444,15 +481,22 @@ struct Scoreboard: Equatable, Codable, Sendable {
 
     mutating func removeReview(for rally: Rally) {
         removeAward(rally.id)
-        nonPoints.removeValue(forKey: rally.id)
+        setNonPoint(rally, ignored: false)
     }
 
-    mutating func setNonPoint(_ rally: Rally, ignored: Bool) {
+    mutating func setNonPoint(_ rally: Rally, ignored: Bool, noServe: Bool = false) {
         if ignored {
             if let award = award(for: rally) { removeAward(award.id) }
             nonPoints[rally.id] = rally.pointTime
         } else {
             nonPoints.removeValue(forKey: rally.id)
+        }
+        if ignored && noServe {
+            if noServeSegments == nil { noServeSegments = [] }
+            noServeSegments?.insert(rally.id)
+        } else {
+            noServeSegments?.remove(rally.id)
+            if noServeSegments?.isEmpty == true { noServeSegments = nil }
         }
     }
 

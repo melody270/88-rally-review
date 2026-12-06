@@ -48,10 +48,10 @@ private extension RallyReviewStep {
         }
     }
 
-    func title(for rally: Rally) -> String {
+    func title(for rally: Rally, noServe: Bool = false) -> String {
         if rally.excludedAsDuplicate { return "已排除重复" }
         if self == .boundaries { return rally.isAutomatic ? "自动候选 · 未核对" : "手动片段 · 未核对" }
-        if self == .nonPoint { return "已核对 · 不计分" }
+        if self == .nonPoint { return noServe ? "无发球 · 不计分" : "已核对 · 不计分" }
         if self == .complete { return "人工已核对" }
         return rawValue
     }
@@ -193,7 +193,7 @@ private struct StudioView: View {
                 model.requestExport(mode, ids: ids)
             }
         }) {
-            ExportClipsPicker(model: model) { mode, ids in
+            ExportClipsPicker(model: model, initialFilter: selectedRallyFilter ?? .highlight(.all)) { mode, ids in
                 queuedExport = (mode, ids)
                 showingExportPicker = false
             }
@@ -1013,9 +1013,9 @@ private struct StudioView: View {
         }
     }
 
-    @State private var selectedHighlightFilter: HighlightFilter?
-    private var highlightFilter: HighlightFilter {
-        selectedHighlightFilter ?? (model.clipMode == .highlights ? .suggested : .all)
+    @State private var selectedRallyFilter: RallyListFilter?
+    private var rallyFilter: RallyListFilter {
+        selectedRallyFilter ?? .highlight(model.clipMode == .highlights ? .suggested : .all)
     }
 
     @State private var selectedRallyIDs: Set<UUID> = []
@@ -1038,7 +1038,7 @@ private struct StudioView: View {
 
     private var sidebar: some View {
         let review = model.clipMode == .allRallies ? model.audit(for: model.reviewGame) : nil
-        let rows = Array(model.visibleRallies.enumerated()).filter { highlightFilter.includes($0.element, board: model.scoreboard) }
+        let rows = Array(model.visibleRallies.enumerated()).filter { rallyFilter.includes($0.element, board: model.scoreboard) }
         let rowIDs = rows.map { $0.element.id }
         let picked = selectedRallyIDs.intersection(rowIDs)
         let canInclude = rows.contains { picked.contains($0.element.id) && model.canExportRally($0.element) }
@@ -1086,7 +1086,10 @@ private struct StudioView: View {
                     }
                 }
                 HStack {
-                    Button("开始核对") { model.startRallyReview() }.disabled(model.firstRallyToReview == nil)
+                    Button("开始核对") {
+                        if case .technique = rallyFilter { selectedRallyFilter = .highlight(.all) }
+                        model.startRallyReview()
+                    }.disabled(model.firstRallyToReview == nil)
                     if review != nil {
                         if !model.scoreboard.inferredGameStarts(in: model.rallies).isEmpty {
                             Button("按比分分局") { model.splitGamesFromScores() }
@@ -1116,7 +1119,7 @@ private struct StudioView: View {
                     Text("已选 \(picked.count)").monospacedDigit().foregroundStyle(.secondary)
                 }
                 Menu {
-                    highlightTypePicker(Binding(get: { highlightFilter }, set: { selectedHighlightFilter = $0 }))
+                    RallyFilterOptions(selection: Binding(get: { rallyFilter }, set: { selectedRallyFilter = $0 }))
                     Divider()
                     Button("全选当前列表") {
                         selectedRallyIDs = Set(rowIDs)
@@ -1126,12 +1129,12 @@ private struct StudioView: View {
                     Button("加入所选回合到成片") { model.setIncluded(true, ids: picked) }.disabled(!canInclude)
                     Button("从成片移除所选回合") { model.setIncluded(false, ids: picked) }.disabled(!canInclude)
                 } label: {
-                    Label(highlightFilter.rawValue, systemImage: "line.3.horizontal.decrease.circle")
+                    Label(rallyFilter.title, systemImage: "line.3.horizontal.decrease.circle").lineLimit(1)
                 }
                 .menuStyle(.borderlessButton)
-                .fixedSize()
+                .help("筛选回合 · " + rallyFilter.title)
             }
-            .onChange(of: model.clipMode) { selectedHighlightFilter = nil }
+            .onChange(of: model.clipMode) { selectedRallyFilter = nil }
             .font(.caption).controlSize(.small)
             .padding(.horizontal, 9).padding(.vertical, 5)
             .disabled(model.operation != nil)
@@ -1139,13 +1142,13 @@ private struct StudioView: View {
                 VStack(spacing: 10) {
                     Image(systemName: "list.bullet.rectangle")
                         .font(.system(size: 29, weight: .light)).foregroundStyle(.tertiary)
-                    Text(highlightFilter == .all ? "还没有回合" : "没有符合筛选条件的回合")
+                    Text(rallyFilter == .highlight(.all) ? "还没有回合" : "没有符合筛选条件的回合")
                         .font(.callout.weight(.medium))
-                    if highlightFilter == .suggested, !model.visibleRallies.isEmpty {
+                    if rallyFilter == .highlight(.suggested), !model.visibleRallies.isEmpty {
                         Text("可切换到「全部回合」手动挑选，或开启画面识别后重新分析。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
-                    if highlightFilter == .all, model.source != nil {
+                    if rallyFilter == .highlight(.all), model.source != nil {
                         Text("点「开始自动剪辑」分析录像，\n也可以从播放位置添加片段。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
@@ -1325,15 +1328,17 @@ private struct StudioView: View {
         let board = model.scoreboard
         func name(_ side: MatchSide) -> String { side == .left ? board.leftName : board.rightName }
         let award = board.award(for: rally)
-        let server = turn.map { name($0.player) } ?? "待识别"
+        let noServe = board.isNoServeSegment(rally)
+        let server = noServe ? "无发球" : turn.map { name($0.player) } ?? "待识别"
+        let serverInfo = noServe ? server : server + "（" + (turn?.source ?? "待识别") + "）"
         let winner = board.isNonPoint(rally) ? "不计分" : award.map { name($0.winner) + ($0.automatic ? "（建议）" : "") } ?? "待判分"
         let selected = model.selectedID == rally.id
-        let status = model.reviewStep(for: rally).title(for: rally)
+        let status = model.reviewStep(for: rally).title(for: rally, noServe: noServe)
         let mark = rally.markDescription.isEmpty ? "" : " · " + rally.markDescription
         let unclear = board.sourceRegion != nil && board.sourceUnclear?.contains(rally.id) == true && !board.isConfirmed(rally)
-        let symbol = needsReview || unclear ? "exclamationmark.triangle" : (model.needsReview(rally) ? nil : "checkmark")
+        let symbol = noServe ? "film" : needsReview || unclear ? "exclamationmark.triangle" : (model.needsReview(rally) ? nil : "checkmark")
         let note: String
-        if board.isNonPoint(rally) { note = "不计分" }
+        if board.isNonPoint(rally) { note = noServe ? "无发球" : "不计分" }
         else if unclear { note = "原片比分不清 · 待核对" }
         else if let player = board.markedPlayer, let award, !award.automatic {
             let prefix = award.winner == player ? "得 · " : "失 · "
@@ -1371,7 +1376,7 @@ private struct StudioView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("第\(number)球，发球方：\(server)，得分方：\(winner)，\(note)，\(status)\(mark)")
-        .help("第\(number)球 · 发球：\(server)（\(turn?.source ?? "待识别")） · 得分：\(winner) · \(note) · \(status) · \(HighlightFilter.kind(of: rally, board: board)?.rawValue ?? "普通回合")\(mark)")
+        .help("第\(number)球 · 发球：\(serverInfo) · 得分：\(winner) · \(note) · \(status) · \(HighlightFilter.kind(of: rally, board: board)?.rawValue ?? "普通回合")\(mark)")
         .contextMenu {
             Button("预览回合") { model.preview(rally) }
             rallyMarkActions(rally)
@@ -1466,6 +1471,9 @@ private struct StudioView: View {
                     Menu {
                         rallyMarkActions(rally)
                         highlightReviewActions(rally)
+                        Menu("不计分") {
+                            nonPointOptions(rally, allowRestore: model.scoreboard.isNonPoint(rally))
+                        }
                         Divider()
                         Button("补漏球") { model.insertMissingRally() }.disabled(model.gapForMissingRally == nil)
                         Button("合并下一段") { model.mergeSelectionWithNext() }.disabled(!model.canMergeSelection)
@@ -1502,37 +1510,43 @@ private struct StudioView: View {
 
     @ViewBuilder private func reviewActions(_ rally: Rally) -> some View {
         let step = model.reviewStep(for: rally)
+        let noServe = model.scoreboard.isNoServeSegment(rally)
         VStack(alignment: .leading, spacing: 6) {
-            let game = model.scoreboard.games.last { $0.start <= rally.pointTime } ?? model.reviewGame
-            let turn = model.scoreboard.serviceTurns(in: model.rallies(in: game))[rally.id]
-            HStack(spacing: 5) {
-                servicePaddle
-                Menu {
-                Button(model.scoreboard.leftName + "发球") { model.setServer(.left, for: rally) }
-                Button(model.scoreboard.rightName + "发球") { model.setServer(.right, for: rally) }
-                if rally.serverOverride != nil { Button("恢复识别结果") { model.setServer(nil, for: rally) } }
-                Divider()
-                Button("从画面识别本局发球方") { model.identifyServers() }
-                    .disabled(model.scoringTable == nil || model.operation != nil)
-            } label: {
-                Text(turn.map { ($0.player == .left ? model.scoreboard.leftName : model.scoreboard.rightName) + "发球" } ?? "待识别")
-            }.menuStyle(.borderlessButton).help(turn?.source ?? "选择或识别发球方")
-                if let award = model.scoreboard.award(for: rally), !award.automatic {
-                    Divider().frame(height: 16)
-                    RallyScoreActions(model: model, rally: rally)
+            if !noServe {
+                let game = model.scoreboard.games.last { $0.start <= rally.pointTime } ?? model.reviewGame
+                let turn = model.scoreboard.serviceTurns(in: model.rallies(in: game))[rally.id]
+                HStack(spacing: 5) {
+                    servicePaddle
+                    Menu {
+                        Button(model.scoreboard.leftName + "发球") { model.setServer(.left, for: rally) }
+                        Button(model.scoreboard.rightName + "发球") { model.setServer(.right, for: rally) }
+                        if rally.serverOverride != nil { Button("恢复识别结果") { model.setServer(nil, for: rally) } }
+                        Divider()
+                        Button("从画面识别本局发球方") { model.identifyServers() }
+                            .disabled(model.scoringTable == nil || model.operation != nil)
+                    } label: {
+                        Text(turn.map { ($0.player == .left ? model.scoreboard.leftName : model.scoreboard.rightName) + "发球" } ?? "待识别")
+                    }.menuStyle(.borderlessButton).help(turn?.source ?? "选择或识别发球方")
+                    if let award = model.scoreboard.award(for: rally), !award.automatic {
+                        Divider().frame(height: 16)
+                        RallyScoreActions(model: model, rally: rally)
+                    }
                 }
+                .foregroundStyle(accent)
+                .frame(minHeight: 21)
             }
-            .foregroundStyle(accent)
-            .frame(minHeight: 21)
             switch step {
             case .boundaries:
-                Button("不计分") { model.setNonPoint(rally, ignored: true) }
+                Menu("不计分") { nonPointOptions(rally) }
                     .frame(maxWidth: .infinity, alignment: .trailing)
             case .nonPoint:
                 HStack {
-                    Text("此片段不计分").foregroundStyle(.secondary)
-                    Spacer()
-                    Button("恢复计分") { model.setNonPoint(rally, ignored: false) }
+                    Label(noServe ? "无发球 · 不计分" : "此片段不计分",
+                          systemImage: noServe ? "film" : "minus.circle")
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Menu("更改") { nonPointOptions(rally, allowRestore: true) }
+                        .fixedSize()
                 }
             case .winner, .lossStage, .complete:
                 if step == .winner { RallyScoreActions(model: model, rally: rally) }
@@ -1545,7 +1559,10 @@ private struct StudioView: View {
                 }
             }
             if step == .complete || step == .nonPoint, let next = model.nextRallyToReview {
-                Button { model.select(next) } label: {
+                Button {
+                    if case .technique = rallyFilter { selectedRallyFilter = .highlight(.all) }
+                    model.select(next)
+                } label: {
                     HStack { Text("核对下一球"); Spacer(); Image(systemName: "arrow.right") }
                         .padding(.horizontal, 8).frame(height: 25)
                         .foregroundStyle(.white).background(accent, in: RoundedRectangle(cornerRadius: 5))
@@ -1554,6 +1571,11 @@ private struct StudioView: View {
         }
         .font(.caption)
         .controlSize(.small)
+    }
+
+    private func nonPointOptions(_ rally: Rally, allowRestore: Bool = false) -> some View {
+        RallyNonPointOptions(mark: { model.setNonPoint(rally, ignored: true, noServe: $0) },
+                            restore: allowRestore ? { model.setNonPoint(rally, ignored: false) } : nil)
     }
 
     private func strokeEditor(_ rally: Rally, award: PointAward, player: MatchSide) -> some View {
@@ -1772,27 +1794,83 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
     }
 }
 
-private func highlightTypePicker(_ selection: Binding<HighlightFilter>) -> some View {
-    Picker("筛选回合", selection: selection) {
-        ForEach(HighlightFilter.allCases) { type in
-            Text(type.rawValue).tag(type)
+private enum RallyListFilter: Equatable {
+    case highlight(HighlightFilter)
+    case technique(RallyTechniqueFilter)
+
+    var title: String {
+        switch self {
+        case .highlight(let filter): filter.rawValue
+        case .technique(let filter): filter.title
+        }
+    }
+
+    func includes(_ rally: Rally, board: Scoreboard) -> Bool {
+        switch self {
+        case .highlight(let filter): filter.includes(rally, board: board)
+        case .technique(let filter): filter.includes(rally, board: board)
+        }
+    }
+}
+
+private struct RallyFilterOptions: View {
+    @Binding var selection: RallyListFilter
+
+    var body: some View {
+        option(.highlight(.all), title: HighlightFilter.all.rawValue)
+        techniqueMenu(won: true)
+        techniqueMenu(won: false)
+        Menu("精彩球与标记") {
+            ForEach(HighlightFilter.allCases.filter { $0 != .all }) { type in
+                option(.highlight(type), title: type.rawValue)
+            }
+        }
+    }
+
+    private func techniqueMenu(won: Bool) -> some View {
+        Menu(won ? "得分点" : "失分点") {
+            let result = RallyTechniqueFilter(won: won)
+            option(.technique(result), title: result.title)
+            ForEach(ReviewStroke.stages(won: won), id: \.self) { stroke in
+                let stage = RallyTechniqueFilter(won: won, stroke: stroke)
+                let scenes = stroke.scenarios(won: won)
+                if scenes.isEmpty {
+                    option(.technique(stage), title: stroke.rawValue)
+                } else {
+                    Menu(stroke.rawValue) {
+                        option(.technique(stage), title: "本拍全部")
+                        ForEach(scenes, id: \.self) { scene in
+                            option(.technique(RallyTechniqueFilter(won: won, stroke: stroke, scenario: scene)),
+                                   title: ReviewStroke.sceneLabel(scene))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func option(_ filter: RallyListFilter, title: String) -> some View {
+        Button { selection = filter } label: {
+            if selection == filter { Label(title, systemImage: "checkmark") }
+            else { Text(title) }
         }
     }
 }
 
 private struct ExportClipsPicker: View {
     @ObservedObject var model: StudioModel
+    let initialFilter: RallyListFilter
     let export: (ExportMode, Set<UUID>) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var selection: Set<UUID> = []
-    @State private var highlightFilter: HighlightFilter = .all
+    @State private var filter: RallyListFilter = .highlight(.all)
 
     @State private var anchor: UUID?
 
     private var visibleExportIDs: [UUID] {
         model.scoreboard.games.flatMap { game in
             model.rallies(in: game).filter {
-                model.canExportRally($0) && highlightFilter.includes($0, board: model.scoreboard)
+                model.canExportRally($0) && filter.includes($0, board: model.scoreboard)
             }.map(\.id)
         }
     }
@@ -1819,8 +1897,12 @@ private struct ExportClipsPicker: View {
                 Button("沿用成片勾选") { selection = Set(model.exportClips(ids: nil).map(\.id)) }
                 Button("清空") { selection = []; anchor = nil }.disabled(selection.isEmpty)
             }
-            highlightTypePicker($highlightFilter)
-                .onChange(of: highlightFilter) { anchor = nil }
+            Menu {
+                RallyFilterOptions(selection: $filter)
+            } label: {
+                Label(filter.title, systemImage: "line.3.horizontal.decrease.circle")
+            }
+            .onChange(of: filter) { anchor = nil }
             Text("点击勾选多段 · Shift 连选 · ⌘A 全选当前列表")
                 .font(.caption).foregroundStyle(.secondary)
             List {
@@ -1828,7 +1910,7 @@ private struct ExportClipsPicker: View {
                     let clips = model.rallies(in: game).filter { !$0.excludedAsDuplicate }
                     if !clips.isEmpty {
                         Section("第 \(index + 1) 局") {
-                            ForEach(Array(clips.enumerated()).filter { highlightFilter.includes($0.element, board: model.scoreboard) }, id: \.element.id) { number, clip in
+                            ForEach(Array(clips.enumerated()).filter { filter.includes($0.element, board: model.scoreboard) }, id: \.element.id) { number, clip in
                                 Button { toggle(clip.id) } label: {
                                     HStack {
                                         Image(systemName: selection.contains(clip.id) ? "checkmark.square.fill" : "square")
@@ -1839,7 +1921,13 @@ private struct ExportClipsPicker: View {
                                         }
                                         Text(formatTime(model.navigationOffset(at:clip.start)) + " – " + formatTime(model.navigationOffset(at:clip.end)))
                                             .monospacedDigit().foregroundStyle(.secondary)
-                                        if model.scoreboard.award(for: clip)?.automatic == false {
+                                        if case .technique(let technique) = filter,
+                                           let entry = model.scoreboard.recordedTechnique(for: clip, won: technique.won) {
+                                            Text(entry.scenario.map(ReviewStroke.sceneLabel) ?? entry.stroke.rawValue)
+                                                .font(.caption).foregroundStyle(accent).lineLimit(1)
+                                        } else if model.scoreboard.isNoServeSegment(clip) {
+                                            Text("无发球").font(.caption).foregroundStyle(.secondary)
+                                        } else if model.scoreboard.award(for: clip)?.automatic == false {
                                             Text("已判分").font(.caption).foregroundStyle(accent)
                                         }
                                     }
@@ -1865,7 +1953,8 @@ private struct ExportClipsPicker: View {
         .padding(18)
         .frame(width: 540, height: 450)
         .onAppear {
-            if let clip = model.selection, model.canExportRally(clip) {
+            filter = initialFilter
+            if let clip = model.selection, model.canExportRally(clip), initialFilter.includes(clip, board: model.scoreboard) {
                 selection = [clip.id]
                 anchor = clip.id
             }
@@ -2202,6 +2291,20 @@ private struct RallyControlLabel: View {
     }
 }
 
+private struct RallyNonPointOptions: View {
+    let mark: (Bool) -> Void
+    var restore: (() -> Void)?
+
+    var body: some View {
+        Button("无发球（如击掌）") { mark(true) }
+        Button("有发球，不计分") { mark(false) }
+        if let restore {
+            Divider()
+            Button("恢复计分", action: restore)
+        }
+    }
+}
+
 private struct RallyScoreActions: View {
     @ObservedObject var model: StudioModel
     let rally: Rally
@@ -2220,7 +2323,9 @@ private struct RallyScoreActions: View {
                         scoreButton(model.scoreboard.leftName, side: .left, award: award)
                         scoreButton(model.scoreboard.rightName, side: .right, award: award)
                         Button("撤销这个得分") { model.removeAward(award) }
-                        Button("这球不计分") { model.setNonPoint(rally, ignored: true) }
+                        Menu("改为不计分") {
+                            RallyNonPointOptions(mark: { model.setNonPoint(rally, ignored: true, noServe: $0) })
+                        }
                     }.menuStyle(.borderlessButton).help("已确认得分，点此改判")
                 }
             } else if ignored {
@@ -2233,7 +2338,7 @@ private struct RallyScoreActions: View {
                     sourceUnclear: model.scoreboard.sourceRegion != nil &&
                         model.scoreboard.sourceUnclear?.contains(rally.id) == true,
                     markWinner: { model.markWinner($0, for: rally) },
-                    markNonPoint: { model.setNonPoint(rally, ignored: true) }
+                    markNonPoint: { model.setNonPoint(rally, ignored: true, noServe: $0) }
                 )
             }
         }
@@ -2252,7 +2357,7 @@ private struct RallyScoreChoices: View {
     let suggested: MatchSide?
     let sourceUnclear: Bool
     let markWinner: (MatchSide) -> Void
-    let markNonPoint: () -> Void
+    let markNonPoint: (Bool) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -2261,7 +2366,9 @@ private struct RallyScoreChoices: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(accent)
                 Spacer(minLength: 4)
-                Button(action: markNonPoint) {
+                Menu {
+                    RallyNonPointOptions(mark: markNonPoint)
+                } label: {
                     Label("不计分", systemImage: "minus.circle")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(steel)
@@ -2270,7 +2377,7 @@ private struct RallyScoreChoices: View {
                         .background(canvas, in: RoundedRectangle(cornerRadius: 5))
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .menuStyle(.borderlessButton)
                 .fixedSize()
             }
 
@@ -2851,6 +2958,7 @@ private struct RallyEditTimeline: View {
         let startX = rail.x(bounds.start), endX = rail.x(bounds.end)
         let selected = model.selectedID == clip.id
         let step = model.reviewStep(for: clip)
+        let noServe = model.scoreboard.isNoServeSegment(clip)
         let marks = clip.markDescription
         return ZStack(alignment: .topLeading) {
             Button {
@@ -2874,7 +2982,7 @@ private struct RallyEditTimeline: View {
                     .overlay {
                         if endX - startX >= 31 {
                             HStack(spacing: 3) {
-                                Image(systemName: step.symbol)
+                                Image(systemName: noServe ? "film" : step.symbol)
                                 if let number, endX - startX >= 44 { Text("\(number)").monospacedDigit() }
                             }
                                 .font(.caption2.weight(.semibold))
@@ -2886,7 +2994,7 @@ private struct RallyEditTimeline: View {
             .buttonStyle(.plain)
             .frame(width: max(4, endX - startX), height: 20)
             .position(x: (startX + endX) / 2, y: 37)
-            .accessibilityLabel("回合 \(preciseTime(model.navigationOffset(at:bounds.start))) 至 \(preciseTime(model.navigationOffset(at:bounds.end)))，\(step.title(for: clip))")
+            .accessibilityLabel("回合 \(preciseTime(model.navigationOffset(at:bounds.start))) 至 \(preciseTime(model.navigationOffset(at:bounds.end)))，\(step.title(for: clip, noServe: noServe))")
             .accessibilityHint(marks)
             if selected {
                 if rail.contains(bounds.start) { clipHandle(clip, start: true, at: startX, rail: rail) }

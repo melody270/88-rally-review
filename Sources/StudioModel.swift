@@ -1001,7 +1001,9 @@ final class StudioModel: ObservableObject {
             }
             return
         }
-        let top = Set(rallies.filter { ($0.highlightReview ?? $0.hasVisualHighlightEvidence) && canExportRally($0) }.sorted {
+        let top = Set(rallies.filter {
+            ($0.highlightReview ?? (!scoreboard.isNoServeSegment($0) && $0.hasVisualHighlightEvidence)) && canExportRally($0)
+        }.sorted {
             $0.score == $1.score ? $0.start < $1.start : $0.score > $1.score
         }.prefix(10).map(\.id))
         for index in rallies.indices where rallies[index].isAutomatic {
@@ -1363,11 +1365,11 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    func setNonPoint(_ rally: Rally, ignored: Bool) {
+    func setNonPoint(_ rally: Rally, ignored: Bool, noServe: Bool = false) {
         guard operation == nil, rallies.contains(where: { $0.id == rally.id }) else { return }
         let wasNonPoint = scoreboard.isNonPoint(rally)
         recordEdit {
-            scoreboard.setNonPoint(rally, ignored: ignored)
+            scoreboard.setNonPoint(rally, ignored: ignored, noServe: noServe)
             if !ignored { restoreDuplicate(rally) }
         }
         if ignored && !wasNonPoint { advanceIfReviewed(rally) }
@@ -1535,7 +1537,7 @@ final class StudioModel: ObservableObject {
 
     func identifyServers() {
         guard let source, let table = scoringTable, operation == nil else { return }
-        let clips = rallies(in: reviewGame)
+        let clips = rallies(in: reviewGame).filter { !$0.excludedAsDuplicate && !scoreboard.isNoServeSegment($0) }
         guard !clips.isEmpty else { return }
         let length = duration
         let turns = scoreboard.turns
@@ -1858,7 +1860,7 @@ final class StudioModel: ObservableObject {
     }
 
     func needsRallyConfirmation(_ clip: Rally) -> Bool {
-        useVideoForRallies && clip.isAutomatic && !clip.isBoundaryConfirmed && !clip.visualVerified &&
+        useVideoForRallies && !scoreboard.isNoServeSegment(clip) && clip.isAutomatic && !clip.isBoundaryConfirmed && !clip.visualVerified &&
             (clip.softAudioRecovery == true || (clip.motionEnd == nil && clip.impulseCount <= 2))
     }
 

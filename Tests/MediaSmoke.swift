@@ -28,6 +28,26 @@ struct MediaSmoke {
         let turns = service.serviceTurns(in: [opener, replay, nextServe])
         try check(turns[opener.id]?.player == .right && turns[replay.id]?.player == .left &&
                   turns[nextServe.id]?.player == .left, "deuce rotates after one point and a replay preserves service")
+        var celebration = Rally(start: 3, end: 4, score: 0, impulseCount: 2)
+        celebration.observedServeSide = .right
+        service.setWinner(.left, for: celebration, automatic: false)
+        service.setNonPoint(celebration, ignored: true, noServe: true)
+        let clipsWithCelebration = [opener, replay, celebration, nextServe]
+        let restoredService = try JSONDecoder().decode(Scoreboard.self, from: JSONEncoder().encode(service))
+        let updatedTurns = restoredService.serviceTurns(in: clipsWithCelebration)
+        try check(restoredService.isNoServeSegment(celebration) && restoredService.isNonPoint(celebration) &&
+                  restoredService.award(for: celebration) == nil && updatedTurns[celebration.id] == nil &&
+                  updatedTurns[nextServe.id]?.player == .left, "a marked celebration does not score, show a paddle, or disrupt the service turn")
+        let serviceSpans = restoredService.serviceSpans(for: clipsWithCelebration)
+        let celebrationRange = CMTimeRange(start: CMTime(seconds: 3, preferredTimescale: 600), duration: CMTime(seconds: 1, preferredTimescale: 600))
+        let celebrationScore = restoredService.timeline(for: [celebrationRange], service: serviceSpans)
+        try check(celebrationScore.count == 1 && celebrationScore[0].server == nil &&
+                  celebrationScore[0].score == MatchScore(left: 10, right: 11), "the exported scoreboard carries the score without showing a server")
+        service.setNonPoint(celebration, ignored: true)
+        try check(!service.isNoServeSegment(celebration) && service.isNonPoint(celebration), "an unscored clip can be changed back to a replay")
+        service.setNonPoint(celebration, ignored: false)
+        try check(!service.isNonPoint(celebration), "an unscored clip can be returned to point review")
+        try checkRallyTechniqueFilters()
         try check(ReviewStroke.third.scenarios(won: true).contains("对方第四板拉球失误"), "opponent misses a fourth-ball loop")
         try checkBestOfThree()
         try checkLongerSeries()
@@ -365,6 +385,33 @@ struct MediaSmoke {
             CGPoint(x: 0.22, y: 0.44), CGPoint(x: 0.77, y: 0.44),
             CGPoint(x: 0.77, y: 0.66), CGPoint(x: 0.22, y: 0.66),
         ])
+    }
+
+    static func checkRallyTechniqueFilters() throws {
+        var board = Scoreboard()
+        board.featuredPlayer = .left
+        let clips = (0..<5).map { index in
+            Rally(start: Double(index * 2), end: Double(index * 2 + 1), score: 0, impulseCount: 0,
+                  boundariesConfirmed: index != 4)
+        }
+        for (index, clip) in clips.enumerated() {
+            board.setWinner(index == 2 ? .left : .right, for: clip, automatic: false)
+        }
+        board.setStrokeReview(StrokeReview(stroke: .receive, scenario: "接发偏长被抢攻"), for: clips[0].id, player: .left)
+        board.setStrokeReview(StrokeReview(stroke: .receive, scenario: "接发下网"), for: clips[1].id, player: .left)
+        board.setStrokeReview(StrokeReview(stroke: .receive, scenario: "摆短得分"), for: clips[2].id, player: .left)
+        board.setStrokeReview(StrokeReview(stroke: .receive, scenario: nil), for: clips[3].id, player: .left)
+        board.setStrokeReview(StrokeReview(stroke: .receive, scenario: "接发冒高被扣杀"), for: clips[4].id, player: .left)
+
+        let receiveLosses = RallyTechniqueFilter(won: false, stroke: .receive)
+        let attacked = RallyTechniqueFilter(won: false, stroke: .receive, scenario: "接发过长或冒高，被抢攻")
+        let shortWins = RallyTechniqueFilter(won: true, stroke: .receive, scenario: "摆短得分")
+        try check(clips.filter { receiveLosses.includes($0, board: board) } == Array(clips.prefix(2)),
+                  "only rallies with confirmed cuts and completed loss reasons match")
+        try check(clips.filter { attacked.includes($0, board: board) } == [clips[0]], "merged labels match old saved loss reasons")
+        try check(clips.filter { shortWins.includes($0, board: board) } == [clips[2]], "the focused player's wins and losses filter separately")
+        board.setNonPoint(clips[0], ignored: true, noServe: true)
+        try check(!attacked.includes(clips[0], board: board), "an unscored clip drops out of the reason filter")
     }
 
     static func checkBestOfThree() throws {
