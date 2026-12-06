@@ -11,6 +11,24 @@ private let canvas = Color(red: 0.949, green: 0.957, blue: 0.965)
 private let panel = Color.white
 private let line = Color(red: 0.85, green: 0.88, blue: 0.90)
 
+private extension RallyLabelColor {
+    var swatch: Color {
+        switch self {
+        case .yellow: gold
+        case .blue: Color(red: 0.25, green: 0.58, blue: 0.89)
+        case .green: Color(red: 0.25, green: 0.65, blue: 0.46)
+        case .purple: Color(red: 0.64, green: 0.44, blue: 0.86)
+        }
+    }
+}
+
+private extension Rally {
+    var markDescription: String {
+        [starRating.map { "\($0) 星" }, labelColor.map { $0.rawValue + "标注" }]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
 private extension RallyReviewStep {
     var symbol: String {
         switch self {
@@ -1041,6 +1059,17 @@ private struct StudioView: View {
                         .buttonStyle(.borderless).accessibilityLabel("回合设置")
                         .popover(isPresented: $showingDetectionSettings) {
                             VStack(alignment: .leading, spacing: 10) {
+                                if let rally = model.selection {
+                                    let number = model.visibleRallies.firstIndex { $0.id == rally.id }.map { $0 + 1 }
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(number.map { "第 \($0) 球标记" } ?? "当前回合标记")
+                                            .font(.caption.weight(.semibold)).foregroundStyle(accent)
+                                        RallyMarkControls(rally: rally,
+                                                          setRating: { model.setRallyRating($0, for: rally.id) },
+                                                          setColor: { model.setRallyLabelColor($0, for: rally.id) })
+                                    }
+                                    Divider()
+                                }
                                 Toggle("列表显示得失分点", isOn: $showRallyTechniqueColumn)
                                 Toggle("完成后自动下一球", isOn: $model.autoAdvanceReview)
                                 if let review {
@@ -1110,7 +1139,7 @@ private struct StudioView: View {
                 VStack(spacing: 10) {
                     Image(systemName: "list.bullet.rectangle")
                         .font(.system(size: 29, weight: .light)).foregroundStyle(.tertiary)
-                    Text(highlightFilter == .all ? "还没有回合" : "暂无此类精彩球")
+                    Text(highlightFilter == .all ? "还没有回合" : "没有符合筛选条件的回合")
                         .font(.callout.weight(.medium))
                     if highlightFilter == .suggested, !model.visibleRallies.isEmpty {
                         Text("可切换到「全部回合」手动挑选，或开启画面识别后重新分析。")
@@ -1214,16 +1243,17 @@ private struct StudioView: View {
         }
     }
 
-    private func rallyColumns<Cell: View>(_ index: String, note: String, symbol: String?, highlight: Bool = false, @ViewBuilder cell: (MatchSide) -> Cell) -> some View {
+    private func rallyColumns<Cell: View>(_ index: String, note: String, symbol: String?, highlight: Bool = false,
+                                          marks: Rally? = nil, @ViewBuilder cell: (MatchSide) -> Cell) -> some View {
         HStack(spacing: 4) {
             HStack(spacing: 3) {
-                Image(systemName: "star.fill")
-                    .font(.system(size: 9))
-                    .opacity(highlight ? 1 : 0)
-                    .accessibilityHidden(true)
                 Text(index).monospacedDigit().fixedSize()
+                if highlight && marks?.starRating == nil {
+                    Image(systemName: "star.fill").font(.system(size: 9)).accessibilityHidden(true)
+                }
+                if let marks { RallyMarkBadge(rally: marks) }
             }
-            .frame(minWidth: 46, alignment: .leading)
+            .frame(width: 59, alignment: .leading)
             .layoutPriority(1)
             cell(.left).frame(width: showRallyTechniqueColumn ? 52 : nil).frame(maxWidth: showRallyTechniqueColumn ? nil : .infinity)
             cell(.right).frame(width: showRallyTechniqueColumn ? 52 : nil).frame(maxWidth: showRallyTechniqueColumn ? nil : .infinity)
@@ -1253,7 +1283,10 @@ private struct StudioView: View {
         return HStack(spacing: 6) {
             Button { selectRallyRow(rally, in: rowIDs) } label: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("第 \(number) 段").font(.callout.weight(.semibold))
+                    HStack(spacing: 5) {
+                        Text("第 \(number) 段").font(.callout.weight(.semibold))
+                        RallyMarkBadge(rally: rally)
+                    }
                     Text(formatTime(model.navigationOffset(at: rally.start)) + " – " +
                          formatTime(model.navigationOffset(at: rally.end)))
                         .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
@@ -1262,6 +1295,7 @@ private struct StudioView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityHint(rally.markDescription)
             Button(confirmed ? "已确认" : "确认") {
                 model.reviewHighlight(rally.id, as: confirmed ? nil : true)
             }
@@ -1279,7 +1313,11 @@ private struct StudioView: View {
         .padding(.horizontal, 7)
         .frame(minHeight: 40)
         .background(selected ? gold.opacity(0.24) : canvas, in: RoundedRectangle(cornerRadius: 5))
-        .contextMenu { highlightReviewActions(rally) }
+        .contextMenu {
+            rallyMarkActions(rally)
+            Divider()
+            highlightReviewActions(rally)
+        }
         .accessibilityHint(kind?.rawValue ?? "回合片段")
     }
 
@@ -1291,6 +1329,7 @@ private struct StudioView: View {
         let winner = board.isNonPoint(rally) ? "不计分" : award.map { name($0.winner) + ($0.automatic ? "（建议）" : "") } ?? "待判分"
         let selected = model.selectedID == rally.id
         let status = model.reviewStep(for: rally).title(for: rally)
+        let mark = rally.markDescription.isEmpty ? "" : " · " + rally.markDescription
         let unclear = board.sourceRegion != nil && board.sourceUnclear?.contains(rally.id) == true && !board.isConfirmed(rally)
         let symbol = needsReview || unclear ? "exclamationmark.triangle" : (model.needsReview(rally) ? nil : "checkmark")
         let note: String
@@ -1310,7 +1349,7 @@ private struct StudioView: View {
         } else { note = board.markedPlayer == nil ? "未选关注选手" : "待判分" }
         return Button { selectRallyRow(rally, in: rowIDs) } label: {
             rallyColumns(String(number), note: note, symbol: symbol,
-                         highlight: HighlightFilter.kind(of: rally, board: board) != nil) { side in
+                         highlight: HighlightFilter.kind(of: rally, board: board) != nil, marks: rally) { side in
                 HStack(spacing: 4) {
                     servicePaddle.opacity(turn?.player == side ? 1 : 0).frame(width: 23)
                     Text(award?.automatic == true ? "?" : "+1")
@@ -1331,10 +1370,11 @@ private struct StudioView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("第\(number)球，发球方：\(server)，得分方：\(winner)，\(note)，\(status)")
-        .help("第\(number)球 · 发球：\(server)（\(turn?.source ?? "待识别")） · 得分：\(winner) · \(note) · \(status) · \(HighlightFilter.kind(of: rally, board: board)?.rawValue ?? "普通回合")")
+        .accessibilityLabel("第\(number)球，发球方：\(server)，得分方：\(winner)，\(note)，\(status)\(mark)")
+        .help("第\(number)球 · 发球：\(server)（\(turn?.source ?? "待识别")） · 得分：\(winner) · \(note) · \(status) · \(HighlightFilter.kind(of: rally, board: board)?.rawValue ?? "普通回合")\(mark)")
         .contextMenu {
             Button("预览回合") { model.preview(rally) }
+            rallyMarkActions(rally)
             highlightReviewActions(rally)
             Divider()
             Button("删除误识别片段", role: .destructive) {
@@ -1346,6 +1386,24 @@ private struct StudioView: View {
                 .disabled(!model.canExportRally(rally))
             Button("仅导出此回合…") { model.requestExport(.combined, ids: [rally.id]) }
                 .disabled(!model.canExportRally(rally) || model.operation != nil)
+        }
+    }
+
+    @ViewBuilder
+    private func rallyMarkActions(_ rally: Rally) -> some View {
+        Menu("回合标记") {
+            Picker("星级", selection: Binding(get: { rally.starRating }, set: { model.setRallyRating($0, for: rally.id) })) {
+                Text("不标星").tag(nil as Int?)
+                ForEach(Rally.starRatings, id: \.self) { rating in
+                    Text("\(rating) 星").tag(Optional(rating))
+                }
+            }
+            Picker("颜色", selection: Binding(get: { rally.labelColor }, set: { model.setRallyLabelColor($0, for: rally.id) })) {
+                Text("无颜色").tag(nil as RallyLabelColor?)
+                ForEach(RallyLabelColor.allCases, id: \.self) { color in
+                    Text(color.rawValue).tag(Optional(color))
+                }
+            }
         }
     }
 
@@ -1402,6 +1460,7 @@ private struct StudioView: View {
                 }
                 .fixedSize()
                 Menu {
+                    rallyMarkActions(rally)
                     highlightReviewActions(rally)
                     Divider()
                     Button("补漏球") { model.insertMissingRally() }.disabled(model.gapForMissingRally == nil)
@@ -1666,6 +1725,9 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
     case suggested = "精彩球候选"
     case all = "全部回合"
     case confirmed = "我确认的精彩球"
+    case starred = "已标星"
+    case fiveStars = "五星回合"
+    case colorMarked = "已标色"
     case serve = "发球得分"
     case receive = "接发抢攻"
     case thirdBall = "第三板抢攻"
@@ -1676,9 +1738,14 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
     var id: Self { self }
 
     func includes(_ rally: Rally, board: Scoreboard) -> Bool {
-        if self == .all { return true }
-        let kind = Self.kind(of: rally, board: board)
-        return self == .suggested ? kind != nil : kind == self
+        switch self {
+        case .all: return true
+        case .starred: return rally.starRating != nil
+        case .fiveStars: return rally.starRating == 5
+        case .colorMarked: return rally.labelColor != nil
+        case .suggested: return Self.kind(of: rally, board: board) != nil
+        default: return Self.kind(of: rally, board: board) == self
+        }
     }
 
     static func kind(of rally: Rally, board: Scoreboard) -> Self? {
@@ -1701,7 +1768,7 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
 }
 
 private func highlightTypePicker(_ selection: Binding<HighlightFilter>) -> some View {
-    Picker("精彩球类型", selection: selection) {
+    Picker("筛选回合", selection: selection) {
         ForEach(HighlightFilter.allCases) { type in
             Text(type.rawValue).tag(type)
         }
@@ -1761,6 +1828,7 @@ private struct ExportClipsPicker: View {
                                     HStack {
                                         Image(systemName: selection.contains(clip.id) ? "checkmark.square.fill" : "square")
                                         Text("第 \(number + 1) 段")
+                                        RallyMarkBadge(rally: clip)
                                         if let type = HighlightFilter.kind(of: clip, board: model.scoreboard) {
                                             Label(type.rawValue, systemImage: "star.fill").font(.caption).foregroundStyle(amberInk)
                                         }
@@ -1773,6 +1841,7 @@ private struct ExportClipsPicker: View {
                                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityHint(clip.markDescription)
                                 .accessibilityAddTraits(selection.contains(clip.id) ? .isSelected : [])
                                 .disabled(!model.canExportRally(clip))
                             }
@@ -2004,6 +2073,97 @@ private struct RallyLoadingView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.black.opacity(0.29), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct RallyMarkControls: View {
+    let rally: Rally
+    let setRating: (Int?) -> Void
+    let setColor: (RallyLabelColor?) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 1) {
+                Text("星级").frame(width: 35, alignment: .leading)
+                ForEach(Rally.starRatings, id: \.self) { rating in
+                    let filled = rating <= (rally.starRating ?? 0)
+                    Button { setRating(rating) } label: {
+                        Image(systemName: filled ? "star.fill" : "star")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(filled ? amberInk : steel)
+                            .frame(width: 25, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .help("设为 \(rating) 星")
+                    .accessibilityLabel("\(rating) 星")
+                    .accessibilityAddTraits(rating == rally.starRating ? .isSelected : [])
+                }
+                clearButton("清除星级", active: rally.starRating != nil) { setRating(nil) }
+            }
+            HStack(spacing: 1) {
+                Text("颜色").frame(width: 35, alignment: .leading)
+                ForEach(RallyLabelColor.allCases, id: \.self) { color in
+                    let selected = color == rally.labelColor
+                    Button { setColor(color) } label: {
+                        Circle().fill(color.swatch)
+                            .overlay { Circle().strokeBorder(accent.opacity(0.2)) }
+                            .overlay {
+                                if selected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 8, weight: .bold)).foregroundStyle(accent)
+                                }
+                            }
+                            .frame(width: 15, height: 15)
+                            .frame(width: 25, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .help(color.rawValue)
+                    .accessibilityLabel(color.rawValue)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+                clearButton("清除颜色", active: rally.labelColor != nil) { setColor(nil) }
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .buttonStyle(.plain)
+    }
+
+    private func clearButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark.circle")
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 25, height: 26)
+                .contentShape(Rectangle())
+        }
+        .disabled(!active)
+        .help(title)
+        .accessibilityLabel(title)
+    }
+}
+
+private struct RallyMarkBadge: View {
+    let rally: Rally
+
+    var body: some View {
+        HStack(spacing: 3) {
+            if let rating = rally.starRating {
+                HStack(spacing: 2) {
+                    Text("\(rating)").monospacedDigit()
+                    Image(systemName: "star.fill").font(.system(size: 8, weight: .semibold))
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(accent)
+                .padding(.horizontal, 4).padding(.vertical, 2)
+                .background(gold, in: Capsule())
+            }
+            if let color = rally.labelColor {
+                Circle().fill(color.swatch)
+                    .overlay { Circle().strokeBorder(accent.opacity(0.2)) }
+                    .frame(width: 8, height: 8)
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -2643,6 +2803,7 @@ private struct RallyEditTimeline: View {
         let startX = rail.x(bounds.start), endX = rail.x(bounds.end)
         let selected = model.selectedID == clip.id
         let step = model.reviewStep(for: clip)
+        let marks = clip.markDescription
         return ZStack(alignment: .topLeading) {
             Button {
                 model.select(clip)
@@ -2654,6 +2815,13 @@ private struct RallyEditTimeline: View {
                             .strokeBorder(selected ? accent : step.tint.opacity(0.62),
                                           style: StrokeStyle(lineWidth: selected ? 1.5 : 1,
                                                              dash: step == .boundaries ? [3, 2] : []))
+                    }
+                    .overlay(alignment: .bottom) {
+                        if let color = clip.labelColor {
+                            Capsule().fill(color.swatch).frame(height: 2)
+                                .padding(.horizontal, 2).padding(.bottom, 1)
+                                .allowsHitTesting(false)
+                        }
                     }
                     .overlay {
                         if endX - startX >= 31 {
@@ -2671,6 +2839,7 @@ private struct RallyEditTimeline: View {
             .frame(width: max(4, endX - startX), height: 20)
             .position(x: (startX + endX) / 2, y: 37)
             .accessibilityLabel("回合 \(preciseTime(model.navigationOffset(at:bounds.start))) 至 \(preciseTime(model.navigationOffset(at:bounds.end)))，\(step.title(for: clip))")
+            .accessibilityHint(marks)
             if selected {
                 if rail.contains(bounds.start) { clipHandle(clip, start: true, at: startX, rail: rail) }
                 if rail.contains(bounds.end) { clipHandle(clip, start: false, at: endX, rail: rail) }

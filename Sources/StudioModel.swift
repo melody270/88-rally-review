@@ -892,7 +892,8 @@ final class StudioModel: ObservableObject {
 
     private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool, visualStarts: Bool) {
         let kept = rallies.filter {
-            $0.keepsTimingOnAnalysis || $0.highlightReview != nil || scoreboard.isConfirmed($0) || scoreboard.isNonPoint($0)
+            $0.keepsTimingOnAnalysis || $0.highlightReview != nil || $0.starRating != nil || $0.labelColor != nil ||
+                scoreboard.isConfirmed($0) || scoreboard.isNonPoint($0)
         }
         let keptIDs = Set(kept.map(\.id))
         var unmatched = rallies.filter { !keptIDs.contains($0.id) }
@@ -1243,6 +1244,8 @@ final class StudioModel: ObservableObject {
         next.boundariesConfirmed = nil
         next.suggestedLossStage = nil
         if next.lossStage == nil { next.lossStage = current.lossStage }
+        if let rating = current.starRating, rating > (next.starRating ?? 0) { next.starRating = rating }
+        if next.labelColor == nil { next.labelColor = current.labelColor }
         recordEdit {
             scoreboard.removeReview(for: current)
             if let earlierAward, !earlierAward.automatic, laterAward?.automatic != false {
@@ -1261,6 +1264,17 @@ final class StudioModel: ObservableObject {
     func reviewHighlight(_ id: UUID, as highlight: Bool?) {
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == id }) else { return }
         recordEdit { rallies[index].highlightReview = highlight }
+    }
+
+    func setRallyRating(_ rating: Int?, for id: UUID) {
+        guard operation == nil, rating.map(Rally.starRatings.contains) ?? true,
+              let index = rallies.firstIndex(where: { $0.id == id }) else { return }
+        recordEdit { rallies[index].starRating = rating }
+    }
+
+    func setRallyLabelColor(_ color: RallyLabelColor?, for id: UUID) {
+        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == id }) else { return }
+        recordEdit { rallies[index].labelColor = color }
     }
 
     func deleteSelection() {

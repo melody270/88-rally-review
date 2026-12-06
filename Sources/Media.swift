@@ -9,6 +9,8 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     let impulseCount: Int
     var isHighlightCandidate = true
     var highlightReview: Bool?
+    var starRating: Int?
+    var labelColor: RallyLabelColor?
     var included = true
     var lastImpact: Double?
     var timingEdited = false
@@ -28,6 +30,7 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     static let minimumLength = 0.15
     static let defaultReactionSeconds = 1.2
     static let reactionOptions = 0.0...3.0
+    static let starRatings = 1...5
     var duration: Double { end - start }
     var endWithoutReaction: Double { max(start, min(end, reactionStart ?? end)) }
     var pointTime: Double {
@@ -58,6 +61,13 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
         reactionStart = endWithoutReaction
         end = seconds
     }
+}
+
+enum RallyLabelColor: String, CaseIterable, Codable, Sendable {
+    case yellow = "黄色"
+    case blue = "蓝色"
+    case green = "绿色"
+    case purple = "紫色"
 }
 
 enum LossStage: String, CaseIterable, Codable, Sendable {
