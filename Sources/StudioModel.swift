@@ -897,8 +897,16 @@ final class StudioModel: ObservableObject {
         let keptIDs = Set(kept.map(\.id))
         var unmatched = rallies.filter { !keptIDs.contains($0.id) }
         let fresh = candidates.filter { candidate in
-            !kept.contains { $0.start <= candidate.pointTime && candidate.pointTime <= $0.end } &&
-                !rejectedRallies.contains { $0.matches(candidate) }
+            !kept.contains { existing in
+                if existing.start <= candidate.pointTime && candidate.pointTime <= existing.end { return true }
+                // A recovered clip can trail a reviewed point with unrelated sound.
+                // Keep the reviewed cut when the candidate covers nearly all of it.
+                guard candidate.softAudioRecovery == true, existing.isBoundaryConfirmed,
+                      abs(existing.start - candidate.start) <= 2,
+                      candidate.end <= existing.end + 4.5 else { return false }
+                let overlap = min(existing.end, candidate.end) - max(existing.start, candidate.start)
+                return overlap >= existing.duration * 0.8
+            } && !rejectedRallies.contains { $0.matches(candidate) }
         }.map { candidate in
             var candidate = candidate
             let nearby = unmatched.indices.filter {

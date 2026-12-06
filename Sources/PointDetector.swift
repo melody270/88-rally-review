@@ -382,7 +382,9 @@ enum PointDetector {
                 let covered = reviewCoverage(detected, scope: scope, signals: signals, movement: movement,
                                              softImpacts: localImpacts)
                 let recovered = recoverVisualGaps(covered, scope: scope, signals: signals, movement: movement)
-                result += splitAtVisualResets(recovered, signals: signals, movement: movement)
+                let complete = recoverAfterPreparation(recovered, signals: signals, movement: movement,
+                                                       softImpacts: localImpacts, scope: scope)
+                result += splitAtVisualResets(complete, signals: signals, movement: movement)
             }
         }
         return result
@@ -429,6 +431,41 @@ enum PointDetector {
             }
         }
         return result.sorted { $0.start < $1.start }
+    }
+
+    // A few sounds before a serve can form a short candidate. When the actual
+    // exchange starts immediately afterwards, move the candidate onto that exchange.
+    private static func recoverAfterPreparation(_ rallies: [Rally], signals: [RallySignal],
+                                                movement: [PlayerMotion], softImpacts: ArraySlice<Double>,
+                                                scope: AnalysisRange) -> [Rally] {
+        rallies.enumerated().map { index, rally in
+            guard rally.softAudioRecovery == true, !rally.visualVerified,
+                  (2...4).contains(rally.impulseCount), rally.duration <= 6.5,
+                  let firstHit = rally.detectedImpacts.first, let lastHit = rally.detectedImpacts.last,
+                  !signals.contains(where: { $0.kind == .crossing && firstHit <= $0.time && $0.time <= rally.end })
+            else { return rally }
+
+            let next = index + 1 < rallies.count ? rallies[index + 1].start : scope.end
+            let nearby = movement[movement.firstIndex(atOrAfter: firstHit, by: \.time)...]
+                .prefix { $0.time < min(next, lastHit + 7.0) }
+            let preparation = nearby.prefix { $0.time <= lastHit + 0.2 }
+            guard !preparation.isEmpty,
+                  preparation.allSatisfy({ $0.near < 0.09 && $0.far < 0.105 }),
+                  let serveSound = softImpacts.first(where: { lastHit + 0.85 < $0 && $0 < lastHit + 3.0 }),
+                  let exchange = nearby.first(where: {
+                      serveSound < $0.time && $0.time < serveSound + 2.6 &&
+                      $0.near >= 0.14 && $0.far >= 0.18
+                  }),
+                  let settled = nearby.first(where: {
+                      exchange.time + 0.6 < $0.time &&
+                      $0.near < 0.11 && $0.far < 0.19
+                  }) else { return rally }
+            let start = max(rally.start, serveSound - 1.4)
+            let end = min(next, settled.time + 0.65)
+            return Rally(start: start, end: end, score: 0, impulseCount: 1,
+                         isHighlightCandidate: false, included: false, lastImpact: serveSound,
+                         detectedImpacts: [serveSound], softAudioRecovery: true, motionEnd: settled.time)
+        }
     }
 
     private static func splitAtVisualResets(_ rallies: [Rally], signals: [RallySignal],
