@@ -381,7 +381,8 @@ enum PointDetector {
                                               activity: activity, softImpacts: localImpacts)
                 let covered = reviewCoverage(detected, scope: scope, signals: signals, movement: movement,
                                              softImpacts: localImpacts)
-                let recovered = recoverVisualGaps(covered, scope: scope, signals: signals, movement: movement)
+                let recovered = recoverVisualGaps(covered, scope: scope, signals: signals,
+                                                  movement: movement, softImpacts: localImpacts)
                 let complete = recoverAfterPreparation(recovered, signals: signals, movement: movement,
                                                        softImpacts: localImpacts, scope: scope)
                 let split = splitAtVisualResets(complete, signals: signals, movement: movement)
@@ -455,7 +456,7 @@ enum PointDetector {
                 if inClip.count <= 1 && !visibleFinish { return nil }
             }
             guard !clip.visualVerified, clip.motionEnd == nil,
-                  (1...5).contains(clip.impulseCount), clip.duration <= 7,
+                  (1...5).contains(clip.impulseCount),
                   let first = clip.detectedImpacts.first, let last = clip.detectedImpacts.last else { return clip }
             let activity = motion(first - 0.35, last + 0.30)
             guard activity.count >= 8 else { return clip }
@@ -469,6 +470,15 @@ enum PointDetector {
             }
             let nearPeak = activity.map(\.near).max() ?? 0
             let farPeak = activity.map(\.far).max() ?? 0
+            let visualFinish = signals.contains { $0.kind == .finish && first <= $0.time && $0.time <= last + 0.40 }
+            if clip.softAudioRecovery == true, passes.isEmpty, !visualFinish,
+               last - first >= 3, nearPeak < 0.065, farPeak < 0.18,
+               zip(clip.detectedImpacts, clip.detectedImpacts.dropFirst()).contains(where: { $1 - $0 >= 1.45 }) {
+                // Scattered sounds over several seconds of weak activity can
+                // span both walking back and preparing to serve.
+                return nil
+            }
+            guard clip.duration <= 7 else { return clip }
             if clip.softAudioRecovery == true, passes.isEmpty, nearPeak < 0.065, farPeak < 0.08,
                let nextHit = softImpacts.first(where: { last + 0.85 < $0 && $0 < last + 3.0 }),
                motion(nextHit, nextHit + 2.6).contains(where: { $0.near >= 0.14 && $0.far >= 0.18 }) {
@@ -476,7 +486,17 @@ enum PointDetector {
                 // only after the next hit. The earlier sounds are preparation.
                 return nil
             }
-            guard !activity.contains(where: bothActive) else { return clip }
+            let activeTogether = activity.count(where: bothActive)
+            if !reciprocal, activeTogether <= 2, activity.contains(where: { $0.near >= 0.18 && $0.far < 0.02 }) {
+                // A foreground walk can create multiple traces in the same direction.
+                return nil
+            }
+            if clip.impulseCount == 2, passes.isEmpty, !visualFinish, activeTogether == 0,
+               nearPeak < 0.025, farPeak < 0.075,
+               !softImpacts.contains(where: { last + 0.10 <= $0 && $0 <= last + 0.30 }) {
+                return nil
+            }
+            guard activeTogether == 0 else { return clip }
             // Several sounds with a static player end are weak evidence even when
             // competing traces appear to reverse around the net.
             if nearPeak < 0.022, clip.impulseCount >= 3 { return nil }
@@ -607,7 +627,8 @@ enum PointDetector {
     }
 
     private static func recoverVisualGaps(_ rallies: [Rally], scope: AnalysisRange,
-                                          signals: [RallySignal], movement: [PlayerMotion]) -> [Rally] {
+                                          signals: [RallySignal], movement: [PlayerMotion],
+                                          softImpacts: ArraySlice<Double>) -> [Rally] {
         guard !movement.isEmpty else { return rallies }
         func motion(from start: Double, to end: Double) -> ArraySlice<PlayerMotion> {
             movement[movement.firstIndex(atOrAfter: start, by: \.time)...].prefix { $0.time <= end }
@@ -659,9 +680,14 @@ enum PointDetector {
         let activity = PlayerActivity(movement, nearFloor: 0.023, farFloor: 0.075)
         for bout in activity.bouts where (1.6...4.2).contains(bout.duration) {
             let active = motion(from: bout.start, to: bout.end)
+            let hits = softImpacts.filter { bout.start - 0.25 <= $0 && $0 <= bout.end + 0.50 }
             guard active.contains(where: { $0.near >= 0.04 }), active.contains(where: { $0.far >= 0.18 }),
                   !active.contains(where: { $0.near > 0.13 || $0.far > 0.40 }),
-                  let after = motion(from: bout.end + 0.25, to: bout.end + 0.85).last, after.far < 0.045 else { continue }
+                  let after = motion(from: bout.end + 0.25, to: bout.end + 0.85).last, after.far < 0.045,
+                  active.count(where: { $0.near >= 0.045 && $0.far >= 0.075 }) >= 4 ||
+                  hits.count >= 2 || hits.contains(where: { $0 <= bout.start + 0.60 }) || ordered.contains(where: {
+                      $0.kind != .serve && bout.end - 1.25 <= $0.time && $0.time <= bout.end + 0.55
+                  }) else { continue }
             recover(from: bout.start, through: bout.end, lead: 1.8, tail: 1.2)
         }
         return result
