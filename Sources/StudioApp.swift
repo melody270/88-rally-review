@@ -1422,12 +1422,15 @@ private struct StudioView: View {
         let previous = model.adjacentRally(offset: -1)
         let next = model.adjacentRally(offset: 1)
         return VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 5) {
-                HStack(spacing: 5) {
+            VStack(spacing: 4) {
+                HStack(spacing: 6) {
                     if let number = model.visibleRallies.firstIndex(where: { $0.id == rally.id }) {
                         Text("第\(number + 1)球").font(.headline).foregroundStyle(accent)
                             .fixedSize()
                     }
+                    RallyStarRating(rating: rally.starRating) { model.setRallyRating($0, for: rally.id) }
+                        .background(canvas, in: RoundedRectangle(cornerRadius: 5))
+                    Spacer(minLength: 3)
                     if model.clipMode == .allRallies, model.reviewStep(for: rally) == .boundaries {
                         Button { model.confirmBoundaries(for: rally) } label: {
                             Text("确认完整").font(.caption.weight(.semibold))
@@ -1439,39 +1442,41 @@ private struct StudioView: View {
                         .help("确认发球到结束都在片段内")
                     }
                 }
-                Spacer(minLength: 3)
-                HStack(spacing: 4) {
-                    Button { if let previous { model.select(previous) } } label: {
-                        RallyControlLabel(title: "上一球", symbol: "backward.end.fill")
-                            .frame(minWidth: 29)
+                HStack(spacing: 5) {
+                    Spacer(minLength: 0)
+                    HStack(spacing: 4) {
+                        Button { if let previous { model.select(previous) } } label: {
+                            RallyControlLabel(title: "上一球", symbol: "backward.end.fill")
+                                .frame(minWidth: 29)
+                        }
+                        .disabled(previous == nil).accessibilityLabel("上一球").help("上一球")
+                        Button { model.preview(rally) } label: {
+                            RallyControlLabel(title: "播放", symbol: "play.fill")
+                                .frame(minWidth: 29)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!model.playbackReady).accessibilityLabel("预览本球").help("预览本球")
+                        Button { if let next { model.select(next) } } label: {
+                            RallyControlLabel(title: "下一球", symbol: "forward.end.fill")
+                                .frame(minWidth: 29)
+                        }
+                        .disabled(next == nil).accessibilityLabel("下一球").help("下一球")
                     }
-                    .disabled(previous == nil).accessibilityLabel("上一球").help("上一球")
-                    Button { model.preview(rally) } label: {
-                        RallyControlLabel(title: "播放", symbol: "play.fill")
-                            .frame(minWidth: 29)
+                    .fixedSize()
+                    Menu {
+                        rallyMarkActions(rally)
+                        highlightReviewActions(rally)
+                        Divider()
+                        Button("补漏球") { model.insertMissingRally() }.disabled(model.gapForMissingRally == nil)
+                        Button("合并下一段") { model.mergeSelectionWithNext() }.disabled(!model.canMergeSelection)
+                        Divider()
+                        Button("删除本段", role: .destructive) { model.deleteSelection() }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .accessibilityLabel("片段操作")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!model.playbackReady).accessibilityLabel("预览本球").help("预览本球")
-                    Button { if let next { model.select(next) } } label: {
-                        RallyControlLabel(title: "下一球", symbol: "forward.end.fill")
-                            .frame(minWidth: 29)
-                    }
-                    .disabled(next == nil).accessibilityLabel("下一球").help("下一球")
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 }
-                .fixedSize()
-                Menu {
-                    rallyMarkActions(rally)
-                    highlightReviewActions(rally)
-                    Divider()
-                    Button("补漏球") { model.insertMissingRally() }.disabled(model.gapForMissingRally == nil)
-                    Button("合并下一段") { model.mergeSelectionWithNext() }.disabled(!model.canMergeSelection)
-                    Divider()
-                    Button("删除本段", role: .destructive) { model.deleteSelection() }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .accessibilityLabel("片段操作")
-                }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             }.controlSize(.small)
             if model.clipMode == .allRallies {
                 Divider()
@@ -2076,6 +2081,31 @@ private struct RallyLoadingView: View {
     }
 }
 
+private struct RallyStarRating: View {
+    let rating: Int?
+    let setRating: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 1) {
+            ForEach(Rally.starRatings, id: \.self) { value in
+                let filled = value <= (rating ?? 0)
+                Button { setRating(value) } label: {
+                    Image(systemName: filled ? "star.fill" : "star")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(filled ? amberInk : steel)
+                        .frame(width: 25, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .help("设为 \(value) 星")
+                .accessibilityLabel("\(value) 星")
+                .accessibilityAddTraits(value == rating ? .isSelected : [])
+            }
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+}
+
 private struct RallyMarkControls: View {
     let rally: Rally
     let setRating: (Int?) -> Void
@@ -2085,19 +2115,7 @@ private struct RallyMarkControls: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 1) {
                 Text("星级").frame(width: 35, alignment: .leading)
-                ForEach(Rally.starRatings, id: \.self) { rating in
-                    let filled = rating <= (rally.starRating ?? 0)
-                    Button { setRating(rating) } label: {
-                        Image(systemName: filled ? "star.fill" : "star")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(filled ? amberInk : steel)
-                            .frame(width: 25, height: 26)
-                            .contentShape(Rectangle())
-                    }
-                    .help("设为 \(rating) 星")
-                    .accessibilityLabel("\(rating) 星")
-                    .accessibilityAddTraits(rating == rally.starRating ? .isSelected : [])
-                }
+                RallyStarRating(rating: rally.starRating) { setRating($0) }
                 clearButton("清除星级", active: rally.starRating != nil) { setRating(nil) }
             }
             HStack(spacing: 1) {
@@ -2637,8 +2655,7 @@ private struct RallyEditTimeline: View {
                     .accessibilityLabel("时间轴缩放")
                     .help("滑动缩放，也可以在时间轴上捏合")
                 Image(systemName: "plus.magnifyingglass").accessibilityHidden(true)
-                Button("本局") { model.timelineWindow = nil }
-                    .help("在时间轴显示整局")
+                gameControl
                 Button("定位回合") {
                     guard let clip = model.selection else { return }
                     setWindow(span: clip.duration + 1.6, around: model.navigationOffset(at:(clip.start + clip.end) / 2))
@@ -2713,6 +2730,37 @@ private struct RallyEditTimeline: View {
         .onChange(of: model.selectedID) { _, id in
             if let activeScore, activeScore != id.map({ .rally($0) }) { self.activeScore = nil }
         }
+    }
+
+    private var gameControl: some View {
+        let games = model.selectedGames
+        let title = "第\(model.selectedGameNumber(at: model.reviewGame.start))局"
+        return Group {
+            if games.count > 1 {
+                Menu {
+                    ForEach(Array(games.enumerated()), id: \.element.id) { index, game in
+                        let name = "第\(index + 1)局"
+                        Button { model.showReviewGame(game.id) } label: {
+                            if game.id == model.reviewGame.id {
+                                Label(name, systemImage: "checkmark")
+                            } else {
+                                Text(name)
+                            }
+                        }
+                    }
+                } label: {
+                    Text(title)
+                } primaryAction: {
+                    model.timelineWindow = nil
+                }
+                .menuStyle(.borderedButton)
+                .help("点局名显示整局，点箭头切换分局")
+            } else {
+                Button(title) { model.timelineWindow = nil }
+                    .help("在时间轴显示整局")
+            }
+        }
+        .fixedSize()
     }
 
     private var minimumSpan: Double { min(model.navigationDuration, max(0.5, model.frameStep * 12)) }

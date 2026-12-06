@@ -497,6 +497,8 @@ final class StudioModel: ObservableObject {
 
     func showReviewGame(_ start: Double) {
         guard let game = selectedGames.first(where: { $0.id == start }) else { return }
+        timelineWindow = nil
+        guard game.id != reviewGameStart else { return }
         reviewGameStart = game.id
         if let first = rallies(in: game).first { select(first) } else { selectedID = nil; seek(to: selectedSpans(for: game).first?.start ?? game.start) }
     }

@@ -97,12 +97,21 @@ enum ReviewStroke: String, Codable, CaseIterable {
     case serve = "① 发球", receive = "② 接发球", third = "③ 第三板", fourth = "④ 第四板", later = "⑤ 第五板及以后"
     case opponentServe = "对方发球失误", opponentError = "对方自行失误", unclear = "无法判断"
 
+    private static let receiveAttacked = "接发过长或冒高，被抢攻"
+
     static func stages(won: Bool) -> [Self] {
         [.serve, .receive, .third, .fourth, .later] + (won ? [.opponentServe, .opponentError] : []) + [.unclear]
     }
 
     static func sceneLabel(_ scene: String) -> String {
-        scene == "只记拍次" ? "场景不确定" : scene
+        scene == "只记拍次" ? "场景不确定" : canonicalScenario(scene)
+    }
+
+    static func canonicalScenario(_ scene: String) -> String {
+        switch scene {
+        case "接发冒高被扣杀", "接发偏长被抢攻": receiveAttacked
+        default: scene
+        }
     }
 
     func scenarios(won: Bool) -> [String] {
@@ -112,7 +121,7 @@ enum ReviewStroke: String, Codable, CaseIterable {
             choices = won ? ["对方接发下网", "对方接发出界", "对方漏接发球"] : ["发球下网", "发球出台", "发球违例", "发球被抢攻得分"]
         case .receive:
             choices = won ? ["摆短得分", "劈长得分", "挑打得分", "拧拉得分", "接发抢拉得分", "对方第三板抢攻失误"] :
-                ["接发下网", "接发出界", "漏接发球", "接发冒高被扣杀", "接发偏长被抢攻"]
+                ["接发下网", "接发出界", "漏接发球", Self.receiveAttacked]
         case .third, .fourth, .later:
             choices = won ? ["拉球得分", "攻球得分", "搓球得分", "防守得分"] + (self == .third ? ["对方第四板拉球失误"] : []) :
                 ["拉球失误", "攻球失误", "搓球失误", "防守失误", "被对方直接打穿"]
@@ -138,7 +147,7 @@ struct StrokeReview: Codable, Equatable {
     var scenario: String?
     func complete(won: Bool) -> Bool {
         let choices = stroke.scenarios(won: won)
-        return choices.isEmpty || scenario.map(choices.contains) == true
+        return choices.isEmpty || scenario.map { choices.contains(ReviewStroke.canonicalScenario($0)) } == true
     }
 }
 

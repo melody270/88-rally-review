@@ -125,7 +125,8 @@ struct MatchAnalysis {
                         review = StrokeReview(stroke: .from(stage), scenario: nil)
                     }
                     guard let review, review.stroke != .unclear else { continue }
-                    let technique = Technique(stage: review.stroke, scene: review.scenario == "只记拍次" ? nil : review.scenario)
+                    let scene = review.scenario.map(ReviewStroke.canonicalScenario)
+                    let technique = Technique(stage: review.stroke, scene: scene == "只记拍次" ? nil : scene)
                     if won { gameTechniques[id,default: [:]][side,default:Player()].wins[technique,default:0] += 1 }
                     else { gameTechniques[id,default: [:]][side,default:Player()].losses[technique,default:0] += 1 }
                     if won { players[side, default: Player()].wins[technique, default: 0] += 1 }
