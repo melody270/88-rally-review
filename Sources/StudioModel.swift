@@ -421,6 +421,30 @@ final class StudioModel: ObservableObject {
         status = ""
     }
 
+    var gameAtPlayhead: GameMark {
+        scoreboard.games.last { $0.start <= position } ?? scoreboard.games[0]
+    }
+
+    func setOpeningServe(_ server: MatchSide?) {
+        let game = gameAtPlayhead
+        guard page == .markGames, operation == nil,
+              let index = scoreboard.games.firstIndex(where: { $0.id == game.id }),
+              selectedSpans(for: game).contains(where: { $0.start <= position && position < $0.end }) else { return }
+        recordEdit {
+            scoreboard.games[index].openingServeTime = server == nil ? nil : position
+            scoreboard.games[index].openingServer = server
+        }
+    }
+
+    private var detectionRanges: [AnalysisRange] {
+        scoreboard.games.flatMap { game in
+            selectedSpans(for: game).compactMap { span in
+                let start = max(span.start, game.openingServeTime ?? span.start)
+                return start < span.end ? AnalysisRange(start: start, end: span.end) : nil
+            }
+        }
+    }
+
     func addGameMark() {
         guard page == .markGames, canMarkGame else { return }
         let start = (position * 100).rounded(.down) / 100
@@ -561,13 +585,13 @@ final class StudioModel: ObservableObject {
                 }
             }
         }
-        let scopes = analysisScopes(duration: duration, ranges: analysisRanges, gameStarts: scoreboard.gameStarts)
+        let scopes = analysisScopes(duration: duration, ranges: detectionRanges, gameStarts: scoreboard.gameStarts)
             .filter { range.start <= $0.start && $0.end <= range.end }
         let gaps = scopes.flatMap { scope -> [AnalysisRange] in
             var result: [AnalysisRange] = []
             var cursor = scope.start
             for clip in active where clip.start < scope.end && clip.end > scope.start {
-                if clip.start - cursor >= 8 { result.append(AnalysisRange(start: cursor, end: clip.start)) }
+                if clip.start - cursor >= (cursor == scope.start ? 4 : 8) { result.append(AnalysisRange(start: cursor, end: clip.start)) }
                 cursor = max(cursor, min(scope.end, clip.end))
             }
             if scope.end - cursor >= 8 { result.append(AnalysisRange(start: cursor, end: scope.end)) }
@@ -832,7 +856,8 @@ final class StudioModel: ObservableObject {
         let length = duration
         let setting = sensitivity
         let gap = rallyGap
-        let ranges = analysisRanges
+        let ranges = detectionRanges
+        guard !ranges.isEmpty else { return }
         let gameStarts = scoreboard.gameStarts
         let table = useVideoForRallies ? scoringTable : nil
         let turns = scoreboard.turns
@@ -873,8 +898,11 @@ final class StudioModel: ObservableObject {
     }
 
     private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool, visualStarts: Bool) {
-        let kept = rallies.filter(\.keepsTimingOnAnalysis)
-        var unmatched = rallies.filter { !$0.keepsTimingOnAnalysis }
+        let kept = rallies.filter {
+            $0.keepsTimingOnAnalysis || scoreboard.isConfirmed($0) || scoreboard.isNonPoint($0)
+        }
+        let keptIDs = Set(kept.map(\.id))
+        var unmatched = rallies.filter { !keptIDs.contains($0.id) }
         let fresh = candidates.filter { candidate in
             !kept.contains { $0.start <= candidate.pointTime && candidate.pointTime <= $0.end } &&
                 !rejectedRallies.contains { $0.matches(candidate) }
@@ -903,7 +931,7 @@ final class StudioModel: ObservableObject {
         let scopedEnds = analysisScopes(duration: duration, ranges: analysisRanges, gameStarts: scoreboard.gameStarts)
         let ordered = (kept + fresh).sorted { $0.start < $1.start }
         let adjusted = ordered.enumerated().map { index, item in
-            guard !item.keepsTimingOnAnalysis else { return item }
+            guard !keptIDs.contains(item.id) else { return item }
             let next = index + 1 < ordered.count ? ordered[index + 1].start : duration
             var rally = item
             let limit = reactionLimit(for: rally, nextStart: next, scopes: scopedEnds)
@@ -912,7 +940,7 @@ final class StudioModel: ObservableObject {
         }
         recordEdit {
             for old in unmatched { scoreboard.removeReview(for: old) }
-            for clip in adjusted where !clip.keepsTimingOnAnalysis { scoreboard.updateReviewTime(for: clip) }
+            for clip in adjusted where !keptIDs.contains(clip.id) { scoreboard.updateReviewTime(for: clip) }
             rallies = adjusted
             if selection == nil { selectedID = rallies.first?.id }
             if let selection { reviewGameStart = scoreboard.gameID(at: selection.pointTime) }

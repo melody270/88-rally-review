@@ -712,6 +712,17 @@ private struct StudioView: View {
                 .background(gold.opacity(0.24),in:RoundedRectangle(cornerRadius:7))
             }
             Divider()
+            Menu {
+                Button(model.scoreboard.leftName + "先发") { model.setOpeningServe(.left) }
+                Button(model.scoreboard.rightName + "先发") { model.setOpeningServe(.right) }
+                if model.gameAtPlayhead.openingServeTime != nil {
+                    Button("清除第一球标记") { model.setOpeningServe(nil) }
+                }
+            } label: {
+                Label("将播放点标为本局第一球", systemImage: "flag.fill")
+            }
+            Text("拖黄线到抛球前，再选择谁先发。")
+                .font(.caption).foregroundStyle(.secondary)
             gameStep(3,"点局名回看，再确认")
             ScrollView {
                 VStack(spacing: 7) {
@@ -724,6 +735,10 @@ private struct StudioView: View {
                             } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("第 \(index + 1) 局").font(.callout.weight(.semibold))
+                                    if let time = game.openingServeTime, let server = game.openingServer {
+                                        Text("第一球 \(formatTime(time)) · \(server == .left ? model.scoreboard.leftName : model.scoreboard.rightName)先发")
+                                            .font(.caption).foregroundStyle(accent)
+                                    }
                                     Text(spans.map { "\(formatTime($0.start)) – \(formatTime($0.end))" }.joined(separator:"、"))
                                         .monospacedDigit().font(.caption).foregroundStyle(.secondary)
                                 }
@@ -1862,9 +1877,28 @@ private struct GameAuditPanel: View {
                         Button(formatTime(model.navigationOffset(at:rally.start)) + " – " + formatTime(model.navigationOffset(at:rally.end))) { model.select(rally); dismiss() }
                     }
                 }
+                if game.openingServer != nil {
+                    let clips = model.rallies(in: game).filter { !$0.excludedAsDuplicate && !model.scoreboard.isNonPoint($0) }
+                    let observed = model.scoreboard.serviceTurns(in: clips)
+                    let expected = model.scoreboard.serviceTurns(in: clips, useObservedServers: false)
+                    let conflicts = clips.filter { clip in
+                        guard let actual = observed[clip.id], let planned = expected[clip.id] else { return false }
+                        return actual.player != planned.player
+                    }
+                    if !conflicts.isEmpty {
+                        Divider()
+                        Text("发球轮次待核对").font(.subheadline.weight(.semibold))
+                        ForEach(conflicts) { clip in
+                            Button("回看 " + formatTime(model.navigationOffset(at: clip.start))) {
+                                model.select(clip)
+                                dismiss()
+                            }
+                        }
+                    }
+                }
                 if !audit.gaps.isEmpty {
                     Divider()
-                    Text("可以回看的长空档").font(.subheadline.weight(.semibold))
+                    Text("可能漏球的空档").font(.subheadline.weight(.semibold))
                     ForEach(audit.gaps) { gap in
                         Button(formatTime(gap.start) + " – " + formatTime(gap.end)) {
                             model.playPreview(from: gap.start, to: gap.end)

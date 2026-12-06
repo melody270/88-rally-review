@@ -181,6 +181,8 @@ struct PlayerProfile: Equatable, Codable, Sendable {
 struct GameMark: Identifiable, Equatable, Codable, Sendable {
     let start: Double
     var expected: GamePoints?
+    var openingServeTime: Double?
+    var openingServer: MatchSide?
     var id: Double { start }
 }
 
@@ -298,7 +300,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
     }
 
     // Work on a single game's rallies, using the score BEFORE each point.
-    func serviceTurns(in rallies: [Rally]) -> [UUID: ServiceTurn] {
+    func serviceTurns(in rallies: [Rally], useObservedServers: Bool = true) -> [UUID: ServiceTurn] {
         var turns: [UUID: ServiceTurn] = [:]
         guard let first = rallies.first else { return turns }
         var score = score(at: first.start)
@@ -312,7 +314,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
             let reversed = (score.left >= 10 && score.right >= 10 ? total - 20 : total / 2) % 2 == 1
             let swapped = swapsEnds(at: rally.start, score: score)
             let direct = rally.serverOverride ?? rally.observedServeSide.map { swapped ? $0.opposite : $0 }
-            if let direct {
+            if useObservedServers, let direct {
                 turns[rally.id] = ServiceTurn(player: direct, source: rally.serverOverride != nil ? "手动确认" : (rally.serveFramesReviewed == true ? "画面核对" : "画面识别"))
                 if reliableCount { anchors.insert(reversed ? direct.opposite : direct) }
             }
@@ -322,7 +324,8 @@ struct Scoreboard: Equatable, Codable, Sendable {
                 if award.winner == .left { score.left += 1 } else { score.right += 1 }
             } else { reliableCount = false }
         }
-        if anchors.count == 1, let opener = anchors.first {
+        let markedOpener = games.last { $0.start <= first.pointTime }?.openingServer
+        if let opener = markedOpener ?? (anchors.count == 1 ? anchors.first : nil) {
             for (id, reversed) in parity where turns[id] == nil {
                 turns[id] = ServiceTurn(player: reversed ? opener.opposite : opener, source: "按比分推算")
             }
