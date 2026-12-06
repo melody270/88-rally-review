@@ -126,6 +126,7 @@ private struct StudioView: View {
     @AppStorage("showRallyTechniqueColumn") private var showRallyTechniqueColumn = false
     @State private var showingDetectionSettings = false
     @State private var showingExportPicker = false
+    @State private var editingPointReason: UUID?
     @State private var showingProfiles = false
     @State private var queuedExport: (ExportMode, Set<UUID>)?
 
@@ -1072,6 +1073,7 @@ private struct StudioView: View {
                                 }
                                 Toggle("列表显示得失分点", isOn: $showRallyTechniqueColumn)
                                 Toggle("完成后自动下一球", isOn: $model.autoAdvanceReview)
+                                Toggle("逐球记录得失分原因", isOn: $model.reviewPointReasons)
                                 if let review {
                                     Button("生成本局判分建议") { showingDetectionSettings = false; model.requestTableCalibration(game: model.reviewGame) }
                                         .disabled(review.pending.isEmpty && !review.pendingBoundaries.contains { !model.scoreboard.isConfirmed($0) })
@@ -1350,7 +1352,7 @@ private struct StudioView: View {
                 note = prefix + play.rawValue
             } else if player != award.winner, let stage = rally.lossStage {
                 note = prefix + stage.rawValue
-            } else { note = prefix + "待标" }
+            } else { note = prefix + "未记原因" }
         } else { note = board.markedPlayer == nil ? "未选关注选手" : "待判分" }
         return Button { selectRallyRow(rally, in: rowIDs) } label: {
             rallyColumns(String(number), note: note, symbol: symbol,
@@ -1548,13 +1550,20 @@ private struct StudioView: View {
                     Menu("更改") { nonPointOptions(rally, allowRestore: true) }
                         .fixedSize()
                 }
-            case .winner, .lossStage, .complete:
-                if step == .winner { RallyScoreActions(model: model, rally: rally) }
-                if step != .winner, let award = model.scoreboard.award(for: rally) {
-                    if let player = model.scoreboard.markedPlayer {
-                        strokeEditor(rally, award: award, player: player)
+            case .winner:
+                RallyScoreActions(model: model, rally: rally)
+            case .lossStage, .complete:
+                if let award = model.scoreboard.award(for: rally) {
+                    if step == .lossStage {
+                        pointReasonEditor(rally, award: award)
                     } else {
-                        lossStageEditor(rally)
+                        let player = model.scoreboard.markedPlayer
+                        let saved = player.flatMap { award.strokeReviews?[$0.rawValue] }
+                        let title = saved != nil || rally.lossStage != nil ? "查看或修改原因" : "补记得失分原因"
+                        DisclosureGroup(title, isExpanded: Binding(get: { editingPointReason == rally.id },
+                                                                   set: { editingPointReason = $0 ? rally.id : nil })) {
+                            pointReasonEditor(rally, award: award).padding(.top, 5)
+                        }
                     }
                 }
             }
@@ -1578,6 +1587,14 @@ private struct StudioView: View {
                             restore: allowRestore ? { model.setNonPoint(rally, ignored: false) } : nil)
     }
 
+    @ViewBuilder private func pointReasonEditor(_ rally: Rally, award: PointAward) -> some View {
+        if let player = model.scoreboard.markedPlayer {
+            strokeEditor(rally, award: award, player: player)
+        } else {
+            lossStageEditor(rally)
+        }
+    }
+
     private func strokeEditor(_ rally: Rally, award: PointAward, player: MatchSide) -> some View {
         let won = award.winner == player
         let entry = award.strokeReviews?[player.rawValue]
@@ -1585,7 +1602,8 @@ private struct StudioView: View {
         let previousStage = won ? nil : rally.lossStage.map(ReviewStroke.from)
         let stage = entry?.stroke ?? previousStage
         return VStack(alignment: .leading, spacing: 6) {
-            Text(name + (won ? "得分点" : "失分点")).font(.subheadline.weight(.semibold)).foregroundStyle(accent)
+            Text(name + (stage == nil ? (won ? "在哪一板拿分？" : "在哪一板丢分？") : (won ? "这球怎么拿分的？" : "这球怎么丢分的？")))
+                .font(.subheadline.weight(.semibold)).foregroundStyle(accent)
             if let stage {
                 HStack {
                     Menu(stage.rawValue) {
@@ -1594,7 +1612,7 @@ private struct StudioView: View {
                         }
                     }.fixedSize()
                     if !stage.scenarios(won: won).isEmpty {
-                        Menu(entry?.scenario.map(ReviewStroke.sceneLabel) ?? "选择场景") {
+                        Menu(entry?.scenario.map(ReviewStroke.sceneLabel) ?? "选一个原因") {
                             ForEach(stage.scenarios(won: won), id: \.self) { scene in
                                 Button(ReviewStroke.sceneLabel(scene)) { model.reviewStroke(stage, scenario: scene, for: rally) }
                             }
@@ -1630,7 +1648,7 @@ private struct StudioView: View {
                     Button("修改拍次") { model.setLossStage(nil, for: rally) }
                 }
             } else {
-                Text("③ \(other)在哪一拍失分？").font(.headline)
+                Text("\(other)在哪一拍丢分？").font(.subheadline.weight(.semibold))
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 3), spacing: 5) {
                     ForEach(LossStage.allCases, id: \.self) { choice in
                         Button { model.setLossStage(choice, for: rally) } label: {
@@ -1638,8 +1656,6 @@ private struct StudioView: View {
                         }
                     }
                 }
-                Text(model.autoAdvanceReview ? "选一项，完成后自动到下一球。" : "选一项即可完成本球核对。")
-                    .foregroundStyle(.secondary)
             }
             if let suggestion = rally.suggestedLossStage, rally.lossStage == nil {
                 Button("采用建议：\(suggestion.rawValue)") { model.setLossStage(suggestion, for: rally) }

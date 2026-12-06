@@ -234,6 +234,7 @@ struct StudioSmoke {
               model.scoreboard.score(at: 10) == MatchScore(left: 6, right: 4), model.editorPane == .rallies else {
             throw StateError("a detected winner stays in game review without changing the confirmed score")
         }
+        model.reviewPointReasons = true
         model.markWinner(suggestion.winner, for: rawRally)
         guard model.audit(for: model.reviewGame).pending.isEmpty,
               model.audit(for: model.reviewGame).pendingLoss.map(\.id) == [rawRally.id],
@@ -432,6 +433,14 @@ struct StudioSmoke {
         model.startRallyReview()
         model.confirmBoundaries(for: first)
         model.markWinner(.left, for: first)
+        guard model.selection?.id == second.id, model.rallies.first.map(model.reviewStep(for:)) == .complete,
+              model.scoreboard.award(for: first)?.winner == .left, model.rallies.first?.lossStage == nil else {
+            throw StateError("score review advances without requiring a reason")
+        }
+        model.undoEdit()
+        model.reviewPointReasons = true
+        model.select(first)
+        model.markWinner(.left, for: first)
         guard model.selection?.id == first.id, model.selection.map(model.reviewStep(for:)) == .lossStage else {
             throw StateError("review starts from the earliest candidate and waits for all three checks")
         }
@@ -513,6 +522,7 @@ struct StudioSmoke {
         model.setPlayerProfiles(left: PlayerProfile(), right: profile, match: match)
         model.setLossStage(.third, for: rally)
         model.autoAdvanceReview = false
+        model.reviewPointReasons = true
         model.reactionSeconds = 1.8
         model.useVisualServeDetection = true
         model.toggle(rally.id)
@@ -530,7 +540,7 @@ struct StudioSmoke {
               reopened.rallies == model.rallies, reopened.scoreboard == model.scoreboard,
               reopened.crop == model.crop, reopened.selection?.id == rally.id, reopened.selection?.lossStage == .third,
               reopened.selection?.isBoundaryConfirmed == true,
-              !reopened.autoAdvanceReview,
+              !reopened.autoAdvanceReview, reopened.reviewPointReasons,
               reopened.playbackRate == 1.5, reopened.reactionSeconds == 1.8, reopened.useVisualServeDetection,
               reopened.scoreboard.rightProfile == profile, reopened.scoreboard.matchDetails == match,
               reopened.timelineWindow == model.timelineWindow, abs(reopened.position - cue) < 0.1 else {
@@ -572,6 +582,7 @@ struct StudioSmoke {
               let second = model.rallies(in: games[1]).first, first.end <= 5, second.start >= 5 else {
             throw StateError("analysis divides the recorded games by their marked start")
         }
+        model.reviewPointReasons = true
         model.showReviewGame(games[1].id)
         guard model.visibleRallies.map(\.id) == [second.id] else { throw StateError("game-specific clip list") }
         model.confirmBoundaries(for: first)
