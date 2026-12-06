@@ -384,7 +384,9 @@ enum PointDetector {
                 let recovered = recoverVisualGaps(covered, scope: scope, signals: signals, movement: movement)
                 let complete = recoverAfterPreparation(recovered, signals: signals, movement: movement,
                                                        softImpacts: localImpacts, scope: scope)
-                result += splitAtVisualResets(complete, signals: signals, movement: movement)
+                let split = splitAtVisualResets(complete, signals: signals, movement: movement)
+                result += checkUnverifiedCuts(split, scope: scope, signals: signals,
+                                              movement: movement, softImpacts: localImpacts)
             }
         }
         return result
@@ -431,6 +433,94 @@ enum PointDetector {
             }
         }
         return result.sorted { $0.start < $1.start }
+    }
+
+    private static func checkUnverifiedCuts(_ rallies: [Rally], scope: AnalysisRange,
+                                            signals: [RallySignal], movement: [PlayerMotion],
+                                            softImpacts: ArraySlice<Double>) -> [Rally] {
+        guard !movement.isEmpty else { return rallies }
+        func motion(_ start: Double, _ end: Double) -> ArraySlice<PlayerMotion> {
+            movement[movement.firstIndex(atOrAfter: start, by: \.time)...].prefix { $0.time <= end }
+        }
+        func bothActive(_ sample: PlayerMotion) -> Bool {
+            sample.near >= 0.018 && sample.far >= 0.065
+        }
+
+        let crossings = signals.filter { $0.kind == .crossing }.sorted { $0.time < $1.time }
+        var checked: [Rally] = rallies.enumerated().compactMap { index, clip in
+            if clip.impulseCount == 0, clip.softAudioRecovery == true, !clip.visualVerified, index > 0,
+               abs(clip.start - rallies[index - 1].end) < 0.08 {
+                let inClip = softImpacts.filter { clip.start <= $0 && $0 <= clip.end }
+                let visibleFinish = signals.contains { $0.kind == .finish && clip.start < $0.time && $0.time < clip.end }
+                if inClip.count <= 1 && !visibleFinish { return nil }
+            }
+            guard !clip.visualVerified, clip.motionEnd == nil,
+                  (1...5).contains(clip.impulseCount), clip.duration <= 7,
+                  let first = clip.detectedImpacts.first, let last = clip.detectedImpacts.last else { return clip }
+            let activity = motion(first - 0.35, last + 0.30)
+            guard activity.count >= 8 else { return clip }
+            let passes = crossings[crossings.firstIndex(atOrAfter: first - 0.45, by: \.time)...]
+                .prefix { $0.time <= last + 0.40 }
+            let reciprocal = passes.contains { pass in
+                passes.contains { other in
+                    let dt = other.time - pass.time
+                    return (0.23...1.25).contains(dt) && other.fromSide != pass.fromSide
+                }
+            }
+            let nearPeak = activity.map(\.near).max() ?? 0
+            let farPeak = activity.map(\.far).max() ?? 0
+            if clip.softAudioRecovery == true, passes.isEmpty, nearPeak < 0.065, farPeak < 0.08,
+               let nextHit = softImpacts.first(where: { last + 0.85 < $0 && $0 < last + 3.0 }),
+               motion(nextHit, nextHit + 2.6).contains(where: { $0.near >= 0.14 && $0.far >= 0.18 }) {
+                // The players stay quiet through these sounds and both engage
+                // only after the next hit. The earlier sounds are preparation.
+                return nil
+            }
+            guard !activity.contains(where: bothActive) else { return clip }
+            // Several sounds with a static player end are weak evidence even when
+            // competing traces appear to reverse around the net.
+            if nearPeak < 0.022, clip.impulseCount >= 3 { return nil }
+            guard !reciprocal else { return clip }
+            let obstruction = motion(clip.start, clip.end).contains { max($0.near, $0.far) > 0.55 }
+            if farPeak < 0.05 || obstruction { return nil }
+            var candidate = clip
+            candidate.softAudioRecovery = true
+            return candidate
+        }
+
+        // Recover exchanges where the visible two-player motion precedes the
+        // reliable impact envelope, especially with a quiet or obscured ball.
+        let sounds = Array(softImpacts)
+        let activity = PlayerActivity(movement, nearFloor: 0.023, farFloor: 0.075)
+        for bout in activity.bouts where (1.75...5.2).contains(bout.duration) {
+            let samples = motion(bout.start, bout.end)
+            guard samples.filter(bothActive).count >= 12,
+                  samples.contains(where: { $0.near >= 0.04 }),
+                  samples.contains(where: { $0.far >= 0.18 }),
+                  !samples.contains(where: { $0.near > 0.22 || $0.far > 0.42 }) else { continue }
+            let supportEnd = bout.end + 1.05
+            let hits = sounds[sounds.firstIndex(atOrAfter: bout.start - 0.35, by: \.self)...]
+                .prefix { $0 <= supportEnd }
+            let passes = crossings[crossings.firstIndex(atOrAfter: bout.start, by: \.time)...]
+                .prefix { $0.time <= supportEnd }
+            guard passes.contains(where: { pass in
+                passes.contains { other in other.time - pass.time >= 0.32 }
+            }) || hits.count >= 2 else { continue }
+
+            var index = checked.firstIndex { $0.end > bout.start } ?? checked.endIndex
+            if index < checked.count, checked[index].end <= bout.start + 0.30,
+               checked[index].pointTime < bout.start - 0.35 { index += 1 }
+            let previousEnd = index > 0 ? checked[index - 1].end : scope.start
+            let nextStart = index < checked.count ? checked[index].start : scope.end
+            guard nextStart - previousEnd >= 6, bout.end <= nextStart else { continue }
+            let start = max(previousEnd, bout.start - 0.85)
+            let end = min(nextStart, bout.end + 1.15)
+            let candidate = Rally(start: start, end: end, score: 0, impulseCount: 0,
+                                  isHighlightCandidate: false, included: false,
+                                  softAudioRecovery: true, motionEnd: bout.end)
+            checked.insert(candidate, at: index)
+        }
+        return checked
     }
 
     // A few sounds before a serve can form a short candidate. When the actual
