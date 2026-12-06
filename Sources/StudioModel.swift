@@ -996,6 +996,15 @@ final class StudioModel: ObservableObject {
         }
     }
 
+    func setIncluded(_ included: Bool, ids: Set<UUID>) {
+        guard operation == nil else { return }
+        recordEdit {
+            for index in rallies.indices where ids.contains(rallies[index].id) && canExportRally(rallies[index]) {
+                rallies[index].included = included
+            }
+        }
+    }
+
     func toggle(_ id: UUID) {
         guard let index = rallies.firstIndex(where: { $0.id == id }), canExportRally(rallies[index]) else { return }
         recordEdit { rallies[index].included.toggle() }

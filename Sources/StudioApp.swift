@@ -979,9 +979,30 @@ private struct StudioView: View {
 
     @State private var highlightFilter: HighlightFilter = .all
 
+    @State private var selectedRallyIDs: Set<UUID> = []
+    @State private var rallySelectionAnchor: UUID?
+
+    private func selectRallyRow(_ rally: Rally, in ids: [UUID]) {
+        let modifiers = NSEvent.modifierFlags
+        if modifiers.contains(.shift), let anchor = rallySelectionAnchor,
+           let first = ids.firstIndex(of: anchor), let last = ids.firstIndex(of: rally.id) {
+            selectedRallyIDs.formUnion(ids[min(first, last)...max(first, last)])
+        } else if modifiers.contains(.command) {
+            if selectedRallyIDs.remove(rally.id) == nil { selectedRallyIDs.insert(rally.id) }
+            rallySelectionAnchor = rally.id
+        } else {
+            selectedRallyIDs = [rally.id]
+            rallySelectionAnchor = rally.id
+        }
+        model.select(rally)
+    }
+
     private var sidebar: some View {
         let review = model.clipMode == .allRallies ? model.audit(for: model.reviewGame) : nil
         let rows = Array(model.visibleRallies.enumerated()).filter { highlightFilter.includes($0.element, board: model.scoreboard) }
+        let rowIDs = rows.map { $0.element.id }
+        let picked = selectedRallyIDs.intersection(rowIDs)
+        let canInclude = rows.contains { picked.contains($0.element.id) && model.canExportRally($0.element) }
         let risky = Set((review?.duplicates ?? []).map(\.id) + (review?.crossingBoundary ?? []).map(\.id))
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
@@ -1039,6 +1060,19 @@ private struct StudioView: View {
             Divider().overlay(line)
             highlightTypePicker($highlightFilter)
                 .font(.caption).padding(.horizontal, 9).padding(.vertical, 5)
+            HStack {
+                Button("全选") { selectedRallyIDs = Set(rowIDs); rallySelectionAnchor = rowIDs.first }
+                    .keyboardShortcut("a", modifiers: .command).disabled(rowIDs.isEmpty)
+                Text("已选 \(picked.count)").monospacedDigit()
+                Spacer()
+                Menu("成片") {
+                    Button("加入所选回合") { model.setIncluded(true, ids: picked) }
+                    Button("移除所选回合") { model.setIncluded(false, ids: picked) }
+                }.disabled(!canInclude)
+            }
+            .font(.caption).controlSize(.small)
+            .padding(.horizontal, 9).padding(.bottom, 5)
+            .disabled(model.operation != nil)
             if rows.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "list.bullet.rectangle")
@@ -1066,7 +1100,7 @@ private struct StudioView: View {
                     ScrollView {
                         LazyVStack(spacing: 2) {
                             ForEach(rows, id: \.element.id) { index, rally in
-                                row(rally, number: index + 1, needsReview: risky.contains(rally.id), turn: turns[rally.id])
+                                row(rally, number: index + 1, needsReview: risky.contains(rally.id), turn: turns[rally.id], rowIDs: rowIDs)
                                     .id(rally.id)
                             }
                         }
@@ -1091,6 +1125,10 @@ private struct StudioView: View {
             }
         }
         .frame(maxHeight: .infinity)
+        .onChange(of: rowIDs) {
+            selectedRallyIDs.formIntersection(rowIDs)
+            if let anchor = rallySelectionAnchor, !rowIDs.contains(anchor) { rallySelectionAnchor = nil }
+        }
         .modifier(PanelStyle())
     }
 
@@ -1155,7 +1193,7 @@ private struct StudioView: View {
         }.frame(width: 18, height: 18)
     }
 
-    private func row(_ rally: Rally, number: Int, needsReview: Bool, turn: Scoreboard.ServiceTurn?) -> some View {
+    private func row(_ rally: Rally, number: Int, needsReview: Bool, turn: Scoreboard.ServiceTurn?, rowIDs: [UUID]) -> some View {
         let board = model.scoreboard
         func name(_ side: MatchSide) -> String { side == .left ? board.leftName : board.rightName }
         let award = board.award(for: rally)
@@ -1180,7 +1218,7 @@ private struct StudioView: View {
                 note = prefix + stage.rawValue
             } else { note = prefix + "待标" }
         } else { note = board.markedPlayer == nil ? "未选关注选手" : "待判分" }
-        return Button { model.select(rally) } label: {
+        return Button { selectRallyRow(rally, in: rowIDs) } label: {
             rallyColumns(HighlightFilter.kind(of: rally, board: board) != nil ? "★ \(number)" : String(number), note: note, symbol: symbol) { side in
                 HStack(spacing: 4) {
                     servicePaddle.opacity(turn?.player == side ? 1 : 0).frame(width: 23)
@@ -1196,7 +1234,7 @@ private struct StudioView: View {
                 .frame(minHeight: 24)
                 .background(selected ? accent : (number.isMultiple(of: 2) ? canvas : .clear), in: RoundedRectangle(cornerRadius: 4))
                 .overlay(alignment: .leading) {
-                    if selected { Capsule().fill(gold).frame(width: 3, height: 14) }
+                    if selected || selectedRallyIDs.contains(rally.id) { Capsule().fill(gold).frame(width: 3, height: 14) }
                 }
                 .opacity(rally.included ? 1 : 0.6)
                 .contentShape(Rectangle())
