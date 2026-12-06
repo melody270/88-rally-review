@@ -901,10 +901,14 @@ final class StudioModel: ObservableObject {
                 if existing.start <= candidate.pointTime && candidate.pointTime <= existing.end { return true }
                 // A recovered clip can trail a reviewed point with unrelated sound.
                 // Keep the reviewed cut when the candidate covers nearly all of it.
-                guard candidate.softAudioRecovery == true, existing.isBoundaryConfirmed,
-                      abs(existing.start - candidate.start) <= 2,
-                      candidate.end <= existing.end + 4.5 else { return false }
+                guard candidate.softAudioRecovery == true, existing.isBoundaryConfirmed else { return false }
                 let overlap = min(existing.end, candidate.end) - max(existing.start, candidate.start)
+                if candidate.impulseCount == 0, overlap >= 2,
+                   existing.start <= candidate.start, candidate.start < existing.end {
+                    return true
+                }
+                guard abs(existing.start - candidate.start) <= 2,
+                      candidate.end <= existing.end + 4.5 else { return false }
                 return overlap >= existing.duration * 0.8
             } && !rejectedRallies.contains { $0.matches(candidate) }
         }.map { candidate in

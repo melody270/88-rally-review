@@ -651,10 +651,19 @@ enum PointDetector {
             let hitCount = impacts.filter { serve <= $0 && $0 <= finish }.count
             let span = finish - serve
             if hitCount == 0 {
-                let visibleSides = Set(ordered.lazy.filter {
-                    $0.kind == .crossing && serve < $0.time && $0.time < finish
-                }.compactMap(\.fromSide))
-                guard visibleSides.count == 2 else { continue }
+                // Separate crossings in time so competing traces around the net
+                // cannot masquerade as successive hits.
+                var exchanges: [RallySignal] = []
+                for crossing in ordered where crossing.kind == .crossing &&
+                    serve < crossing.time && crossing.time < finish {
+                    guard let side = crossing.fromSide else { continue }
+                    if let previous = exchanges.last {
+                        guard previous.fromSide != side, crossing.time - previous.time >= 0.20 else { continue }
+                    }
+                    exchanges.append(crossing)
+                }
+                guard exchanges.count >= 3, let first = exchanges.first, let last = exchanges.last,
+                      last.time - first.time >= 0.75 else { continue }
             }
             verified.append(Rally(start: start, end: end, score: min(90, span * 5 + Double(hitCount) * 2.6),
                                   impulseCount: hitCount, isHighlightCandidate: span >= 1.5 || hitCount >= 3,
