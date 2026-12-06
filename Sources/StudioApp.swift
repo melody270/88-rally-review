@@ -840,7 +840,7 @@ private struct StudioView: View {
             case .scoreboard:
                 ScoreboardPane(model: model)
             case .analysis:
-                MatchAnalysisPane(board: model.scoreboard, rallies: model.rallies)
+                MatchAnalysisPane(board: model.scoreboard, rallies: model.rallies, games: model.selectedGames)
             }
         }
     }

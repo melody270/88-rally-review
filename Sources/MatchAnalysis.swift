@@ -59,6 +59,7 @@ struct MatchAnalysis {
         var receive = Rate()
     }
     struct StageGame {
+        let id: Double
         let number: Int
         let stats: Player
         func tally(_ stage: ReviewStroke) -> (won: Int, lost: Int) {
@@ -67,11 +68,21 @@ struct MatchAnalysis {
         }
     }
     var gameTechniques: [Double: [MatchSide: Player]] = [:]
+    let games: [GameMark]
 
-    func stageGames(_ board: Scoreboard, _ side: MatchSide) -> [StageGame] {
-        board.games.enumerated().compactMap { index, game in
-            guard sequences[game.id] != nil else { return nil }
-            return StageGame(number: index + 1, stats: gameTechniques[game.id]?[side] ?? Player())
+    var scoredGames: [(id: Double, number: Int, sequence: [MatchSide])] {
+        games.enumerated().compactMap { index, game in
+            sequences[game.id].map { (game.id, index + 1, $0) }
+        }
+    }
+
+    func gameNumber(for id: Double) -> Int? {
+        games.firstIndex { $0.id == id }.map { $0 + 1 }
+    }
+
+    func stageGames(_ side: MatchSide) -> [StageGame] {
+        scoredGames.map { game in
+            StageGame(id: game.id, number: game.number, stats: gameTechniques[game.id]?[side] ?? Player())
         }
     }
 
@@ -86,10 +97,10 @@ struct MatchAnalysis {
     }
     var gameRates: [Double: [MatchSide: GameRate]] = [:]
 
-    func changes(board: Scoreboard, side: MatchSide) -> [String] {
+    func changes(side: MatchSide) -> [String] {
         var previous: GameRate?
         var lines: [String] = []
-        for (i, game) in board.games.enumerated() {
+        for (i, game) in games.enumerated() {
             guard let current = gameRates[game.id]?[side] else { previous = nil; continue }
             func value(_ rate: Rate, _ old: Rate?) -> String {
                 guard let old, old.total > 0, rate.total > 0 else { return rate.label }
@@ -105,11 +116,15 @@ struct MatchAnalysis {
     var pending = 0
     var points: Int { players.values.reduce(0) { $0 + $1.points } }
 
-    init(board: Scoreboard, rallies: [Rally], game: Double?) {
-        let groups = Dictionary(grouping: rallies.filter { !$0.excludedAsDuplicate }) { board.gameID(at: $0.start) }
-        for (id, group) in groups where game == nil || game == id {
-            let turns = board.serviceTurns(in: group.sorted { $0.start < $1.start })
-            for rally in group.sorted(by: { $0.start < $1.start }) where !board.isNonPoint(rally) {
+    init(board: Scoreboard, rallies: [Rally], games: [GameMark], game: Double? = nil) {
+        self.games = games
+        let groups = Dictionary(grouping: rallies.filter { !$0.excludedAsDuplicate }) { board.gameID(at: $0.pointTime) }
+        for mark in games where game == nil || game == mark.id {
+            let id = mark.id
+            guard let group = groups[id] else { continue }
+            let ordered = group.sorted { $0.start < $1.start }
+            let turns = board.serviceTurns(in: ordered)
+            for rally in ordered where !board.isNonPoint(rally) {
                 guard let award = board.award(for: rally), !award.automatic else { pending += 1; continue }
                 sequences[id, default: []].append(award.winner)
                 players[award.winner, default: Player()].points += 1
@@ -140,10 +155,11 @@ struct MatchAnalysis {
 struct MatchAnalysisPane: View {
     let board: Scoreboard
     let rallies: [Rally]
+    let games: [GameMark]
     @State private var game: Double?
     private let navy = Color(red: 0.08, green: 0.18, blue: 0.28)
     var body: some View {
-        let report = MatchAnalysis(board: board, rallies: rallies, game: game)
+        let report = MatchAnalysis(board: board, rallies: rallies, games: games, game: game)
         let left = report.players[.left] ?? .init()
         let right = report.players[.right] ?? .init()
         ScrollView {
@@ -153,7 +169,7 @@ struct MatchAnalysisPane: View {
                     Spacer()
                     Picker("范围", selection: $game) {
                         Text("整场").tag(nil as Double?)
-                        ForEach(Array(board.games.enumerated()), id: \.element.id) { index, mark in
+                        ForEach(Array(games.enumerated()), id: \.element.id) { index, mark in
                             Text("第 \(index + 1) 局").tag(Optional(mark.id))
                         }
                     }.labelsHidden().fixedSize()
@@ -186,13 +202,11 @@ struct MatchAnalysisPane: View {
                         Text(side == .left ? board.leftName : board.rightName).bold()
                         rateBar("发球", rate: player.serve, side: side)
                         rateBar("接发", rate: player.receive, side: side)
-                        ForEach(report.changes(board: board, side: side), id: \.self) { Text($0).font(.caption).fixedSize(horizontal:false,vertical:true) }
+                        ForEach(report.changes(side: side), id: \.self) { Text($0).font(.caption).fixedSize(horizontal:false,vertical:true) }
                     }
                     Text("分局走势 · 已确认得分").font(.headline)
-                    ForEach(Array(board.games.enumerated()), id: \.element.id) { index, mark in
-                        if let sequence = report.sequences[mark.id] {
-                            trend(sequence, title: "第 \(index + 1) 局")
-                        }
+                    ForEach(report.scoredGames, id: \.id) { game in
+                        trend(game.sequence, title: "第 \(game.number) 局")
                     }
                     Text("轮次按得分 / 已知发球方的回合数计算。").font(.caption).foregroundStyle(.secondary)
                     ForEach([MatchSide.left, .right], id: \.self) { side in
@@ -207,7 +221,7 @@ struct MatchAnalysisPane: View {
                         if !player.losses.isEmpty || !player.wins.isEmpty {
                             stageProfile(player)
                         }
-                        let rounds = report.stageGames(board,side)
+                        let rounds = report.stageGames(side)
                         if !rounds.isEmpty {
                             Text("逐局拍次对比").bold()
                             ScrollView(.horizontal) { StageComparison(games:rounds) }
@@ -232,10 +246,13 @@ struct MatchAnalysisPane: View {
                 } else { Text("在「回合」里确认得分方后，这里会自动生成分析。") }
             }.font(.callout).padding(12).frame(maxWidth: .infinity, alignment: .leading)
         }.background(.background, in: RoundedRectangle(cornerRadius: 10))
+            .onChange(of: games.map(\.id)) { _, ids in
+                if let game, !ids.contains(game) { self.game = nil }
+            }
     }
 
     private func saveReport(_ report: MatchAnalysis, format: UTType) {
-        let scope = game.flatMap { id in board.games.firstIndex { $0.id == id } }.map { "第\($0 + 1)局" } ?? "整场"
+        let scope = game.flatMap(report.gameNumber(for:)).map { "第\($0)局" } ?? "整场"
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format]
         panel.canCreateDirectories = true
@@ -329,8 +346,8 @@ extension MatchAnalysis {
         let sides: [MatchSide] = [.left, .right]
         let stats = sides.map { players[$0] ?? Player() }
         var trends = ""
-        for (i, game) in board.games.enumerated() {
-            guard let sequence = sequences[game.id], !sequence.isEmpty else { continue }
+        for game in scoredGames {
+            let sequence = game.sequence
             let left = sequence.filter { $0 == .left }.count
             let right = sequence.count - left
             let peak = max(1, left, right)
@@ -340,7 +357,7 @@ extension MatchAnalysis {
                 for k in 0..<2 { paths[k] += "H\(24 + 550 * (j + 1) / sequence.count)V\(110 - 92 * scores[k] / peak)" }
             }
             trends += """
-            <article><header><h3>第 \(i + 1) 局</h3><b>\(left) : \(right)</b></header><svg viewBox="0 0 600 137" role="img" aria-label="已确认回合累计得分走势"><path d="M24 18H574 M24 110H574" stroke="#dae3e9"/><text x="0" y="23">\(peak)</text><text x="9" y="114">0</text><text x="24" y="133">开局</text><text x="574" y="133" text-anchor="end">第 \(sequence.count) 球</text><path class="a" d="\(paths[0])"/><path class="b" d="\(paths[1])"/></svg></article>
+            <article><header><h3>第 \(game.number) 局</h3><b>\(left) : \(right)</b></header><svg viewBox="0 0 600 137" role="img" aria-label="已确认回合累计得分走势"><path d="M24 18H574 M24 110H574" stroke="#dae3e9"/><text x="0" y="23">\(peak)</text><text x="9" y="114">0</text><text x="24" y="133">开局</text><text x="574" y="133" text-anchor="end">第 \(sequence.count) 球</text><path class="a" d="\(paths[0])"/><path class="b" d="\(paths[1])"/></svg></article>
             """
         }
         func row(_ name: String, _ value: Int, _ maxValue: Int, _ label: String, gold: Bool) -> String {
@@ -348,7 +365,7 @@ extension MatchAnalysis {
         }
         var profiles = ""
         for (i, p) in stats.enumerated() {
-            var bars = changes(board:board,side:sides[i]).map { "<p>" + escape($0) + "</p>" }.joined()
+            var bars = changes(side: sides[i]).map { "<p>" + escape($0) + "</p>" }.joined()
             for (role, rate) in [("发球轮", p.serve), ("接发轮", p.receive)] {
                 bars += row(role, rate.won, rate.total, rate.label, gold: i == 1)
             }
@@ -403,7 +420,7 @@ extension MatchAnalysis {
         let side = board.markedPlayer ?? .right, player = players[side] ?? Player()
         let losses = Dictionary(grouping: player.losses, by: { $0.key.stage }).mapValues { $0.reduce(0) { $0 + $1.value } }
         let peak = ReviewStroke.allCases.filter { losses[$0] != nil }.max { losses[$0,default:0] < losses[$1,default:0] }
-        let allGames = stageGames(board,side)
+        let allGames = stageGames(side)
         let pairs = allGames.count < 2 ? [allGames] : zip(allGames,allGames.dropFirst()).map { [$0,$1] }
         enum Page {
             case stages([StageGame], [ReviewStroke])
@@ -416,13 +433,13 @@ extension MatchAnalysis {
             for start in stride(from:0,to:max(1,stages.count),by:5) {
                 pages.append(.stages(pair,Array(stages.dropFirst(start).prefix(5))))
             }
-            if allGames.count > 2, pair.contains(where: { gameRates[board.games[$0.number-1].id]?[side] != nil }) {
+            if allGames.count > 2, pair.contains(where: { gameRates[$0.id]?[side] != nil }) {
                 pages.append(.service(pair))
             }
         }
         pages.append(.training)
         func rates(_ game: StageGame) -> String {
-            let r = gameRates[board.games[game.number-1].id]?[side] ?? GameRate()
+            let r = gameRates[game.id]?[side] ?? GameRate()
             return "第\(game.number)局　发 \(r.serve.label)　接 \(r.receive.label)"
         }
         var cards: [CGImage] = []
@@ -471,7 +488,7 @@ extension MatchAnalysis {
         }.filter { $0.1+$0.2>0 }
         let peak = stages.map { max($0.1,$0.2) }.max() ?? 1
         let weak = stages.max { $0.2 < $1.2 }
-        let games = board.games.enumerated().filter { sequences[$0.element.id] != nil }
+        let games = scoredGames
         func section(_ title:String) -> some View {
             Text(title).font(.system(size:27,weight:.bold)).frame(maxWidth:.infinity,alignment:.leading)
         }
@@ -489,10 +506,10 @@ extension MatchAnalysis {
             VStack(alignment:.leading,spacing:18) {
                 section("逐局比分走势")
                 Text("金色虚线  \(name)　　 蓝色实线  \(other)").font(.callout)
-                ForEach(games,id:\.element.id) { item in
-                    let seq = sequences[item.element.id] ?? []
+                ForEach(games,id:\.id) { item in
+                    let seq = item.sequence
                     let won = seq.filter { $0 == side }.count
-                    HStack { Text("第 \(item.offset+1) 局").bold(); Spacer();Text("\(won) : \(seq.count-won)").font(.title2.bold()).monospacedDigit() }
+                    HStack { Text("第 \(item.number) 局").bold(); Spacer();Text("\(won) : \(seq.count-won)").font(.title2.bold()).monospacedDigit() }
                     Canvas { ctx, size in
                         let y: (Int) -> CGFloat = { size.height-3-(size.height-6)*CGFloat($0)/CGFloat(max(1,won,seq.count-won)) }
                         for n in [0,5,10] where n <= max(won,seq.count-won) {
@@ -511,7 +528,7 @@ extension MatchAnalysis {
                 }
                 Divider()
                 section(name + "的发接发")
-                ForEach(changes(board:board,side:side),id:\.self) { Text($0).font(.system(size:16,weight:.medium)).fixedSize(horizontal:false,vertical:true) }
+                ForEach(changes(side:side),id:\.self) { Text($0).font(.system(size:16,weight:.medium)).fixedSize(horizontal:false,vertical:true) }
                 ForEach([true,false],id:\.self) { serve in
                     let rate = serve ? player.serve : player.receive
                     HStack { Text(serve ? "发球轮" : "接发轮");Spacer();Text(rate.label).bold() }
@@ -537,7 +554,7 @@ extension MatchAnalysis {
                 }
                 Divider()
                 section("每局得失分对照")
-                let rounds = stageGames(board,side)
+                let rounds = stageGames(side)
                 ForEach(rounds.indices,id:\.self) { i in
                     let g = rounds[i]
                     Text("第\(g.number)局").font(.title2.bold())
