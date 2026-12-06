@@ -501,11 +501,9 @@ struct MatchAnalysisPane: View {
     let rallies: [Rally]
     let games: [GameMark]
     @State private var game: Double?
-    private let navy = Color(red: 0.08, green: 0.18, blue: 0.28)
+
     var body: some View {
         let report = MatchAnalysis(board: board, rallies: rallies, games: games, game: game)
-        let left = report.players[.left] ?? .init()
-        let right = report.players[.right] ?? .init()
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
@@ -525,78 +523,15 @@ struct MatchAnalysisPane: View {
                         .controlSize(.small).disabled(report.points == 0)
                         .help("导出当前范围的图表报告")
                 }
-                Text("已确认 \(report.points) 分 · 待判 \(report.pending) 球").foregroundStyle(.secondary)
-                if report.points > 0 {
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(board.leftName).font(.caption)
-                            Text("\(left.points)").font(.system(size: 28, weight: .bold)).monospacedDigit()
-                        }
-                        Spacer()
-                        Text("回合得分").font(.caption)
-                        Spacer()
-                        VStack(alignment: .trailing) {
-                            Text(board.rightName).font(.caption)
-                            Text("\(right.points)").font(.system(size: 28, weight: .bold)).monospacedDigit()
-                        }.foregroundStyle(Color(red: 1, green: 0.83, blue: 0.47))
-                    }.padding(12).foregroundStyle(.white).background(navy, in: RoundedRectangle(cornerRadius: 8))
-                    Text("逐局变化").font(.headline)
-                    MatchFlowSection(report: report, board: board)
-                    Text("发接发效率").font(.headline)
-                    ForEach([MatchSide.left, .right], id: \.self) { side in
-                        let player = report.players[side] ?? .init()
-                        Text(side == .left ? board.leftName : board.rightName).bold()
-                        rateBar("发球", rate: player.serve, side: side)
-                        rateBar("接发", rate: player.receive, side: side)
-                        ServiceRateTable(rows: report.serviceRows(side: side)).font(.caption)
-                    }
-                    Text("分局走势 · 已确认得分").font(.headline)
-                    PointColorLegend(blue: navy, yellow: ochre, blueLabel: board.leftName,
-                                     yellowLabel: board.rightName, dashedYellow: true)
-                    ForEach(report.scoredGames, id: \.id) { game in
-                        trend(game.sequence, title: "第 \(game.number) 局", scale: report.trendScale)
-                    }
-                    Text("轮次按得分 / 已知发球方的回合数计算。").font(.caption).foregroundStyle(.secondary)
-                    ForEach([MatchSide.left, .right], id: \.self) { side in
-                        let player = report.players[side] ?? .init()
-                        Divider()
-                        Text(side == .left ? board.leftName : board.rightName).font(.headline)
-                        if player.serve.total >= 3, player.receive.total >= 3 {
-                            let difference = player.serve.won * player.receive.total - player.receive.won * player.serve.total
-                            Text(difference == 0 ? "本场发球轮和接发轮得分率持平。" :
-                                (difference > 0 ? "本场发球轮更强，接发轮较弱。" : "本场接发轮更强，发球轮较弱。"))
-                        }
-                        if !player.losses.isEmpty || !player.wins.isEmpty {
-                            stageProfile(player)
-                        }
-                        let rounds = report.stageGames(side)
-                        if rounds.contains(where: \.hasLabels) {
-                            Text("逐局拍次对比").bold()
-                            StageComparison(games: rounds, blue: navy, yellow: ochre).font(.caption)
-                            if rounds.count >= 2, let change = MatchAnalysis.stageChange(rounds[rounds.count-2], rounds[rounds.count-1]) { Text(change).font(.caption.bold()) }
-                        }
-                        observations(player, won: true)
-                        observations(player, won: false)
-                    }
-                    Divider()
-                    Text("针对本场对手的训练").font(.headline)
-                    ForEach([MatchSide.left, .right], id: \.self) { side in
-                        let player = report.players[side] ?? .init()
-                        Text(side == .left ? board.leftName : board.rightName).bold()
-                        if let first = player.ranked(player.losses).first {
-                            Text("\(first.key.label)（失 \(first.value) 分）。\(first.key.drill)")
-                        } else if player.serve.total >= 3, player.receive.total >= 3,
-                                  player.serve.won * player.receive.total != player.receive.won * player.serve.total {
-                            let receiving = player.receive.won * player.serve.total < player.serve.won * player.receive.total
-                            Text(receiving ? "接发轮得分率较低。用对手常发的长短球练接发，再衔接第四板。" : "发球轮得分率较低。练两种落点的发球，再衔接第三板。")
-                        } else { Text("补标失分拍次后可生成针对性训练。").foregroundStyle(.secondary) }
-                    }
-                } else { Text("在「回合」里确认得分方后，这里会自动生成分析。") }
-            }.font(.callout).padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        }.background(.background, in: RoundedRectangle(cornerRadius: 10))
-            .onChange(of: games.map(\.id)) { _, ids in
-                if let game, !ids.contains(game) { self.game = nil }
+                MatchAnalysisContent(report: report, board: board)
             }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(.background, in: RoundedRectangle(cornerRadius: 10))
+        .onChange(of: games.map(\.id)) { _, ids in
+            if let game, !ids.contains(game) { self.game = nil }
+        }
     }
 
     private func saveReport(_ report: MatchAnalysis, format: UTType) {
@@ -622,13 +557,120 @@ struct MatchAnalysisPane: View {
         }
     }
 
+}
+
+private struct MatchAnalysisContent: View {
+    let report: MatchAnalysis
+    let board: Scoreboard
+    var forExport = false
+    private let navy = Color(red: 0.08, green: 0.18, blue: 0.28)
     private let ochre = Color(red: 0.82, green: 0.58, blue: 0.12)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("已确认 \(report.points) 分 · 待判 \(report.pending) 球").foregroundStyle(.secondary)
+            if report.points > 0 {
+                scoreSummary
+                Text("逐局变化").font(.headline)
+                MatchFlowSection(report: report, board: board, printDetails: forExport)
+                Text("发接发效率").font(.headline)
+                ForEach([MatchSide.left, .right], id: \.self) { side in
+                    let player = report.players[side] ?? .init()
+                    Text(name(side)).bold()
+                    rateBar("发球", rate: player.serve, side: side)
+                    rateBar("接发", rate: player.receive, side: side)
+                    ServiceRateTable(rows: report.serviceRows(side: side)).font(.caption)
+                }
+                Text("分局走势 · 已确认得分").font(.headline)
+                PointColorLegend(blue: navy, yellow: ochre, blueLabel: board.leftName,
+                                 yellowLabel: board.rightName, dashedYellow: true)
+                ForEach(report.scoredGames, id: \.id) { game in
+                    trend(game.sequence, title: "第 \(game.number) 局", scale: report.trendScale)
+                }
+                Text("轮次按得分 / 已知发球方的回合数计算。").font(.caption).foregroundStyle(.secondary)
+                ForEach([MatchSide.left, .right], id: \.self) { side in
+                    Divider()
+                    playerAnalysis(side)
+                }
+                Divider()
+                Text("针对本场对手的训练").font(.headline)
+                ForEach([MatchSide.left, .right], id: \.self) { side in
+                    training(side)
+                }
+            } else {
+                Text("在「回合」里确认得分方后，这里会自动生成分析。")
+            }
+        }
+        .font(.callout)
+    }
+
+    private var scoreSummary: some View {
+        HStack {
+            VStack(alignment: .leading) {
+                Text(board.leftName).font(.caption)
+                Text("\(report.players[.left]?.points ?? 0)")
+                    .font(.system(size: forExport ? 42 : 28, weight: .bold)).monospacedDigit()
+            }
+            Spacer()
+            Text("回合得分").font(.caption)
+            Spacer()
+            VStack(alignment: .trailing) {
+                Text(board.rightName).font(.caption)
+                Text("\(report.players[.right]?.points ?? 0)")
+                    .font(.system(size: forExport ? 42 : 28, weight: .bold)).monospacedDigit()
+            }
+            .foregroundStyle(Color(red: 1, green: 0.83, blue: 0.47))
+        }
+        .padding(12)
+        .foregroundStyle(.white)
+        .background(navy, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func name(_ side: MatchSide) -> String {
+        side == .left ? board.leftName : board.rightName
+    }
+
+    @ViewBuilder private func playerAnalysis(_ side: MatchSide) -> some View {
+        let player = report.players[side] ?? .init()
+        Text(name(side)).font(.headline)
+        if player.serve.total >= 3, player.receive.total >= 3 {
+            let difference = player.serve.won * player.receive.total - player.receive.won * player.serve.total
+            Text(difference == 0 ? "本场发球轮和接发轮得分率持平。" :
+                (difference > 0 ? "本场发球轮更强，接发轮较弱。" : "本场接发轮更强，发球轮较弱。"))
+        }
+        if !player.losses.isEmpty || !player.wins.isEmpty { stageProfile(player) }
+        let rounds = report.stageGames(side)
+        if rounds.contains(where: \.hasLabels) {
+            Text("逐局拍次对比").bold()
+            StageComparison(games: rounds, blue: navy, yellow: ochre, cellWidth: forExport ? 64 : 47, barHeight: forExport ? 6 : 5)
+                .font(.caption)
+            if rounds.count >= 2, let change = MatchAnalysis.stageChange(rounds[rounds.count - 2], rounds[rounds.count - 1]) {
+                Text(change).font(.caption.bold())
+            }
+        }
+        observations(player, won: true)
+        observations(player, won: false)
+    }
+
+    @ViewBuilder private func training(_ side: MatchSide) -> some View {
+        let player = report.players[side] ?? .init()
+        Text(name(side)).bold()
+        if let first = player.ranked(player.losses).first {
+            Text("\(first.key.label)（失 \(first.value) 分）。\(first.key.drill)")
+        } else if player.serve.total >= 3, player.receive.total >= 3,
+                  player.serve.won * player.receive.total != player.receive.won * player.serve.total {
+            let receiving = player.receive.won * player.serve.total < player.serve.won * player.receive.total
+            Text(receiving ? "接发轮得分率较低。用对手常发的长短球练接发，再衔接第四板。" :
+                             "发球轮得分率较低。练两种落点的发球，再衔接第三板。")
+        } else {
+            Text("补标失分拍次后可生成针对性训练。").foregroundStyle(.secondary)
+        }
+    }
 
     private func rateBar(_ label: String, rate: MatchAnalysis.Rate, side: MatchSide) -> some View {
         HStack {
             Text(label)
-            ProgressView(value: Double(rate.won), total: Double(max(1, rate.total)))
-                .tint(side == .left ? navy : ochre)
+            AnalysisBar(value: rate.won, total: rate.total, color: side == .left ? navy : ochre)
             Text(rate.label).monospacedDigit()
         }.font(.caption)
     }
@@ -648,7 +690,7 @@ struct MatchAnalysisPane: View {
                     LineMark(x: .value("已确认回合", i), y: .value("得分", right[i]), series: .value("选手", "右"))
                         .foregroundStyle(ochre).lineStyle(StrokeStyle(lineWidth: 2, dash: [5, 2])).interpolationMethod(.stepEnd)
                 }
-            }.chartYScale(domain: 0...scale).frame(height: 100)
+            }.chartYScale(domain: 0...scale).frame(height: forExport ? 140 : 100)
         }
     }
 
@@ -667,8 +709,8 @@ struct MatchAnalysisPane: View {
                 HStack {
                     Text(stage.rawValue).font(.caption).frame(width: 90, alignment: .leading)
                     VStack(spacing: 3) {
-                        ProgressView(value: Double(wins[stage] ?? 0), total: Double(peak)).tint(navy)
-                        ProgressView(value: Double(losses[stage] ?? 0), total: Double(peak)).tint(ochre)
+                        AnalysisBar(value: wins[stage] ?? 0, total: peak, color: navy)
+                        AnalysisBar(value: losses[stage] ?? 0, total: peak, color: ochre)
                     }
                     Text("\(wins[stage] ?? 0) / \(losses[stage] ?? 0)").font(.caption.monospacedDigit())
                 }
@@ -685,12 +727,32 @@ struct MatchAnalysisPane: View {
             let color = won ? navy : ochre
             let scale = ranked[0].value
             TechniqueBars(entries: Array(ranked.prefix(4)), scale: scale, color: color)
-            if ranked.count > 4 {
+            if ranked.count > 4, forExport {
+                TechniqueBars(entries: Array(ranked.dropFirst(4)), scale: scale, color: color)
+            } else if ranked.count > 4 {
                 DisclosureGroup("查看其余 \(ranked.count - 4) 项") {
                     TechniqueBars(entries: Array(ranked.dropFirst(4)), scale: scale, color: color).padding(.top, 5)
                 }.font(.caption)
             }
         }
+    }
+}
+
+private struct AnalysisBar: View {
+    let value: Int
+    let total: Int
+    let color: Color
+    var height: CGFloat = 5
+
+    var body: some View {
+        GeometryReader { geometry in
+            Capsule().fill(color.opacity(0.13))
+                .overlay(alignment: .leading) {
+                    Capsule().fill(color).frame(width: geometry.size.width * CGFloat(value) / CGFloat(max(1, total)))
+                }
+        }
+        .frame(height: height)
+        .accessibilityHidden(true)
     }
 }
 
@@ -828,12 +890,7 @@ private struct TechniqueBars: View {
                         Spacer(minLength: 6)
                         Text("\(entry.value) 分").fontWeight(.semibold).monospacedDigit().fixedSize()
                     }
-                    GeometryReader { geometry in
-                        Capsule().fill(color.opacity(0.13))
-                            .overlay(alignment: .leading) {
-                                Capsule().fill(color).frame(width: geometry.size.width * CGFloat(entry.value) / CGFloat(max(1, scale)))
-                            }
-                    }.frame(height: 4).accessibilityHidden(true)
+                    AnalysisBar(value: entry.value, total: scale, color: color, height: 4)
                 }.font(.caption)
             }
         }
@@ -992,127 +1049,25 @@ extension MatchAnalysis {
 
 extension MatchAnalysis {
     @MainActor func shareGraphic(board: Scoreboard, scope: String, pdf: Bool, to url: URL) throws {
-        let navy = Color(red:0.06,green:0.15,blue:0.25), ink = Color(red:0.1,green:0.21,blue:0.31)
-        let gold = Color(red:0.98,green:0.77,blue:0.28), paper = Color(red:0.98,green:0.976,blue:0.96)
-        let side = board.markedPlayer ?? .right
-        let name = side == .left ? board.leftName : board.rightName
-        let other = side == .left ? board.rightName : board.leftName
-        let player = players[side] ?? Player(), opponent = players[side.opposite] ?? Player()
-        let stages = ReviewStroke.allCases.map { stage in
-            (stage, player.wins.filter { $0.key.stage == stage }.values.reduce(0,+), player.losses.filter { $0.key.stage == stage }.values.reduce(0,+))
-        }.filter { $0.1+$0.2>0 }
-        let peak = stages.map { max($0.1,$0.2) }.max() ?? 1
-        let weak = stages.max { $0.2 < $1.2 }
-        let games = scoredGames
-        let scoreScale = trendScale
-        func section(_ title:String) -> some View {
-            Text(title).font(.system(size:27,weight:.bold)).frame(maxWidth:.infinity,alignment:.leading)
-        }
-        let content = VStack(alignment:.leading,spacing:0) {
-            VStack(alignment:.leading,spacing:14) {
-                HStack { Text("88  复盘台").bold(); Spacer(); Text(scope + "  /  技术复盘") }.font(.system(size:15)).foregroundStyle(gold)
-                Rectangle().fill(.white.opacity(0.25)).frame(height:1)
-                HStack(alignment:.lastTextBaseline) {
-                    VStack(alignment:.leading,spacing:0) { Text(name).font(.title2.bold()); Text("\(player.points)").font(.system(size:84,weight:.heavy,design:.rounded)).foregroundStyle(gold) }
-                    Spacer();Text("累计得分").font(.callout);Spacer()
-                    VStack(alignment:.trailing,spacing:0) { Text(other).font(.title2.bold()); Text("\(opponent.points)").font(.system(size:84,weight:.heavy,design:.rounded)) }
-                }
-                Text("已确认 \(points) 个回合　·　\(games.count) 局").font(.system(size:16))
-            }.foregroundStyle(.white).padding(30).background(navy)
-            VStack(alignment:.leading,spacing:18) {
-                section("逐局比分走势")
-                PointColorLegend(blue: navy, yellow: Color(red:0.75,green:0.51,blue:0.09),
-                                 blueLabel: other, yellowLabel: name, dashedYellow: true)
-                ForEach(games,id:\.id) { item in
-                    let seq = item.sequence
-                    let won = seq.filter { $0 == side }.count
-                    HStack { Text("第 \(item.number) 局").bold(); Spacer();Text("\(won) : \(seq.count-won)").font(.title2.bold()).monospacedDigit() }
-                    Canvas { ctx, size in
-                        let y: (Int) -> CGFloat = { size.height-3-(size.height-6)*CGFloat($0)/CGFloat(scoreScale) }
-                        for n in stride(from: 0, through: scoreScale, by: 5) {
-                            var line = Path();line.move(to:.init(x:0,y:y(n)));line.addLine(to:.init(x:size.width,y:y(n)))
-                            ctx.stroke(line,with:.color(.gray.opacity(0.25)),lineWidth:1)
-                        }
-                        for s in [side.opposite, side] {
-                            var line = Path(), count = 0;line.move(to:.init(x:0,y:y(0)))
-                            for (index,winner) in seq.enumerated() {
-                                let x=size.width*CGFloat(index+1)/CGFloat(seq.count)
-                                line.addLine(to:.init(x:x,y:y(count)));if winner == s {count += 1};line.addLine(to:.init(x:x,y:y(count)))
-                            }
-                            ctx.stroke(line,with:.color(s == side ? Color(red:0.75,green:0.51,blue:0.09) : navy),style:StrokeStyle(lineWidth:3,dash:s == side ? [6,3]:[]))
-                        }
-                    }.frame(height:85)
-                }
-                Divider()
-                section("逐局变化")
-                MatchFlowSection(report: self, board: board, printDetails: true)
-                Divider()
-                section(name + "的发接发")
-                ServiceRateTable(rows: serviceRows(side: side)).font(.system(size:15))
-                ForEach([true,false],id:\.self) { serve in
-                    let rate = serve ? player.serve : player.receive
-                    HStack { Text(serve ? "发球轮" : "接发轮");Spacer();Text(rate.label).bold() }
-                    GeometryReader { g in
-                        ZStack(alignment:.leading) { Capsule().fill(ink.opacity(0.09)); Capsule().fill(navy).frame(width:g.size.width*CGFloat(rate.won)/CGFloat(max(1,rate.total))) }
-                    }.frame(height:7)
-                }
-                Divider()
-                section("哪一板决定分差")
-                HStack {
-                    Text(name).font(.callout)
-                    Spacer()
-                    PointColorLegend(blue: navy, yellow: gold)
-                }
-                ForEach(stages.indices,id:\.self) { j in
-                    let entry = stages[j]
-                    HStack(spacing:7) {
-                        Text("\(entry.1)").bold().frame(width:24)
-                        Capsule().fill(navy).frame(width:125*CGFloat(entry.1)/CGFloat(peak),height:10).frame(width:125,alignment:.trailing)
-                        Text(entry.0.rawValue).font(.system(size:14,weight:.semibold)).frame(maxWidth:.infinity)
-                        Capsule().fill(gold).frame(width:125*CGFloat(entry.2)/CGFloat(peak),height:10).frame(width:125,alignment:.leading)
-                        Text("\(entry.2)").bold().frame(width:24)
-                    }
-                }
-                if let weak, weak.2 > 0 {
-                    Text("\(weak.0.rawValue)丢了 \(weak.2) 分，占全部 \(opponent.points) 个失分的 \(100*weak.2/max(1,opponent.points))%。").bold().fixedSize(horizontal:false,vertical:true)
-                }
-                Divider()
-                section("每局得失分对照")
-                let rounds = stageGames(side)
-                if rounds.contains(where: \.hasLabels) {
-                    StageComparison(games: rounds, blue: navy, yellow: gold, cellWidth: 64, barHeight: 6)
-                        .font(.system(size: 14))
-                }
-                ForEach(rounds.indices,id:\.self) { i in
-                    let g = rounds[i]
-                    Text("第\(g.number)局").font(.title2.bold())
-                    ForEach(ReviewStroke.allCases.filter { let t = g.tally($0); return t.won+t.lost > 0 },id:\.self) { stage in
-                        let count = g.tally(stage)
-                        VStack(alignment:.leading,spacing:4) {
-                            HStack { Text(stage.rawValue).bold(); Spacer(); Text("\(count.won) 得　\(count.lost) 失").bold() }
-                            ForEach([true,false],id:\.self) { won in
-                                let entries = g.stats.ranked(won ? g.stats.wins : g.stats.losses).filter { $0.key.stage == stage }
-                                if !entries.isEmpty {
-                                    Text((won ? "得 · " : "失 · ") + entries.map { ($0.key.scene ?? "只记拍次") + " ×" + String($0.value) }.joined(separator:"、")).font(.callout)
-                                }
-                            }
-                        }
-                    }
-                    if i > 0, let change = Self.stageChange(rounds[i-1],g) { Text(change).bold() }
-                }
-                Divider()
-                section("能拿分的球")
-                let rankedWins = player.ranked(player.wins)
-                TechniqueBars(entries: Array(rankedWins.prefix(4)), scale: rankedWins.first?.value ?? 1, color: navy)
-                if player.wins.isEmpty { Text("暂无得分场景标注") }
-            }.padding(30)
-            if let weak, let drill = player.ranked(player.losses).first(where: { $0.key.stage == weak.0 }) {
-                VStack(alignment:.leading,spacing:12) {
-                    Text("下次交手 · 训练重点").foregroundStyle(gold).bold()
-                    Text(drill.key.drill).font(.system(size:22,weight:.semibold)).foregroundStyle(.white).fixedSize(horizontal:false,vertical:true)
-                }.padding(30).frame(maxWidth:.infinity,alignment:.leading).background(navy)
+        let navy = Color(red: 0.08, green: 0.18, blue: 0.28)
+        let gold = Color(red: 0.98, green: 0.77, blue: 0.28)
+        let content = VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("88 复盘台").bold()
+                Spacer()
+                Text(scope + " · 技术复盘")
             }
-        }.frame(width:540).fixedSize(horizontal:false,vertical:true).background(paper).foregroundStyle(ink).environment(\.colorScheme,.light)
+            .font(.system(size: 15))
+            .foregroundStyle(gold)
+            .padding(.horizontal, 24).padding(.vertical, 16)
+            .background(navy)
+            MatchAnalysisContent(report: self, board: board, forExport: true)
+                .padding(24)
+        }
+        .frame(width: 540)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(.white)
+        .environment(\.colorScheme, .light)
         let renderer = ImageRenderer(content:content)
         renderer.scale = 2
         if pdf {
