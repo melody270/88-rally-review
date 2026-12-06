@@ -977,7 +977,10 @@ private struct StudioView: View {
         }
     }
 
-    @State private var highlightFilter: HighlightFilter = .all
+    @State private var selectedHighlightFilter: HighlightFilter?
+    private var highlightFilter: HighlightFilter {
+        selectedHighlightFilter ?? (model.clipMode == .highlights ? .suggested : .all)
+    }
 
     @State private var selectedRallyIDs: Set<UUID> = []
     @State private var rallySelectionAnchor: UUID?
@@ -1058,7 +1061,8 @@ private struct StudioView: View {
             }
             .controlSize(.small).disabled(model.operation != nil).padding(9)
             Divider().overlay(line)
-            highlightTypePicker($highlightFilter)
+            highlightTypePicker(Binding(get: { highlightFilter }, set: { selectedHighlightFilter = $0 }))
+                .onChange(of: model.clipMode) { selectedHighlightFilter = nil }
                 .font(.caption).padding(.horizontal, 9).padding(.vertical, 5)
             HStack {
                 Button("全选") { selectedRallyIDs = Set(rowIDs); rallySelectionAnchor = rowIDs.first }
@@ -1079,6 +1083,10 @@ private struct StudioView: View {
                         .font(.system(size: 29, weight: .light)).foregroundStyle(.tertiary)
                     Text(highlightFilter == .all ? "还没有回合" : "暂无此类精彩球")
                         .font(.callout.weight(.medium))
+                    if highlightFilter == .suggested, !model.visibleRallies.isEmpty {
+                        Text("可切换到「全部回合」手动挑选，或开启画面识别后重新分析。")
+                            .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    }
                     if highlightFilter == .all, model.source != nil {
                         Text("点「开始自动剪辑」分析录像，\n也可以从播放位置添加片段。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -1122,7 +1130,7 @@ private struct StudioView: View {
                 }
                 .disabled(model.operation != nil)
             }
-            if let rally = model.selection, model.visibleRallies.contains(where: { $0.id == rally.id }) {
+            if let rally = model.selection, rowIDs.contains(rally.id) {
                 Divider().overlay(line)
                 ViewThatFits(in: .vertical) {
                     editor(rally).fixedSize(horizontal: false, vertical: true)
@@ -1606,6 +1614,7 @@ private struct StudioKeyboard: NSViewRepresentable {
 }
 
 private enum HighlightFilter: String, CaseIterable, Identifiable {
+    case suggested = "精彩球候选"
     case all = "全部回合"
     case confirmed = "我确认的精彩球"
     case serve = "发球得分"
@@ -1618,7 +1627,9 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
     var id: Self { self }
 
     func includes(_ rally: Rally, board: Scoreboard) -> Bool {
-        self == .all || Self.kind(of: rally, board: board) == self
+        if self == .all { return true }
+        let kind = Self.kind(of: rally, board: board)
+        return self == .suggested ? kind != nil : kind == self
     }
 
     static func kind(of rally: Rally, board: Scoreboard) -> Self? {
