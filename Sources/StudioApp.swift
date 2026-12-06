@@ -2048,38 +2048,110 @@ private struct RallyScoreActions: View {
             } else if ignored {
                 Button("恢复计分") { model.setNonPoint(rally, ignored: false) }
             } else {
-                Text("② 这一球谁得分？").font(.headline)
-                if model.scoreboard.sourceRegion != nil && model.scoreboard.sourceUnclear?.contains(rally.id) == true { Text("原片比分不清或跳分，请核对。").foregroundStyle(.orange) }
-                if let award {
-                    let name = award.winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName
-                    Text("系统建议：\(name)得分，请点选确认。").font(.caption).foregroundStyle(.secondary)
-                }
-                HStack(spacing: 5) {
-                    scoreTile(model.scoreboard.leftName, side: .left, suggested: award?.winner == .left)
-                    scoreTile(model.scoreboard.rightName, side: .right, suggested: award?.winner == .right)
-                    Button { model.setNonPoint(rally, ignored: true) } label: {
-                        RallyControlLabel(title: "不计分", symbol: "minus")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                }
+                RallyScoreChoices(
+                    leftName: model.scoreboard.leftName,
+                    rightName: model.scoreboard.rightName,
+                    suggested: award?.winner,
+                    sourceUnclear: model.scoreboard.sourceRegion != nil &&
+                        model.scoreboard.sourceUnclear?.contains(rally.id) == true,
+                    markWinner: { model.markWinner($0, for: rally) },
+                    markNonPoint: { model.setNonPoint(rally, ignored: true) }
+                )
             }
         }
         .controlSize(.small)
     }
 
-    private func scoreTile(_ name: String, side: MatchSide, suggested: Bool) -> some View {
-        Button { model.markWinner(side, for: rally) } label: {
-            RallyControlLabel(title: name + "得分", symbol: "plus")
-                .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.bordered)
-        .tint(suggested ? accent : nil)
-    }
-
     private func scoreButton(_ name: String, side: MatchSide, award: PointAward?) -> some View {
         Button { model.markWinner(side, for: rally) } label: { Text(name + "得分").lineLimit(1) }
             .disabled(award?.winner == side && award?.automatic == false)
+    }
+}
+
+private struct RallyScoreChoices: View {
+    let leftName: String
+    let rightName: String
+    let suggested: MatchSide?
+    let sourceUnclear: Bool
+    let markWinner: (MatchSide) -> Void
+    let markNonPoint: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text("这一球谁得分？")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(accent)
+                Spacer(minLength: 4)
+                Button(action: markNonPoint) {
+                    Label("不计分", systemImage: "minus.circle")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(steel)
+                        .padding(.horizontal, 7)
+                        .frame(minHeight: 26)
+                        .background(canvas, in: RoundedRectangle(cornerRadius: 5))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+            }
+
+            HStack(spacing: 6) {
+                scoreTile(leftName, side: .left)
+                scoreTile(rightName, side: .right)
+            }
+
+            if sourceUnclear {
+                Label("原片比分待核对", systemImage: "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(amberInk)
+                    .help("原片比分不清或跳分，请核对后选择得分方")
+            }
+            if let suggested {
+                let name = suggested == .left ? leftName : rightName
+                Text("建议判给\(name)，点选确认")
+                    .font(.caption)
+                    .foregroundStyle(steel)
+                    .lineLimit(2)
+            }
+        }
+    }
+
+    private func scoreTile(_ name: String, side: MatchSide) -> some View {
+        Button { markWinner(side) } label: {
+            HStack(spacing: 6) {
+                Text(name)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+                Text("+1")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(accent)
+                    .frame(width: 24, height: 19)
+                    .background(gold, in: RoundedRectangle(cornerRadius: 4))
+                    .accessibilityHidden(true)
+            }
+        }
+        .buttonStyle(RallyScoreTileStyle(suggested: suggested == side))
+        .accessibilityLabel(name + "得分")
+        .accessibilityHint(suggested == side ? "系统建议" : "")
+        .help(name + "得分")
+    }
+}
+
+private struct RallyScoreTileStyle: ButtonStyle {
+    let suggested: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 7)
+        configuration.label
+            .foregroundStyle(.white)
+            .padding(.horizontal, 9)
+            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+            .background(accent.opacity(configuration.isPressed ? 0.78 : 1), in: shape)
+            .overlay { if suggested { shape.strokeBorder(gold, lineWidth: 1.5) } }
+            .contentShape(shape)
     }
 }
 
