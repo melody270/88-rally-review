@@ -1169,9 +1169,17 @@ private struct StudioView: View {
         }
     }
 
-    private func rallyColumns<Cell: View>(_ index: String, note: String, symbol: String?, @ViewBuilder cell: (MatchSide) -> Cell) -> some View {
+    private func rallyColumns<Cell: View>(_ index: String, note: String, symbol: String?, highlight: Bool = false, @ViewBuilder cell: (MatchSide) -> Cell) -> some View {
         HStack(spacing: 4) {
-            Text(index).monospacedDigit().frame(width: 30)
+            HStack(spacing: 3) {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 9))
+                    .opacity(highlight ? 1 : 0)
+                    .accessibilityHidden(true)
+                Text(index).monospacedDigit().fixedSize()
+            }
+            .frame(minWidth: 46, alignment: .leading)
+            .layoutPriority(1)
             cell(.left).frame(width: showRallyTechniqueColumn ? 52 : nil).frame(maxWidth: showRallyTechniqueColumn ? nil : .infinity)
             cell(.right).frame(width: showRallyTechniqueColumn ? 52 : nil).frame(maxWidth: showRallyTechniqueColumn ? nil : .infinity)
             if showRallyTechniqueColumn {
@@ -1219,7 +1227,8 @@ private struct StudioView: View {
             } else { note = prefix + "待标" }
         } else { note = board.markedPlayer == nil ? "未选关注选手" : "待判分" }
         return Button { selectRallyRow(rally, in: rowIDs) } label: {
-            rallyColumns(HighlightFilter.kind(of: rally, board: board) != nil ? "★ \(number)" : String(number), note: note, symbol: symbol) { side in
+            rallyColumns(String(number), note: note, symbol: symbol,
+                         highlight: HighlightFilter.kind(of: rally, board: board) != nil) { side in
                 HStack(spacing: 4) {
                     servicePaddle.opacity(turn?.player == side ? 1 : 0).frame(width: 23)
                     Text(award?.automatic == true ? "?" : "+1")
