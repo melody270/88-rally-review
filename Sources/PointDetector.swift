@@ -496,6 +496,13 @@ enum PointDetector {
                !softImpacts.contains(where: { last + 0.10 <= $0 && $0 <= last + 0.30 }) {
                 return nil
             }
+            if clip.impulseCount == 2, passes.isEmpty, !visualFinish, last - first >= 0.55,
+               nearPeak < 0.012, farPeak < 0.11, index + 1 < rallies.count {
+                let next = rallies[index + 1]
+                // Isolated sounds while waiting should not form a point before the next exchange.
+                if next.start - clip.end <= 1.1,
+                   crossings.contains(where: { next.start <= $0.time && $0.time < next.end }) { return nil }
+            }
             guard activeTogether == 0 else { return clip }
             // Several sounds with a static player end are weak evidence even when
             // competing traces appear to reverse around the net.
@@ -526,8 +533,12 @@ enum PointDetector {
             let trackedExchange = passes.contains { pass in
                 passes.contains { other in other.time - pass.time >= 0.32 }
             }
-            // Noisy reactions after both players stop do not corroborate an exchange.
-            let supportedImpacts = hits.count >= 2 && hits.contains { $0 <= bout.end + 0.18 }
+            // A cluster of taps while collecting a ball can accompany visible motion.
+            // Look for separated sounds during the exchange with both ends active.
+            let aligned = hits.filter { hit in
+                hit <= bout.end + 0.18 && motion(hit - 0.24, hit + 0.24).count(where: bothActive) >= 2
+            }
+            let supportedImpacts = aligned.first.map { (aligned.last ?? $0) - $0 >= 0.72 } ?? false
             guard trackedExchange || supportedImpacts else { continue }
 
             var index = checked.firstIndex { $0.end > bout.start } ?? checked.endIndex
@@ -543,7 +554,27 @@ enum PointDetector {
                                   softAudioRecovery: true, motionEnd: bout.end)
             checked.insert(candidate, at: index)
         }
-        return checked
+        return checked.enumerated().map { index, clip in
+            guard !clip.visualVerified, clip.motionEnd == nil, clip.impulseCount == 1,
+                  let last = clip.lastImpact else { return clip }
+            let nextStart = index + 1 < checked.count ? checked[index + 1].start : scope.end
+            let start = max(last + 0.25, clip.end - 0.18)
+            let limit = min(nextStart, scope.end)
+            let end = min(last + 1.30, limit - 0.24)
+            let laterHits = sounds[sounds.firstIndex(atOrAfter: start, by: \.self)...]
+                .prefix { $0 <= end }
+            for time in laterHits.reversed() {
+                let engaged = motion(time - 0.24, min(time + 0.24, limit))
+                    .filter { $0.near >= 0.03 && $0.far >= 0.09 }
+                guard engaged.count >= 2, let finish = engaged.last?.time else { continue }
+                var extended = clip
+                extended.end = min(limit, max(clip.end, finish + 0.30))
+                extended.motionEnd = finish
+                extended.softAudioRecovery = true
+                return extended
+            }
+            return clip
+        }
     }
 
     // A few sounds before a serve can form a short candidate. When the actual
