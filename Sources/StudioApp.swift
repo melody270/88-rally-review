@@ -1079,21 +1079,32 @@ private struct StudioView: View {
             }
             .controlSize(.small).disabled(model.operation != nil).padding(9)
             Divider().overlay(line)
-            highlightTypePicker(Binding(get: { highlightFilter }, set: { selectedHighlightFilter = $0 }))
-                .onChange(of: model.clipMode) { selectedHighlightFilter = nil }
-                .font(.caption).padding(.horizontal, 9).padding(.vertical, 5)
-            HStack {
-                Button("全选") { selectedRallyIDs = Set(rowIDs); rallySelectionAnchor = rowIDs.first }
+            HStack(spacing: 8) {
+                Text(model.clipMode == .highlights ? "精彩片段" : "回合列表")
+                    .font(.caption.weight(.semibold))
+                Spacer(minLength: 4)
+                if picked.count > 1 {
+                    Text("已选 \(picked.count)").monospacedDigit().foregroundStyle(.secondary)
+                }
+                Menu {
+                    highlightTypePicker(Binding(get: { highlightFilter }, set: { selectedHighlightFilter = $0 }))
+                    Divider()
+                    Button("全选当前列表") {
+                        selectedRallyIDs = Set(rowIDs)
+                        rallySelectionAnchor = rowIDs.first
+                    }
                     .keyboardShortcut("a", modifiers: .command).disabled(rowIDs.isEmpty)
-                Text("已选 \(picked.count)").monospacedDigit()
-                Spacer()
-                Menu("成片") {
-                    Button("加入所选回合") { model.setIncluded(true, ids: picked) }
-                    Button("移除所选回合") { model.setIncluded(false, ids: picked) }
-                }.disabled(!canInclude)
+                    Button("加入所选回合到成片") { model.setIncluded(true, ids: picked) }.disabled(!canInclude)
+                    Button("从成片移除所选回合") { model.setIncluded(false, ids: picked) }.disabled(!canInclude)
+                } label: {
+                    Label(highlightFilter.rawValue, systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
             }
+            .onChange(of: model.clipMode) { selectedHighlightFilter = nil }
             .font(.caption).controlSize(.small)
-            .padding(.horizontal, 9).padding(.bottom, 5)
+            .padding(.horizontal, 9).padding(.vertical, 5)
             .disabled(model.operation != nil)
             if rows.isEmpty {
                 VStack(spacing: 10) {
@@ -1361,8 +1372,6 @@ private struct StudioView: View {
                 Text(formatTime(model.navigationOffset(at:rally.start), precise: true) + " – " + formatTime(model.navigationOffset(at:rally.end), precise: true))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            if model.clipMode == .allRallies { reviewActions(rally) }
-            Divider()
             HStack {
                 Button { if let previous { model.select(previous) } } label: { Image(systemName: "chevron.left") }
                     .disabled(previous == nil).accessibilityLabel("上一球")
@@ -1371,17 +1380,19 @@ private struct StudioView: View {
                 Button { if let next { model.select(next) } } label: { Image(systemName: "chevron.right") }
                     .disabled(next == nil).accessibilityLabel("下一球")
                 Spacer()
-                Menu(rally.highlightReview == true ? "已确认精彩" : "精彩标注") {
-                    highlightReviewActions(rally)
-                }
-                .fixedSize()
                 Menu("片段操作") {
+                    highlightReviewActions(rally)
+                    Divider()
                     Button("补漏球") { model.insertMissingRally() }.disabled(model.gapForMissingRally == nil)
                     Button("合并下一段") { model.mergeSelectionWithNext() }.disabled(!model.canMergeSelection)
                     Divider()
                     Button("删除本段", role: .destructive) { model.deleteSelection() }
                 }.menuStyle(.borderlessButton).fixedSize()
             }.controlSize(.small)
+            if model.clipMode == .allRallies {
+                Divider()
+                reviewActions(rally)
+            }
             DisclosureGroup("剪点微调") {
                 VStack(alignment: .leading, spacing: 7) {
                     boundary("入点", seconds: rally.start, start: true)
