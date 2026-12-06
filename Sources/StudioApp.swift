@@ -698,32 +698,29 @@ private struct StudioView: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             Divider()
-            gameStep(2,"标出每局第一球")
-            if model.scoreboard.format == .singleGame {
-                Label("单局已标好，直接确认即可",systemImage:"checkmark.circle.fill").font(.callout).foregroundStyle(accent)
-            } else {
-            HStack(spacing:8) {
-                Image(systemName:"arrow.left").bold()
-                Label("拖黄线",systemImage:"hand.draw")
-                Image(systemName:"chevron.right").font(.caption2)
-                Label("点标记",systemImage:"flag.fill")
-            }.font(.callout.weight(.medium)).foregroundStyle(accent)
-                .padding(8).frame(maxWidth:.infinity,alignment:.leading)
-                .background(gold.opacity(0.24),in:RoundedRectangle(cornerRadius:7))
-            }
+            gameStep(2,"划分比赛局次")
+            Text(model.scoreboard.format == .singleGame
+                 ? "单局比赛可以直接进入第 3 步。"
+                 : "从第 2 局开始，把黄线拖到每局开场，再点时间轴下方的「标为第 N 局起点」。")
+                .font(.caption).foregroundStyle(.secondary)
             Divider()
+            gameStep(3,"标第一球和首发方")
+            Text("点下方局名，拖黄线到该局第一球抛球前，再选择谁先发。")
+                .font(.caption).foregroundStyle(.secondary)
+            let current = model.gameAtPlayhead
+            let canMarkOpening = model.selectedSpans(for: current).contains {
+                $0.start <= model.position && model.position < $0.end
+            }
             Menu {
                 Button(model.scoreboard.leftName + "先发") { model.setOpeningServe(.left) }
                 Button(model.scoreboard.rightName + "先发") { model.setOpeningServe(.right) }
-                if model.gameAtPlayhead.openingServeTime != nil {
+                if current.openingServeTime != nil {
                     Button("清除第一球标记") { model.setOpeningServe(nil) }
                 }
             } label: {
-                Label("将播放点标为本局第一球", systemImage: "flag.fill")
+                Label("标记第 \(model.gameNumber(at: current.start)) 局第一球 · 选择首发", systemImage: "flag.fill")
             }
-            Text("拖黄线到抛球前，再选择谁先发。")
-                .font(.caption).foregroundStyle(.secondary)
-            gameStep(3,"点局名回看，再确认")
+            .disabled(!canMarkOpening || model.operation != nil)
             ScrollView {
                 VStack(spacing: 7) {
                     ForEach(games, id: \.element.id) { index, game in
@@ -731,13 +728,18 @@ private struct StudioView: View {
                         let start = spans.first?.start ?? game.start
                         HStack {
                             Button {
-                                model.seek(to: start)
+                                model.seek(to: game.openingServeTime.flatMap { time in
+                                    spans.contains { $0.start <= time && time < $0.end } ? time : nil
+                                } ?? start)
                             } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("第 \(index + 1) 局").font(.callout.weight(.semibold))
                                     if let time = game.openingServeTime, let server = game.openingServer {
                                         Text("第一球 \(formatTime(time)) · \(server == .left ? model.scoreboard.leftName : model.scoreboard.rightName)先发")
                                             .font(.caption).foregroundStyle(accent)
+                                    }
+                                    if game.openingServeTime == nil {
+                                        Text("第一球待标记").font(.caption).foregroundStyle(.secondary)
                                     }
                                     Text(spans.map { "\(formatTime($0.start)) – \(formatTime($0.end))" }.joined(separator:"、"))
                                         .monospacedDigit().font(.caption).foregroundStyle(.secondary)
@@ -757,6 +759,7 @@ private struct StudioView: View {
                     }
                 }
             }
+            gameStep(4,"确认分局并继续")
             Button { model.enterEditor() } label: {
                 Label("确认 \(games.count) 局，进入剪辑",systemImage:"arrow.right")
                     .font(.callout.bold()).padding(8).frame(maxWidth:.infinity)
