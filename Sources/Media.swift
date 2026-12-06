@@ -46,6 +46,9 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
         return min(end - tail, max(start, time))
     }
     var visualVerified: Bool { visualEnd != nil }
+    var hasVisualHighlightEvidence: Bool {
+        isHighlightCandidate && (visualVerified || motionEnd != nil)
+    }
     var isAutomatic: Bool { impulseCount > 0 || visualVerified || motionEnd != nil }
     var isBoundaryConfirmed: Bool { boundariesConfirmed == true }
     var keepsTimingOnAnalysis: Bool { timingEdited || isBoundaryConfirmed || !isAutomatic }

@@ -981,7 +981,7 @@ final class StudioModel: ObservableObject {
             }
             return
         }
-        let top = Set(rallies.filter { $0.isAutomatic && ($0.highlightReview ?? $0.isHighlightCandidate) && canExportRally($0) }.sorted {
+        let top = Set(rallies.filter { ($0.highlightReview ?? $0.hasVisualHighlightEvidence) && canExportRally($0) }.sorted {
             $0.score == $1.score ? $0.start < $1.start : $0.score > $1.score
         }.prefix(10).map(\.id))
         for index in rallies.indices where rallies[index].isAutomatic {

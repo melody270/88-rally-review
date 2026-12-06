@@ -1590,7 +1590,7 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
             if max(before.left, before.right) >= 10, before.left != before.right { return .gamePoint }
             if award.winningPlay == .rally { return .exchange }
         }
-        guard rally.isAutomatic, rally.isHighlightCandidate else { return nil }
+        guard rally.hasVisualHighlightEvidence else { return nil }
         return rally.impulseCount >= 6 ? .exchange : .other
     }
 }
