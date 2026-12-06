@@ -1363,31 +1363,37 @@ private struct StudioView: View {
     private func editor(_ rally: Rally) -> some View {
         let previous = model.adjacentRally(offset: -1)
         let next = model.adjacentRally(offset: 1)
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                if let number = model.visibleRallies.firstIndex(where: { $0.id == rally.id }) {
-                    Text("第\(number + 1)球").font(.headline).foregroundStyle(accent)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let number = model.visibleRallies.firstIndex(where: { $0.id == rally.id }) {
+                        Text("第\(number + 1)球").font(.headline).foregroundStyle(accent)
+                    }
+                    Text(formatTime(model.navigationOffset(at: rally.start)) + " – " +
+                         formatTime(model.navigationOffset(at: rally.end)))
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                Spacer()
-                Text(formatTime(model.navigationOffset(at:rally.start), precise: true) + " – " + formatTime(model.navigationOffset(at:rally.end), precise: true))
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
-            HStack {
+                Spacer(minLength: 3)
                 Button { if let previous { model.select(previous) } } label: { Image(systemName: "chevron.left") }
                     .disabled(previous == nil).accessibilityLabel("上一球")
-                Button { model.preview(rally) } label: { Label("预览本球", systemImage: "play.fill") }
+                Button { model.preview(rally) } label: { Image(systemName: "play.fill") }
+                    .accessibilityLabel("预览本球").help("预览本球")
                     .disabled(!model.playbackReady)
                 Button { if let next { model.select(next) } } label: { Image(systemName: "chevron.right") }
                     .disabled(next == nil).accessibilityLabel("下一球")
-                Spacer()
-                Menu("片段操作") {
+                Menu {
                     highlightReviewActions(rally)
                     Divider()
                     Button("补漏球") { model.insertMissingRally() }.disabled(model.gapForMissingRally == nil)
                     Button("合并下一段") { model.mergeSelectionWithNext() }.disabled(!model.canMergeSelection)
                     Divider()
                     Button("删除本段", role: .destructive) { model.deleteSelection() }
-                }.menuStyle(.borderlessButton).fixedSize()
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .accessibilityLabel("片段操作")
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             }.controlSize(.small)
             if model.clipMode == .allRallies {
                 Divider()
@@ -1408,7 +1414,7 @@ private struct StudioView: View {
             }
             .font(.caption)
         }
-        .padding(14)
+        .padding(9)
     }
 
     @ViewBuilder private func reviewActions(_ rally: Rally) -> some View {
@@ -1433,12 +1439,12 @@ private struct StudioView: View {
                     RallyScoreActions(model: model, rally: rally)
                 }
             }
-            .foregroundStyle(accent).padding(.horizontal, 8).frame(height: 33)
-            .background(canvas, in: RoundedRectangle(cornerRadius: 6))
+            .foregroundStyle(accent)
+            .frame(minHeight: 21)
             switch step {
             case .boundaries:
                 HStack {
-                    Button("① 确认发球到结束都完整") { model.confirmBoundaries(for: rally) }
+                    Button("确认片段完整") { model.confirmBoundaries(for: rally) }
                         .buttonStyle(.borderedProminent)
                         .help("预览发球到回合结束，确认这段只包含一个完整回合")
                     Spacer(minLength: 4)
