@@ -1830,8 +1830,8 @@ final class StudioModel: ObservableObject {
     }
 
     func needsRallyConfirmation(_ clip: Rally) -> Bool {
-        useVideoForRallies && clip.isAutomatic && !clip.isBoundaryConfirmed && !clip.visualVerified && clip.motionEnd == nil &&
-            (clip.softAudioRecovery == true || clip.impulseCount <= 2)
+        useVideoForRallies && clip.isAutomatic && !clip.isBoundaryConfirmed && !clip.visualVerified &&
+            (clip.softAudioRecovery == true || (clip.motionEnd == nil && clip.impulseCount <= 2))
     }
 
     func canExportRally(_ clip: Rally) -> Bool { !clip.excludedAsDuplicate && !needsRallyConfirmation(clip) }

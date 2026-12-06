@@ -208,13 +208,13 @@ private struct PlayerActivity {
     let samples: [Sample]
     let bouts: [AnalysisRange]
 
-    init(_ movement: [PlayerMotion]) {
+    init(_ movement: [PlayerMotion], nearFloor: Double = 0.16, farFloor: Double = 0.07) {
         samples = movement.indices.map { index in
             let time = movement[index].time
             let nearby = movement[max(0, index - 3)...min(movement.count - 1, index + 3)]
                 .filter { abs($0.time - time) <= 0.31 }
-            return Sample(time: time, strength: min((nearby.map(\.near).max() ?? 0) / 0.16,
-                                                     (nearby.map(\.far).max() ?? 0) / 0.07))
+            return Sample(time: time, strength: min((nearby.map(\.near).max() ?? 0) / nearFloor,
+                                                     (nearby.map(\.far).max() ?? 0) / farFloor))
         }
         var result: [AnalysisRange] = []
         var start: Double?
@@ -379,22 +379,22 @@ enum PointDetector {
                 let activity = PlayerActivity(movement)
                 let detected = combineRallies(signals: signals, audio: sound, scope: scope, rallyGap: rallyGap,
                                               activity: activity, softImpacts: localImpacts)
-                result += reviewOpening(detected, scope: scope, signals: signals, movement: movement,
-                                        softImpacts: localImpacts)
+                let covered = reviewCoverage(detected, scope: scope, signals: signals, movement: movement,
+                                             softImpacts: localImpacts)
+                result += recoverVisualGaps(covered, scope: scope, signals: signals, movement: movement)
             }
         }
         return result
     }
 
     // At a game or selection boundary a quiet serve can precede the first strong sound.
-    // Look for independent evidence in the opening before accepting an uncovered gap.
-    private static func reviewOpening(_ detected: [Rally], scope: AnalysisRange, signals: [RallySignal],
+    // Review long gaps throughout the scope, and extend the lead-in near the opening.
+    private static func reviewCoverage(_ detected: [Rally], scope: AnalysisRange, signals: [RallySignal],
                                       movement: [PlayerMotion], softImpacts: ArraySlice<Double>) -> [Rally] {
         let limit = min(scope.end, scope.start + 35)
-        let openingMotion = movement.prefix { $0.time < limit }
-        guard !openingMotion.isEmpty else { return detected }
-        let crossings = signals.filter { $0.kind == .crossing && $0.time < limit }.map(\.time)
-        let hits = Array(softImpacts.prefix { $0 < limit })
+        guard !movement.isEmpty else { return detected }
+        let crossings = signals.filter { $0.kind == .crossing }.map(\.time)
+        let hits = Array(softImpacts)
         let events = (hits + crossings).sorted()
         var groups: [[Double]] = []
         for time in events {
@@ -410,22 +410,85 @@ enum PointDetector {
             let impacts = hits.filter { first <= $0 && $0 <= last }
             let hasCrossing = crossings.contains { first <= $0 && $0 <= last }
             guard impacts.count >= (hasCrossing ? 2 : 3),
-                  openingMotion.contains(where: { first - 0.35 <= $0.time && $0.time <= last + 0.35 &&
+                  movement[movement.firstIndex(atOrAfter: first - 0.35, by: \.time)...]
+                      .prefix(while: { $0.time <= last + 0.35 }).contains(where: {
                       $0.near >= 0.015 && $0.far >= 0.06 }) else { continue }
             let overlaps = result.indices.filter { result[$0].start <= last && first <= result[$0].end }
             guard overlaps.count <= 1 else { continue }
             let previousEnd = result.filter { $0.end < first }.map(\.end).max() ?? scope.start
             let start = max(previousEnd, first - 2.9)
             if let i = overlaps.first {
-                if !result[i].visualVerified { result[i].start = min(result[i].start, start) }
+                if first < limit, !result[i].visualVerified { result[i].start = min(result[i].start, start) }
             } else {
                 let next = result.filter { $0.start > last }.map(\.start).min() ?? scope.end
+                guard next - previousEnd >= 8 else { continue }
                 result.append(Rally(start: start, end: min(next, last + 0.75), score: 0,
                                     impulseCount: impacts.count, isHighlightCandidate: false,
                                     lastImpact: impacts.last, detectedImpacts: impacts, softAudioRecovery: true))
             }
         }
         return result.sorted { $0.start < $1.start }
+    }
+
+    private static func recoverVisualGaps(_ rallies: [Rally], scope: AnalysisRange,
+                                          signals: [RallySignal], movement: [PlayerMotion]) -> [Rally] {
+        guard !movement.isEmpty else { return rallies }
+        func motion(from start: Double, to end: Double) -> ArraySlice<PlayerMotion> {
+            movement[movement.firstIndex(atOrAfter: start, by: \.time)...].prefix { $0.time <= end }
+        }
+        let accepted = rallies.filter { clip in
+            guard clip.impulseCount == 1, !clip.visualVerified else { return true }
+            return !motion(from: clip.start, to: clip.end).contains { max($0.near, $0.far) > 0.55 }
+        }
+        let ordered = signals.sorted { $0.time < $1.time }
+        let crossings = ordered.filter { $0.kind == .crossing }
+        var result = accepted
+
+        // These are review candidates. Require an independent visual sequence or a
+        // sustained exchange-sized burst on both sides with no foreground obstruction.
+        func recover(from first: Double, through last: Double, lead: Double, tail: Double) {
+            let previous = result.last { $0.end <= first }?.end ?? scope.start
+            let next = result.first { $0.start > last }?.start ?? scope.end
+            guard next - previous >= 8 else { return }
+            let start = max(previous, first - lead)
+            let end = min(next, last + tail)
+            guard end - start >= 1.5,
+                  !result.contains(where: { $0.start < end && start < $0.end }) else { return }
+            let clip = Rally(start: start, end: end, score: 0, impulseCount: 0,
+                             isHighlightCandidate: false, included: false, softAudioRecovery: true,
+                             motionEnd: last)
+            result.insert(clip, at: result.firstIndex { $0.start > start } ?? result.endIndex)
+        }
+
+        for signal in ordered where signal.kind == .serve {
+            let follow = crossings[crossings.firstIndex(atOrAfter: signal.time + 0.18, by: \.time)...]
+                .prefix { $0.time <= signal.time + 1.9 }
+            let active = motion(from: signal.time - 1, to: signal.time + 1.3)
+            guard let last = follow.last, active.contains(where: { $0.near >= 0.04 }),
+                  active.contains(where: { $0.far >= 0.12 }),
+                  !active.contains(where: { max($0.near, $0.far) > 0.50 }) else { continue }
+            recover(from: signal.time, through: last.time, lead: 4.0, tail: 0.65)
+        }
+        for (first, second) in zip(crossings, crossings.dropFirst()) {
+            let gap = second.time - first.time
+            guard (0.24...0.85).contains(gap), let side = first.fromSide, second.fromSide == side.opposite,
+                  let finish = ordered.first(where: { $0.kind == .finish && second.time < $0.time &&
+                      $0.time <= second.time + 0.85 }) else { continue }
+            let active = motion(from: first.time - 1.35, to: finish.time)
+            guard active.contains(where: { $0.far >= 0.16 }),
+                  !active.contains(where: { max($0.near, $0.far) > 0.45 }) else { continue }
+            recover(from: first.time, through: finish.time, lead: 4.5, tail: 0.7)
+        }
+
+        let activity = PlayerActivity(movement, nearFloor: 0.023, farFloor: 0.075)
+        for bout in activity.bouts where (1.6...4.2).contains(bout.duration) {
+            let active = motion(from: bout.start, to: bout.end)
+            guard active.contains(where: { $0.near >= 0.04 }), active.contains(where: { $0.far >= 0.18 }),
+                  !active.contains(where: { $0.near > 0.13 || $0.far > 0.40 }),
+                  let after = motion(from: bout.end + 0.25, to: bout.end + 0.85).last, after.far < 0.045 else { continue }
+            recover(from: bout.start, through: bout.end, lead: 1.8, tail: 1.2)
+        }
+        return result
     }
 
     static func rallySignals(in samples: [BallSample], table: TableLayout) -> [RallySignal] {
@@ -501,6 +564,12 @@ enum PointDetector {
             let end = min(nextServe, scope.end, finish + 0.40)
             let hitCount = impacts.filter { serve <= $0 && $0 <= finish }.count
             let span = finish - serve
+            if hitCount == 0 {
+                let visibleSides = Set(ordered.lazy.filter {
+                    $0.kind == .crossing && serve < $0.time && $0.time < finish
+                }.compactMap(\.fromSide))
+                guard visibleSides.count == 2 else { continue }
+            }
             verified.append(Rally(start: start, end: end, score: min(90, span * 5 + Double(hitCount) * 2.6),
                                   impulseCount: hitCount, isHighlightCandidate: span >= 1.5 || hitCount >= 3,
                                   visualEnd: finish, suggestedLossStage: lossStage(in: ordered, from: serve, to: finish)))
