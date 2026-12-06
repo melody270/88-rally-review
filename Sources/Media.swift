@@ -11,6 +11,7 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var highlightReview: Bool?
     var starRating: Int?
     var labelColor: RallyLabelColor?
+    var framing: CGRect?
     var included = true
     var lastImpact: Double?
     var timingEdited = false
@@ -143,9 +144,30 @@ struct FrameCrop: Equatable, Codable, Sendable {
     static let full = Self(rect: fullRect, aspect: .original)
     var isFullFrame: Bool { rect == Self.fullRect }
 
+    static func valid(_ rect: CGRect) -> Bool {
+        rect.width > 0 && rect.height > 0 && rect.minX >= 0 && rect.minY >= 0 &&
+            rect.maxX <= 1.000001 && rect.maxY <= 1.000001
+    }
+
     func preservingScore(_ region: SourceScoreRegion?) -> Self {
         if let region, !rect.contains(region.rect) { return .full }
         return self
+    }
+
+    func framed(_ framing: CGRect?, preserving region: SourceScoreRegion?) -> Self {
+        let base = preservingScore(region)
+        guard let framing, Self.valid(framing) else { return base }
+        let ratio = base.rect.width / base.rect.height
+        let width = min(framing.width, framing.height * ratio)
+        let height = width / ratio
+        let box = CGRect(x: min(1 - width, max(0, framing.midX - width / 2)),
+                         y: min(1 - height, max(0, framing.midY - height / 2)), width: width, height: height)
+        if let region, !box.contains(region.rect) { return base }
+        return Self(rect: box, aspect: base.aspect)
+    }
+
+    var widestForAspect: Self {
+        framed(Self.fullRect, preserving: nil)
     }
 
     func changingAspect(to aspect: CropAspect, in source: CGSize) -> Self {
@@ -157,6 +179,11 @@ struct FrameCrop: Equatable, Codable, Sendable {
         let y = min(max(0, rect.midY - height / 2), 1 - height)
         return Self(rect: CGRect(x: x, y: y, width: width, height: height), aspect: aspect)
     }
+}
+
+struct FramingSpan {
+    let range: CMTimeRange
+    let crop: FrameCrop
 }
 
 struct VideoGeometry: Sendable {
@@ -205,6 +232,34 @@ struct VideoGeometry: Sendable {
         let fps = frameRate.isFinite && frameRate > 0 ? min(120, Double(frameRate)) : 30
         composition.frameDuration = CMTime(seconds: 1 / fps, preferredTimescale: 60_000)
         composition.instructions = [instruction]
+        return composition
+    }
+
+    func composition(trackID: CMPersistentTrackID, renderSize: CGSize, spans: [FramingSpan]) -> AVMutableVideoComposition {
+        let bounds = uprightBounds
+        let composition = AVMutableVideoComposition()
+        composition.renderSize = renderSize
+        let fps = frameRate.isFinite && frameRate > 0 ? min(120, Double(frameRate)) : 30
+        composition.frameDuration = CMTime(seconds: 1 / fps, preferredTimescale: 60_000)
+        composition.instructions = spans.map { span in
+            let box = span.crop.rect
+            let width = box.width * bounds.width, height = box.height * bounds.height
+            let scale = max(renderSize.width / width, renderSize.height / height)
+            var transform = orientation
+            transform.tx -= bounds.minX + box.minX * bounds.width
+            transform.ty -= bounds.minY + box.minY * bounds.height
+            transform = transform.concatenating(CGAffineTransform(scaleX: scale, y: scale))
+            transform.tx += (renderSize.width - width * scale) / 2
+            transform.ty += (renderSize.height - height * scale) / 2
+
+            let layer = AVMutableVideoCompositionLayerInstruction()
+            layer.trackID = trackID
+            layer.setTransform(transform, at: span.range.start)
+            let instruction = AVMutableVideoCompositionInstruction()
+            instruction.timeRange = span.range
+            instruction.layerInstructions = [layer]
+            return instruction
+        }
         return composition
     }
 }
@@ -481,6 +536,35 @@ enum RallyDetector {
 }
 
 enum ClipExporter {
+    static func framingSpans(_ rallies: [Rally], within available: CMTimeRange, crop: FrameCrop,
+                             sourceScore: SourceScoreRegion?) -> [FramingSpan] {
+        let base = crop.preservingScore(sourceScore)
+        let overrides: [FramingSpan] = rallies.sorted { $0.start < $1.start }.compactMap { rally in
+            guard let framing = rally.framing else { return nil }
+            let effective = crop.framed(framing, preserving: sourceScore)
+            guard effective != base else { return nil }
+            let start = CMTime(seconds: rally.start, preferredTimescale: 60_000)
+            let end = CMTime(seconds: rally.end, preferredTimescale: 60_000)
+            let range = CMTimeRange(start: start, end: end).intersection(available)
+            guard range.isValid, range.duration > .zero else { return nil }
+            return FramingSpan(range: range, crop: effective)
+        }
+        var boundaries = [available.start, available.end]
+        for span in overrides { boundaries.append(contentsOf: [span.range.start, span.range.end]) }
+        boundaries.sort()
+        var result: [FramingSpan] = []
+        for (start, end) in zip(boundaries, boundaries.dropFirst()) where end > start {
+            // A later custom cut takes precedence in the overlap. An inherited crop leaves it in place.
+            let frame = overrides.last { $0.range.start <= start && start < $0.range.end }?.crop ?? base
+            if let last = result.last, last.crop == frame {
+                result[result.count - 1] = FramingSpan(range: CMTimeRange(start: last.range.start, end: end), crop: frame)
+            } else {
+                result.append(FramingSpan(range: CMTimeRange(start: start, end: end), crop: frame))
+            }
+        }
+        return result
+    }
+
     static func exportSeparate(
         _ rallies: [Rally],
         source: URL,
@@ -564,6 +648,8 @@ enum ClipExporter {
         let videoRange = try await video.load(.timeRange)
         let ranges = merged(rallies, within: videoRange)
         guard !ranges.isEmpty else { throw MediaError.noSelection }
+        let framedRallies = original ? [] : rallies.filter { $0.included && $0.framing != nil }
+        var exportFraming: [FramingSpan] = []
 
         let composition = AVMutableComposition()
         guard let videoTrack = composition.addMutableTrack(
@@ -592,6 +678,13 @@ enum ClipExporter {
                     try audioTrack.insertTimeRange(audible, of: audio, at: offset)
                 }
             }
+            if !framedRallies.isEmpty {
+                let spans = framingSpans(framedRallies, within: range, crop: crop, sourceScore: scoreboard.sourceRegion)
+                exportFraming.append(contentsOf: spans.map { span in
+                    let target = CMTimeRange(start: cursor + (span.range.start - range.start), duration: span.range.duration)
+                    return FramingSpan(range: target, crop: span.crop)
+                })
+            }
             cursor = cursor + range.duration
         }
         let gameplayEnd = cursor
@@ -601,6 +694,9 @@ enum ClipExporter {
             try videoTrack.insertTimeRange(range, of: video, at: cursor)
             let readingTime = CMTime(seconds: Double(analysisCards.count) * 8, preferredTimescale: 600)
             videoTrack.scaleTimeRange(CMTimeRange(start: cursor, duration: tail), toDuration: readingTime)
+            if let last = exportFraming.last {
+                exportFraming.append(FramingSpan(range: CMTimeRange(start: cursor, duration: readingTime), crop: last.crop))
+            }
             cursor = cursor + readingTime
         }
         let fileType: AVFileType = original ? .mov : .mp4
@@ -610,13 +706,18 @@ enum ClipExporter {
               session.supportedFileTypes.contains(fileType) else { throw MediaError.cannotExport }
         if !analysisCards.isEmpty { session.fileLengthLimit = Int64(cursor.seconds * 600_000) }
         session.shouldOptimizeForNetworkUse = true
-        if highQualityBoard || (!original && (scoreboard.enabled || !crop.isFullFrame || scoreboard.turns != 0)) {
+        if highQualityBoard || (!original && (scoreboard.enabled || !crop.isFullFrame || scoreboard.turns != 0 || !exportFraming.isEmpty)) {
             let (size, rate) = try await video.load(.naturalSize, .nominalFrameRate)
             guard size.width > 0, size.height > 0 else { throw MediaError.cannotExport }
             let geometry = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: rate).rotated(scoreboard.turns)
-            let rendered = geometry.composition(
-                trackID: videoTrack.trackID, crop: highQualityBoard ? .full : crop.preservingScore(scoreboard.sourceRegion), duration: cursor
-            )
+            let projectCrop = crop.preservingScore(scoreboard.sourceRegion)
+            let rendered: AVMutableVideoComposition
+            if exportFraming.isEmpty {
+                rendered = geometry.composition(trackID: videoTrack.trackID, crop: highQualityBoard ? .full : projectCrop, duration: cursor)
+            } else {
+                let output = geometry.renderSize(for: highQualityBoard ? projectCrop.widestForAspect : projectCrop)
+                rendered = geometry.composition(trackID: videoTrack.trackID, renderSize: output, spans: exportFraming)
+            }
             if scoreboard.enabled || highQualityBoard {
                 ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies), duration: gameplayEnd, analysisCards: analysisCards, to: rendered)
             }

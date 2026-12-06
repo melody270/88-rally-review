@@ -83,7 +83,7 @@ final class StudioModel: ObservableObject {
     @Published var sensitivity = 0.50
     @Published var rallyGap = RallyDetector.defaultRallyGap
     @Published var reactionSeconds = Rally.defaultReactionSeconds
-    @Published var useVideoForRallies = false
+    @Published var useVideoForRallies = true
     @Published var useVisualServeDetection = false
     @Published private(set) var operation: String?
     @Published private(set) var progress = 0.0
@@ -253,6 +253,14 @@ final class StudioModel: ObservableObject {
                 if let expected = game.expected, expected != review.confirmed {
                     notes.append("第 \(index + 1) 局与录入的局末比分有差")
                 }
+                let wholeGame = rallies(in: game).filter { canExportRally($0) }
+                if !wholeGame.isEmpty, wholeGame.allSatisfy({ ids.contains($0.id) }) {
+                    if openingCoverageGap(for: game) != nil {
+                        notes.append("第 \(index + 1) 局开头有一段未检出回合")
+                    } else if review.gaps.contains(where: { $0.duration >= 24 }) {
+                        notes.append("第 \(index + 1) 局有较长空档待核对")
+                    }
+                }
             }
         }
         return notes.isEmpty ? nil : notes.joined(separator: "，")
@@ -352,6 +360,9 @@ final class StudioModel: ObservableObject {
         recordEdit {
             scoreboard.rotationQuarterTurns = (scoreboard.turns + step + 4) % 4
             if !crop.isFullFrame { crop = FrameCrop(rect:rotatedRect(crop.rect),aspect:.free) }
+            for index in rallies.indices {
+                if let framing = rallies[index].framing { rallies[index].framing = rotatedRect(framing) }
+            }
             if var region = scoreboard.sourceRegion {
                 region.rect = rotatedRect(region.rect)
                 scoreboard.sourceRegion = region
@@ -397,6 +408,16 @@ final class StudioModel: ObservableObject {
         recordEdit { crop = next }
     }
 
+    func setRallyFraming(_ framing: CGRect?, for id: UUID) {
+        guard showingEditor, operation == nil, framing.map(FrameCrop.valid) ?? true,
+              let index = rallies.firstIndex(where: { $0.id == id }), !rallies[index].excludedAsDuplicate else { return }
+        let base = crop.preservingScore(scoreboard.sourceRegion)
+        let adjusted = crop.framed(framing, preserving: scoreboard.sourceRegion)
+        pausePlayback()
+        recordEdit { rallies[index].framing = adjusted.rect == base.rect ? nil : adjusted.rect }
+        status = rallies[index].framing == nil ? "本球已恢复整场视野。" : "已保存本球视野。"
+    }
+
     func enterEditor() {
         guard canEnterEditor else { return }
         pausePlayback()
@@ -437,10 +458,11 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private var detectionRanges: [AnalysisRange] {
+    private func detectionRanges(leadIn: Double = 0) -> [AnalysisRange] {
         scoreboard.games.flatMap { game in
             selectedSpans(for: game).compactMap { span in
-                let start = max(span.start, game.openingServeTime ?? span.start)
+                // A marker can land on the toss. Read the brief setup before it too.
+                let start = max(span.start, (game.openingServeTime ?? span.start) - leadIn)
                 return start < span.end ? AnalysisRange(start: start, end: span.end) : nil
             }
         }
@@ -568,6 +590,25 @@ final class StudioModel: ObservableObject {
         advanceIfReviewed(rally)
     }
 
+    func openingCoverageGap(for game: GameMark) -> AnalysisRange? {
+        let spans = selectedSpans(for: game)
+        guard let span = spans.first(where: { $0.end > (game.openingServeTime ?? $0.start) }) else { return nil }
+        let start = max(span.start, game.openingServeTime ?? span.start)
+        let clips = rallies(in: game).filter {
+            !$0.excludedAsDuplicate && !scoreboard.isNonPoint($0) && $0.end > start && $0.start < span.end
+        }
+        let end = min(span.end, clips.map(\.start).min() ?? span.end)
+        let minimum = game.openingServeTime == nil ? 8.0 : 2.5
+        return end - start >= minimum ? AnalysisRange(start: start, end: end) : nil
+    }
+
+    func previewCoverageGap(_ gap: AnalysisRange, in game: GameMark) {
+        guard operation == nil else { return }
+        showReviewGame(game.start)
+        selectedID = nil
+        playPreview(from: gap.start, to: gap.end)
+    }
+
     func audit(for game: GameMark) -> GameAudit {
         let clips = rallies(in: game)
         let active = clips.filter { !scoreboard.isNonPoint($0) }
@@ -594,7 +635,7 @@ final class StudioModel: ObservableObject {
                 }
             }
         }
-        let scopes = analysisScopes(duration: duration, ranges: detectionRanges, gameStarts: scoreboard.gameStarts)
+        let scopes = analysisScopes(duration: duration, ranges: detectionRanges(), gameStarts: scoreboard.gameStarts)
             .filter { range.start <= $0.start && $0.end <= range.end }
         let gaps = scopes.flatMap { scope -> [AnalysisRange] in
             var result: [AnalysisRange] = []
@@ -661,7 +702,7 @@ final class StudioModel: ObservableObject {
                 pendingExportReview = nil
                 scoringTable = nil
                 reactionSeconds = Rally.defaultReactionSeconds
-                useVideoForRallies = false
+                useVideoForRallies = true
                 useVisualServeDetection = false
                 undoStack.removeAll()
                 redoStack.removeAll()
@@ -730,8 +771,14 @@ final class StudioModel: ObservableObject {
     private func updatePlaybackCrop() {
         guard let item = player.currentItem, let videoInfo else { return }
         let visibleCrop = (showingEditor || page == .markGames) ? crop.preservingScore(scoreboard.sourceRegion) : .full
-        if !visibleCrop.isFullFrame || scoreboard.turns != 0 {
-            item.videoComposition = videoInfo.geometry.rotated(scoreboard.turns).composition(
+        let geometry = videoInfo.geometry.rotated(scoreboard.turns)
+        let framed = showingEditor ? rallies.filter { $0.framing != nil && !$0.excludedAsDuplicate } : []
+        if !framed.isEmpty {
+            let range = CMTimeRange(start: .zero, duration: videoInfo.duration)
+            let spans = ClipExporter.framingSpans(framed, within: range, crop: visibleCrop, sourceScore: scoreboard.sourceRegion)
+            item.videoComposition = geometry.composition(trackID: videoInfo.trackID, renderSize: geometry.renderSize(for: visibleCrop), spans: spans)
+        } else if !visibleCrop.isFullFrame || scoreboard.turns != 0 {
+            item.videoComposition = geometry.composition(
                 trackID: videoInfo.trackID, crop: visibleCrop, duration: videoInfo.duration
             )
         } else {
@@ -854,9 +901,11 @@ final class StudioModel: ObservableObject {
         let length = duration
         let setting = sensitivity
         let gap = rallyGap
-        let ranges = detectionRanges
+        let ranges = detectionRanges()
         guard !ranges.isEmpty else { return }
+        let visualRanges = detectionRanges(leadIn: 0.65)
         let gameStarts = scoreboard.gameStarts
+        let openingServes = scoreboard.games.compactMap(\.openingServeTime)
         let table = useVideoForRallies ? scoringTable : nil
         let turns = scoreboard.turns
         let visualStarts = table != nil && useVisualServeDetection
@@ -876,9 +925,10 @@ final class StudioModel: ObservableObject {
                 var candidates: [Rally]
                 if let table {
                     candidates = try await PointDetector.findRallies(
-                        source, duration: length, ranges: ranges, audio: audio.rallies,
+                        source, duration: length, ranges: visualRanges, audio: audio.rallies,
                         softImpacts: audio.softImpacts, table: table,
-                        gameStarts: gameStarts, rallyGap: gap, visualStarts: visualStarts, turns: turns
+                        gameStarts: gameStarts, openingServes: openingServes,
+                        rallyGap: gap, visualStarts: visualStarts, turns: turns
                     ) { [weak self] fraction in await self?.setProgress(0.25 + fraction * 0.60) }
                     let servers = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, serving: true, turns: turns) {
                         [weak self] fraction in await self?.setProgress(0.85 + fraction * 0.15)
@@ -897,7 +947,7 @@ final class StudioModel: ObservableObject {
 
     private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool, visualStarts: Bool) {
         let kept = rallies.filter {
-            $0.keepsTimingOnAnalysis || $0.highlightReview != nil || $0.starRating != nil || $0.labelColor != nil ||
+            $0.keepsTimingOnAnalysis || $0.highlightReview != nil || $0.starRating != nil || $0.labelColor != nil || $0.framing != nil ||
                 scoreboard.isConfirmed($0) || scoreboard.isNonPoint($0)
         }
         let keptIDs = Set(kept.map(\.id))
@@ -1223,7 +1273,7 @@ final class StudioModel: ObservableObject {
         if pointIsInFirst { original.end = cut } else { original.start = cut; original.observedServeSide = nil; original.serveFramesReviewed = nil; original.serverOverride = nil }
         let added = Rally(start: pointIsInFirst ? cut : rally.start,
                           end: pointIsInFirst ? rally.end : cut,
-                          score: 0, impulseCount: 0, included: rally.included, timingEdited: true)
+                          score: 0, impulseCount: 0, framing: rally.framing, included: rally.included, timingEdited: true)
         recordEdit {
             rallies.removeAll { $0.id == rally.id }
             rallies.append(contentsOf: [original, added])
@@ -1253,6 +1303,7 @@ final class StudioModel: ObservableObject {
         if next.lossStage == nil { next.lossStage = current.lossStage }
         if let rating = current.starRating, rating > (next.starRating ?? 0) { next.starRating = rating }
         if next.labelColor == nil { next.labelColor = current.labelColor }
+        if next.framing == nil { next.framing = current.framing }
         recordEdit {
             scoreboard.removeReview(for: current)
             if let earlierAward, !earlierAward.automatic, laterAward?.automatic != false {
@@ -1696,12 +1747,10 @@ final class StudioModel: ObservableObject {
         func isValid(duration: Double) -> Bool {
             func valid(_ start: Double, _ end: Double) -> Bool { start >= 0 && end > start && end <= duration + 0.001 }
             let marks = edit.scoreboard.games.map(\.start)
-            let box = edit.crop.rect
             return schema == 1 && source.isFileURL && marks.first == 0 && marks == marks.sorted() &&
                 Set(marks).count == marks.count && marks.allSatisfy { $0 >= 0 && $0 < duration } &&
-                position >= 0 && position <= duration + 0.001 && box.width > 0 && box.height > 0 &&
-                box.minX >= 0 && box.minY >= 0 && box.maxX <= 1.000001 && box.maxY <= 1.000001 &&
-                edit.rallies.allSatisfy { valid($0.start, $0.end) } &&
+                position >= 0 && position <= duration + 0.001 && FrameCrop.valid(edit.crop.rect) &&
+                edit.rallies.allSatisfy { valid($0.start, $0.end) && ($0.framing.map(FrameCrop.valid) ?? true) } &&
                 Set(edit.rallies.map(\.id)).count == edit.rallies.count &&
                 edit.ranges.allSatisfy { valid($0.start, $0.end) }
         }
@@ -1838,17 +1887,21 @@ final class StudioModel: ObservableObject {
         undoStack.append(before)
         if undoStack.count > 60 { undoStack.removeFirst() }
         redoStack.removeAll()
+        if showingEditor, before.rallies.filter({ $0.framing != nil }) != after.rallies.filter({ $0.framing != nil }) {
+            updatePlaybackCrop()
+        }
     }
 
     private func restore(_ edit: EditSnapshot) {
         pausePlayback()
+        let refresh = crop != edit.crop || scoreboard.turns != edit.scoreboard.turns || scoreboard.sourceRegion != edit.scoreboard.sourceRegion ||
+            rallies.filter { $0.framing != nil } != edit.rallies.filter { $0.framing != nil }
         rallies = edit.rallies
         rejectedRallies = edit.rejectedRallies ?? []
         selectedID = edit.selectedID
         analysisRanges = edit.ranges
         rangeStart = edit.rangeStart
         focusedRangeStart = edit.focusedRangeStart
-        let refresh = crop != edit.crop || scoreboard.turns != edit.scoreboard.turns || scoreboard.sourceRegion != edit.scoreboard.sourceRegion
         crop = edit.crop
         scoreboard = edit.scoreboard
         if refresh { updatePlaybackCrop() }
@@ -1895,6 +1948,17 @@ final class StudioModel: ObservableObject {
         let clips = review?.clips ?? pendingExportReview?.clips ?? []
         dismissScoreExport()
         editorPane = .rallies
+        let ids = Set(clips.map(\.id))
+        if clipMode == .allRallies, let (game, gap) = selectedGames.lazy.compactMap({ game -> (GameMark, AnalysisRange)? in
+            let gameClips = self.rallies(in: game).filter { self.canExportRally($0) }
+            guard !gameClips.isEmpty, gameClips.allSatisfy({ ids.contains($0.id) }),
+                  let gap = self.openingCoverageGap(for: game) ??
+                    self.audit(for: game).gaps.first(where: { $0.duration >= 24 }) else { return nil }
+            return (game, gap)
+        }).first {
+            previewCoverageGap(gap, in: game)
+            return
+        }
         if let first = clips.first(where: {
             let step = reviewStep(for: $0)
             return step != .complete && step != .nonPoint

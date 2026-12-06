@@ -128,6 +128,7 @@ private struct StudioView: View {
     @State private var showingExportPicker = false
     @State private var editingPointReason: UUID?
     @State private var showingProfiles = false
+    @State private var framingRally: Rally?
     @State private var queuedExport: (ExportMode, Set<UUID>)?
 
     var body: some View {
@@ -160,7 +161,7 @@ private struct StudioView: View {
         .background(canvas)
         .background(StudioKeyboard { key in
             guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingClipSettings, !showingDetectionSettings, !importer,
-                  !confirmReanalysis, model.errorMessage == nil,
+                  framingRally == nil, !confirmReanalysis, model.errorMessage == nil,
                   model.pendingScoreExport == nil, model.operation == nil else { return false }
             if key == 49, model.playbackReady, model.page != .importVideo {
                 model.togglePlayback()
@@ -201,6 +202,9 @@ private struct StudioView: View {
         }
         .sheet(isPresented: $choosingSourceScore) { SourceScorePicker(model:model) }
         .sheet(isPresented: $showingProfiles) { PlayerProfilesPanel(model: model) }
+        .sheet(item: $framingRally) { rally in
+            if let source = model.source { RallyFramingSheet(model: model, rally: rally, source: source) }
+        }
         .overlay {
             if dropTargeted {
                 RoundedRectangle(cornerRadius: 10).strokeBorder(accent, lineWidth: 2)
@@ -327,7 +331,7 @@ private struct StudioView: View {
                         .disabled(model.includedCount == 0)
                     Button("高清分享 · 记分牌＋赛后分析…") { model.requestExport(.analysisVideo) }
                         .disabled(model.includedCount == 0)
-                    Button("高清记分牌 · 全幅 HEVC 小体积…") { model.requestExport(.highQualityBoard) }
+                    Button("高清记分牌 · HEVC 小体积…") { model.requestExport(.highQualityBoard) }
                         .disabled(model.includedCount == 0)
                     Button("原画剪辑 MOV（保留码流，无记分牌和裁剪）…") { model.requestExport(.original) }
                         .disabled(model.includedCount == 0)
@@ -869,9 +873,9 @@ private struct StudioView: View {
                  : "默认勾选全部候选，包括很短的回合。")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
-                Toggle("结合画面识别回合", isOn: $model.useVideoForRallies)
+                Toggle("优先用画面识别回合", isOn: $model.useVideoForRallies)
                     .font(.callout)
-                    .help("第一次需标记球台四角，用球的轨迹辅助识别发球和回合结束。")
+                    .help("先标记球台四角。结合球路、选手动作和击球声识别回合。")
                 if model.useVideoForRallies && model.scoringTable != nil {
                     Spacer()
                     Button("重标球台") { model.requestCutCalibration() }
@@ -1112,6 +1116,29 @@ private struct StudioView: View {
                 }
             }
             .controlSize(.small).disabled(model.operation != nil).padding(9)
+            if let review, !model.rallies.isEmpty {
+                let opening = model.openingCoverageGap(for: model.reviewGame)
+                if let gap = opening ?? review.gaps.first(where: { $0.duration >= 24 }) {
+                    Button {
+                        model.previewCoverageGap(gap, in: model.reviewGame)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.circle")
+                            Text(opening == nil ? "疑似漏球 · \(formatTime(model.navigationOffset(at: gap.start)))" : "开局疑似漏球")
+                            Spacer(minLength: 4)
+                            Text("回看").fontWeight(.semibold)
+                            Image(systemName: "play.fill")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        .background(gold.opacity(0.34), in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 9).padding(.bottom, 7)
+                    .disabled(model.operation != nil || !model.playbackReady)
+                }
+            }
             Divider().overlay(line)
             HStack(spacing: 8) {
                 Text(model.clipMode == .highlights ? "精彩片段" : "回合列表")
@@ -1450,6 +1477,15 @@ private struct StudioView: View {
                     }
                 }
                 HStack(spacing: 5) {
+                    Button {
+                        model.pausePlayback()
+                        framingRally = rally
+                    } label: {
+                        Label(rally.framing == nil ? "视野" : "已调视野", systemImage: "crop")
+                    }
+                    .disabled(!model.playbackReady)
+                    .help("只调整本球的画面")
+                    .fixedSize()
                     Spacer(minLength: 0)
                     HStack(spacing: 4) {
                         Button { if let previous { model.select(previous) } } label: {
@@ -2602,9 +2638,88 @@ private struct GameAuditPanel: View {
     }
 }
 
+private struct RallyFramingSheet: View {
+    @ObservedObject var model: StudioModel
+    let rally: Rally
+    let source: URL
+    @Environment(\.dismiss) private var dismiss
+    @State private var time: Double
+    @State private var draft: FrameCrop
+    @State private var frame: CGImage?
+    @State private var failed = false
+
+    init(model: StudioModel, rally: Rally, source: URL) {
+        self.model = model
+        self.rally = rally
+        self.source = source
+        _time = State(initialValue: min(max(rally.start, model.position), max(rally.start, rally.end - 0.04)))
+        _draft = State(initialValue: model.crop.framed(rally.framing, preserving: model.scoreboard.sourceRegion))
+    }
+
+    private var base: FrameCrop { model.crop.preservingScore(model.scoreboard.sourceRegion) }
+    private var keepsScore: Bool {
+        model.scoreboard.sourceRegion.map { draft.rect.contains($0.rect) } ?? true
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("调整本球视野").font(.title2.bold()).foregroundStyle(accent)
+            Text("拖四角缩放，拖框移动。").font(.subheadline).foregroundStyle(.secondary)
+            ZStack {
+                Color.black
+                if let frame {
+                    let size = CGSize(width: frame.width, height: frame.height)
+                    let ratio = (base.rect.width * size.width) / (base.rect.height * size.height)
+                    Image(decorative: frame, scale: 1).resizable().scaledToFit()
+                    CropGuide(source: size, crop: draft, lockedRatio: ratio) { draft = $0 }
+                } else if failed {
+                    Text("无法读取此帧").foregroundStyle(.white)
+                } else {
+                    ProgressView().tint(.white)
+                }
+            }
+            .frame(height: 340)
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+            Slider(value: $time, in: rally.start...max(rally.start + 0.001, rally.end - 0.04)) {
+                Text("选择本球预览帧")
+            }
+            .labelsHidden()
+            HStack {
+                Button("恢复整场视野") { draft = base }
+                    .disabled(draft.rect == base.rect)
+                if !keepsScore { Text("框内需保留原片比分").font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("应用到本球") {
+                    model.setRallyFraming(draft.rect == base.rect ? nil : draft.rect, for: rally.id)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(frame == nil || !keepsScore)
+            }
+        }
+        .padding(20)
+        .frame(width: 690)
+        .task(id: time) {
+            do {
+                if frame != nil { try await Task.sleep(for: .milliseconds(120)) }
+                let preview = try await SourceScoreReader.preview(source, turns: model.scoreboard.turns, at: time)
+                try Task.checkCancellation()
+                frame = preview
+                failed = false
+            } catch is CancellationError {
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+    }
+}
+
 private struct CropGuide: View {
     let source: CGSize
     let crop: FrameCrop
+    var lockedRatio: CGFloat? = nil
     let commit: (FrameCrop) -> Void
 
     @State private var draft: FrameCrop?
@@ -2697,7 +2812,7 @@ private struct CropGuide: View {
         var width = rect.width + (corner.isLeft ? -dx : dx)
         var height = rect.height + (corner.isTop ? -dy : dy)
         let minimum = 0.12
-        if let ratio = crop.aspect.ratio(in: size) {
+        if let ratio = lockedRatio ?? crop.aspect.ratio(in: size) {
             let limit = min(maxWidth * size.width, maxHeight * size.height * ratio)
             let proposed = (width * size.width + height * size.height / ratio) / (1 + 1 / (ratio * ratio))
             let projected = min(limit, max(limit * minimum, proposed))

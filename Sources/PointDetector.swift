@@ -319,6 +319,7 @@ enum PointDetector {
         softImpacts: [Double] = [],
         table: TableCorners,
         gameStarts: [Double] = [],
+        openingServes: [Double] = [],
         rallyGap: Double = RallyDetector.defaultRallyGap,
         visualStarts: Bool = false,
         turns: Int = 0,
@@ -342,8 +343,9 @@ enum PointDetector {
         let total = scopes.reduce(0) { $0 + $1.duration }
         var elapsed = 0.0
         var result: [Rally] = []
-        let playerBounds = softImpacts.isEmpty && !visualStarts ? [] : layout.playerBounds
+        let playerBounds = softImpacts.isEmpty && openingServes.isEmpty && !visualStarts ? [] : layout.playerBounds
         for scope in scopes {
+            let opening = openingServes.first { scope.start <= $0 && $0 < scope.end }
             var signals: [RallySignal] = []
             var movement: [PlayerMotion] = []
             var start = scope.start
@@ -353,7 +355,8 @@ enum PointDetector {
                 // Read across the batch boundary so launches and exits there are still visible.
                 let batch = try readVideo(asset, track: video, start: max(scope.start, start - 1.6),
                                           end: min(scope.end, end + 1.6), search: layout.searchBounds,
-                                          transform: transform, players: playerBounds, trackBall: !visualStarts)
+                                          transform: transform, players: playerBounds,
+                                          trackBall: !visualStarts || opening.map { start < $0 + 30 } == true)
                 movement += batch.movement.filter { start <= $0.time && $0.time < end }
                 for trace in batch.traces {
                     let detected = rallySignals(in: trace, table: layout)
@@ -367,30 +370,77 @@ enum PointDetector {
             let sound = audio.filter { scope.start <= $0.start && $0.end <= scope.end }
             let localImpacts = softImpacts[softImpacts.firstIndex(atOrAfter: scope.start, by: \.self)...]
                 .prefix { $0 < scope.end }
+            let detected: [Rally]
             if let serveBounds {
                 let before = elapsed - scope.duration
                 let poses = try await ServeActivityDetector.readPoses(asset, track: video, scope: scope,
                                                                      bounds: serveBounds, display:display) { fraction in
                     await progress(min(1, (before + scope.duration * (0.30 + 0.70 * fraction)) / total))
                 }
-                result += ServeActivityDetector.find(poses: poses, movement: movement, sound: Array(localImpacts),
-                                                     scope: scope, bounds: serveBounds)
+                detected = ServeActivityDetector.find(poses: poses, movement: movement, sound: Array(localImpacts),
+                                                      scope: scope, bounds: serveBounds)
             } else {
                 let activity = PlayerActivity(movement)
-                let detected = combineRallies(signals: signals, audio: sound, scope: scope, rallyGap: rallyGap,
+                let combined = combineRallies(signals: signals, audio: sound, scope: scope, rallyGap: rallyGap,
                                               activity: activity, softImpacts: localImpacts)
-                let covered = reviewCoverage(detected, scope: scope, signals: signals, movement: movement,
+                let covered = reviewCoverage(combined, scope: scope, signals: signals, movement: movement,
                                              softImpacts: localImpacts)
                 let recovered = recoverVisualGaps(covered, scope: scope, signals: signals,
                                                   movement: movement, softImpacts: localImpacts)
                 let complete = recoverAfterPreparation(recovered, signals: signals, movement: movement,
                                                        softImpacts: localImpacts, scope: scope)
                 let split = splitAtVisualResets(complete, signals: signals, movement: movement)
-                result += checkUnverifiedCuts(split, scope: scope, signals: signals,
-                                              movement: movement, softImpacts: localImpacts)
+                detected = checkUnverifiedCuts(split, scope: scope, signals: signals,
+                                               movement: movement, softImpacts: localImpacts)
+            }
+            if let opening {
+                result += recoverMarkedOpening(detected, at: opening, scope: scope, signals: signals, movement: movement)
+            } else {
+                result += detected
             }
         }
         return result
+    }
+
+    private static func recoverMarkedOpening(_ rallies: [Rally], at opening: Double, scope: AnalysisRange,
+                                             signals: [RallySignal], movement: [PlayerMotion]) -> [Rally] {
+        let reliable = rallies.first { $0.visualVerified || $0.softAudioRecovery != true }
+        let limit = min(scope.end, opening + 30, reliable?.start ?? scope.end)
+        guard limit - opening >= 5 else { return rallies }
+        let samples = movement.filter { opening - 0.65 <= $0.time && $0.time < limit }
+        let bouts = PlayerActivity(samples, nearFloor: 0.026, farFloor: 0.040).bouts
+        let crossings = signals.filter { $0.kind == .crossing }.map(\.time).sorted()
+        var recovered: [Rally] = []
+        for (index, bout) in bouts.enumerated() {
+            guard bout.duration >= 0.95 else { continue }
+            // Require play on both ends around a crossing. A single moving player,
+            // or foreground movement followed by a loose ball, is insufficient.
+            let exchange = crossings.filter { time in
+                guard bout.start <= time, time <= bout.end else { return false }
+                let around = samples[samples.firstIndex(atOrAfter: time - 0.38, by: \.time)...]
+                    .prefix { $0.time <= time + 0.38 }
+                return around.count { $0.near >= 0.025 && $0.far >= 0.055 } >= 3 &&
+                    !around.contains { max($0.near, $0.far) > 0.30 }
+            }
+            guard !exchange.isEmpty else { continue }
+            let next = index + 1 < bouts.count ? bouts[index + 1].start - 0.45 : limit
+            let arrival = min(bout.end + 1.1, next, limit)
+            let last = crossings.last { bout.start <= $0 && $0 <= arrival } ?? bout.end
+            let end = min(next, limit, max(bout.end, last) + 0.55)
+            // After the opening serve, allow room for the next player's toss
+            // before both players begin moving.
+            let leadIn = index == 0 ? 0.65 : 1.65
+            let start = max(scope.start, recovered.last?.end ?? scope.start, bout.start - leadIn)
+            guard end - start >= 1.25 else { continue }
+            recovered.append(Rally(start: start, end: end, score: 0, impulseCount: 0, isHighlightCandidate: false,
+                                   included: false, softAudioRecovery: true, motionEnd: min(end, max(bout.end, last))))
+        }
+        // A weak audio group can start during ball retrieval and end on the next
+        // actual exchange. Let the crossing-backed candidate replace it.
+        return (recovered + rallies.filter { rally in
+            rally.softAudioRecovery != true ||
+                !recovered.contains { $0.start <= rally.pointTime && rally.pointTime <= $0.end }
+        }).sorted { $0.start < $1.start }
     }
 
     // At a game or selection boundary a quiet serve can precede the first strong sound.
