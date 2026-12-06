@@ -523,9 +523,12 @@ enum PointDetector {
                 .prefix { $0 <= supportEnd }
             let passes = crossings[crossings.firstIndex(atOrAfter: bout.start, by: \.time)...]
                 .prefix { $0.time <= supportEnd }
-            guard passes.contains(where: { pass in
+            let trackedExchange = passes.contains { pass in
                 passes.contains { other in other.time - pass.time >= 0.32 }
-            }) || hits.count >= 2 else { continue }
+            }
+            // Noisy reactions after both players stop do not corroborate an exchange.
+            let supportedImpacts = hits.count >= 2 && hits.contains { $0 <= bout.end + 0.18 }
+            guard trackedExchange || supportedImpacts else { continue }
 
             var index = checked.firstIndex { $0.end > bout.start } ?? checked.endIndex
             if index < checked.count, checked[index].end <= bout.start + 0.30,
