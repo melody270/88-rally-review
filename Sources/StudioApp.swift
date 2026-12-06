@@ -142,7 +142,7 @@ private struct StudioView: View {
         .background(StudioKeyboard { key in
             guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingClipSettings, !showingDetectionSettings, !importer,
                   !confirmReanalysis, model.errorMessage == nil,
-                  model.pendingReplacement == nil, model.pendingScoreExport == nil, model.operation == nil else { return false }
+                  model.pendingScoreExport == nil, model.operation == nil else { return false }
             if key == 49, model.playbackReady, model.page != .importVideo {
                 model.togglePlayback()
                 return true
@@ -195,18 +195,6 @@ private struct StudioView: View {
             Button("好", role: .cancel) { model.errorMessage = nil }
         } message: {
             Text(model.errorMessage ?? "")
-        }
-        .alert("打开另一段录像？", isPresented: Binding(
-            get: { model.pendingReplacement != nil },
-            set: { if !$0 { model.dismissReplacement() } }
-        ), presenting: model.pendingReplacement) { url in
-            Button("保留当前录像", role: .cancel) {
-                model.dismissReplacement()
-                model.continueEditing()
-            }
-            Button("打开新录像", role: .destructive) { model.replaceVideo(with: url) }
-        } message: { url in
-            Text("打开「\(url.lastPathComponent)」会清除当前选段、裁剪、剪点和比分记录。原录像及已导出的 MP4 会保留。")
         }
         .confirmationDialog("重新分析会替换自动检测的候选回合", isPresented: $confirmReanalysis) {
             Button("重新分析") { model.analyze() }
@@ -273,7 +261,7 @@ private struct StudioView: View {
                     .disabled(model.source == nil)
                 Divider()
                 if model.page != .importVideo {
-                    Button("更换录像…") { importer = true }
+                    Button("从录像新建项目…") { importer = true }
                 }
                 Button("比赛与选手资料…") { showingProfiles = true }
                     .disabled(model.source == nil)
@@ -387,6 +375,11 @@ private struct StudioView: View {
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(item.title).font(.headline).lineLimit(1)
                                             Text("\(item.mode.rawValue) · \(item.rallies) 个回合").font(.caption)
+                                            if let range = item.ranges.first {
+                                                Text(formatTime(range.start) + " – " + formatTime(range.end) +
+                                                     (item.ranges.count > 1 ? " · 共 \(item.ranges.count) 段" : ""))
+                                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                            }
                                         }
                                         Spacer()
                                         Text(item.date, style: .date).font(.caption)

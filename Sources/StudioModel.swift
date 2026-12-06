@@ -59,7 +59,6 @@ final class StudioModel: ObservableObject {
     @Published private(set) var source: URL?
     @Published private(set) var page: StudioPage = .importVideo
     private(set) var resumePage: StudioPage = .selectRanges
-    @Published private(set) var pendingReplacement: URL?
     @Published private(set) var duration = 0.0
     @Published private(set) var crop = FrameCrop.full
     @Published private(set) var position = 0.0
@@ -119,6 +118,7 @@ final class StudioModel: ObservableObject {
         let title: String
         let mode: ClipMode
         let rallies: Int
+        let ranges: [AnalysisRange]
         let date: Date
     }
     @Published private(set) var recentProjects: [RecentProject] = []
@@ -146,7 +146,7 @@ final class StudioModel: ObservableObject {
                       let p = try? JSONDecoder().decode(Project.self, from: data) else { return nil }
                 let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
                 return RecentProject(id: file, title: (p.savedFile ?? p.source).deletingPathExtension().lastPathComponent,
-                                     mode: p.edit.mode, rallies: p.edit.rallies.count, date: date ?? .distantPast)
+                                     mode: p.edit.mode, rallies: p.edit.rallies.count, ranges: p.edit.ranges, date: date ?? .distantPast)
             }.sorted { $0.date > $1.date }
         } catch { finish(error) }
     }
@@ -607,24 +607,11 @@ final class StudioModel: ObservableObject {
 
     func requestImport(_ url: URL) {
         guard operation == nil, url.isFileURL else { return }
-        if source?.standardizedFileURL == url.standardizedFileURL {
-            if let importMode { setClipMode(importMode); self.importMode = nil }
-            continueEditing()
-        } else if importMode == nil {
+        if importMode == nil {
             videoAwaitingMode = url
-        } else if !rallies.isEmpty || !rejectedRallies.isEmpty || !analysisRanges.isEmpty || rangeStart != nil ||
-                    crop != .full || scoreboard != Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true) || projectURL != nil {
-            pendingReplacement = url
         } else {
             importVideo(url)
         }
-    }
-
-    func dismissReplacement() { pendingReplacement = nil }
-
-    func replaceVideo(with url: URL) {
-        dismissReplacement()
-        importVideo(url)
     }
 
     private func importVideo(_ url: URL, project: Project? = nil, file: URL? = nil) {
@@ -664,6 +651,7 @@ final class StudioModel: ObservableObject {
                 pendingExportReview = nil
                 scoringTable = nil
                 reactionSeconds = Rally.defaultReactionSeconds
+                useVideoForRallies = false
                 useVisualServeDetection = false
                 undoStack.removeAll()
                 redoStack.removeAll()
