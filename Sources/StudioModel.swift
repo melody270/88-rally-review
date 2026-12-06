@@ -24,7 +24,7 @@ struct ScoreExportReview {
 }
 
 enum CalibrationAction {
-    case cutRallies, scorePoints
+    case cutRallies, supplementOpening, scorePoints
 }
 
 enum StudioPage: Int, CaseIterable, Codable {
@@ -109,6 +109,8 @@ final class StudioModel: ObservableObject {
     private var videoInfo: VideoInfo?
     private var scoringGame: Double?
     private var rejectedRallies: [RallyExclusion] = []
+    private var lastAnalysisUsedVideo: Bool?
+    private var checkedOpeningRanges: [AnalysisRange] = []
     private var sourceBookmark: Data?
     private var autosaveTask: Task<Void, Never>?
     private var lastSavedProject: Data?
@@ -602,6 +604,22 @@ final class StudioModel: ObservableObject {
         return end - start >= minimum ? AnalysisRange(start: start, end: end) : nil
     }
 
+    var offersOpeningCheck: Bool {
+        showingEditor && lastAnalysisUsedVideo == false && rallies.contains(where: \.isAutomatic) &&
+            !uncheckedOpeningRanges.isEmpty
+    }
+
+    private var uncheckedOpeningRanges: [AnalysisRange] {
+        selectedGames.compactMap { game in
+            guard let span = selectedSpans(for: game).first(where: { $0.end > (game.openingServeTime ?? $0.start) })
+            else { return nil }
+            let opening = max(span.start, game.openingServeTime ?? span.start)
+            let range = AnalysisRange(start: max(span.start, opening - 0.65), end: min(span.end, opening + 60))
+            guard range.duration >= Rally.minimumLength, !checkedOpeningRanges.contains(range) else { return nil }
+            return range
+        }
+    }
+
     func previewCoverageGap(_ gap: AnalysisRange, in game: GameMark) {
         guard operation == nil else { return }
         showReviewGame(game.start)
@@ -690,6 +708,8 @@ final class StudioModel: ObservableObject {
                 crop = .full
                 rallies = []
                 rejectedRallies = []
+                lastAnalysisUsedVideo = nil
+                checkedOpeningRanges = []
                 analysisRanges = []
                 rangeStart = nil
                 focusedRangeStart = nil
@@ -720,6 +740,11 @@ final class StudioModel: ObservableObject {
                     resumePage = project.resumePage
                     reviewGameStart = project.reviewGame
                     restore(project.edit)
+                    if lastAnalysisUsedVideo == nil, (!project.useVideo || project.table == nil),
+                       rallies.contains(where: \.isAutomatic),
+                       !rallies.contains(where: { $0.visualVerified || $0.motionEnd != nil }) {
+                        lastAnalysisUsedVideo = false
+                    }
                     useVideoForRallies = project.useVideo
                     useVisualServeDetection = project.visualStarts ?? false
                     scoringTable = project.table
@@ -892,24 +917,65 @@ final class StudioModel: ObservableObject {
     }
 
     func analyze() {
-        guard showingEditor, let source, operation == nil, rangeStart == nil else { return }
+        guard showingEditor, source != nil, operation == nil, rangeStart == nil else { return }
         if useVideoForRallies && scoringTable == nil {
             requestCutCalibration()
             return
         }
+        let ranges = detectionRanges()
+        guard !ranges.isEmpty else { return }
+        let table = useVideoForRallies ? scoringTable : nil
+        runAnalysis(ranges: ranges, visualRanges: detectionRanges(leadIn: 0.65), table: table)
+    }
+
+    func checkOpenings() {
+        guard offersOpeningCheck, operation == nil, rangeStart == nil,
+              let first = uncheckedOpeningRanges.first else { return }
+        if let table = scoringTable ?? matchingOpeningCalibration() {
+            checkOpenings(table: table)
+        } else {
+            seek(to: min(first.start + 2, first.end - 0.05))
+            calibrationAction = .supplementOpening
+            calibrationRequest = UUID()
+        }
+    }
+
+    private func matchingOpeningCalibration() -> TableCorners? {
+        guard let source, !analysisRanges.isEmpty else { return nil }
+        for recent in recentProjects where recent.ranges == analysisRanges {
+            guard let data = try? Data(contentsOf: recent.id),
+                  let project = try? JSONDecoder().decode(Project.self, from: data),
+                  project.source.standardizedFileURL == source.standardizedFileURL,
+                  project.edit.crop == crop, project.edit.scoreboard.turns == scoreboard.turns,
+                  let table = project.table, table.layout != nil else { continue }
+            return table
+        }
+        return nil
+    }
+
+    private func checkOpenings(table: TableCorners) {
+        guard offersOpeningCheck, operation == nil, rangeStart == nil else { return }
+        let windows = uncheckedOpeningRanges
+        let markers = scoreboard.games.compactMap(\.openingServeTime)
+        let audio = windows.map { window in
+            let start = markers.first { window.start <= $0 && $0 < window.end } ?? window.start
+            return AnalysisRange(start: start, end: window.end)
+        }
+        runAnalysis(ranges: audio, visualRanges: windows, table: table, checkingOpenings: true)
+    }
+
+    private func runAnalysis(ranges: [AnalysisRange], visualRanges: [AnalysisRange], table: TableCorners?,
+                             checkingOpenings: Bool = false) {
+        guard let source else { return }
         pausePlayback()
         let length = duration
         let setting = sensitivity
         let gap = rallyGap
-        let ranges = detectionRanges()
-        guard !ranges.isEmpty else { return }
-        let visualRanges = detectionRanges(leadIn: 0.65)
         let gameStarts = scoreboard.gameStarts
         let openingServes = scoreboard.games.compactMap(\.openingServeTime)
-        let table = useVideoForRallies ? scoringTable : nil
         let turns = scoreboard.turns
-        let visualStarts = table != nil && useVisualServeDetection
-        operation = table == nil ? "分析击球声" : "分析画面与声音"
+        let visualStarts = !checkingOpenings && table != nil && useVisualServeDetection
+        operation = checkingOpenings ? "补查开局" : (table == nil ? "分析击球声" : "分析画面与声音")
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
@@ -938,10 +1004,61 @@ final class StudioModel: ObservableObject {
                     candidates = audio.rallies
                 }
                 try Task.checkCancellation()
-                await self?.applyAnalysis(candidates, checkedVideo: table != nil, visualStarts: visualStarts)
+                if checkingOpenings, let table {
+                    await self?.applyOpeningCheck(candidates, ranges: visualRanges, table: table)
+                } else {
+                    await self?.applyAnalysis(candidates, checkedVideo: table != nil, visualStarts: visualStarts)
+                }
             } catch {
                 await self?.endOperation(error)
             }
+        }
+    }
+
+    private func applyOpeningCheck(_ candidates: [Rally], ranges: [AnalysisRange], table: TableCorners) {
+        var added: [Rally] = []
+        for var candidate in candidates.sorted(by: { $0.start < $1.start }) {
+            guard candidate.visualVerified || candidate.motionEnd != nil,
+                  let window = ranges.first(where: { $0.start <= candidate.pointTime && candidate.pointTime < $0.end }),
+                  !rejectedRallies.contains(where: { $0.matches(candidate) }) else { continue }
+            let point = candidate.pointTime
+            let occupied = rallies + added
+            guard !occupied.contains(where: { existing in
+                abs(existing.pointTime - point) < 0.55 ||
+                    (existing.start <= point && point < existing.end) ||
+                    (candidate.start <= existing.pointTime && existing.pointTime <= candidate.endWithoutReaction)
+            }) else { continue }
+            let previousEnd = occupied.lazy.filter { $0.end <= point }.map(\.end).max() ?? window.start
+            let nextStart = occupied.lazy.filter { $0.start > point }.map(\.start).min() ?? window.end
+            candidate.start = max(window.start, previousEnd, candidate.start)
+            candidate.end = min(window.end, nextStart, candidate.end)
+            guard candidate.duration >= Rally.minimumLength, candidate.start < point, point < candidate.end else { continue }
+            candidate.included = (clipMode == .allRallies || candidate.hasVisualHighlightEvidence) &&
+                !needsRallyConfirmation(candidate)
+            added.append(candidate)
+        }
+        // Establish every start before adding reaction time so the tail of
+        // one recovered clip cannot cover the next serve.
+        for i in added.indices {
+            let point = added[i].pointTime
+            let existingStart = rallies.first(where: { $0.start > point })?.start ?? duration
+            let recoveredStart = added.indices.contains(i + 1) ? added[i + 1].start : duration
+            let limit = reactionLimit(for: added[i], nextStart: min(existingStart, recoveredStart), scopes: ranges)
+            added[i].extendForReaction(to: min(limit, point + reactionSeconds))
+        }
+        scoringTable = table
+        recordEdit {
+            checkedOpeningRanges.append(contentsOf: ranges)
+            if !added.isEmpty {
+                rallies = (rallies + added).sorted { $0.start < $1.start }
+                editorPane = .rallies
+            }
+        }
+        status = added.isEmpty ? "开局已补查，未发现新的回合。" : "开局已补回 \(added.count) 段，原有剪点和比分已保留。"
+        endOperation()
+        if let first = added.first {
+            timelineWindow = nil
+            select(first)
         }
     }
 
@@ -1000,6 +1117,8 @@ final class StudioModel: ObservableObject {
             return rally
         }
         recordEdit {
+            lastAnalysisUsedVideo = checkedVideo
+            checkedOpeningRanges = []
             for old in unmatched { scoreboard.removeReview(for: old) }
             for clip in adjusted where !keptIDs.contains(clip.id) { scoreboard.updateReviewTime(for: clip) }
             rallies = adjusted
@@ -1406,6 +1525,8 @@ final class StudioModel: ObservableObject {
         case .cutRallies:
             scoringTable = table
             analyze()
+        case .supplementOpening:
+            checkOpenings(table: table)
         case .scorePoints:
             detectWinners(table: table)
         }
@@ -1689,6 +1810,8 @@ final class StudioModel: ObservableObject {
     private struct EditSnapshot: Equatable, Codable {
         let rallies: [Rally]
         let rejectedRallies: [RallyExclusion]?
+        let lastAnalysisUsedVideo: Bool?
+        let checkedOpeningRanges: [AnalysisRange]?
         let selectedID: UUID?
         let ranges: [AnalysisRange]
         let rangeStart: Double?
@@ -1870,7 +1993,9 @@ final class StudioModel: ObservableObject {
     }
 
     private var editSnapshot: EditSnapshot {
-        EditSnapshot(rallies: rallies, rejectedRallies: rejectedRallies, selectedID: selectedID, ranges: analysisRanges,
+        EditSnapshot(rallies: rallies, rejectedRallies: rejectedRallies, lastAnalysisUsedVideo: lastAnalysisUsedVideo,
+                     checkedOpeningRanges: checkedOpeningRanges.isEmpty ? nil : checkedOpeningRanges,
+                     selectedID: selectedID, ranges: analysisRanges,
                      rangeStart: rangeStart, focusedRangeStart: focusedRangeStart, crop: crop,
                      scoreboard: scoreboard, pane: editorPane, mode: clipMode,
                      supplementsScore: supplementsScore)
@@ -1881,6 +2006,8 @@ final class StudioModel: ObservableObject {
         edit()
         let after = editSnapshot
         guard before.rallies != after.rallies || before.rejectedRallies != after.rejectedRallies || before.ranges != after.ranges ||
+                before.lastAnalysisUsedVideo != after.lastAnalysisUsedVideo ||
+                before.checkedOpeningRanges != after.checkedOpeningRanges ||
                 before.rangeStart != after.rangeStart || before.crop != after.crop ||
                 before.scoreboard != after.scoreboard ||
                 before.mode != after.mode || before.supplementsScore != after.supplementsScore else { return }
@@ -1898,6 +2025,8 @@ final class StudioModel: ObservableObject {
             rallies.filter { $0.framing != nil } != edit.rallies.filter { $0.framing != nil }
         rallies = edit.rallies
         rejectedRallies = edit.rejectedRallies ?? []
+        lastAnalysisUsedVideo = edit.lastAnalysisUsedVideo
+        checkedOpeningRanges = edit.checkedOpeningRanges ?? []
         selectedID = edit.selectedID
         analysisRanges = edit.ranges
         rangeStart = edit.rangeStart
@@ -1917,7 +2046,8 @@ final class StudioModel: ObservableObject {
     }
 
     func needsRallyConfirmation(_ clip: Rally) -> Bool {
-        useVideoForRallies && !scoreboard.isNoServeSegment(clip) && clip.isAutomatic && !clip.isBoundaryConfirmed && !clip.visualVerified &&
+        (useVideoForRallies || clip.motionEnd != nil) &&
+            !scoreboard.isNoServeSegment(clip) && clip.isAutomatic && !clip.isBoundaryConfirmed && !clip.visualVerified &&
             (clip.softAudioRecovery == true || (clip.motionEnd == nil && clip.impulseCount <= 2))
     }
 
