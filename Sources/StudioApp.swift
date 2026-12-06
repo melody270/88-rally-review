@@ -977,11 +977,11 @@ private struct StudioView: View {
         }
     }
 
-    @State private var highlightsOnly = false
+    @State private var highlightFilter: HighlightFilter = .all
 
     private var sidebar: some View {
         let review = model.clipMode == .allRallies ? model.audit(for: model.reviewGame) : nil
-        let rows = Array(model.visibleRallies.enumerated()).filter { !highlightsOnly || isHighlight($0.element, board: model.scoreboard) }
+        let rows = Array(model.visibleRallies.enumerated()).filter { highlightFilter.includes($0.element, board: model.scoreboard) }
         let risky = Set((review?.duplicates ?? []).map(\.id) + (review?.crossingBoundary ?? []).map(\.id))
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
@@ -1037,15 +1037,15 @@ private struct StudioView: View {
             }
             .controlSize(.small).disabled(model.operation != nil).padding(9)
             Divider().overlay(line)
-            Toggle("只看精彩球", isOn: $highlightsOnly)
+            highlightTypePicker($highlightFilter)
                 .font(.caption).padding(.horizontal, 9).padding(.vertical, 5)
             if rows.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "list.bullet.rectangle")
                         .font(.system(size: 29, weight: .light)).foregroundStyle(.tertiary)
-                    Text(highlightsOnly ? "暂无精彩球候选" : "还没有回合")
+                    Text(highlightFilter == .all ? "还没有回合" : "暂无此类精彩球")
                         .font(.callout.weight(.medium))
-                    if !highlightsOnly, model.source != nil {
+                    if highlightFilter == .all, model.source != nil {
                         Text("点「开始自动剪辑」分析录像，\n也可以从播放位置添加片段。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
@@ -1181,7 +1181,7 @@ private struct StudioView: View {
             } else { note = prefix + "待标" }
         } else { note = board.markedPlayer == nil ? "未选关注选手" : "待判分" }
         return Button { model.select(rally) } label: {
-            rallyColumns(isHighlight(rally, board: board) ? "★ \(number)" : String(number), note: note, symbol: symbol) { side in
+            rallyColumns(HighlightFilter.kind(of: rally, board: board) != nil ? "★ \(number)" : String(number), note: note, symbol: symbol) { side in
                 HStack(spacing: 4) {
                     servicePaddle.opacity(turn?.player == side ? 1 : 0).frame(width: 23)
                     Text(award?.automatic == true ? "?" : "+1")
@@ -1203,7 +1203,7 @@ private struct StudioView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("第\(number)球，发球方：\(server)，得分方：\(winner)，\(note)，\(status)")
-        .help("第\(number)球 · 发球：\(server)（\(turn?.source ?? "待识别")） · 得分：\(winner) · \(note) · \(status)")
+        .help("第\(number)球 · 发球：\(server)（\(turn?.source ?? "待识别")） · 得分：\(winner) · \(note) · \(status) · \(HighlightFilter.kind(of: rally, board: board)?.rawValue ?? "普通回合")")
         .contextMenu {
             Button("预览回合") { model.preview(rally) }
             Button(rally.included ? "从成片移除" : "加入成片") { model.toggle(rally.id) }
@@ -1491,8 +1491,45 @@ private struct StudioKeyboard: NSViewRepresentable {
     }
 }
 
-private func isHighlight(_ rally: Rally, board: Scoreboard) -> Bool {
-    rally.isAutomatic && rally.isHighlightCandidate && !rally.excludedAsDuplicate && !board.isNonPoint(rally)
+private enum HighlightFilter: String, CaseIterable, Identifiable {
+    case all = "全部回合"
+    case serve = "发球得分"
+    case receive = "接发抢攻"
+    case thirdBall = "第三板抢攻"
+    case gamePoint = "局点"
+    case exchange = "多拍相持"
+    case other = "其他精彩候选"
+
+    var id: Self { self }
+
+    func includes(_ rally: Rally, board: Scoreboard) -> Bool {
+        self == .all || Self.kind(of: rally, board: board) == self
+    }
+
+    static func kind(of rally: Rally, board: Scoreboard) -> Self? {
+        guard !rally.excludedAsDuplicate, !board.isNonPoint(rally) else { return nil }
+        if let award = board.award(for: rally), !award.automatic {
+            switch award.winningPlay {
+            case .serve: return .serve
+            case .receive: return .receive
+            case .thirdBall: return .thirdBall
+            default: break
+            }
+            let before = board.score(at: rally.start)
+            if max(before.left, before.right) >= 10, before.left != before.right { return .gamePoint }
+            if award.winningPlay == .rally { return .exchange }
+        }
+        guard rally.isAutomatic, rally.isHighlightCandidate else { return nil }
+        return rally.impulseCount >= 6 ? .exchange : .other
+    }
+}
+
+private func highlightTypePicker(_ selection: Binding<HighlightFilter>) -> some View {
+    Picker("精彩球类型", selection: selection) {
+        ForEach(HighlightFilter.allCases) { type in
+            Text(type.rawValue).tag(type)
+        }
+    }
 }
 
 private struct ExportClipsPicker: View {
@@ -1500,7 +1537,7 @@ private struct ExportClipsPicker: View {
     let export: (ExportMode, Set<UUID>) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var selection: Set<UUID> = []
-    @State private var highlightsOnly = false
+    @State private var highlightFilter: HighlightFilter = .all
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1511,20 +1548,20 @@ private struct ExportClipsPicker: View {
                 Button("沿用成片勾选") { selection = Set(model.exportClips(ids: nil).map(\.id)) }
                 Button("清空") { selection = [] }.disabled(selection.isEmpty)
             }
-            Toggle("只看精彩球", isOn: $highlightsOnly)
+            highlightTypePicker($highlightFilter)
             List {
                 ForEach(Array(model.scoreboard.games.enumerated()), id: \.element.id) { index, game in
                     let clips = model.rallies(in: game).filter { !$0.excludedAsDuplicate }
                     if !clips.isEmpty {
                         Section("第 \(index + 1) 局") {
-                            ForEach(Array(clips.enumerated()).filter { !highlightsOnly || isHighlight($0.element, board: model.scoreboard) }, id: \.element.id) { number, clip in
+                            ForEach(Array(clips.enumerated()).filter { highlightFilter.includes($0.element, board: model.scoreboard) }, id: \.element.id) { number, clip in
                                 Toggle(isOn: Binding(get: { selection.contains(clip.id) }, set: { checked in
                                     if checked { selection.insert(clip.id) } else { selection.remove(clip.id) }
                                 })) {
                                     HStack {
                                         Text("第 \(number + 1) 段")
-                                        if isHighlight(clip, board: model.scoreboard) {
-                                            Image(systemName: "star.fill").foregroundStyle(amberInk).accessibilityLabel("精彩球候选")
+                                        if let type = HighlightFilter.kind(of: clip, board: model.scoreboard) {
+                                            Label(type.rawValue, systemImage: "star.fill").font(.caption).foregroundStyle(amberInk)
                                         }
                                         Text(formatTime(model.navigationOffset(at:clip.start)) + " – " + formatTime(model.navigationOffset(at:clip.end)))
                                             .monospacedDigit().foregroundStyle(.secondary)
