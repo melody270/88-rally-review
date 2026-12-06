@@ -1253,10 +1253,28 @@ private struct StudioView: View {
         .help("第\(number)球 · 发球：\(server)（\(turn?.source ?? "待识别")） · 得分：\(winner) · \(note) · \(status) · \(HighlightFilter.kind(of: rally, board: board)?.rawValue ?? "普通回合")")
         .contextMenu {
             Button("预览回合") { model.preview(rally) }
+            highlightReviewActions(rally)
+            Divider()
+            Button("删除误识别片段", role: .destructive) {
+                model.select(rally)
+                model.deleteSelection()
+            }
+            .disabled(model.operation != nil)
             Button(rally.included ? "从成片移除" : "加入成片") { model.toggle(rally.id) }
                 .disabled(!model.canExportRally(rally))
             Button("仅导出此回合…") { model.requestExport(.combined, ids: [rally.id]) }
                 .disabled(!model.canExportRally(rally) || model.operation != nil)
+        }
+    }
+
+    @ViewBuilder
+    private func highlightReviewActions(_ rally: Rally) -> some View {
+        Button("确认精彩球") { model.reviewHighlight(rally.id, as: true) }
+            .disabled(rally.highlightReview == true)
+        Button("取消精彩推荐") { model.reviewHighlight(rally.id, as: false) }
+            .disabled(rally.highlightReview == false)
+        if rally.highlightReview != nil {
+            Button("恢复自动标注") { model.reviewHighlight(rally.id, as: nil) }
         }
     }
 
@@ -1282,6 +1300,10 @@ private struct StudioView: View {
                 Button { if let next { model.select(next) } } label: { Image(systemName: "chevron.right") }
                     .disabled(next == nil).accessibilityLabel("下一球")
                 Spacer()
+                Menu(rally.highlightReview == true ? "已确认精彩" : "精彩标注") {
+                    highlightReviewActions(rally)
+                }
+                .fixedSize()
                 Menu("片段操作") {
                     Button("补漏球") { model.insertMissingRally() }.disabled(model.gapForMissingRally == nil)
                     Button("合并下一段") { model.mergeSelectionWithNext() }.disabled(!model.canMergeSelection)
@@ -1540,6 +1562,7 @@ private struct StudioKeyboard: NSViewRepresentable {
 
 private enum HighlightFilter: String, CaseIterable, Identifiable {
     case all = "全部回合"
+    case confirmed = "我确认的精彩球"
     case serve = "发球得分"
     case receive = "接发抢攻"
     case thirdBall = "第三板抢攻"
@@ -1555,6 +1578,7 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
 
     static func kind(of rally: Rally, board: Scoreboard) -> Self? {
         guard !rally.excludedAsDuplicate, !board.isNonPoint(rally) else { return nil }
+        if let review = rally.highlightReview { return review ? .confirmed : nil }
         if let award = board.award(for: rally), !award.automatic {
             switch award.winningPlay {
             case .serve: return .serve

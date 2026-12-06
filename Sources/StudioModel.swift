@@ -887,7 +887,7 @@ final class StudioModel: ObservableObject {
 
     private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool, visualStarts: Bool) {
         let kept = rallies.filter {
-            $0.keepsTimingOnAnalysis || scoreboard.isConfirmed($0) || scoreboard.isNonPoint($0)
+            $0.keepsTimingOnAnalysis || $0.highlightReview != nil || scoreboard.isConfirmed($0) || scoreboard.isNonPoint($0)
         }
         let keptIDs = Set(kept.map(\.id))
         var unmatched = rallies.filter { !keptIDs.contains($0.id) }
@@ -981,7 +981,7 @@ final class StudioModel: ObservableObject {
             }
             return
         }
-        let top = Set(rallies.filter { $0.isAutomatic && $0.isHighlightCandidate && canExportRally($0) }.sorted {
+        let top = Set(rallies.filter { $0.isAutomatic && ($0.highlightReview ?? $0.isHighlightCandidate) && canExportRally($0) }.sorted {
             $0.score == $1.score ? $0.start < $1.start : $0.score > $1.score
         }.prefix(10).map(\.id))
         for index in rallies.indices where rallies[index].isAutomatic {
@@ -1239,6 +1239,11 @@ final class StudioModel: ObservableObject {
             selectedID = nextID
         }
         status = "已和下一段合成一个回合。"
+    }
+
+    func reviewHighlight(_ id: UUID, as highlight: Bool?) {
+        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == id }) else { return }
+        recordEdit { rallies[index].highlightReview = highlight }
     }
 
     func deleteSelection() {
