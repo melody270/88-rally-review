@@ -1375,13 +1375,28 @@ private struct StudioView: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 Spacer(minLength: 3)
-                Button { if let previous { model.select(previous) } } label: { Image(systemName: "chevron.left") }
-                    .disabled(previous == nil).accessibilityLabel("上一球")
-                Button { model.preview(rally) } label: { Image(systemName: "play.fill") }
-                    .accessibilityLabel("预览本球").help("预览本球")
-                    .disabled(!model.playbackReady)
-                Button { if let next { model.select(next) } } label: { Image(systemName: "chevron.right") }
-                    .disabled(next == nil).accessibilityLabel("下一球")
+                HStack(spacing: 4) {
+                    Button { if let previous { model.select(previous) } } label: {
+                        Image(systemName: "backward.end.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 29, height: 28)
+                    }
+                    .disabled(previous == nil).accessibilityLabel("上一球").help("上一球")
+                    Button { model.preview(rally) } label: {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(width: 32, height: 30)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.playbackReady).accessibilityLabel("预览本球").help("预览本球")
+                    Button { if let next { model.select(next) } } label: {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 29, height: 28)
+                    }
+                    .disabled(next == nil).accessibilityLabel("下一球").help("下一球")
+                }
+                .fixedSize()
                 Menu {
                     highlightReviewActions(rally)
                     Divider()
