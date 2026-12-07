@@ -1181,6 +1181,12 @@ private struct StudioView: View {
                 if picked.count > 1 {
                     Text("已选 \(picked.count)").monospacedDigit().foregroundStyle(.secondary)
                 }
+                if model.clipMode == .allRallies, picked.count <= 1 {
+                    Button("复盘建议") { model.requestRallySuggestions() }
+                        .disabled(!model.canReviewConfirmedRallies)
+                        .fixedSize()
+                        .help("分析本局已确认的回合，找多拍片段和得分轨迹")
+                }
                 Menu {
                     RallyFilterOptions(selection: Binding(get: { rallyFilter }, set: { selectedRallyFilter = $0 }))
                     Divider()
@@ -1441,7 +1447,16 @@ private struct StudioView: View {
         let noServe = board.isNoServeSegment(rally)
         let server = noServe ? "无发球" : turn.map { name($0.player) } ?? "待识别"
         let serverInfo = noServe ? server : server + "（" + (turn?.source ?? "待识别") + "）"
-        let winner = board.isNonPoint(rally) ? "不计分" : award.map { name($0.winner) + ($0.automatic ? "（建议）" : "") } ?? "待判分"
+        let suggestion: MatchSide?
+        if model.hasConflictingWinnerSuggestion(for: rally) {
+            suggestion = nil
+        } else if let review = rally.reviewSuggestion {
+            suggestion = model.visualWinnerSuggestion(for: rally) ?? review.sourceWinner
+        } else {
+            suggestion = award?.automatic == true ? award?.winner : nil
+        }
+        let winner = board.isNonPoint(rally) ? "不计分" : (award?.automatic == false ? award.map { name($0.winner) } :
+            suggestion.map { name($0) + "（建议）" }) ?? "待判分"
         let selected = model.selectedID == rally.id
         let step = model.reviewStep(for: rally)
         let status = step.title(for: rally, noServe: noServe)
@@ -1478,7 +1493,8 @@ private struct StudioView: View {
                          confirm: confirm, selected: selected) { side in
                 HStack(spacing: 4) {
                     servicePaddle.opacity(turn?.player == side ? 1 : 0).allowsHitTesting(false)
-                    rallyScoreCell(rally, side: side, name: name(side), award: award, selected: selected, step: step)
+                    rallyScoreCell(rally, side: side, name: name(side), award: award, suggestion: suggestion,
+                                   selected: selected, step: step)
                 }
             }
             .font(.callout.weight(selected ? .semibold : .regular))
@@ -1510,10 +1526,10 @@ private struct StudioView: View {
         }
     }
 
-    @ViewBuilder private func rallyScoreCell(_ rally: Rally, side: MatchSide, name: String, award: PointAward?,
+    @ViewBuilder private func rallyScoreCell(_ rally: Rally, side: MatchSide, name: String, award: PointAward?, suggestion: MatchSide?,
                                              selected: Bool, step: RallyReviewStep) -> some View {
         if selected, step == .winner {
-            let suggested = award?.automatic == true && award?.winner == side
+            let suggested = suggestion == side
             Button {
                 model.markWinner(side, for: rally)
             } label: {
@@ -1537,9 +1553,10 @@ private struct StudioView: View {
                                           set: { if !$0 { editingRallyScore = nil } })) {
                 scoreCorrection(rally, award: award)
             }
-        } else if let award, award.winner == side, step != .nonPoint {
-            pointBadge(award.automatic ? "?" : "+1", fill: award.automatic ? canvas : gold)
-                .allowsHitTesting(false)
+        } else if step != .nonPoint, award?.automatic == false, award?.winner == side {
+            pointBadge("+1", fill: gold).allowsHitTesting(false)
+        } else if step != .nonPoint, award?.automatic != false, suggestion == side {
+            pointBadge("?", fill: canvas).allowsHitTesting(false)
         } else {
             Color.clear.frame(width: 25, height: 18).allowsHitTesting(false)
         }
@@ -1663,6 +1680,9 @@ private struct StudioView: View {
             }.controlSize(.small)
             if model.clipMode == .allRallies {
                 Divider()
+                if let suggestion = rally.reviewSuggestion, !model.scoreboard.isNonPoint(rally) {
+                    reviewSuggestionControls(suggestion, for: rally)
+                }
                 reviewActions(rally)
             }
             DisclosureGroup("剪点微调") {
@@ -1681,6 +1701,39 @@ private struct StudioView: View {
             .font(.caption)
         }
         .padding(9)
+    }
+
+    @ViewBuilder private func reviewSuggestionControls(_ suggestion: RallyReviewSuggestion, for rally: Rally) -> some View {
+        let award = model.scoreboard.award(for: rally)
+        let moment = suggestion.finish ?? (award?.automatic == false ? award?.time : nil) ?? rally.pointTime
+        HStack(spacing: 4) {
+            if let exchange = suggestion.exchange, rally.highlightReview != false {
+                Button {
+                    model.playPreview(from: exchange.start, to: exchange.end)
+                } label: {
+                    Label("看多拍", systemImage: "star")
+                }
+                .help("回看这一球的多拍相持片段")
+            }
+            Button {
+                model.playPreview(from: max(rally.start, moment - 2.2), to: min(rally.end, moment + 0.60))
+            } label: {
+                Label(suggestion.finish == nil ? "看末段" : "看得失分", systemImage: "play")
+            }
+            .help(suggestion.lastCrossing.map { "最后可见过网 · " + $0.rawValue } ?? "只回看这一球的末段")
+        }
+        .buttonStyle(RallyReviewButtonStyle())
+        if award?.automatic != false {
+            if model.hasConflictingWinnerSuggestion(for: rally) {
+                Text("画面与原片比分不一致 · 待核对").font(.caption2).foregroundStyle(amberInk)
+            } else if let player = model.visualWinnerSuggestion(for: rally) ?? suggestion.sourceWinner {
+                let name = player == .left ? model.scoreboard.leftName : model.scoreboard.rightName
+                let evidence = suggestion.winnerEnd == nil ? "原片比分建议" : "画面建议"
+                Text(evidence + " · " + name + "得分").font(.caption2).foregroundStyle(steel)
+            } else {
+                Text("画面判分待核对").font(.caption2).foregroundStyle(steel)
+            }
+        }
     }
 
     @ViewBuilder private func reviewActions(_ rally: Rally) -> some View {
@@ -1886,7 +1939,7 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球"
+        operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合"
     }
 
     private var footer: some View {
@@ -1980,6 +2033,10 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
         case .fiveStars: return rally.starRating == 5
         case .colorMarked: return rally.labelColor != nil
         case .suggested: return Self.kind(of: rally, board: board) != nil
+        case .exchange:
+            return Self.kind(of: rally, board: board) == .exchange ||
+                (rally.reviewSuggestion?.exchange != nil && rally.highlightReview != false &&
+                    !rally.excludedAsDuplicate && !board.isNonPoint(rally))
         default: return Self.kind(of: rally, board: board) == self
         }
     }
@@ -1998,6 +2055,7 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
             if max(before.left, before.right) >= 10, before.left != before.right { return .gamePoint }
             if award.winningPlay == .rally { return .exchange }
         }
+        if rally.reviewSuggestion?.exchange != nil { return .exchange }
         guard rally.hasVisualHighlightEvidence else { return nil }
         return rally.impulseCount >= 6 ? .exchange : .other
     }
@@ -3987,6 +4045,7 @@ private struct TableCalibrationSheet: View {
         case .cutRallies: "开始分析画面"
         case .supplementOpening: "开始补查"
         case .scorePoints: "开始判分"
+        case .reviewRallies: "生成复盘建议"
         }
     }
 }

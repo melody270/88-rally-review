@@ -24,7 +24,7 @@ struct ScoreExportReview {
 }
 
 enum CalibrationAction {
-    case cutRallies, supplementOpening, scorePoints
+    case cutRallies, supplementOpening, scorePoints, reviewRallies
 }
 
 enum StudioPage: Int, CaseIterable, Codable {
@@ -363,6 +363,7 @@ final class StudioModel: ObservableObject {
             if !crop.isFullFrame { crop = FrameCrop(rect:rotatedRect(crop.rect),aspect:.free) }
             for index in rallies.indices {
                 if let framing = rallies[index].framing { rallies[index].framing = rotatedRect(framing) }
+                rallies[index].reviewSuggestion = nil
             }
             if var region = scoreboard.sourceRegion {
                 region.rect = rotatedRect(region.rect)
@@ -377,6 +378,7 @@ final class StudioModel: ObservableObject {
         recordEdit {
             scoreboard.sourceRegion = region
             supplementsScore = false
+            for index in rallies.indices { rallies[index].reviewSuggestion?.sourceWinner = nil }
             if region != nil { scoreboard.enabled = false }
         }
         updatePlaybackCrop()
@@ -1375,6 +1377,7 @@ final class StudioModel: ObservableObject {
             rallies[index].timingEdited = true
             rallies[index].boundariesConfirmed = nil
             rallies[index].suggestedLossStage = nil
+            rallies[index].reviewSuggestion = nil
             scoreboard.updateReviewTime(for: rallies[index])
             if id == selectedID { reviewGameStart = scoreboard.gameID(at: rallies[index].pointTime) }
             rallies.sort { $0.start < $1.start }
@@ -1389,6 +1392,7 @@ final class StudioModel: ObservableObject {
         original.timingEdited = true
         original.boundariesConfirmed = nil
         original.suggestedLossStage = nil
+        original.reviewSuggestion = nil
         if pointIsInFirst { original.end = cut } else { original.start = cut; original.observedServeSide = nil; original.serveFramesReviewed = nil; original.serverOverride = nil }
         let added = Rally(start: pointIsInFirst ? cut : rally.start,
                           end: pointIsInFirst ? rally.end : cut,
@@ -1419,6 +1423,7 @@ final class StudioModel: ObservableObject {
         next.timingEdited = true
         next.boundariesConfirmed = nil
         next.suggestedLossStage = nil
+        next.reviewSuggestion = nil
         if next.lossStage == nil { next.lossStage = current.lossStage }
         if let rating = current.starRating, rating > (next.starRating ?? 0) { next.starRating = rating }
         if next.labelColor == nil { next.labelColor = current.labelColor }
@@ -1529,7 +1534,86 @@ final class StudioModel: ObservableObject {
             checkOpenings(table: table)
         case .scorePoints:
             detectWinners(table: table)
+        case .reviewRallies:
+            reviewConfirmedRallies(table: table)
         }
+    }
+
+    var canReviewConfirmedRallies: Bool {
+        showingEditor && clipMode == .allRallies && operation == nil && !confirmedRalliesForReview.isEmpty
+    }
+
+    private var confirmedRalliesForReview: [Rally] {
+        rallies(in: reviewGame).filter {
+            $0.isBoundaryConfirmed && !$0.excludedAsDuplicate && !scoreboard.isNonPoint($0)
+        }
+    }
+
+    func requestRallySuggestions() {
+        guard canReviewConfirmedRallies, let first = confirmedRalliesForReview.first else { return }
+        if let scoringTable {
+            reviewConfirmedRallies(table: scoringTable)
+        } else {
+            seek(to: (first.start + first.end) / 2)
+            calibrationAction = .reviewRallies
+            calibrationRequest = UUID()
+        }
+    }
+
+    func visualWinnerSuggestion(for rally: Rally) -> MatchSide? {
+        guard let side = rally.reviewSuggestion?.winnerEnd else { return nil }
+        return scoreboard.swapsEnds(at: rally.start, score: scoreboard.score(at: rally.start)) ? side.opposite : side
+    }
+
+    func hasConflictingWinnerSuggestion(for rally: Rally) -> Bool {
+        guard let fromVideo = visualWinnerSuggestion(for: rally),
+              let fromScore = rally.reviewSuggestion?.sourceWinner else { return false }
+        return fromVideo != fromScore
+    }
+
+    private func reviewConfirmedRallies(table: TableCorners) {
+        guard canReviewConfirmedRallies, let source else { return }
+        let candidates = confirmedRalliesForReview
+        let board = scoreboard
+        let clips = rallies
+        let length = duration
+        let scoresToRead = Set(candidates.filter { board.award(for: $0)?.automatic != false }.map(\.id))
+        let readScores = board.sourceRegion != nil && !scoresToRead.isEmpty
+        scoringTable = table
+        pausePlayback()
+        operation = "分析已确认回合"
+        progress = 0
+        status = ""
+        job = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                var results = try await PointDetector.reviewConfirmedRallies(source, rallies: candidates, table: table, turns: board.turns) {
+                    [weak self] fraction in await self?.setProgress(fraction * (readScores ? 0.80 : 1))
+                }
+                if readScores {
+                    let recognized = try? await SourceScoreReader.scan(source, board: board, rallies: clips, duration: length, only: scoresToRead) {
+                        [weak self] fraction in await self?.setProgress(0.80 + fraction * 0.20)
+                    }
+                    for (id, side) in recognized ?? [:] { results[id]?.sourceWinner = side }
+                }
+                try Task.checkCancellation()
+                await self?.applyRallySuggestions(results)
+            } catch { await self?.endOperation(error) }
+        }
+    }
+
+    private func applyRallySuggestions(_ results: [UUID: RallyReviewSuggestion]) {
+        recordEdit {
+            for index in rallies.indices {
+                if let result = results[rallies[index].id] { rallies[index].reviewSuggestion = result }
+            }
+        }
+        let exchanges = results.values.count { $0.exchange != nil }
+        let proposed = rallies.count {
+            results[$0.id] != nil && !hasConflictingWinnerSuggestion(for: $0) &&
+                ($0.reviewSuggestion?.sourceWinner != nil || $0.reviewSuggestion?.winnerEnd != nil)
+        }
+        status = "已分析 \(results.count) 球 · 多拍候选 \(exchanges) · 判分建议 \(proposed)"
+        endOperation()
     }
 
     func setOpeningScore(left: Int, right: Int, leftGames: Int = 0, rightGames: Int = 0) {

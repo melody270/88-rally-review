@@ -22,6 +22,7 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var observedServeSide: MatchSide?
     var serverOverride: MatchSide?
     var suggestedLossStage: LossStage?
+    var reviewSuggestion: RallyReviewSuggestion?
     var lossStage: LossStage?
     var boundariesConfirmed: Bool?
     var softAudioRecovery: Bool?
@@ -78,6 +79,14 @@ enum LossStage: String, CaseIterable, Codable, Sendable {
     case fourth = "接发后第四板 ④"
     case fifthOrLater = "第五板及以后"
     case unclear = "看不清拍次"
+}
+
+struct RallyReviewSuggestion: Equatable, Codable, Sendable {
+    var exchange: AnalysisRange?
+    var finish: Double?
+    var winnerEnd: MatchSide?
+    var lastCrossing: LossStage?
+    var sourceWinner: MatchSide?
 }
 
 struct AnalysisRange: Identifiable, Equatable, Codable, Sendable {

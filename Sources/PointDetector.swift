@@ -335,6 +335,84 @@ enum PointDetector {
         return inferred
     }
 
+    static func reviewConfirmedRallies(
+        _ url: URL, rallies: [Rally], table: TableCorners, turns: Int,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> [UUID: RallyReviewSuggestion] {
+        guard let layout = table.rotated(turns).layout, !rallies.isEmpty else { return [:] }
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
+        let (size, orientation) = try await track.load(.naturalSize, .preferredTransform)
+        guard size.width > 0, size.height > 0 else { throw MediaError.cannotTrackVideo }
+        let display = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: 0).rotated(turns).orientation
+        let transform = DisplayTransform(source: size, rotation: display)
+        let total = rallies.reduce(0) { $0 + $1.duration }
+        var completed = 0.0
+        var results: [UUID: RallyReviewSuggestion] = [:]
+        for rally in rallies {
+            try Task.checkCancellation()
+            let video = try readVideo(asset, track: track, start: rally.start, end: rally.end,
+                                      search: layout.searchBounds, transform: transform,
+                                      exchangePlayers: layout.exchangeBounds)
+            let signals = video.traces.flatMap { rallySignals(in: $0, table: layout) }
+                .filter { $0.time <= rally.endWithoutReaction }
+                .sorted { $0.time < $1.time }
+            let expected = rally.visualVerified || rally.motionEnd != nil || rally.lastImpact != nil ? rally.pointTime : nil
+            let finishes = video.traces.compactMap { visibleFinish(in: $0, table: layout, near: expected) }
+                .filter { $0.time <= min(rally.end, rally.endWithoutReaction + 0.45) &&
+                    $0.time >= max(rally.start, (expected ?? rally.endWithoutReaction) - 1.1) }
+            let finish = Set(finishes.map(\.winner)).count == 1
+                ? finishes.min { abs($0.time - (expected ?? rally.endWithoutReaction)) < abs($1.time - (expected ?? rally.endWithoutReaction)) }
+                : nil
+            let stroke = finish.flatMap { ending in
+                signals.first { $0.kind == .serve && $0.time < ending.time }.flatMap {
+                    lossStage(in: signals, from: $0.time, to: ending.time)
+                }
+            }
+            let exchange = reviewExchange(in: rally, signals: signals, movement: video.exchangeMotion)
+            results[rally.id] = RallyReviewSuggestion(exchange: exchange, finish: finish?.time,
+                                                       winnerEnd: finish?.winner, lastCrossing: stroke)
+            completed += rally.duration
+            await progress(completed / total)
+        }
+        return results
+    }
+
+    private static func reviewExchange(in rally: Rally, signals: [RallySignal], movement: [PlayerMotion]) -> AnalysisRange? {
+        let crossings = signals.filter { $0.kind == .crossing && $0.fromSide != nil }
+        var runs: [[RallySignal]] = []
+        var run: [RallySignal] = []
+        for crossing in crossings {
+            if let last = run.last {
+                let gap = crossing.time - last.time
+                if gap < 0.15 { continue }
+                if last.fromSide == crossing.fromSide || gap > 1.25 {
+                    runs.append(run)
+                    run = []
+                }
+            }
+            run.append(crossing)
+        }
+        if !run.isEmpty { runs.append(run) }
+        if let run = runs.filter({ $0.count >= 5 }).max(by: { $0.count < $1.count }),
+           let first = run.first, let last = run.last, last.time - first.time >= 1.25 {
+            return AnalysisRange(start: max(rally.start, first.time - 0.45),
+                                 end: min(rally.end, last.time + 0.55))
+        }
+        let supported = exchangeWindows(movement: movement.filter { $0.time <= rally.endWithoutReaction },
+                                        near: 0.080, far: 0.072, minimum: 2.7).compactMap { window -> AnalysisRange? in
+            let passes = crossings.filter { window.start - 0.15 <= $0.time && $0.time <= window.end + 0.15 }
+            let hits = rally.detectedImpacts.filter { window.start <= $0 && $0 <= window.end }
+            guard distinctTimes(passes, kind: .crossing, separation: 0.18).count >= 2,
+                  Set(passes.compactMap(\.fromSide)).count == 2, hits.count >= 4,
+                  let first = hits.first, let last = hits.last, last - first >= 1.25 else { return nil }
+            let lastVisible = passes.last { $0.time <= last + 0.45 }?.time ?? last
+            return AnalysisRange(start: max(rally.start, window.start - 0.3),
+                                 end: min(rally.end, window.end + 0.45, max(last, lastVisible) + 0.65))
+        }
+        return supported.max { $0.duration < $1.duration }
+    }
+
     static func findRallies(
         _ url: URL,
         duration: Double,

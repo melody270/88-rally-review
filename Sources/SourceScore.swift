@@ -71,7 +71,7 @@ enum SourceScoreReader {
         }
     }
 
-    static func scan(_ url: URL, board: Scoreboard, rallies: [Rally], duration: Double,
+    static func scan(_ url: URL, board: Scoreboard, rallies: [Rally], duration: Double, only ids: Set<UUID>? = nil,
                      progress: @escaping @Sendable (Double) async -> Void) async throws -> [UUID:MatchSide] {
         guard let region = board.sourceRegion else { return [:] }
         let readingTurns = region.readingTurns ?? board.turns
@@ -94,7 +94,8 @@ enum SourceScoreReader {
             return stable(pairs)
         }
         for (i,r) in ordered.enumerated() {
-            if !board.isNonPoint(r), board.award(for:r)?.automatic != false || board.award(for:r)?.fromSourceScore == true {
+            if ids?.contains(r.id) != false, !board.isNonPoint(r),
+               board.award(for:r)?.automatic != false || board.award(for:r)?.fromSourceScore == true {
                 let start = max(0,r.start)
                 let last = min(duration-0.05, i+1 < ordered.count ? ordered[i+1].start-0.08 : duration-0.05,
                                board.games.first(where: { $0.start > r.pointTime }) .map { $0.start-0.08 } ?? duration,
