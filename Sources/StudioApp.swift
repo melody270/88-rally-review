@@ -1127,7 +1127,7 @@ private struct StudioView: View {
                 }
                 HStack {
                     Button("开始核对") {
-                        if case .technique = rallyFilter { selectedRallyFilter = .highlight(.all) }
+                        if rallyFilter.requiresConfirmedScore { selectedRallyFilter = .highlight(.all) }
                         model.startRallyReview()
                     }.disabled(model.firstRallyToReview == nil)
                     if review != nil {
@@ -1188,7 +1188,8 @@ private struct StudioView: View {
                         .help("分析本局已确认的回合，找多拍片段和得分轨迹")
                 }
                 Menu {
-                    RallyFilterOptions(selection: Binding(get: { rallyFilter }, set: { selectedRallyFilter = $0 }))
+                    RallyFilterOptions(selection: Binding(get: { rallyFilter }, set: { selectedRallyFilter = $0 }),
+                                       board: model.scoreboard)
                     Divider()
                     Button("全选当前列表") {
                         selectedRallyIDs = Set(rowIDs)
@@ -1198,10 +1199,10 @@ private struct StudioView: View {
                     Button("加入所选回合到成片") { model.setIncluded(true, ids: picked) }.disabled(!canInclude)
                     Button("从成片移除所选回合") { model.setIncluded(false, ids: picked) }.disabled(!canInclude)
                 } label: {
-                    Label(rallyFilter.title, systemImage: "line.3.horizontal.decrease.circle").lineLimit(1)
+                    Label(rallyFilter.title(board: model.scoreboard), systemImage: "line.3.horizontal.decrease.circle").lineLimit(1)
                 }
                 .menuStyle(.borderlessButton)
-                .help("筛选回合 · " + rallyFilter.title)
+                .help("筛选回合 · " + rallyFilter.title(board: model.scoreboard))
             }
             .onChange(of: model.clipMode) { selectedRallyFilter = nil }
             .font(.caption).controlSize(.small)
@@ -1795,7 +1796,7 @@ private struct StudioView: View {
             }
             if step == .complete || step == .nonPoint, let next = model.nextRallyToReview {
                 Button {
-                    if case .technique = rallyFilter { selectedRallyFilter = .highlight(.all) }
+                    if rallyFilter.requiresConfirmedScore { selectedRallyFilter = .highlight(.all) }
                     model.select(next)
                 } label: {
                     HStack { Text("核对下一球"); Spacer(); Image(systemName: "arrow.right") }
@@ -2018,8 +2019,8 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
     case fiveStars = "五星回合"
     case colorMarked = "已标色"
     case serve = "发球得分"
-    case receive = "接发抢攻"
-    case thirdBall = "第三板抢攻"
+    case receive = "接发得分"
+    case thirdBall = "第三板得分"
     case gamePoint = "局点"
     case exchange = "多拍相持"
     case other = "其他精彩候选"
@@ -2033,10 +2034,9 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
         case .fiveStars: return rally.starRating == 5
         case .colorMarked: return rally.labelColor != nil
         case .suggested: return Self.kind(of: rally, board: board) != nil
-        case .exchange:
-            return Self.kind(of: rally, board: board) == .exchange ||
-                (rally.reviewSuggestion?.exchange != nil && rally.highlightReview != false &&
-                    !rally.excludedAsDuplicate && !board.isNonPoint(rally))
+        case .serve, .receive, .thirdBall, .exchange, .gamePoint:
+            guard rally.highlightReview != false, !rally.excludedAsDuplicate, !board.isNonPoint(rally) else { return false }
+            return Self.matchesType(self, rally: rally, board: board)
         default: return Self.kind(of: rally, board: board) == self
         }
     }
@@ -2044,31 +2044,64 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
     static func kind(of rally: Rally, board: Scoreboard) -> Self? {
         guard !rally.excludedAsDuplicate, !board.isNonPoint(rally) else { return nil }
         if let review = rally.highlightReview { return review ? .confirmed : nil }
-        if let award = board.award(for: rally), !award.automatic {
-            switch award.winningPlay {
-            case .serve: return .serve
-            case .receive: return .receive
-            case .thirdBall: return .thirdBall
-            default: break
-            }
+        if let type = pointType(board.award(for: rally)) { return type }
+        if matchesType(.gamePoint, rally: rally, board: board) { return .gamePoint }
+        if matchesType(.exchange, rally: rally, board: board) { return .exchange }
+        return rally.hasVisualHighlightEvidence ? .other : nil
+    }
+
+    private static func matchesType(_ type: Self, rally: Rally, board: Scoreboard) -> Bool {
+        let award = board.award(for: rally)
+        switch type {
+        case .gamePoint:
+            guard award?.automatic == false else { return false }
             let before = board.score(at: rally.start)
-            if max(before.left, before.right) >= 10, before.left != before.right { return .gamePoint }
-            if award.winningPlay == .rally { return .exchange }
+            return max(before.left, before.right) >= 10 && before.left != before.right
+        case .exchange:
+            return rally.reviewSuggestion?.exchange != nil ||
+                (rally.hasVisualHighlightEvidence && rally.impulseCount >= 6) ||
+                (award?.automatic == false && award?.winningPlay == .rally)
+        default:
+            return pointType(award) == type
         }
-        if rally.reviewSuggestion?.exchange != nil { return .exchange }
-        guard rally.hasVisualHighlightEvidence else { return nil }
-        return rally.impulseCount >= 6 ? .exchange : .other
+    }
+
+    private static func pointType(_ award: PointAward?) -> Self? {
+        guard let award, !award.automatic else { return nil }
+        switch award.winningPlay {
+        case .serve: return .serve
+        case .receive: return .receive
+        case .thirdBall: return .thirdBall
+        default: break
+        }
+        guard let entry = award.strokeReviews?[award.winner.rawValue], entry.complete(won: true) else { return nil }
+        switch entry.stroke {
+        case .serve: return .serve
+        case .receive: return .receive
+        case .third: return .thirdBall
+        default: return nil
+        }
     }
 }
 
 private enum RallyListFilter: Equatable {
     case highlight(HighlightFilter)
     case technique(RallyTechniqueFilter)
+    case playerHighlight(MatchSide, HighlightFilter)
 
-    var title: String {
+    var requiresConfirmedScore: Bool {
+        switch self {
+        case .technique, .playerHighlight: true
+        case .highlight: false
+        }
+    }
+
+    func title(board: Scoreboard) -> String {
         switch self {
         case .highlight(let filter): filter.rawValue
         case .technique(let filter): filter.title
+        case .playerHighlight(let player, let filter):
+            (player == .left ? board.leftName : board.rightName) + " · " + filter.rawValue
         }
     }
 
@@ -2076,20 +2109,43 @@ private enum RallyListFilter: Equatable {
         switch self {
         case .highlight(let filter): filter.includes(rally, board: board)
         case .technique(let filter): filter.includes(rally, board: board)
+        case .playerHighlight(let player, let filter):
+            rally.isBoundaryConfirmed && !rally.excludedAsDuplicate && !board.isNonPoint(rally) &&
+                board.award(for: rally).map { !$0.automatic && $0.winner == player } == true &&
+                filter.includes(rally, board: board)
         }
     }
 }
 
 private struct RallyFilterOptions: View {
     @Binding var selection: RallyListFilter
+    let board: Scoreboard
 
     var body: some View {
         option(.highlight(.all), title: HighlightFilter.all.rawValue)
+        if let player = board.markedPlayer {
+            playerHighlights(player)
+        } else {
+            Menu("选手精彩得分") {
+                playerHighlights(.left)
+                playerHighlights(.right)
+            }
+        }
         techniqueMenu(won: true)
         techniqueMenu(won: false)
         Menu("精彩球与标记") {
             ForEach(HighlightFilter.allCases.filter { $0 != .all }) { type in
                 option(.highlight(type), title: type.rawValue)
+            }
+        }
+    }
+
+    private func playerHighlights(_ player: MatchSide) -> some View {
+        let name = player == .left ? board.leftName : board.rightName
+        let types: [HighlightFilter] = [.suggested, .exchange, .serve, .receive, .thirdBall, .gamePoint, .confirmed, .starred, .fiveStars]
+        return Menu(name + "的精彩得分") {
+            ForEach(types) { type in
+                option(.playerHighlight(player, type), title: type.rawValue)
             }
         }
     }
@@ -2173,9 +2229,9 @@ private struct ExportClipsPicker: View {
                 Button("清空") { selection = []; anchor = nil }.disabled(selection.isEmpty)
             }
             Menu {
-                RallyFilterOptions(selection: $filter)
+                RallyFilterOptions(selection: $filter, board: model.scoreboard)
             } label: {
-                Label(filter.title, systemImage: "line.3.horizontal.decrease.circle")
+                Label(filter.title(board: model.scoreboard), systemImage: "line.3.horizontal.decrease.circle")
             }
             .onChange(of: filter) { anchor = nil }
             Text("点击勾选多段 · Shift 连选 · ⌘A 全选当前列表")
