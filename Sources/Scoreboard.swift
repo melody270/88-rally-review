@@ -100,6 +100,13 @@ enum ReviewStroke: String, Codable, CaseIterable {
     static let receivePopup = "接发冒高，被第三板抢攻"
     static let receiveLong = "接发偏长，被第三板抢攻"
     static let receiveAttacked = "接发过长或冒高，被抢攻"
+    static let lineChange = "被对方变线"
+
+    enum LineChangeTarget: String, CaseIterable {
+        case forehand = "正手位", backhand = "反手位"
+
+        var scenario: String { "对方变线" + rawValue }
+    }
 
     static func stages(won: Bool) -> [Self] {
         [.serve, .receive, .third, .fourth, .later] + (won ? [.opponentServe, .opponentError] : []) + [.unclear]
@@ -117,6 +124,11 @@ enum ReviewStroke: String, Codable, CaseIterable {
         }
     }
 
+    static func groupedScenario(_ scene: String) -> String {
+        if LineChangeTarget.allCases.contains(where: { $0.scenario == scene }) { return lineChange }
+        return canonicalScenario(scene)
+    }
+
     func scenarios(won: Bool) -> [String] {
         let choices: [String]
         switch self {
@@ -127,7 +139,7 @@ enum ReviewStroke: String, Codable, CaseIterable {
                 ["接发下网", "接发出界", "漏接发球", Self.receivePopup, Self.receiveLong, Self.receiveAttacked]
         case .third, .fourth, .later:
             choices = won ? ["拉球得分", "攻球得分", "搓球得分", "防守得分"] + (self == .third ? ["对方第四板拉球失误"] : []) :
-                ["拉球失误", "攻球失误", "搓球失误", "防守失误", "被对方直接打穿"]
+                ["拉球失误", "攻球失误", "搓球失误", "防守失误", Self.lineChange, "被对方直接打穿"]
         case .opponentServe, .opponentError, .unclear: return []
         }
         return choices + ["只记拍次"]
@@ -150,7 +162,7 @@ struct StrokeReview: Codable, Equatable {
     var scenario: String?
     func complete(won: Bool) -> Bool {
         let choices = stroke.scenarios(won: won)
-        return choices.isEmpty || scenario.map { choices.contains(ReviewStroke.canonicalScenario($0)) } == true
+        return choices.isEmpty || scenario.map { choices.contains(ReviewStroke.groupedScenario($0)) } == true
     }
 }
 
@@ -216,6 +228,9 @@ struct RallyTechniqueFilter: Equatable {
     func includes(_ rally: Rally, board: Scoreboard) -> Bool {
         guard let entry = board.recordedTechnique(for: rally, won: won),
               stroke == nil || stroke == entry.stroke else { return false }
+        if scenario == ReviewStroke.lineChange {
+            return entry.scenario.map(ReviewStroke.groupedScenario) == scenario
+        }
         return scenario == nil || entry.scenario.map(ReviewStroke.canonicalScenario) == scenario
     }
 }
@@ -376,12 +391,14 @@ struct Scoreboard: Equatable, Codable, Sendable {
     struct ServiceTurn {
         let player: MatchSide
         let source: String
+        var conflictsWithOpeningOrder = false
     }
 
     // Work on a single game's rallies, using the score BEFORE each point.
-    func serviceTurns(in rallies: [Rally], useObservedServers: Bool = true) -> [UUID: ServiceTurn] {
+    func serviceTurns(in rallies: [Rally]) -> [UUID: ServiceTurn] {
         var turns: [UUID: ServiceTurn] = [:]
         guard let first = rallies.first else { return turns }
+        let markedOpener = games.last { $0.start <= first.pointTime }?.openingServer
         var score = score(at: first.start)
         var reliableCount = true
         var parity: [UUID: Bool] = [:]
@@ -394,7 +411,12 @@ struct Scoreboard: Equatable, Codable, Sendable {
             let reversed = (score.left >= 10 && score.right >= 10 ? total - 20 : total / 2) % 2 == 1
             let swapped = swapsEnds(at: rally.start, score: score)
             let direct = rally.serverOverride ?? rally.observedServeSide.map { swapped ? $0.opposite : $0 }
-            if useObservedServers, let direct {
+            if let opener = markedOpener, reliableCount {
+                let expected = reversed ? opener.opposite : opener
+                turns[rally.id] = ServiceTurn(player: rally.serverOverride ?? expected,
+                                              source: rally.serverOverride == nil ? "按首发和比分推算" : "手动确认",
+                                              conflictsWithOpeningOrder: direct.map { $0 != expected } ?? false)
+            } else if let direct {
                 turns[rally.id] = ServiceTurn(player: direct, source: rally.serverOverride != nil ? "手动确认" : (rally.serveFramesReviewed == true ? "画面核对" : "画面识别"))
                 if reliableCount { anchors.insert(reversed ? direct.opposite : direct) }
             }
@@ -404,8 +426,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
                 if award.winner == .left { score.left += 1 } else { score.right += 1 }
             } else { reliableCount = false }
         }
-        let markedOpener = games.last { $0.start <= first.pointTime }?.openingServer
-        if let opener = markedOpener ?? (anchors.count == 1 ? anchors.first : nil) {
+        if markedOpener == nil, anchors.count == 1, let opener = anchors.first {
             for (id, reversed) in parity where turns[id] == nil {
                 turns[id] = ServiceTurn(player: reversed ? opener.opposite : opener, source: "按比分推算")
             }

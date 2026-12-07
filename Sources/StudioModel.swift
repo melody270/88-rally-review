@@ -212,9 +212,9 @@ final class StudioModel: ObservableObject {
             let turn = turns[rally.id]
             let explicit = rally.serveReceiveNote?.server ?? rally.serverOverride
             let annotated = serverFromTechnique(award, rally: rally)
-            let observed = turn?.source == "按比分推算" ? nil : turn
-            guard let server = explicit ?? observed?.player ?? annotated ?? turn?.player else { return nil }
-            let origin = explicit != nil ? "手动确认" : observed?.source ?? (annotated != nil ? "按拍次标注" : turn?.source ?? "")
+            let preferredTurn = turn?.source == "按比分推算" ? nil : turn
+            guard let server = explicit ?? preferredTurn?.player ?? annotated ?? turn?.player else { return nil }
+            let origin = explicit != nil ? "手动确认" : preferredTurn?.source ?? (annotated != nil ? "按拍次标注" : turn?.source ?? "")
             return ServeLibrarySample(id: rally.id, server: name(server), receiver: name(server.opposite),
                                       project: project, source: source, start: rally.start, end: rally.end,
                                       turns: board.turns, note: rally.serveReceiveNote, popupLoss: popup,
@@ -536,19 +536,19 @@ final class StudioModel: ObservableObject {
         status = ""
     }
 
-    var gameAtPlayhead: GameMark {
-        scoreboard.games.last { $0.start <= position } ?? scoreboard.games[0]
+    func setOpeningServer(_ server: MatchSide?, for game: GameMark) {
+        guard page == .markGames || showingEditor, operation == nil,
+              let index = scoreboard.games.firstIndex(where: { $0.id == game.id }),
+              scoreboard.games[index].openingServer != server else { return }
+        recordEdit { scoreboard.games[index].openingServer = server }
     }
 
-    func setOpeningServe(_ server: MatchSide?) {
-        let game = gameAtPlayhead
+    func setOpeningServeTime(_ time: Double?, for game: GameMark) {
         guard page == .markGames, operation == nil,
-              let index = scoreboard.games.firstIndex(where: { $0.id == game.id }),
-              selectedSpans(for: game).contains(where: { $0.start <= position && position < $0.end }) else { return }
-        recordEdit {
-            scoreboard.games[index].openingServeTime = server == nil ? nil : position
-            scoreboard.games[index].openingServer = server
-        }
+              let index = scoreboard.games.firstIndex(where: { $0.id == game.id }) else { return }
+        if let time, !selectedSpans(for: game).contains(where: { $0.start <= time && time < $0.end }) { return }
+        guard scoreboard.games[index].openingServeTime != time else { return }
+        recordEdit { scoreboard.games[index].openingServeTime = time }
     }
 
     private func detectionRanges(leadIn: Double = 0) -> [AnalysisRange] {
@@ -1824,8 +1824,9 @@ final class StudioModel: ObservableObject {
         let player = pointReasonPlayer(for: award)
         let won = award.winner == player
         let wasPending = reviewStep(for: rally) == .lossStage
+        let group = scenario.map(ReviewStroke.groupedScenario)
         guard ReviewStroke.stages(won: won).contains(stroke),
-              scenario.map(stroke.scenarios(won: won).contains) ?? true else { return }
+              group.map(stroke.scenarios(won: won).contains) ?? true else { return }
         let entry = StrokeReview(stroke: stroke, scenario: scenario)
         recordEdit {
             scoreboard.setStrokeReview(entry, for: rally.id, player: player)

@@ -48,7 +48,10 @@ struct MatchAnalysis {
         let scene: String?
         var label: String { [stage.rawValue, scene].compactMap { $0 }.joined(separator: " · ") }
         var drill: String {
-            switch stage {
+            if scene == ReviewStroke.lineChange {
+                return "先练固定斜线两拍后变线，再让陪练随机变到正反手位，分别记录两边的回球上台率。"
+            }
+            return switch stage {
             case .serve: "用相同抛球动作交替发短下旋和长球，记录落点与发球失误。"
             case .receive:
                 if scene == ReviewStroke.receivePopup {
@@ -253,7 +256,7 @@ struct MatchAnalysis {
                     if review == nil, side == board.markedPlayer, !won, let stage = rally.lossStage {
                         review = StrokeReview(stroke: .from(stage), scenario: nil)
                     }
-                    let scene = review?.scenario.map(ReviewStroke.canonicalScenario)
+                    let scene = review?.scenario.map(ReviewStroke.groupedScenario)
                     guard let review, review.stroke != .unclear else { continue }
                     if !won, review.stroke == .receive, scene == ReviewStroke.receivePopup {
                         receivePopups[side, default: []].append(rally.serveReceiveNote)
