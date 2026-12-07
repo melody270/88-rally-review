@@ -115,6 +115,7 @@ private struct StudioView: View {
     @ObservedObject var model: StudioModel
     @Binding var importer: Bool
     @State private var confirmReanalysis = false
+    @State private var quickOnReanalysis = true
     @State private var dropTargeted = false
     @State private var showingCalibration = false
     @State private var showingGameAudit = false
@@ -244,7 +245,7 @@ private struct StudioView: View {
             Text(model.errorMessage ?? "")
         }
         .confirmationDialog("重新分析会替换自动检测的候选回合", isPresented: $confirmReanalysis) {
-            Button("重新分析") { model.analyze() }
+            Button("重新分析") { model.analyze(quickHighlights: quickOnReanalysis) }
             Button("取消", role: .cancel) {}
         } message: {
             Text("会保留手动调整的片段，也会跳过你已经删掉的误识别片段。")
@@ -335,13 +336,10 @@ private struct StudioView: View {
             .disabled(model.operation != nil)
             if model.showingEditor {
                 Button {
-                    if model.rallies.contains(where: \.isAutomatic) {
-                        confirmReanalysis = true
-                    } else {
-                        model.analyze()
-                    }
+                    startClipping()
                 } label: {
-                    Label("开始自动剪辑", systemImage: "waveform")
+                    Label(model.clipMode == .highlights ? "快速找精彩" : "开始自动剪辑",
+                          systemImage: model.clipMode == .highlights ? "star" : "waveform")
                 }
                 .disabled(model.operation != nil || model.rangeStart != nil)
                 .help(model.rangeStart == nil ? "分析当前选择的录像范围" : "请先设终点，或取消未完成的选段。")
@@ -907,6 +905,14 @@ private struct StudioView: View {
                  ? "默认勾选评分最高的最多 10 段。"
                  : "默认勾选全部候选，包括很短的回合。")
                 .font(.caption).foregroundStyle(.secondary)
+            if model.clipMode == .highlights {
+                Button("细查精彩球") {
+                    showingClipSettings = false
+                    startClipping(quick: false)
+                }
+                .disabled(model.operation != nil || model.rangeStart != nil)
+                .help("逐段检查当前选中的录像，耗时较长")
+            }
             HStack {
                 Toggle("优先用画面识别回合", isOn: $model.useVideoForRallies)
                     .font(.callout)
@@ -935,6 +941,16 @@ private struct StudioView: View {
         }
         .padding(16)
         .frame(width: 300)
+    }
+
+    private func startClipping(quick: Bool = true) {
+        if model.clipMode == .highlights { selectedRallyFilter = .highlight(.suggested) }
+        if model.rallies.contains(where: \.isAutomatic) {
+            quickOnReanalysis = quick
+            confirmReanalysis = true
+        } else {
+            model.analyze(quickHighlights: quick)
+        }
     }
 
     private var rangePane: some View {
@@ -1219,7 +1235,8 @@ private struct StudioView: View {
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                     if rallyFilter == .highlight(.all), model.source != nil {
-                        Text("点「开始自动剪辑」分析录像，\n也可以从播放位置添加片段。")
+                        Text(model.clipMode == .highlights ? "点「快速找精彩」筛选当前录像。" :
+                             "点「开始自动剪辑」分析录像，\n也可以从播放位置添加片段。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                 }
@@ -1940,7 +1957,7 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合"
+        operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == "快速筛选精彩片段"
     }
 
     private var footer: some View {
@@ -4099,6 +4116,7 @@ private struct TableCalibrationSheet: View {
     private var startTitle: String {
         switch action {
         case .cutRallies: "开始分析画面"
+        case .quickHighlights: "快速找精彩"
         case .supplementOpening: "开始补查"
         case .scorePoints: "开始判分"
         case .reviewRallies: "生成复盘建议"

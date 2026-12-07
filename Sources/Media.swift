@@ -112,12 +112,13 @@ struct AnalysisRange: Identifiable, Equatable, Codable, Sendable {
 }
 
 enum MediaError: LocalizedError {
-    case noVideo, noAudio, cannotReadAudio, cannotTrackVideo, cannotExport, noSelection, unsupportedServeView
+    case noVideo, noAudio, cannotReadAudio, cannotTrackVideo, cannotExport, noSelection, unsupportedServeView, unsupportedHighlightView
 
     var errorDescription: String? {
         switch self {
         case .noVideo: "没有读到可用的视频轨道。请试试其他 MP4 或 MOV 文件。"
         case .unsupportedServeView: "「画面找发球」需要固定横拍侧视角，并将球台两端的选手都拍进去。请核对球台标记。"
+        case .unsupportedHighlightView: "快速找精彩需要拍到球台两端的选手。请核对球台四角和球网方向。"
         case .noAudio: "这段录像没有音轨。仍然可以播放视频并手动添加片段。"
         case .cannotReadAudio: "无法读取录像的音轨。可以尝试其他文件或手动添加片段。"
         case .cannotTrackVideo: "无法读取这段录像的画面用于判分。"

@@ -24,7 +24,7 @@ struct ScoreExportReview {
 }
 
 enum CalibrationAction {
-    case cutRallies, supplementOpening, scorePoints, reviewRallies
+    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies
 }
 
 enum StudioPage: Int, CaseIterable, Codable {
@@ -429,7 +429,7 @@ final class StudioModel: ObservableObject {
         updatePlaybackCrop()
         if usesSelectionClock { seek(to:position); reviewGameStart = scoreboard.gameID(at:position) }
         if rallies.isEmpty {
-            status = analysisRanges.isEmpty
+            status = clipMode == .highlights ? "点「快速找精彩」筛选多拍相持片段。" : analysisRanges.isEmpty
                 ? "使用全片。点「开始自动剪辑」。"
                 : "已确认 \(analysisRanges.count) 段。自动剪辑会分析这些片段。"
         } else {
@@ -918,8 +918,18 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    func analyze() {
+    func analyze(quickHighlights: Bool = true) {
         guard showingEditor, source != nil, operation == nil, rangeStart == nil else { return }
+        if clipMode == .highlights && quickHighlights {
+            if let scoringTable {
+                runQuickHighlights(table: scoringTable)
+            } else {
+                pausePlayback()
+                calibrationAction = .quickHighlights
+                calibrationRequest = UUID()
+            }
+            return
+        }
         if useVideoForRallies && scoringTable == nil {
             requestCutCalibration()
             return
@@ -928,6 +938,28 @@ final class StudioModel: ObservableObject {
         guard !ranges.isEmpty else { return }
         let table = useVideoForRallies ? scoringTable : nil
         runAnalysis(ranges: ranges, visualRanges: detectionRanges(leadIn: 0.65), table: table)
+    }
+
+    private func runQuickHighlights(table: TableCorners) {
+        guard let source, operation == nil else { return }
+        let ranges = detectionRanges(leadIn: 0.65)
+        guard !ranges.isEmpty else { return }
+        pausePlayback()
+        let turns = scoreboard.turns
+        let sensitivity = sensitivity
+        operation = "快速筛选精彩片段"
+        progress = 0
+        status = ""
+        job = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let result = try await PointDetector.findHighlights(source, ranges: ranges, table: table,
+                                                                    turns: turns, sensitivity: sensitivity) {
+                    [weak self] fraction in await self?.setProgress(fraction)
+                }
+                try Task.checkCancellation()
+                await self?.applyAnalysis(result.clips, checkedVideo: true, visualStarts: false, quick: true)
+            } catch { await self?.endOperation(error) }
+        }
     }
 
     func checkOpenings() {
@@ -1064,7 +1096,12 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool, visualStarts: Bool) {
+    private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool, visualStarts: Bool, quick: Bool = false) {
+        if quick && candidates.isEmpty {
+            status = "快速筛选未找到有清晰画面证据的多拍。可以尝试「细查精彩球」。"
+            endOperation()
+            return
+        }
         let kept = rallies.filter {
             $0.keepsTimingOnAnalysis || $0.highlightReview != nil || $0.starRating != nil || $0.labelColor != nil || $0.framing != nil ||
                 scoreboard.isConfirmed($0) || scoreboard.isNonPoint($0)
@@ -1126,10 +1163,22 @@ final class StudioModel: ObservableObject {
             rallies = adjusted
             if selection == nil { selectedID = rallies.first?.id }
             if let selection { reviewGameStart = scoreboard.gameID(at: selection.pointTime) }
-            applyModeSelection()
+            if quick {
+                let picked = Set(fresh.sorted {
+                    $0.score == $1.score ? $0.start < $1.start : $0.score > $1.score
+                }.prefix(10).map(\.id))
+                for index in rallies.indices where !keptIDs.contains(rallies[index].id) {
+                    rallies[index].included = picked.contains(rallies[index].id) && canExportRally(rallies[index])
+                }
+                if let first = rallies.first(where: { picked.contains($0.id) }) { selectedID = first.id }
+            } else {
+                applyModeSelection()
+            }
             editorPane = .rallies
         }
-        if visualStarts {
+        if quick {
+            status = "找到 \(fresh.count) 段新的多拍候选。"
+        } else if visualStarts {
             status = fresh.isEmpty ? "没有找到满足动作条件的回合。请检查选段和球台标记。" :
                 "根据画面和击球声找到 \(fresh.count) 段回合候选。"
         } else if checkedVideo {
@@ -1148,6 +1197,10 @@ final class StudioModel: ObservableObject {
             status = "找到 \(fresh.count) 段候选。可逐段预览，再拖动剪点、拆分或合并。"
         }
         endOperation()
+        if quick {
+            if let selection { select(selection) }
+            return
+        }
         if scoreboard.sourceRegion != nil && showingEditor { readSourceScore() }
         else if supplementsScore && showingEditor && !rallies.isEmpty {
             startSupplementScoring()
@@ -1529,7 +1582,10 @@ final class StudioModel: ObservableObject {
         switch calibrationAction {
         case .cutRallies:
             scoringTable = table
-            analyze()
+            analyze(quickHighlights: false)
+        case .quickHighlights:
+            scoringTable = table
+            runQuickHighlights(table: table)
         case .supplementOpening:
             checkOpenings(table: table)
         case .scorePoints:

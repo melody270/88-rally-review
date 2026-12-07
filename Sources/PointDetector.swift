@@ -282,6 +282,11 @@ extension Array {
 }
 
 enum PointDetector {
+    struct HighlightSearchResult: Sendable {
+        let clips: [Rally]
+        let inspectedDuration: Double
+    }
+
     static func calibrationFrame(_ url: URL, at seconds: Double, turns: Int = 0) async throws -> CGImage {
         let generator = try await SourceScoreReader.generator(url, turns: turns)
         generator.maximumSize = CGSize(width: 1400, height: 1400)
@@ -335,6 +340,107 @@ enum PointDetector {
         return inferred
     }
 
+    static func findHighlights(
+        _ url: URL, ranges: [AnalysisRange], table: TableCorners, turns: Int, sensitivity: Double,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> HighlightSearchResult {
+        guard let layout = table.rotated(turns).layout, !ranges.isEmpty else {
+            return HighlightSearchResult(clips: [], inspectedDuration: 0)
+        }
+        let regions = layout.exchangeBounds.isEmpty ? layout.playerBounds : layout.exchangeBounds
+        guard regions.count == 2 else { throw MediaError.unsupportedHighlightView }
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
+        let (size, orientation) = try await track.load(.naturalSize, .preferredTransform)
+        guard size.width > 0, size.height > 0 else { throw MediaError.cannotTrackVideo }
+        let display = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: 0).rotated(turns).orientation
+        let transform = DisplayTransform(source: size, rotation: display)
+        let total = ranges.reduce(0) { $0 + $1.duration }
+        let budget = min(72, max(14, Int(ceil(total / 146))))
+        var coarseCandidates: [(range: AnalysisRange, strength: Double)] = []
+        var scanned = 0.0
+        for scope in ranges {
+            var start = scope.start
+            while start < scope.end {
+                try Task.checkCancellation()
+                let end = min(scope.end, start + 48)
+                let firstPass = try readVideo(asset, track: track, start: max(scope.start, start - 7),
+                                              end: min(scope.end, end + 7), search: layout.searchBounds,
+                                              transform: transform, exchangePlayers: regions, trackBall: false,
+                                              motionInterval: 1.0 / 6, sampleSize: 240)
+                coarseCandidates += highlightWindows(in: firstPass.exchangeMotion, within: scope, start: start, end: end)
+                scanned += end - start
+                await progress(0.58 * scanned / total)
+                start = end
+            }
+        }
+        var windows: [AnalysisRange] = []
+        var selectedBuckets: [Int: Int] = [:]
+        let ranked = coarseCandidates.sorted { $0.strength == $1.strength ? $0.range.start < $1.range.start : $0.strength > $1.strength }
+        for candidate in ranked {
+            if windows.count >= budget { break }
+            let bucket = Int((candidate.range.start + candidate.range.end) / 64)
+            guard (selectedBuckets[bucket] ?? 0) < 2,
+                  !windows.contains(where: { candidate.range.start < $0.end && $0.start < candidate.range.end }) else { continue }
+            selectedBuckets[bucket, default: 0] += 1
+            windows.append(candidate.range)
+        }
+        windows.sort { $0.start < $1.start }
+        let inspected = windows.reduce(0) { $0 + $1.duration }
+        guard let lastWindow = windows.last else {
+            return HighlightSearchResult(clips: [], inspectedDuration: 0)
+        }
+        let audio: RallyDetector.AudioEvidence
+        do {
+            audio = try await RallyDetector.analyzeEvidence(url, duration: lastWindow.end,
+                                                            sensitivity: sensitivity, ranges: windows) {
+                await progress(0.58 + 0.08 * $0)
+            }
+        } catch MediaError.noAudio {
+            audio = RallyDetector.AudioEvidence()
+        }
+        let seeds = windows.map { range in
+            let hits = audio.softImpacts[audio.softImpacts.firstIndex(atOrAfter: range.start, by: \.self)...]
+                .prefix { $0 <= range.end }
+            return Rally(start: range.start, end: range.end, score: 0, impulseCount: hits.count,
+                         detectedImpacts: Array(hits))
+        }
+        let detail = try await reviewConfirmedRallies(url, rallies: seeds, table: table, turns: turns) {
+            await progress(0.66 + 0.34 * $0)
+        }
+        let candidates = seeds.compactMap { seed -> Rally? in
+            guard let found = detail[seed.id], let exchange = found.exchange else { return nil }
+            let start = max(seed.start, exchange.start - 1.35)
+            let end = min(seed.end, exchange.end + 0.75)
+            return Rally(start: start, end: end, score: exchange.duration * 8,
+                         impulseCount: seed.detectedImpacts.count { start <= $0 && $0 < end },
+                         reviewSuggestion: found, motionEnd: exchange.end)
+        }
+        let shortlist = candidates.sorted { $0.score == $1.score ? $0.start < $1.start : $0.score > $1.score }.prefix(24)
+        return HighlightSearchResult(clips: shortlist.sorted { $0.start < $1.start }, inspectedDuration: inspected)
+    }
+
+    private static func highlightWindows(in movement: [PlayerMotion], within scope: AnalysisRange,
+                                         start: Double, end: Double) -> [(range: AnalysisRange, strength: Double)] {
+        let firstCenter = max(scope.start + 1.5, start)
+        return stride(from: firstCenter, to: end, by: 2.5).compactMap { center in
+            let from = center - 2.45
+            let active = movement[movement.firstIndex(atOrAfter: from, by: \.time)...]
+                .prefix { $0.time <= center + 2.45 }
+            let near = active.filter { $0.near >= 0.057 }
+            let far = active.filter { $0.far >= 0.046 }
+            let paired = near.count { sample in far.contains { abs($0.time - sample.time) <= 0.34 } }
+            guard paired >= 5, far.count >= 4, let first = near.first, let last = near.last,
+                  last.time - first.time >= 1.25 else { return nil }
+            let nearPeak = near.map(\.near).max() ?? 0
+            let farPeak = far.map(\.far).max() ?? 0
+            guard nearPeak >= 0.094, farPeak >= 0.065 else { return nil }
+            let strength = Double(paired) + Double(min(near.count, far.count)) * 0.4 +
+                min(nearPeak, 0.25) * 10 + min(farPeak, 0.20) * 15
+            return (AnalysisRange(start: max(scope.start, center - 5.1), end: min(scope.end, center + 4.9)), strength)
+        }
+    }
+
     static func reviewConfirmedRallies(
         _ url: URL, rallies: [Rally], table: TableCorners, turns: Int,
         progress: @escaping @Sendable (Double) async -> Void
@@ -351,9 +457,10 @@ enum PointDetector {
         var results: [UUID: RallyReviewSuggestion] = [:]
         for rally in rallies {
             try Task.checkCancellation()
+            let regions = layout.exchangeBounds.isEmpty ? layout.playerBounds : layout.exchangeBounds
             let video = try readVideo(asset, track: track, start: rally.start, end: rally.end,
                                       search: layout.searchBounds, transform: transform,
-                                      exchangePlayers: layout.exchangeBounds)
+                                      exchangePlayers: regions)
             let signals = video.traces.flatMap { rallySignals(in: $0, table: layout) }
                 .filter { $0.time <= rally.endWithoutReaction }
                 .sorted { $0.time < $1.time }
@@ -1362,7 +1469,8 @@ enum PointDetector {
     private static func readVideo(
         _ asset: AVURLAsset, track: AVAssetTrack, start: Double, end: Double,
         search: CGRect, transform: DisplayTransform, players: [CGRect] = [],
-        exchangePlayers: [CGRect] = [], trackBall: Bool = true
+        exchangePlayers: [CGRect] = [], trackBall: Bool = true,
+        motionInterval: Double = PlayerMotion.interval, sampleSize: Int = 680
     ) throws -> (traces: [[BallSample]], movement: [PlayerMotion], exchangeMotion: [PlayerMotion]) {
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(
@@ -1400,14 +1508,15 @@ enum PointDetector {
         while let frame = output.copyNextSampleBuffer() {
             try Task.checkCancellation()
             let time = frame.presentationTimeStamp.seconds
-            guard time.isFinite, time >= start, time <= end, time - lastTime >= 1 / 74,
-                  let pixelBuffer = frame.imageBuffer, let gray = GrayFrame(pixelBuffer) else { continue }
+            guard time.isFinite, time >= start, time <= end, time - lastTime >= 1 / 74 else { continue }
+            let tick = Int((time / motionInterval).rounded())
+            guard trackBall || tick != motionTick,
+                  let pixelBuffer = frame.imageBuffer, let gray = GrayFrame(pixelBuffer, maxDimension: sampleSize) else { continue }
             if trackBall, let previous, gray.width == previous.width, gray.height == previous.height {
                 let spots = gray.movingDots(comparedWith: previous, transform: transform, search: search,
                                            sourceBounds: sourceBounds)
                 tracks.add(spots, at: time)
             }
-            let tick = Int((time / PlayerMotion.interval).rounded())
             if (!playerBounds.isEmpty || !exchangeBounds.isEmpty) && tick != motionTick {
                 if let motionFrame, tick == motionTick + 1,
                    gray.width == motionFrame.width, gray.height == motionFrame.height {
@@ -1468,7 +1577,7 @@ private struct GrayFrame {
     let height: Int
     let luma: [UInt8]
 
-    init?(_ image: CVPixelBuffer) {
+    init?(_ image: CVPixelBuffer, maxDimension: Int = 680) {
         guard CVPixelBufferGetPlaneCount(image) > 0 else { return nil }
         CVPixelBufferLockBaseAddress(image, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
@@ -1477,7 +1586,7 @@ private struct GrayFrame {
         let rawHeight = CVPixelBufferGetHeightOfPlane(image, 0)
         let stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
         let longest = max(rawWidth, rawHeight)
-        let scaled = min(1, 680.0 / Double(longest))
+        let scaled = min(1, Double(maxDimension) / Double(longest))
         let w = max(1, Int(Double(rawWidth) * scaled))
         let h = max(1, Int(Double(rawHeight) * scaled))
         let bytes = base.assumingMemoryBound(to: UInt8.self)
