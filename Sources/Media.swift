@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -112,6 +113,97 @@ struct AnalysisRange: Identifiable, Equatable, Codable, Sendable {
         }
         return result
     }
+}
+
+@MainActor
+final class ServeStudyPlayback: ObservableObject {
+    @Published private(set) var players: [UUID: AVPlayer] = [:]
+    @Published private(set) var position = 0.0
+    @Published private(set) var isPlaying = false
+    @Published private(set) var failure: String?
+    private var clips: [ClipCropDraft] = []
+    private var timer: Task<Void, Never>?
+
+    var duration: Double { clips.map(\.range.duration).max() ?? 0 }
+
+    func prepare(_ selection: [ClipCropDraft]) async {
+        pause()
+        failure = nil
+        players = [:]
+        position = 0
+        clips = []
+        guard let first = selection.first else { return }
+        do {
+            let info = try await VideoInfo.load(first.source)
+            let asset = AVURLAsset(url: first.source)
+            var prepared: [UUID: AVPlayer] = [:]
+            for clip in selection {
+                try Task.checkCancellation()
+                let item = AVPlayerItem(asset: asset)
+                if clip.turns != 0 || !clip.crop.isFullFrame {
+                    item.videoComposition = info.geometry.rotated(clip.turns)
+                        .composition(trackID: info.trackID, crop: clip.crop, duration: info.duration)
+                }
+                item.forwardPlaybackEndTime = time(clip.range.end)
+                let player = AVPlayer(playerItem: item)
+                player.automaticallyWaitsToMinimizeStalling = false
+                player.isMuted = selection.count > 1
+                let positioned = await player.seek(to: time(clip.range.start), toleranceBefore: .zero, toleranceAfter: .zero)
+                try Task.checkCancellation()
+                guard positioned else { throw MediaError.cannotTrackVideo }
+                prepared[clip.id] = player
+            }
+            clips = selection
+            players = prepared
+        } catch {
+            if !Task.isCancelled { failure = "部分样本无法播放。可以改选其他回合。" }
+        }
+    }
+
+    func seek(to seconds: Double) {
+        pause()
+        position = min(duration, max(0, seconds))
+        for clip in clips {
+            let lastFrame = max(0, clip.range.duration - 1 / 120.0)
+            players[clip.id]?.seek(to: time(clip.range.start + min(position, lastFrame)),
+                                   toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+    }
+
+    func play(speed: Float) {
+        guard !players.isEmpty, ServeStudySettings.speeds.contains(speed) else { return }
+        pause()
+        let end = duration
+        if position >= end - 0.015 { seek(to: 0) }
+        let from = position
+        let clock = CMClockGetHostTimeClock()
+        let start = CMClockGetTime(clock) + time(0.12)
+        for clip in clips where from < clip.range.duration {
+            players[clip.id]?.setRate(speed, time: time(clip.range.start + from), atHostTime: start)
+        }
+        isPlaying = true
+        timer = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+                guard let self else { return }
+                let elapsed = max(0, (CMClockGetTime(clock) - start).seconds)
+                self.position = min(end, from + elapsed * Double(speed))
+                if self.position >= end {
+                    self.pause()
+                    return
+                }
+            }
+        }
+    }
+
+    func pause() {
+        timer?.cancel()
+        timer = nil
+        for player in players.values { player.pause() }
+        isPlaying = false
+    }
+
+    private func time(_ seconds: Double) -> CMTime { CMTime(seconds: seconds, preferredTimescale: 60_000) }
 }
 
 enum MediaError: LocalizedError {
@@ -682,11 +774,7 @@ enum ClipExporter {
         let ordered = rallies.filter(\.included).sorted { $0.start < $1.start }
         var ranges: [CMTimeRange] = []
         for rally in ordered {
-            let range = CMTimeRange(
-                start: CMTime(seconds: rally.start, preferredTimescale: 60_000),
-                end: CMTime(seconds: rally.end, preferredTimescale: 60_000)
-            ).intersection(available)
-            guard range.isValid, range.duration.seconds > 0 else { continue }
+            guard let range = videoRange(for: rally, within: available) else { continue }
             if let last = ranges.last, range.start <= last.end {
                 ranges[ranges.count - 1] = last.union(range)
             } else {
@@ -694,6 +782,12 @@ enum ClipExporter {
             }
         }
         return ranges
+    }
+
+    private static func videoRange(for rally: Rally, within available: CMTimeRange) -> CMTimeRange? {
+        let range = CMTimeRange(start: CMTime(seconds: rally.start, preferredTimescale: 60_000),
+                                end: CMTime(seconds: rally.end, preferredTimescale: 60_000)).intersection(available)
+        return range.isValid && range.duration > .zero ? range : nil
     }
 
     static func export(
@@ -706,6 +800,7 @@ enum ClipExporter {
         original: Bool = false,
         highQualityBoard: Bool = false,
         analysisCards: [CGImage] = [],
+        preserveOrder: Bool = false,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -715,7 +810,11 @@ enum ClipExporter {
         }
         let audio = try await asset.loadTracks(withMediaType: .audio).first
         let videoRange = try await video.load(.timeRange)
-        let ranges = merged(rallies, within: videoRange)
+        let orderedCuts: [(range: CMTimeRange, clip: Rally)] = preserveOrder ? rallies.compactMap { clip in
+            guard clip.included, let range = self.videoRange(for: clip, within: videoRange) else { return nil }
+            return (range, clip)
+        } : []
+        let ranges = preserveOrder ? orderedCuts.map(\.range) : merged(rallies, within: videoRange)
         guard !ranges.isEmpty else { throw MediaError.noSelection }
         let framedRallies = original ? [] : rallies.filter { $0.included && $0.framing != nil }
         var exportFraming: [FramingSpan] = []
@@ -732,7 +831,7 @@ enum ClipExporter {
         }
         let audioRange = try await audio?.load(.timeRange)
         var cursor = CMTime.zero
-        for range in ranges {
+        for (index, range) in ranges.enumerated() {
             try Task.checkCancellation()
             try videoTrack.insertTimeRange(range, of: video, at: cursor)
             if let audio, let audioTrack, let audioRange {
@@ -748,7 +847,8 @@ enum ClipExporter {
                 }
             }
             if !framedRallies.isEmpty {
-                let spans = framingSpans(framedRallies, within: range, crop: crop, sourceScore: scoreboard.sourceRegion)
+                let framing = preserveOrder ? [orderedCuts[index].clip] : framedRallies
+                let spans = framingSpans(framing, within: range, crop: crop, sourceScore: scoreboard.sourceRegion)
                 exportFraming.append(contentsOf: spans.map { span in
                     let target = CMTimeRange(start: cursor + (span.range.start - range.start), duration: span.range.duration)
                     return FramingSpan(range: target, crop: span.crop)

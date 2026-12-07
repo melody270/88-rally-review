@@ -17,7 +17,7 @@ enum ExportMode {
     case combined, separate, original, highQualityBoard, analysisVideo
 }
 
-struct GIFClip: Identifiable {
+struct ClipCropDraft: Identifiable, Equatable {
     let id: UUID
     let source: URL
     let turns: Int
@@ -43,6 +43,63 @@ struct ServeLibrarySample: Identifiable {
     let note: ServeReceiveNote?
     let popupLoss: Bool
     let serverSource: String
+    var serverSide: MatchSide? = nil
+}
+
+struct ServeStudyWindow: Codable, Equatable {
+    var range: AnalysisRange
+    var crop: FrameCrop
+}
+
+struct ServeStudySettings: Codable, Equatable {
+    static let maxClips = 4
+    static let speeds: [Float] = [0.25, 0.5, 0.75, 1, 1.5, 2]
+    var selected: [UUID] = []
+    var windows: [UUID: ServeStudyWindow] = [:]
+    var speed: Float = 1
+}
+
+struct ServeStudyClip: Identifiable {
+    let sample: ServeLibrarySample
+    let game: Int
+    let number: Int
+    let navigationStart: Double
+    let crop: FrameCrop
+    var id: UUID { sample.id }
+    var span: AnalysisRange { AnalysisRange(start: sample.start, end: sample.end) }
+
+    func draft(_ saved: ServeStudyWindow?) -> ClipCropDraft {
+        let fallback = AnalysisRange(start: span.start, end: min(span.end, span.start + 6))
+        let range = saved.map { AnalysisRange(start: max(span.start, $0.range.start), end: min(span.end, $0.range.end)) }
+        let bounded = range.flatMap { $0.duration >= min(AnalysisRange.minimumLength, span.duration) ? $0 : nil }
+        let crop = saved.map(\.crop).flatMap { FrameCrop.valid($0.rect) ? $0 : nil } ?? self.crop
+        return ClipCropDraft(id: id, source: sample.source, turns: sample.turns, range: bounded ?? fallback, crop: crop)
+    }
+}
+
+struct TechniqueMontageItem: Identifiable, Codable, Equatable {
+    let id: UUID
+    var range: AnalysisRange? = nil
+}
+
+struct TechniqueMontageCandidate: Identifiable {
+    let draft: ClipCropDraft
+    let game: Int
+    let number: Int
+    let won: Bool
+    let technique: StrokeReview
+    var id: UUID { draft.id }
+
+    func draft(for item: TechniqueMontageItem) -> ClipCropDraft {
+        var result = draft
+        if let saved = item.range {
+            let start = max(draft.range.start, saved.start), end = min(draft.range.end, saved.end)
+            if end - start >= min(AnalysisRange.minimumLength, draft.range.duration) {
+                result.range = AnalysisRange(start: start, end: end)
+            }
+        }
+        return result
+    }
 }
 
 enum CalibrationAction {
@@ -95,13 +152,16 @@ final class StudioModel: ObservableObject {
     @Published private(set) var calibrationRequest: UUID?
     private(set) var calibrationAction: CalibrationAction = .scorePoints
     @Published private(set) var pendingExportReview: ScoreExportReview?
-    @Published var gifClip: GIFClip?
+    @Published var gifClip: ClipCropDraft?
     @Published private(set) var scoringTable: TableCorners?
     @Published var selectedID: UUID?
     @Published private(set) var reviewGameStart: Double = 0
     @Published var timelineWindow: AnalysisRange?
     @Published var autoAdvanceReview = true
     @Published private(set) var projectURL: URL?
+    @Published private var projectTitleOverride: String?
+    @Published private(set) var serveStudy = ServeStudySettings()
+    @Published private(set) var techniqueMontage: [TechniqueMontageItem] = []
     @Published var sensitivity = 0.50
     @Published var rallyGap = RallyDetector.defaultRallyGap
     @Published var reactionSeconds = Rally.defaultReactionSeconds
@@ -148,7 +208,15 @@ final class StudioModel: ObservableObject {
     }
     @Published private(set) var recentProjects: [RecentProject] = []
     private var libraryID: UUID? = UUID()
-    private var historyFolder: URL { recoveryURL.deletingPathExtension().appendingPathExtension("history") }
+    private var historyFolder: URL { recoveryURL.deletingPathExtension().appendingPathExtension("history").resolvingSymlinksInPath() }
+
+    var projectTitle: String? {
+        projectTitleOverride ?? (projectURL ?? source)?.deletingPathExtension().lastPathComponent
+    }
+
+    var currentProjectHistoryID: URL? {
+        source.map { historyURL(source: $0, saved: projectURL, id: libraryID) }
+    }
 
     private func historyURL(source: URL, saved: URL?, id: UUID?) -> URL {
         let key = saved?.standardizedFileURL.path ?? id?.uuidString ?? source.standardizedFileURL.path
@@ -170,7 +238,7 @@ final class StudioModel: ObservableObject {
                 guard let data = try? Data(contentsOf: file),
                       let p = try? JSONDecoder().decode(Project.self, from: data) else { return nil }
                 let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-                return RecentProject(id: file, title: (p.savedFile ?? p.source).deletingPathExtension().lastPathComponent,
+                return RecentProject(id: file.resolvingSymlinksInPath(), title: p.displayTitle,
                                      mode: p.edit.mode, rallies: p.edit.rallies.count, ranges: p.edit.ranges, date: date ?? .distantPast)
             }.sorted { $0.date > $1.date }
         } catch { finish(error) }
@@ -179,9 +247,9 @@ final class StudioModel: ObservableObject {
     func serveLibrarySamples() -> [ServeLibrarySample] {
         var samples: [ServeLibrarySample] = []
         var seen: Set<UUID> = []
-        if let source {
+        if let source, let projectTitle {
             samples += Self.serveSamples(rallies: rallies, board: scoreboard, source: source,
-                                         project: (projectURL ?? source).deletingPathExtension().lastPathComponent)
+                                         project: projectTitle)
             seen.formUnion(rallies.map(\.id))
         }
         for recent in recentProjects {
@@ -196,15 +264,82 @@ final class StudioModel: ObservableObject {
         return samples
     }
 
+    func serveStudyClips() -> [ServeStudyClip] {
+        guard let source, let projectTitle else { return [] }
+        let samples = Self.serveSamples(rallies: rallies, board: scoreboard, source: source,
+                                        project: projectTitle, includePending: true)
+        let byID = Dictionary(uniqueKeysWithValues: samples.map { ($0.id, $0) })
+        return selectedGames.enumerated().flatMap { game, mark in
+            rallies(in: mark).enumerated().compactMap { number, rally in
+                guard let sample = byID[rally.id], sample.start < sample.end else { return nil }
+                return ServeStudyClip(sample: sample, game: game + 1, number: number + 1,
+                                      navigationStart: navigationOffset(at: sample.start),
+                                      crop: crop.framed(rally.framing, preserving: nil))
+            }
+        }
+    }
+
+    func setServeStudy(_ study: ServeStudySettings, projectID: URL) {
+        guard currentProjectHistoryID == projectID, study != serveStudy else { return }
+        serveStudy = study
+        scheduleRecovery()
+    }
+
+    func montageCandidates() -> [TechniqueMontageCandidate] {
+        guard let source else { return [] }
+        var board = scoreboard
+        let perspective = board.markedPlayer ?? .left
+        board.featuredPlayer = perspective
+        return selectedGames.enumerated().flatMap { game, mark in
+            rallies(in: mark).enumerated().compactMap { number, rally in
+                guard rally.start < rally.end, let award = board.award(for: rally), !award.automatic else { return nil }
+                let won = award.winner == perspective
+                guard let technique = board.recordedTechnique(for: rally, won: won) else { return nil }
+                let draft = ClipCropDraft(id: rally.id, source: source, turns: board.turns,
+                                          range: AnalysisRange(start: rally.start, end: rally.end),
+                                          crop: crop.framed(rally.framing, preserving: board.sourceRegion))
+                return TechniqueMontageCandidate(draft: draft, game: game + 1, number: number + 1,
+                                                 won: won, technique: technique)
+            }
+        }
+    }
+
+    func setTechniqueMontage(_ items: [TechniqueMontageItem], projectID: URL) {
+        guard currentProjectHistoryID == projectID, items != techniqueMontage else { return }
+        techniqueMontage = items
+        scheduleRecovery()
+    }
+
+    func montageExportClips(_ items: [TechniqueMontageItem]) -> [Rally] {
+        let candidates = Dictionary(uniqueKeysWithValues: montageCandidates().map { ($0.id, $0) })
+        let originals = Dictionary(uniqueKeysWithValues: rallies.map { ($0.id, $0) })
+        return items.compactMap { item in
+            guard let candidate = candidates[item.id], var rally = originals[item.id] else { return nil }
+            let range = candidate.draft(for: item).range
+            rally.start = range.start
+            rally.end = range.end
+            rally.included = true
+            return rally
+        }
+    }
+
+    func requestMontageExport(_ items: [TechniqueMontageItem], projectID: URL) {
+        guard currentProjectHistoryID == projectID else { return }
+        let clips = montageExportClips(items)
+        guard !clips.isEmpty else { return }
+        chooseExportDestination(.combined, selection: clips, preserveOrder: true)
+    }
+
     private static func serveSamples(rallies: [Rally], board: Scoreboard, source: URL,
-                                     project: String) -> [ServeLibrarySample] {
+                                     project: String, includePending: Bool = false) -> [ServeLibrarySample] {
         func name(_ side: MatchSide) -> String { side == .left ? board.leftName : board.rightName }
         let byGame = Dictionary(grouping: rallies) { board.gameID(at: $0.pointTime) }
         let turns = byGame.values.reduce(into: [UUID: Scoreboard.ServiceTurn]()) { result, clips in
             result.merge(board.serviceTurns(in: clips)) { first, _ in first }
         }
         return rallies.compactMap { rally in
-            guard rally.isBoundaryConfirmed, !rally.excludedAsDuplicate, !board.isNoServeSegment(rally) else { return nil }
+            guard (includePending || rally.isBoundaryConfirmed), !rally.excludedAsDuplicate,
+                  !board.isNoServeSegment(rally) else { return nil }
             let award = board.award(for: rally)
             let winner = award.flatMap { $0.automatic ? nil : $0.winner }
             let review = winner.flatMap { award?.strokeReviews?[$0.opposite.rawValue] }
@@ -213,12 +348,13 @@ final class StudioModel: ObservableObject {
             let explicit = rally.serveReceiveNote?.server ?? rally.serverOverride
             let annotated = serverFromTechnique(award, rally: rally)
             let preferredTurn = turn?.source == "按比分推算" ? nil : turn
-            guard let server = explicit ?? preferredTurn?.player ?? annotated ?? turn?.player else { return nil }
+            let server = explicit ?? preferredTurn?.player ?? annotated ?? turn?.player
+            guard includePending || server != nil else { return nil }
             let origin = explicit != nil ? "手动确认" : preferredTurn?.source ?? (annotated != nil ? "按拍次标注" : turn?.source ?? "")
-            return ServeLibrarySample(id: rally.id, server: name(server), receiver: name(server.opposite),
+            return ServeLibrarySample(id: rally.id, server: server.map(name) ?? "发球方待定", receiver: server.map { name($0.opposite) } ?? "接发方待定",
                                       project: project, source: source, start: rally.start, end: rally.end,
                                       turns: board.turns, note: rally.serveReceiveNote, popupLoss: popup,
-                                      serverSource: origin)
+                                      serverSource: origin, serverSide: server)
         }
     }
 
@@ -795,6 +931,9 @@ final class StudioModel: ObservableObject {
                 source = url
                 sourceBookmark = try? url.bookmarkData(options: .minimalBookmark)
                 projectURL = file
+                projectTitleOverride = project?.title
+                serveStudy = project?.serveStudy ?? ServeStudySettings()
+                techniqueMontage = project?.techniqueMontage ?? []
                 lastSavedProject = nil
                 videoInfo = info
                 duration = info.duration.seconds
@@ -2078,11 +2217,13 @@ final class StudioModel: ObservableObject {
     }
 
     private enum ProjectError: LocalizedError {
-        case invalid, missingVideo(String)
+        case invalid, missingVideo(String), emptyTitle, savedProjectChanged
         var errorDescription: String? {
             switch self {
             case .invalid: "项目格式不兼容，或里面的剪点已超出原录像范围。"
             case .missingVideo(let name): "找不到原录像「\(name)」。把录像放回原位置，再打开项目。"
+            case .emptyTitle: "请输入项目名称。"
+            case .savedProjectChanged: "这个路径上的项目已更换。请打开对应项目后再重命名。"
             }
         }
     }
@@ -2107,6 +2248,17 @@ final class StudioModel: ObservableObject {
         let timelineWindow: AnalysisRange?
         var libraryID: UUID?
         let savedFile: URL?
+        var title: String?
+        let serveStudy: ServeStudySettings?
+        let techniqueMontage: [TechniqueMontageItem]?
+
+        var displayTitle: String { title ?? (savedFile ?? source).deletingPathExtension().lastPathComponent }
+
+        func encoded() throws -> Data {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return try encoder.encode(self)
+        }
 
         func isValid(duration: Double) -> Bool {
             func valid(_ start: Double, _ end: Double) -> Bool { start >= 0 && end > start && end <= duration + 0.001 }
@@ -2131,35 +2283,100 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private func projectData(savedFile: URL?) throws -> Data {
+    private func projectSnapshot(savedFile: URL?) throws -> Project {
         guard let source else { throw ProjectError.invalid }
-        let snapshot = Project(schema: 1, source: source, bookmark: sourceBookmark, edit: editSnapshot,
-                               page: page, resumePage: resumePage, position: position, reviewGame: reviewGameStart,
-                               table: scoringTable, useVideo: useVideoForRallies, visualStarts: useVisualServeDetection,
-                               sensitivity: sensitivity,
-                               rallyGap: rallyGap, reactionSeconds: reactionSeconds, playbackRate: playbackRate,
-                               autoAdvanceReview: autoAdvanceReview,
-                               timelineWindow: timelineWindow, libraryID: libraryID, savedFile: savedFile)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        return try encoder.encode(snapshot)
+        return Project(schema: 1, source: source, bookmark: sourceBookmark, edit: editSnapshot,
+                       page: page, resumePage: resumePage, position: position, reviewGame: reviewGameStart,
+                       table: scoringTable, useVideo: useVideoForRallies, visualStarts: useVisualServeDetection,
+                       sensitivity: sensitivity, rallyGap: rallyGap, reactionSeconds: reactionSeconds,
+                       playbackRate: playbackRate, autoAdvanceReview: autoAdvanceReview, timelineWindow: timelineWindow,
+                       libraryID: libraryID, savedFile: savedFile, title: projectTitleOverride,
+                       serveStudy: serveStudy == ServeStudySettings() ? nil : serveStudy,
+                       techniqueMontage: techniqueMontage.isEmpty ? nil : techniqueMontage)
+    }
+
+    func renameProject(_ name: String, historyID: URL) throws {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { throw ProjectError.emptyTitle }
+        guard operation == nil, historyID.deletingLastPathComponent().resolvingSymlinksInPath().path == historyFolder.path else {
+            throw ProjectError.invalid
+        }
+        let files = FileManager.default
+        let current = historyID.resolvingSymlinksInPath() == currentProjectHistoryID?.resolvingSymlinksInPath()
+        var project = try current ? projectSnapshot(savedFile: projectURL) : readProject(at: historyID)
+        project.title = title
+        let snapshot = try project.encoded()
+        var updates: [(url: URL, data: Data)] = [(historyID, snapshot)]
+        if current {
+            try files.createDirectory(at: historyFolder, withIntermediateDirectories: true)
+            updates.append((recoveryURL, snapshot))
+            if let projectURL { updates.append((projectURL, snapshot)) }
+        } else {
+            if var recovery = try? readProject(at: recoveryURL),
+               historyURL(source: recovery.source, saved: recovery.savedFile, id: recovery.libraryID).resolvingSymlinksInPath() == historyID.resolvingSymlinksInPath() {
+                recovery.title = title
+                updates.append((recoveryURL, try recovery.encoded()))
+            }
+            if let savedFile = project.savedFile, files.fileExists(atPath: savedFile.path) {
+                var saved = try readProject(at: savedFile)
+                guard saved.source.standardizedFileURL == project.source.standardizedFileURL,
+                      saved.libraryID == project.libraryID else { throw ProjectError.savedProjectChanged }
+                saved.title = title
+                updates.append((savedFile, try saved.encoded()))
+            }
+        }
+        try writeRenamedProjects(updates)
+        if current {
+            projectTitleOverride = title
+            lastSavedProject = snapshot
+        }
+        status = "已将项目重命名为「\(title)」。"
+        loadProjectHistory()
+    }
+
+    private func readProject(at file: URL) throws -> Project {
+        let project = try JSONDecoder().decode(Project.self, from: Data(contentsOf: file))
+        guard project.schema == 1 else { throw ProjectError.invalid }
+        return project
+    }
+
+    private func writeRenamedProjects(_ updates: [(url: URL, data: Data)]) throws {
+        let files = FileManager.default
+        var seen = Set<URL>()
+        let backups = try updates.filter { seen.insert($0.url.standardizedFileURL).inserted }.map { update in
+            let original = try files.fileExists(atPath: update.url.path) ? Data(contentsOf: update.url) : nil
+            return (url: update.url, data: update.data, original: original)
+        }
+        var written = 0
+        do {
+            for update in backups {
+                try update.data.write(to: update.url, options: .atomic)
+                written += 1
+            }
+        } catch {
+            for update in backups.prefix(written).reversed() {
+                if let original = update.original { try? original.write(to: update.url, options: .atomic) }
+                else { try? files.removeItem(at: update.url) }
+            }
+            throw error
+        }
     }
 
     func saveProject(to file: URL) throws {
-        try projectData(savedFile: file).write(to: file, options: .atomic)
+        try projectSnapshot(savedFile: file).encoded().write(to: file, options: .atomic)
         projectURL = file
         status = "已保存项目「\(file.lastPathComponent)」。"
     }
 
     func chooseProjectDestination(saveAs: Bool = false) {
-        guard let source, operation == nil else { return }
+        guard let projectTitle, operation == nil else { return }
         if let projectURL, !saveAs {
             do { try saveProject(to: projectURL) } catch { finish(error) }
             return
         }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.rallyProject]
-        panel.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + ".rallyproject"
+        panel.nameFieldStringValue = projectTitle.replacingOccurrences(of: "/", with: "／") + ".rallyproject"
         panel.canCreateDirectories = true
         panel.begin { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
@@ -2187,8 +2404,7 @@ final class StudioModel: ObservableObject {
             return
         }
         do {
-            let project = try JSONDecoder().decode(Project.self, from: Data(contentsOf: file))
-            guard project.schema == 1 else { throw ProjectError.invalid }
+            let project = try readProject(at: file)
             let source = try project.locateSource()
             if self.source != nil { saveRecovery() }
             importVideo(source, project: project, file: recovering ? project.savedFile : file)
@@ -2215,7 +2431,7 @@ final class StudioModel: ObservableObject {
     func saveRecovery() {
         guard source != nil, operation != "读取录像" else { return }
         do {
-            let data = try projectData(savedFile: projectURL)
+            let data = try projectSnapshot(savedFile: projectURL).encoded()
             guard data != lastSavedProject else { return }
             let recovery = recoveryURL
             try FileManager.default.createDirectory(at: recovery.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -2330,11 +2546,11 @@ final class StudioModel: ObservableObject {
         guard canDraftGIF(rally), let source else { return }
         pausePlayback()
         let framing = crop.framed(rally.framing, preserving: scoreboard.sourceRegion)
-        gifClip = GIFClip(id: rally.id, source: source, turns: scoreboard.turns,
+        gifClip = ClipCropDraft(id: rally.id, source: source, turns: scoreboard.turns,
                           range: AnalysisRange(start: rally.start, end: rally.end), crop: framing)
     }
 
-    func saveGIF(_ clip: GIFClip) {
+    func saveGIF(_ clip: ClipCropDraft) {
         guard source == clip.source, operation == nil, clip.range.duration > 0,
               FrameCrop.valid(clip.crop.rect) else { return }
         let panel = NSSavePanel()
@@ -2376,7 +2592,7 @@ final class StudioModel: ObservableObject {
         chooseExportDestination(review.mode, selection: review.clips)
     }
 
-    private func chooseExportDestination(_ exportMode: ExportMode, selection: [Rally]) {
+    private func chooseExportDestination(_ exportMode: ExportMode, selection: [Rally], preserveOrder: Bool = false) {
         guard let source, operation == nil, !selection.isEmpty else { return }
         if exportMode == .separate {
             chooseSeparateExportFolder(selection)
@@ -2386,18 +2602,24 @@ final class StudioModel: ObservableObject {
         panel.allowedContentTypes = exportMode == .original ? [.quickTimeMovie] : [.mpeg4Movie]
         let suffix = selection.count == 1 ? "回合" : "\(selection.count)个回合"
         panel.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + "-\(suffix)" + (exportMode == .original ? "-原画.mov" : exportMode == .analysisVideo ? "-赛后分析.mp4" : exportMode == .highQualityBoard ? "-高清记分牌.mp4" : ".mp4")
+        if preserveOrder {
+            let title = projectTitle ?? source.deletingPathExtension().lastPathComponent
+            panel.nameFieldStringValue = title.replacingOccurrences(of: "/", with: "／") + "-得失分集锦.mp4"
+        }
+        let projectID = currentProjectHistoryID
         panel.canCreateDirectories = true
         panel.begin { [weak self] response in
             guard response == .OK, let destination = panel.url else { return }
             Task { @MainActor in
+                guard !preserveOrder || self?.currentProjectHistoryID == projectID else { return }
                 self?.export(selection, to: destination, separate: false, original: exportMode == .original,
                              highQualityBoard: exportMode == .highQualityBoard || exportMode == .analysisVideo,
-                             analysis: exportMode == .analysisVideo)
+                             analysis: exportMode == .analysisVideo, preserveOrder: preserveOrder)
             }
         }
     }
 
-    private func exportGIF(_ clip: GIFClip, to destination: URL) {
+    private func exportGIF(_ clip: ClipCropDraft, to destination: URL) {
         guard let source, source == clip.source, operation == nil else { return }
         guard destination.standardizedFileURL.resolvingSymlinksInPath() !=
                 source.standardizedFileURL.resolvingSymlinksInPath() else {
@@ -2434,7 +2656,8 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private func export(_ selection: [Rally], to destination: URL, separate: Bool, original: Bool = false, highQualityBoard: Bool = false, analysis: Bool = false) {
+    private func export(_ selection: [Rally], to destination: URL, separate: Bool, original: Bool = false,
+                        highQualityBoard: Bool = false, analysis: Bool = false, preserveOrder: Bool = false) {
         guard let source, operation == nil else { return }
         guard destination.standardizedFileURL.resolvingSymlinksInPath() !=
                 source.standardizedFileURL.resolvingSymlinksInPath() else {
@@ -2463,7 +2686,9 @@ final class StudioModel: ObservableObject {
                     )
                 } else {
                     try await ClipExporter.export(
-                        selection, source: source, to: destination, scoreboard: board, crop: crop, service: turns, original: original, highQualityBoard: highQualityBoard, analysisCards: cards, progress: progress
+                        selection, source: source, to: destination, scoreboard: board, crop: crop, service: turns,
+                        original: original, highQualityBoard: highQualityBoard, analysisCards: cards,
+                        preserveOrder: preserveOrder, progress: progress
                     )
                     result = destination
                 }
