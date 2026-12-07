@@ -102,10 +102,12 @@ enum ReviewStroke: String, Codable, CaseIterable {
     static let receiveAttacked = "接发过长或冒高，被抢攻"
     static let lineChange = "被对方变线"
 
-    enum LineChangeTarget: String, CaseIterable {
+    enum CourtPosition: String, CaseIterable, Codable, Sendable {
         case forehand = "正手位", backhand = "反手位"
 
-        var scenario: String { "对方变线" + rawValue }
+        static func legacyLineChange(_ scene: String) -> Self? {
+            allCases.first { scene == "对方变线" + $0.rawValue }
+        }
     }
 
     static func stages(won: Bool) -> [Self] {
@@ -125,8 +127,12 @@ enum ReviewStroke: String, Codable, CaseIterable {
     }
 
     static func groupedScenario(_ scene: String) -> String {
-        if LineChangeTarget.allCases.contains(where: { $0.scenario == scene }) { return lineChange }
+        if CourtPosition.legacyLineChange(scene) != nil { return lineChange }
         return canonicalScenario(scene)
+    }
+
+    static func supportsPosition(_ scene: String) -> Bool {
+        scene != "只记拍次" && scene != "发球违例"
     }
 
     func scenarios(won: Bool) -> [String] {
@@ -160,9 +166,18 @@ enum ReviewStroke: String, Codable, CaseIterable {
 struct StrokeReview: Codable, Equatable {
     var stroke: ReviewStroke
     var scenario: String?
+    var position: ReviewStroke.CourtPosition? = nil
+
+    var mainScenario: String? { scenario.map(ReviewStroke.groupedScenario) }
+    var recordedPosition: ReviewStroke.CourtPosition? { position ?? scenario.flatMap(ReviewStroke.CourtPosition.legacyLineChange) }
+    var reasonLabel: String? {
+        guard let mainScenario else { return nil }
+        return [ReviewStroke.sceneLabel(mainScenario), recordedPosition?.rawValue].compactMap { $0 }.joined(separator: " · ")
+    }
+
     func complete(won: Bool) -> Bool {
         let choices = stroke.scenarios(won: won)
-        return choices.isEmpty || scenario.map { choices.contains(ReviewStroke.groupedScenario($0)) } == true
+        return choices.isEmpty || mainScenario.map(choices.contains) == true
     }
 }
 

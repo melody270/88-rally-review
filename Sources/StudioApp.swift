@@ -164,6 +164,7 @@ private struct StudioView: View {
     private struct ServeReviewRequest: Identifiable {
         let id: UUID
         let marksPopupLoss: Bool
+        let position: ReviewStroke.CourtPosition?
     }
 
     var body: some View {
@@ -262,7 +263,8 @@ private struct StudioView: View {
                 ServeReceiveForm(sample: sample, left: model.scoreboard.leftName, right: model.scoreboard.rightName,
                                  marksPopupLoss: request.marksPopupLoss) { note in
                     if request.marksPopupLoss {
-                        model.reviewStroke(.receive, scenario: ReviewStroke.receivePopup, serveNote: note, for: rally)
+                        model.reviewStroke(.receive, scenario: ReviewStroke.receivePopup, position: request.position,
+                                           serveNote: note, for: rally)
                     } else if let note {
                         model.setServeReceiveNote(note, for: rally)
                     }
@@ -877,8 +879,6 @@ private struct StudioView: View {
                 .font(.caption).foregroundStyle(.secondary)
             Divider()
             gameStep(3,"确认每局首发")
-            Text("在每局下方点先发的选手。需要补标第一球时，再拖黄线定位。")
-                .font(.caption).foregroundStyle(.secondary)
             ScrollView {
                 VStack(spacing: 7) {
                     ForEach(games, id: \.element.id) { index, game in
@@ -917,6 +917,7 @@ private struct StudioView: View {
                 }
                 .buttonStyle(.plain)
                 .help("定位第 \(number) 局开头")
+                openingServerMenu(game)
                 Spacer(minLength: 2)
                 if active || game.openingServeTime != nil {
                     Menu {
@@ -930,6 +931,7 @@ private struct StudioView: View {
                         Text(game.openingServeTime.map { "第一球 " + formatTime(model.navigationOffset(at: $0)) } ?? "标第一球")
                     }
                     .menuStyle(.borderlessButton).fixedSize()
+                    .help("拖黄线到第一球抛球前，再标记第一球")
                 }
                 if game.start > 0 {
                     Button { model.removeGameMark(game) } label: { Image(systemName: "xmark.circle") }
@@ -937,7 +939,6 @@ private struct StudioView: View {
                         .accessibilityLabel("移除第 \(number) 局起点")
                 }
             }
-            openingServerPicker(game)
             Text(rangeLabel).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 .lineLimit(1).help(rangeLabel)
         }
@@ -947,24 +948,40 @@ private struct StudioView: View {
         .disabled(model.operation != nil)
     }
 
-    private func openingServerPicker(_ game: GameMark) -> some View {
-        HStack(spacing: 5) {
-            Text(game.openingServer == nil ? "谁先发" : "首发").font(.caption.weight(.semibold)).foregroundStyle(accent)
+    private func openingServerMenu(_ game: GameMark) -> some View {
+        let board = model.scoreboard
+        let confirmed = game.openingServer.map { $0 == .left ? board.leftName : board.rightName }
+        let title = confirmed.map { $0 + "先发" } ?? "谁先发"
+        return Menu {
             ForEach([MatchSide.left, .right], id: \.self) { side in
-                let name = side == .left ? model.scoreboard.leftName : model.scoreboard.rightName
-                let selected = game.openingServer == side
-                Button(name) { model.setOpeningServer(side, for: game) }
-                    .buttonStyle(RallyReviewButtonStyle(emphasized: selected))
-                    .accessibilityLabel("第 \(model.selectedGameNumber(at: game.start)) 局，\(name)首发")
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+                let name = (side == .left ? board.leftName : board.rightName) + "先发"
+                Button { model.setOpeningServer(side, for: game) } label: {
+                    if game.openingServer == side { Label(name, systemImage: "checkmark") }
+                    else { Text(name) }
+                }
             }
-            if game.openingServer != nil {
-                Button { model.setOpeningServer(nil, for: game) } label: { Image(systemName: "xmark.circle") }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("清除本局首发")
-                    .help("清除本局首发")
+            if confirmed != nil {
+                Divider()
+                Button("清除本局首发") { model.setOpeningServer(nil, for: game) }
             }
+        } label: {
+            HStack(spacing: 3) {
+                Text(confirmed.map { String($0.prefix(7)) + ($0.count > 7 ? "…" : "") + "先发" } ?? "谁先发")
+                    .lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 7, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .font(.caption2.weight(confirmed == nil ? .semibold : .medium))
+            .foregroundStyle(confirmed == nil ? accent : steel)
+            .padding(.horizontal, 5)
+            .frame(minHeight: 19)
+            .background(confirmed == nil ? gold : .clear, in: RoundedRectangle(cornerRadius: 4))
         }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("第 \(model.selectedGameNumber(at: game.start)) 局，\(title)")
+        .help(confirmed == nil ? "选择本局先发的选手" : title + "，点此更改")
     }
 
     private var editorSidebar: some View {
@@ -1269,29 +1286,9 @@ private struct StudioView: View {
                         gameButtons
                     }
                 }
-                if review != nil { openingServerPicker(model.reviewGame) }
-                HStack {
-                    Button("开始核对") {
-                        if rallyFilter.requiresConfirmedScore { selectedRallyFilter = .highlight(.all) }
-                        model.startRallyReview()
-                    }.disabled(model.firstRallyToReview == nil)
-                    if review != nil {
-                        if !model.scoreboard.inferredGameStarts(in: model.rallies).isEmpty {
-                            Button("按比分分局") { model.splitGamesFromScores() }
-                        }
-                        Button("本局详情") { showingGameAudit.toggle() }.popover(isPresented: $showingGameAudit) {
-                            GameAuditPanel(model: model, game: model.reviewGame) { showingGameAudit = false }.id(model.reviewGame.id)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    HStack(spacing: 2) {
-                        servicePaddle
-                        Text("发球")
-                        Text("+1").fontWeight(.bold).foregroundStyle(accent)
-                            .padding(.horizontal, 3).background(gold, in: RoundedRectangle(cornerRadius: 3))
-                        Text("得分")
-                    }.font(.caption2).fixedSize()
-
+                ViewThatFits(in: .horizontal) {
+                    reviewToolbar(hasGame: review != nil, showsLegend: true)
+                    reviewToolbar(hasGame: review != nil, showsLegend: false)
                 }
             }
             .controlSize(.small).disabled(model.operation != nil).padding(9)
@@ -1416,6 +1413,35 @@ private struct StudioView: View {
             if let anchor = rallySelectionAnchor, !rowIDs.contains(anchor) { rallySelectionAnchor = nil }
         }
         .modifier(PanelStyle())
+    }
+
+    private func reviewToolbar(hasGame: Bool, showsLegend: Bool) -> some View {
+        HStack(spacing: 5) {
+            Button("开始核对") {
+                if rallyFilter.requiresConfirmedScore { selectedRallyFilter = .highlight(.all) }
+                model.startRallyReview()
+            }
+            .disabled(model.firstRallyToReview == nil)
+            if hasGame {
+                if !model.scoreboard.inferredGameStarts(in: model.rallies).isEmpty {
+                    Button("按比分分局") { model.splitGamesFromScores() }
+                }
+                Button("本局详情") { showingGameAudit.toggle() }.popover(isPresented: $showingGameAudit) {
+                    GameAuditPanel(model: model, game: model.reviewGame) { showingGameAudit = false }.id(model.reviewGame.id)
+                }
+                openingServerMenu(model.reviewGame)
+            }
+            Spacer(minLength: 0)
+            if showsLegend {
+                HStack(spacing: 2) {
+                    servicePaddle
+                    Text("发球")
+                    Text("+1").fontWeight(.bold).foregroundStyle(accent)
+                        .padding(.horizontal, 3).background(gold, in: RoundedRectangle(cornerRadius: 3))
+                    Text("得分")
+                }.font(.caption2).fixedSize()
+            }
+        }
     }
 
     private func rallyRows(_ rows: [(offset: Int, element: Rally)], ids: [UUID], risky: Set<UUID>,
@@ -1615,7 +1641,7 @@ private struct StudioView: View {
             let player = model.pointReasonPlayer(for: award)
             let prefix = award.winner == player ? "得 · " : "失 · "
             if let entry = award.strokeReviews?[player.rawValue] {
-                let scene = entry.scenario.map(ReviewStroke.sceneLabel)
+                let scene = entry.reasonLabel
                 if let scene, scene != "场景不确定" { note = prefix + scene }
                 else { note = prefix + entry.stroke.rawValue }
             } else if player == award.winner, let play = award.winningPlay {
@@ -2010,26 +2036,40 @@ private struct StudioView: View {
         }
     }
 
-    private func reasonOptions(_ scenarios: [String], selected: String?, choose: @escaping (String) -> Void) -> some View {
+    private func reasonOptions(_ scenarios: [String], entry: StrokeReview?,
+                               choose: @escaping (String, ReviewStroke.CourtPosition?) -> Void) -> some View {
         VStack(alignment: .leading, spacing: 4) {
+            if scenarios.contains(where: ReviewStroke.supportsPosition) {
+                Text("位置（可选）").font(.caption2).foregroundStyle(steel)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
             ForEach(scenarios, id: \.self) { scene in
+                let title = ReviewStroke.sceneLabel(scene)
+                let selected = entry?.mainScenario == scene
                 HStack(spacing: 4) {
-                    Button { choose(scene) } label: {
-                        Text(ReviewStroke.sceneLabel(scene)).frame(maxWidth: .infinity, alignment: .leading)
+                    Button { choose(scene, nil) } label: {
+                        Text(title).frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .buttonStyle(RallyReviewButtonStyle(emphasized: selected.map(ReviewStroke.groupedScenario) == ReviewStroke.sceneLabel(scene)))
-                    if scene == ReviewStroke.lineChange {
-                        Menu("落点") {
-                            ForEach(ReviewStroke.LineChangeTarget.allCases, id: \.self) { target in
-                                Button { choose(target.scenario) } label: {
-                                    if selected == target.scenario { Label(target.rawValue, systemImage: "checkmark") }
-                                    else { Text(target.rawValue) }
+                    .buttonStyle(RallyReviewButtonStyle(emphasized: selected))
+                    if ReviewStroke.supportsPosition(scene) {
+                        Menu {
+                            ForEach(ReviewStroke.CourtPosition.allCases, id: \.self) { position in
+                                Button { choose(scene, position) } label: {
+                                    if selected && entry?.recordedPosition == position {
+                                        Label(position.rawValue, systemImage: "checkmark")
+                                    } else { Text(position.rawValue) }
                                 }
                             }
+                        } label: {
+                            Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                                .foregroundStyle(accent).frame(width: 23, height: 23)
+                                .background(canvas, in: RoundedRectangle(cornerRadius: 4))
                         }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
                         .fixedSize()
-                        .accessibilityLabel("变线落点，可选")
-                        .help("看清落点时，可以补记正手位或反手位。")
+                        .accessibilityLabel(title + "的位置，可选")
+                        .help("选择正手位或反手位")
                     }
                 }
             }
@@ -2042,7 +2082,7 @@ private struct StudioView: View {
         let entry = award.strokeReviews?[player.rawValue]
         let name = player == .left ? model.scoreboard.leftName : model.scoreboard.rightName
         let stage = chosenStroke(for: rally, award: award, player: player)
-        let reason = entry?.scenario.map(ReviewStroke.sceneLabel)
+        let reason = entry?.reasonLabel
         let needsReason = isReviewing && entry?.complete(won: won) != true
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -2083,12 +2123,12 @@ private struct StudioView: View {
                         }
                         .buttonStyle(RallyReviewButtonStyle(emphasized: needsReason || reason == nil, maximumLines: 2))
                         .popover(isPresented: isTechniquePickerOpen(.reason(rally.id))) {
-                            reasonOptions(scenarios, selected: reason) { scene in
+                            reasonOptions(scenarios, entry: entry) { scene, position in
                                 techniquePicker = nil
-                                if scene == ReviewStroke.receivePopup, reason != ReviewStroke.receivePopup {
-                                    openServeReview(for: rally, marksPopupLoss: true)
-                                } else if reason != ReviewStroke.sceneLabel(scene) {
-                                    model.reviewStroke(stage, scenario: scene, for: rally)
+                                if scene == ReviewStroke.receivePopup, entry?.mainScenario != ReviewStroke.receivePopup {
+                                    openServeReview(for: rally, marksPopupLoss: true, position: position)
+                                } else if entry?.mainScenario != scene || entry?.recordedPosition != position {
+                                    model.reviewStroke(stage, scenario: scene, position: position, for: rally)
                                 }
                             }
                         }
@@ -2117,9 +2157,9 @@ private struct StudioView: View {
         }
     }
 
-    private func openServeReview(for rally: Rally, marksPopupLoss: Bool = false) {
+    private func openServeReview(for rally: Rally, marksPopupLoss: Bool = false, position: ReviewStroke.CourtPosition? = nil) {
         model.pausePlayback()
-        serveReviewRequest = ServeReviewRequest(id: rally.id, marksPopupLoss: marksPopupLoss)
+        serveReviewRequest = ServeReviewRequest(id: rally.id, marksPopupLoss: marksPopupLoss, position: position)
     }
 
     private func boundary(_ label: String, seconds: Double, start: Bool) -> some View {
@@ -2466,7 +2506,7 @@ private struct ExportClipsPicker: View {
                                         .monospacedDigit().foregroundStyle(.secondary)
                                     if case .technique(let technique) = filter,
                                        let entry = model.scoreboard.recordedTechnique(for: clip, won: technique.won) {
-                                        Text(entry.scenario.map(ReviewStroke.sceneLabel) ?? entry.stroke.rawValue)
+                                        Text(entry.reasonLabel ?? entry.stroke.rawValue)
                                             .font(.caption).foregroundStyle(accent).lineLimit(1)
                                     } else if model.scoreboard.isNoServeSegment(clip) {
                                         Text("无发球").font(.caption).foregroundStyle(.secondary)

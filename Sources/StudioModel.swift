@@ -1817,7 +1817,8 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    func reviewStroke(_ stroke: ReviewStroke, scenario: String? = nil, serveNote: ServeReceiveNote? = nil, for rally: Rally) {
+    func reviewStroke(_ stroke: ReviewStroke, scenario: String? = nil, position: ReviewStroke.CourtPosition? = nil,
+                      serveNote: ServeReceiveNote? = nil, for rally: Rally) {
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }) else { return }
         let rally = rallies[index]
         guard rally.isBoundaryConfirmed, let award = scoreboard.award(for: rally), !award.automatic else { return }
@@ -1826,8 +1827,9 @@ final class StudioModel: ObservableObject {
         let wasPending = reviewStep(for: rally) == .lossStage
         let group = scenario.map(ReviewStroke.groupedScenario)
         guard ReviewStroke.stages(won: won).contains(stroke),
-              group.map(stroke.scenarios(won: won).contains) ?? true else { return }
-        let entry = StrokeReview(stroke: stroke, scenario: scenario)
+              group.map(stroke.scenarios(won: won).contains) ?? true,
+              position == nil || group.map(ReviewStroke.supportsPosition) == true else { return }
+        let entry = StrokeReview(stroke: stroke, scenario: scenario, position: position)
         recordEdit {
             scoreboard.setStrokeReview(entry, for: rally.id, player: player)
             if let serveNote { rallies[index].serveReceiveNote = serveNote.hasDetails || serveNote.server != nil ? serveNote : nil }

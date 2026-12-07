@@ -256,7 +256,7 @@ struct MatchAnalysis {
                     if review == nil, side == board.markedPlayer, !won, let stage = rally.lossStage {
                         review = StrokeReview(stroke: .from(stage), scenario: nil)
                     }
-                    let scene = review?.scenario.map(ReviewStroke.groupedScenario)
+                    let scene = review?.mainScenario
                     guard let review, review.stroke != .unclear else { continue }
                     if !won, review.stroke == .receive, scene == ReviewStroke.receivePopup {
                         receivePopups[side, default: []].append(rally.serveReceiveNote)
