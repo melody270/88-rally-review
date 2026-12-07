@@ -1885,10 +1885,10 @@ private struct StudioView: View {
                 if model.clipMode == .allRallies, !rally.excludedAsDuplicate {
                     if step == .boundaries {
                         Text("从发球看到结束，再点本球旁的「待确认」")
-                            .font(.caption2).foregroundStyle(steel).frame(maxWidth: .infinity, alignment: .leading)
+                            .font(.caption2.weight(.medium)).foregroundStyle(stepInk).frame(maxWidth: .infinity, alignment: .leading)
                     } else if step == .winner {
                         Text("在本球那一行，点得分选手下方的「+1」")
-                            .font(.caption2).foregroundStyle(steel).frame(maxWidth: .infinity, alignment: .leading)
+                            .font(.caption2.weight(.medium)).foregroundStyle(stepInk).frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }.controlSize(.small)
@@ -2012,10 +2012,14 @@ private struct StudioView: View {
                     if rallyFilter.requiresConfirmedScore { selectedRallyFilter = .highlight(.all) }
                     model.select(next)
                 } label: {
-                    HStack { Text("核对下一球"); Spacer(); Image(systemName: "arrow.right") }
-                        .padding(.horizontal, 8).frame(height: 25)
-                        .foregroundStyle(.white).background(accent, in: RoundedRectangle(cornerRadius: 5))
-                }.buttonStyle(.plain)
+                    HStack {
+                        Text("核对下一球")
+                        Spacer()
+                        Image(systemName: "arrow.right").accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 3)
+                }
+                .buttonStyle(RallyReviewButtonStyle(guidance: true))
             }
         }
         .font(.caption)
@@ -2039,7 +2043,7 @@ private struct StudioView: View {
 
     private func techniquePickerLabel(_ title: String, cue: RallyReviewCue.Step? = nil) -> some View {
         HStack {
-            if let cue { RallyReviewCue(cue) }
+            if let cue { RallyReviewCue(cue, inline: true) }
             else { Text(title) }
             Spacer(minLength: 4)
             Image(systemName: "chevron.down").font(.caption2)
@@ -2132,7 +2136,7 @@ private struct StudioView: View {
                         } label: {
                             techniquePickerLabel(reason ?? "选原因", cue: needsReason ? .reason : nil)
                         }
-                        .buttonStyle(RallyReviewButtonStyle(emphasized: needsReason || reason == nil, maximumLines: 2))
+                        .buttonStyle(RallyReviewButtonStyle(maximumLines: 2, guidance: needsReason))
                         .popover(isPresented: isTechniquePickerOpen(.reason(rally.id))) {
                             reasonOptions(scenarios, entry: entry) { scene, position in
                                 techniquePicker = nil
@@ -2145,9 +2149,9 @@ private struct StudioView: View {
                         }
                     } else if entry == nil {
                         Button { model.reviewStroke(stage, for: rally) } label: {
-                            RallyReviewCue(.confirmReason)
+                            RallyReviewCue(.confirmReason, inline: true)
                         }
-                        .buttonStyle(RallyReviewButtonStyle(emphasized: true))
+                        .buttonStyle(RallyReviewButtonStyle(guidance: true))
                     }
                 }
             } else {
@@ -2547,11 +2551,8 @@ private struct ExportClipsPicker: View {
         .frame(width: 540, height: 450)
         .onAppear {
             filter = initialFilter
-            if let clip = model.selection, listedIDs.contains(clip.id), model.canExportRally(clip),
-               initialFilter.includes(clip, board: model.scoreboard) {
-                selection = [clip.id]
-                anchor = clip.id
-            }
+            selection.removeAll()
+            anchor = nil
         }
     }
 }
@@ -2874,17 +2875,18 @@ private struct RallyReviewButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     var emphasized = false
     var maximumLines = 1
+    var guidance = false
 
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: 5)
         configuration.label
-            .font(.caption.weight(.medium))
+            .font(.caption.weight(guidance ? .semibold : .medium))
             .lineLimit(maximumLines)
-            .foregroundStyle(emphasized ? Color.white : accent)
+            .foregroundStyle(guidance ? stepInk : emphasized ? Color.white : accent)
             .padding(.horizontal, 5)
             .frame(maxWidth: .infinity, minHeight: 25)
-            .background(emphasized ? accent : canvas, in: shape)
-            .overlay { shape.strokeBorder(emphasized ? Color.clear : line) }
+            .background(guidance ? stepFill : emphasized ? accent : canvas, in: shape)
+            .overlay { shape.strokeBorder(guidance ? stepOutline : emphasized ? Color.clear : line) }
             .opacity(!isEnabled ? 0.48 : (configuration.isPressed ? 0.76 : 1))
             .contentShape(shape)
     }
@@ -2915,8 +2917,12 @@ private struct RallyReviewCue: View {
     }
 
     let step: Step
+    let inline: Bool
 
-    init(_ step: Step) { self.step = step }
+    init(_ step: Step, inline: Bool = false) {
+        self.step = step
+        self.inline = inline
+    }
 
     var body: some View {
         HStack(spacing: 3) {
@@ -2928,10 +2934,12 @@ private struct RallyReviewCue: View {
         }
         .font(.system(size: 10, weight: .semibold))
         .foregroundStyle(stepInk)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, inline ? 0 : 4)
         .frame(minHeight: 21)
-        .background(stepFill, in: RoundedRectangle(cornerRadius: 4))
-        .overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(stepOutline).allowsHitTesting(false) }
+        .background(inline ? Color.clear : stepFill, in: RoundedRectangle(cornerRadius: 4))
+        .overlay {
+            if !inline { RoundedRectangle(cornerRadius: 4).strokeBorder(stepOutline).allowsHitTesting(false) }
+        }
         .contentShape(Rectangle())
         .fixedSize()
         .accessibilityElement(children: .ignore)
