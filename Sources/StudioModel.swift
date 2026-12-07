@@ -17,10 +17,32 @@ enum ExportMode {
     case combined, separate, original, highQualityBoard, analysisVideo
 }
 
+struct GIFClip: Identifiable {
+    let id: UUID
+    let source: URL
+    let turns: Int
+    var range: AnalysisRange
+    var crop: FrameCrop
+}
+
 struct ScoreExportReview {
     let mode: ExportMode
     let clips: [Rally]
     let notice: String
+}
+
+struct ServeLibrarySample: Identifiable {
+    let id: UUID
+    let server: String
+    let receiver: String
+    let project: String
+    let source: URL
+    let start: Double
+    let end: Double
+    let turns: Int
+    let note: ServeReceiveNote?
+    let popupLoss: Bool
+    let serverSource: String
 }
 
 enum CalibrationAction {
@@ -73,6 +95,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var calibrationRequest: UUID?
     private(set) var calibrationAction: CalibrationAction = .scorePoints
     @Published private(set) var pendingExportReview: ScoreExportReview?
+    @Published var gifClip: GIFClip?
     @Published private(set) var scoringTable: TableCorners?
     @Published var selectedID: UUID?
     @Published private(set) var reviewGameStart: Double = 0
@@ -151,6 +174,73 @@ final class StudioModel: ObservableObject {
                                      mode: p.edit.mode, rallies: p.edit.rallies.count, ranges: p.edit.ranges, date: date ?? .distantPast)
             }.sorted { $0.date > $1.date }
         } catch { finish(error) }
+    }
+
+    func serveLibrarySamples() -> [ServeLibrarySample] {
+        var samples: [ServeLibrarySample] = []
+        var seen: Set<UUID> = []
+        if let source {
+            samples += Self.serveSamples(rallies: rallies, board: scoreboard, source: source,
+                                         project: (projectURL ?? source).deletingPathExtension().lastPathComponent)
+            seen.formUnion(rallies.map(\.id))
+        }
+        for recent in recentProjects {
+            guard let data = try? Data(contentsOf: recent.id),
+                  let project = try? JSONDecoder().decode(Project.self, from: data) else { continue }
+            let source = (try? project.locateSource()) ?? project.source
+            let fromProject = Self.serveSamples(rallies: project.edit.rallies, board: project.edit.scoreboard,
+                                               source: source, project: recent.title)
+            samples += fromProject.filter { !seen.contains($0.id) }
+            seen.formUnion(project.edit.rallies.map(\.id))
+        }
+        return samples
+    }
+
+    private static func serveSamples(rallies: [Rally], board: Scoreboard, source: URL,
+                                     project: String) -> [ServeLibrarySample] {
+        func name(_ side: MatchSide) -> String { side == .left ? board.leftName : board.rightName }
+        let byGame = Dictionary(grouping: rallies) { board.gameID(at: $0.pointTime) }
+        let turns = byGame.values.reduce(into: [UUID: Scoreboard.ServiceTurn]()) { result, clips in
+            result.merge(board.serviceTurns(in: clips)) { first, _ in first }
+        }
+        return rallies.compactMap { rally in
+            guard rally.isBoundaryConfirmed, !rally.excludedAsDuplicate, !board.isNoServeSegment(rally) else { return nil }
+            let award = board.award(for: rally)
+            let winner = award.flatMap { $0.automatic ? nil : $0.winner }
+            let review = winner.flatMap { award?.strokeReviews?[$0.opposite.rawValue] }
+            let popup = review?.stroke == .receive && review?.scenario.map(ReviewStroke.canonicalScenario) == ReviewStroke.receivePopup
+            let turn = turns[rally.id]
+            let explicit = rally.serveReceiveNote?.server ?? rally.serverOverride
+            let annotated = serverFromTechnique(award, rally: rally)
+            let observed = turn?.source == "按比分推算" ? nil : turn
+            guard let server = explicit ?? observed?.player ?? annotated ?? turn?.player else { return nil }
+            let origin = explicit != nil ? "手动确认" : observed?.source ?? (annotated != nil ? "按拍次标注" : turn?.source ?? "")
+            return ServeLibrarySample(id: rally.id, server: name(server), receiver: name(server.opposite),
+                                      project: project, source: source, start: rally.start, end: rally.end,
+                                      turns: board.turns, note: rally.serveReceiveNote, popupLoss: popup,
+                                      serverSource: origin)
+        }
+    }
+
+    private static func serverFromTechnique(_ award: PointAward?, rally: Rally) -> MatchSide? {
+        guard let award, !award.automatic else { return nil }
+        let hints = Set([MatchSide.left, .right].compactMap { side -> MatchSide? in
+            let stroke = award.strokeReviews?[side.rawValue]?.stroke ??
+                (side != award.winner ? rally.lossStage.map(ReviewStroke.from) : nil)
+            switch stroke {
+            case .serve: return side
+            case .receive, .opponentServe: return side.opposite
+            default: return nil
+            }
+        })
+        return hints.count == 1 ? hints.first : nil
+    }
+
+    func servePlaybackSample(for rally: Rally) -> ServeLibrarySample? {
+        guard let source else { return nil }
+        return ServeLibrarySample(id: rally.id, server: "", receiver: "", project: "", source: source,
+                                  start: rally.start, end: rally.end, turns: scoreboard.turns,
+                                  note: rally.serveReceiveNote, popupLoss: false, serverSource: "")
     }
 
     private let recoveryURL: URL
@@ -1446,10 +1536,14 @@ final class StudioModel: ObservableObject {
         original.boundariesConfirmed = nil
         original.suggestedLossStage = nil
         original.reviewSuggestion = nil
-        if pointIsInFirst { original.end = cut } else { original.start = cut; original.observedServeSide = nil; original.serveFramesReviewed = nil; original.serverOverride = nil }
+        if pointIsInFirst { original.end = cut } else {
+            original.start = cut; original.observedServeSide = nil; original.serveFramesReviewed = nil; original.serverOverride = nil
+            original.serveReceiveNote = nil
+        }
         let added = Rally(start: pointIsInFirst ? cut : rally.start,
                           end: pointIsInFirst ? rally.end : cut,
-                          score: 0, impulseCount: 0, framing: rally.framing, included: rally.included, timingEdited: true)
+                          score: 0, impulseCount: 0, framing: rally.framing, included: rally.included, timingEdited: true,
+                          serveReceiveNote: pointIsInFirst ? nil : rally.serveReceiveNote)
         recordEdit {
             rallies.removeAll { $0.id == rally.id }
             rallies.append(contentsOf: [original, added])
@@ -1470,6 +1564,7 @@ final class StudioModel: ObservableObject {
         next.observedServeSide = current.observedServeSide
         next.serveFramesReviewed = current.serveFramesReviewed
         next.serverOverride = current.serverOverride
+        next.serveReceiveNote = current.serveReceiveNote
         next.start = current.start
         next.end = max(current.end, next.end)
         next.included = current.included || next.included
@@ -1722,17 +1817,28 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    func reviewStroke(_ stroke: ReviewStroke, scenario: String? = nil, for rally: Rally) {
-        guard operation == nil, let rally = rallies.first(where: { $0.id == rally.id }),
-              rally.isBoundaryConfirmed, let award = scoreboard.award(for: rally), !award.automatic else { return }
+    func reviewStroke(_ stroke: ReviewStroke, scenario: String? = nil, serveNote: ServeReceiveNote? = nil, for rally: Rally) {
+        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }) else { return }
+        let rally = rallies[index]
+        guard rally.isBoundaryConfirmed, let award = scoreboard.award(for: rally), !award.automatic else { return }
         let player = pointReasonPlayer(for: award)
         let won = award.winner == player
         let wasPending = reviewStep(for: rally) == .lossStage
         guard ReviewStroke.stages(won: won).contains(stroke),
               scenario.map(stroke.scenarios(won: won).contains) ?? true else { return }
         let entry = StrokeReview(stroke: stroke, scenario: scenario)
-        recordEdit { scoreboard.setStrokeReview(entry, for: rally.id, player: player) }
+        recordEdit {
+            scoreboard.setStrokeReview(entry, for: rally.id, player: player)
+            if let serveNote { rallies[index].serveReceiveNote = serveNote.hasDetails || serveNote.server != nil ? serveNote : nil }
+        }
         if wasPending, entry.complete(won: won) { advanceIfReviewed(rally) }
+    }
+
+    func setServeReceiveNote(_ note: ServeReceiveNote, for rally: Rally) {
+        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }),
+              rallies[index].isBoundaryConfirmed, !rallies[index].excludedAsDuplicate,
+              !scoreboard.isNoServeSegment(rallies[index]) else { return }
+        recordEdit { rallies[index].serveReceiveNote = note.hasDetails || note.server != nil ? note : nil }
     }
 
     func setWinningPlay(_ play: WinningPlay?, for rally: Rally) {
@@ -2204,6 +2310,41 @@ final class StudioModel: ObservableObject {
         }
     }
 
+    var canExportSelectedGIF: Bool {
+        selection.map(canDraftGIF) == true
+    }
+
+    func requestSelectedGIF() {
+        if let selection { draftGIF(from: selection) }
+    }
+
+    func canDraftGIF(_ rally: Rally) -> Bool {
+        showingEditor && playbackReady && operation == nil && gifClip == nil &&
+            !rally.excludedAsDuplicate && rally.end > rally.start
+    }
+
+    func draftGIF(from rally: Rally) {
+        guard canDraftGIF(rally), let source else { return }
+        pausePlayback()
+        let framing = crop.framed(rally.framing, preserving: scoreboard.sourceRegion)
+        gifClip = GIFClip(id: rally.id, source: source, turns: scoreboard.turns,
+                          range: AnalysisRange(start: rally.start, end: rally.end), crop: framing)
+    }
+
+    func saveGIF(_ clip: GIFClip) {
+        guard source == clip.source, operation == nil, clip.range.duration > 0,
+              FrameCrop.valid(clip.crop.rect) else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.gif]
+        panel.nameFieldStringValue = clip.source.deletingPathExtension().lastPathComponent + "-片段.gif"
+        panel.prompt = "保存 GIF"
+        panel.canCreateDirectories = true
+        panel.begin { [weak self] response in
+            guard response == .OK, let destination = panel.url else { return }
+            Task { @MainActor in self?.exportGIF(clip, to: destination) }
+        }
+    }
+
     func dismissScoreExport() { pendingExportReview = nil }
 
     func reviewScoresBeforeExport(_ review: ScoreExportReview? = nil) {
@@ -2245,7 +2386,34 @@ final class StudioModel: ObservableObject {
         panel.canCreateDirectories = true
         panel.begin { [weak self] response in
             guard response == .OK, let destination = panel.url else { return }
-            Task { @MainActor in self?.export(selection, to: destination, separate: false, original: exportMode == .original, highQualityBoard: exportMode == .highQualityBoard || exportMode == .analysisVideo, analysis: exportMode == .analysisVideo) }
+            Task { @MainActor in
+                self?.export(selection, to: destination, separate: false, original: exportMode == .original,
+                             highQualityBoard: exportMode == .highQualityBoard || exportMode == .analysisVideo,
+                             analysis: exportMode == .analysisVideo)
+            }
+        }
+    }
+
+    private func exportGIF(_ clip: GIFClip, to destination: URL) {
+        guard let source, source == clip.source, operation == nil else { return }
+        guard destination.standardizedFileURL.resolvingSymlinksInPath() !=
+                source.standardizedFileURL.resolvingSymlinksInPath() else {
+            errorMessage = "请选择其他文件名，避免覆盖原录像。"
+            return
+        }
+        pausePlayback()
+        operation = "导出 GIF"
+        progress = 0
+        status = ""
+        exportedFile = nil
+        job = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try await ClipExporter.exportGIF(clip.range, source: source, to: destination, crop: clip.crop,
+                                                 turns: clip.turns) { [weak self] fraction in
+                    await self?.setProgress(fraction)
+                }
+                await self?.finishExport(destination)
+            } catch { await self?.endOperation(error) }
         }
     }
 

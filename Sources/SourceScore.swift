@@ -24,8 +24,9 @@ enum SourceScoreReader {
         return generator
     }
 
-    static func preview(_ url: URL, turns: Int, at time: Double) async throws -> CGImage {
+    static func preview(_ url: URL, turns: Int, at time: Double, maximumSize: CGSize = .zero) async throws -> CGImage {
         let g = try await generator(url,turns:turns)
+        g.maximumSize = maximumSize
         return try await g.image(at:CMTime(seconds:time,preferredTimescale:600)).image
     }
 

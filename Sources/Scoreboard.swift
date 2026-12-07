@@ -97,7 +97,9 @@ enum ReviewStroke: String, Codable, CaseIterable {
     case serve = "① 发球", receive = "② 接发球", third = "③ 第三板", fourth = "④ 第四板", later = "⑤ 第五板及以后"
     case opponentServe = "对方发球失误", opponentError = "对方自行失误", unclear = "无法判断"
 
-    private static let receiveAttacked = "接发过长或冒高，被抢攻"
+    static let receivePopup = "接发冒高，被第三板抢攻"
+    static let receiveLong = "接发偏长，被第三板抢攻"
+    static let receiveAttacked = "接发过长或冒高，被抢攻"
 
     static func stages(won: Bool) -> [Self] {
         [.serve, .receive, .third, .fourth, .later] + (won ? [.opponentServe, .opponentError] : []) + [.unclear]
@@ -109,7 +111,8 @@ enum ReviewStroke: String, Codable, CaseIterable {
 
     static func canonicalScenario(_ scene: String) -> String {
         switch scene {
-        case "接发冒高被扣杀", "接发偏长被抢攻": receiveAttacked
+        case "接发冒高被扣杀": receivePopup
+        case "接发偏长被抢攻": receiveLong
         default: scene
         }
     }
@@ -121,7 +124,7 @@ enum ReviewStroke: String, Codable, CaseIterable {
             choices = won ? ["对方接发下网", "对方接发出界", "对方漏接发球"] : ["发球下网", "发球出台", "发球违例", "发球被抢攻得分"]
         case .receive:
             choices = won ? ["摆短得分", "劈长得分", "挑打得分", "拧拉得分", "接发抢拉得分", "对方第三板抢攻失误"] :
-                ["接发下网", "接发出界", "漏接发球", Self.receiveAttacked]
+                ["接发下网", "接发出界", "漏接发球", Self.receivePopup, Self.receiveLong, Self.receiveAttacked]
         case .third, .fourth, .later:
             choices = won ? ["拉球得分", "攻球得分", "搓球得分", "防守得分"] + (self == .third ? ["对方第四板拉球失误"] : []) :
                 ["拉球失误", "攻球失误", "搓球失误", "防守失误", "被对方直接打穿"]
@@ -148,6 +151,53 @@ struct StrokeReview: Codable, Equatable {
     func complete(won: Bool) -> Bool {
         let choices = stroke.scenarios(won: won)
         return choices.isEmpty || scenario.map { choices.contains(ReviewStroke.canonicalScenario($0)) } == true
+    }
+}
+
+struct ServeReceiveNote: Codable, Equatable, Sendable {
+    enum Spin: String, CaseIterable, Codable, Sendable {
+        case back = "下旋", sideBack = "侧下旋", top = "上旋", sideTop = "侧上旋"
+        case side = "侧旋", flat = "不转", unclear = "看不清"
+    }
+    enum Length: String, CaseIterable, Codable, Sendable {
+        case short = "短球", halfLong = "半出台", long = "长球", unclear = "看不清"
+    }
+    enum Placement: String, CaseIterable, Codable, Sendable {
+        case forehand = "正手位", backhand = "反手位", middle = "追身", unclear = "看不清"
+    }
+    enum Return: String, CaseIterable, Codable, Sendable {
+        case shortPush = "摆短", longPush = "搓长／劈长", flick = "挑打", banana = "拧拉"
+        case loop = "拉球", drive = "推拨", unclear = "看不清"
+    }
+    enum Check: String, CaseIterable, Codable, Sendable {
+        case spin = "旋转判断", length = "长短判断", angle = "拍面控制", timing = "击球时机"
+        case position = "上步与站位", unclear = "待回看"
+
+        var drill: String {
+            switch self {
+            case .spin: "请陪练用相近动作发侧下旋和不转球。先说出判断再接，回看触球方向和落台后的变化。"
+            case .length: "把短球和半出台混着发。接之前先判断是否会出台，分别记录摆短成功和冒高次数。"
+            case .angle: "固定一种来球和接法，比较两种拍面角度的过网高度。拍面随来球旋转调整。"
+            case .timing: "固定短球来球，比较上升期和高点期接球的结果，回看接触点和过网高度。"
+            case .position: "让陪练轮流发正手短和反手短。回看击球前是否已经上步到位，再做同落点对照。"
+            case .unclear: "对照同类来球的成功样本，依次看发球触球、来球落点和接发拍面。"
+            }
+        }
+    }
+
+    var server: MatchSide?
+    var spin: Spin?
+    var length: Length?
+    var placement: Placement?
+    var response: Return?
+    var check: Check?
+
+    var hasDetails: Bool {
+        spin != nil || length != nil || placement != nil || response != nil || check != nil
+    }
+
+    var serveDescription: String {
+        [spin?.rawValue, length?.rawValue, placement?.rawValue].compactMap { $0 }.joined(separator: " · ")
     }
 }
 

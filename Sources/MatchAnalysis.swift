@@ -50,7 +50,12 @@ struct MatchAnalysis {
         var drill: String {
             switch stage {
             case .serve: "用相同抛球动作交替发短下旋和长球，记录落点与发球失误。"
-            case .receive: "请陪练随机发短下旋和长球，短球摆短、长球起板，记录接发上台率。"
+            case .receive:
+                if scene == ReviewStroke.receivePopup {
+                    "找同旋转、同落点的来球做对照，比较接发触球时机、拍面和过网高度，记录冒高次数。"
+                } else {
+                    "请陪练随机发短下旋和长球，短球摆短、长球起板，记录接发上台率。"
+                }
             case .third: "练发球后第三板，陪练交替摆短和劈长，先判断来球再起板。"
             case .fourth: "接发后还原，陪练第三板抢攻两个落点，练第四板衔接。"
             case .later: "从两点相持开始，交替变线，记录第五板以后先失误的一方。"
@@ -84,6 +89,40 @@ struct MatchAnalysis {
     }
 
     var players: [MatchSide: Player] = [:]
+    struct ReceivePopupSummary {
+        let count: Int
+        let annotated: Int
+        let rows: [(label: String, values: String)]
+        let drill: String
+    }
+
+    private var receivePopups: [MatchSide: [ServeReceiveNote?]] = [:]
+
+    func receivePopupSummary(for player: MatchSide) -> ReceivePopupSummary? {
+        guard let cases = receivePopups[player], !cases.isEmpty else { return nil }
+        let notes = cases.compactMap { $0 }.filter(\.hasDetails)
+        func ranked(_ values: [String]) -> [(label: String, count: Int)] {
+            Dictionary(grouping: values, by: { $0 }).map { (label: $0.key, count: $0.value.count) }
+                .sorted { $0.count == $1.count ? $0.label < $1.label : $0.count > $1.count }
+        }
+        let categories = [
+            ("来球旋转", notes.compactMap { $0.spin?.rawValue }),
+            ("发球长短", notes.compactMap { $0.length?.rawValue }),
+            ("来球落点", notes.compactMap { $0.placement?.rawValue }),
+            ("采用接法", notes.compactMap { $0.response?.rawValue }),
+            ("复盘疑点", notes.compactMap { $0.check?.rawValue }),
+        ]
+        let rows = categories.compactMap { title, values -> (String, String)? in
+            guard !values.isEmpty else { return nil }
+            let counts = ranked(values).map { "\($0.label) \($0.count)球" }.joined(separator: "  ·  ")
+            return (title, counts)
+        }
+        let checks = ranked(notes.compactMap { note in note.check == .unclear ? nil : note.check?.rawValue })
+        let drill = checks.first.flatMap { ServeReceiveNote.Check(rawValue: $0.label)?.drill } ??
+            ServeReceiveNote.Check.unclear.drill
+        return ReceivePopupSummary(count: cases.count, annotated: notes.count, rows: rows, drill: drill)
+    }
+
     struct GameRate {
         var serve = Rate()
         var receive = Rate()
@@ -216,6 +255,9 @@ struct MatchAnalysis {
                     }
                     let scene = review?.scenario.map(ReviewStroke.canonicalScenario)
                     guard let review, review.stroke != .unclear else { continue }
+                    if !won, review.stroke == .receive, scene == ReviewStroke.receivePopup {
+                        receivePopups[side, default: []].append(rally.serveReceiveNote)
+                    }
                     let technique = Technique(stage: review.stroke, scene: scene == "只记拍次" ? nil : scene)
                     if won { gameTechniques[id,default: [:]][side,default:Player()].wins[technique,default:0] += 1 }
                     else { gameTechniques[id,default: [:]][side,default:Player()].losses[technique,default:0] += 1 }
@@ -581,6 +623,7 @@ private struct MatchAnalysisContent: View {
                     rateBar("接发", rate: player.receive, side: side)
                     ServiceRateTable(rows: report.serviceRows(side: side)).font(.caption)
                 }
+                receivePopupAnalysis
                 Text("分局走势 · 已确认得分").font(.headline)
                 PointColorLegend(blue: navy, yellow: ochre, blueLabel: board.leftName,
                                  yellowLabel: board.rightName, dashedYellow: true)
@@ -602,6 +645,41 @@ private struct MatchAnalysisContent: View {
             }
         }
         .font(.callout)
+    }
+
+    @ViewBuilder private var receivePopupAnalysis: some View {
+        let sides = [MatchSide.left, .right].filter { report.receivePopupSummary(for: $0) != nil }
+        if !sides.isEmpty {
+            Text("接发冒高被抢攻").font(.headline)
+            ForEach(sides, id: \.self) { side in
+                if let summary = report.receivePopupSummary(for: side) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(name(side.opposite) + "发球 → " + name(side) + "接发").font(.caption.weight(.semibold))
+                            Spacer(minLength: 3)
+                            Text("\(summary.count) 球").font(.caption.weight(.bold)).monospacedDigit()
+                                .padding(.horizontal, 7).padding(.vertical, 3)
+                                .background(ochre.opacity(0.24), in: Capsule())
+                        }
+                        Text("已补发接发细节 \(summary.annotated)/\(summary.count) 球")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 5) {
+                            ForEach(summary.rows, id: \.label) { row in
+                                GridRow {
+                                    Text(row.label).foregroundStyle(.secondary).fixedSize()
+                                    Text(row.values).fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        .font(.caption)
+                        Divider()
+                        Text(summary.drill).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .background(navy.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
+                }
+            }
+        }
     }
 
     private var scoreSummary: some View {
@@ -764,6 +842,11 @@ extension MatchAnalysis {
         let names = [escape(board.leftName), escape(board.rightName)]
         let sides: [MatchSide] = [.left, .right]
         let stats = sides.map { players[$0] ?? Player() }
+        let receiveStudy = sides.enumerated().compactMap { index, side -> String? in
+            guard let study = receivePopupSummary(for: side) else { return nil }
+            let rows = study.rows.map { "<tr><th scope='row'>\(escape($0.label))</th><td>\(escape($0.values))</td></tr>" }.joined()
+            return "<article><h3>\(names[1 - index])发球 → \(names[index])接发</h3><p>\(study.count) 球 · 已补细节 \(study.annotated) 球</p><table><tbody>\(rows)</tbody></table><p>\(escape(study.drill))</p></article>"
+        }.joined()
         var trends = ""
         for game in scoredGames {
             let sequence = game.sequence
@@ -871,7 +954,7 @@ extension MatchAnalysis {
         .scene-bars .row strong { grid-column:2; grid-row:1; }
         .scene-bars .row i { grid-column:1/-1; grid-row:2; height:4px; }
         </style>
-        <main><div class="hero"><small>88 复盘台　／　\(escape(scope))技术报告</small><h1>\(names[0])　<strong>\(stats[0].points) : \(stats[1].points)</strong>　\(names[1])</h1>累计得分 · 已确认 \(points) 球 · 待判 \(pending) 球</div><h2>逐局变化</h2><small>各阶段得分 \(names[0]) : \(names[1])。\(GameFlow.keyDefinition)</small><p><b>\(escape(openingShift(board: board) ?? ""))</b></p>\(flowTable)<h2>逐球走势</h2><small>\(names[0]) 蓝色实线　／　\(names[1]) 金色虚线</small><div class="grid">\(trends)</div><h2>双方技术表现</h2><div class="grid">\(profiles)</div></main></html>
+        <main><div class="hero"><small>88 复盘台　／　\(escape(scope))技术报告</small><h1>\(names[0])　<strong>\(stats[0].points) : \(stats[1].points)</strong>　\(names[1])</h1>累计得分 · 已确认 \(points) 球 · 待判 \(pending) 球</div><h2>逐局变化</h2><small>各阶段得分 \(names[0]) : \(names[1])。\(GameFlow.keyDefinition)</small><p><b>\(escape(openingShift(board: board) ?? ""))</b></p>\(flowTable)<h2>逐球走势</h2><small>\(names[0]) 蓝色实线　／　\(names[1]) 金色虚线</small><div class="grid">\(trends)</div>\(receiveStudy.isEmpty ? "" : "<h2>接发冒高被抢攻</h2>" + receiveStudy)<h2>双方技术表现</h2><div class="grid">\(profiles)</div></main></html>
         """
     }
 }

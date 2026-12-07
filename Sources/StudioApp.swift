@@ -96,6 +96,9 @@ struct RallyStudioApp: App {
                 Button("项目另存为…") { model.chooseProjectDestination(saveAs: true) }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
                     .disabled(model.source == nil || model.operation != nil)
+                Button("裁剪并导出所选片段为 GIF…") { model.requestSelectedGIF() }
+                    .keyboardShortcut("g", modifiers: [.option, .command])
+                    .disabled(!model.canExportSelectedGIF)
                 Button("返回导入页") { model.returnToImport() }
                     .disabled(model.page == .importVideo || model.operation != nil)
             }
@@ -132,15 +135,23 @@ private struct StudioView: View {
     @AppStorage("workspaceRallyListHeight") private var rallyListHeight = 0.0
     @State private var showingDetectionSettings = false
     @State private var showingExportPicker = false
+    @State private var queuedGIF: GIFClip?
     @State private var editingPointReason: UUID?
     @State private var techniquePicker: TechniquePicker?
     @State private var editingRallyScore: UUID?
     @State private var showingProfiles = false
+    @State private var showingServeLibrary = false
+    @State private var serveReviewRequest: ServeReviewRequest?
     @State private var framingRally: Rally?
     @State private var queuedExport: (ExportMode, Set<UUID>)?
 
     private enum TechniquePicker: Equatable {
         case stroke(UUID), reason(UUID)
+    }
+
+    private struct ServeReviewRequest: Identifiable {
+        let id: UUID
+        let marksPopupLoss: Bool
     }
 
     var body: some View {
@@ -179,7 +190,7 @@ private struct StudioView: View {
         .background(canvas)
         .background(StudioKeyboard { key in
             guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingClipSettings, !showingDetectionSettings, !importer,
-                  framingRally == nil, !confirmReanalysis, model.errorMessage == nil,
+                  framingRally == nil, model.gifClip == nil, !showingServeLibrary, serveReviewRequest == nil, !confirmReanalysis, model.errorMessage == nil,
                   model.pendingScoreExport == nil, model.operation == nil else { return false }
             if key == 49, model.playbackReady, model.page != .importVideo {
                 model.togglePlayback()
@@ -219,9 +230,32 @@ private struct StudioView: View {
             }
         }
         .sheet(isPresented: $choosingSourceScore) { SourceScorePicker(model:model) }
+        .sheet(item: $model.gifClip, onDismiss: {
+            guard let clip = queuedGIF else { return }
+            queuedGIF = nil
+            model.saveGIF(clip)
+        }) { clip in
+            GIFClipSheet(clip: clip) { queuedGIF = $0 }
+        }
         .sheet(isPresented: $showingProfiles) { PlayerProfilesPanel(model: model) }
         .sheet(item: $framingRally) { rally in
             if let source = model.source { RallyFramingSheet(model: model, rally: rally, source: source) }
+        }
+        .sheet(isPresented: $showingServeLibrary) {
+            ServeLibraryPane(samples: model.serveLibrarySamples())
+        }
+        .sheet(item: $serveReviewRequest) { request in
+            if let rally = model.rallies.first(where: { $0.id == request.id }),
+               let sample = model.servePlaybackSample(for: rally) {
+                ServeReceiveForm(sample: sample, left: model.scoreboard.leftName, right: model.scoreboard.rightName,
+                                 marksPopupLoss: request.marksPopupLoss) { note in
+                    if request.marksPopupLoss {
+                        model.reviewStroke(.receive, scenario: ReviewStroke.receivePopup, serveNote: note, for: rally)
+                    } else if let note {
+                        model.setServeReceiveNote(note, for: rally)
+                    }
+                }
+            }
         }
         .overlay {
             if dropTargeted {
@@ -321,6 +355,10 @@ private struct StudioView: View {
                 }
                 Button("比赛与选手资料…") { showingProfiles = true }
                     .disabled(model.source == nil)
+                Button("发球库…") {
+                    model.pausePlayback()
+                    showingServeLibrary = true
+                }
                 if model.page != .importVideo {
                     Button("恢复默认布局") { resetWorkspaceLayout() }
                 }
@@ -343,6 +381,8 @@ private struct StudioView: View {
                     if let clip = model.selection, !clip.excludedAsDuplicate {
                         Button("仅导出当前回合…") { model.requestExport(.combined, ids: [clip.id]) }
                     }
+                    Button("裁剪当前片段为 GIF…") { model.requestSelectedGIF() }
+                        .disabled(!model.canExportSelectedGIF)
                     Button("挑选要导出的片段…") { showingExportPicker = true }
                     Divider()
                     Button("已勾选片段合成一个 MP4…") { model.requestExport(.combined) }
@@ -1435,13 +1475,14 @@ private struct StudioView: View {
                 Text(index).monospacedDigit().fixedSize().allowsHitTesting(false)
                 if let confirm {
                     Button(action: confirm) {
-                        Text("确认完整").font(.system(size: 10, weight: .semibold))
+                        Text("待确认").font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(accent).padding(.horizontal, 4)
                             .frame(minHeight: 21).background(gold, in: RoundedRectangle(cornerRadius: 4))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("确认发球到结束都在片段内")
+                    .help("点击确认发球到结束都在片段内")
+                    .accessibilityLabel("待确认，点击确认片段完整")
                 } else {
                     if highlight && marks?.starRating == nil {
                         Image(systemName: "star.fill").font(.system(size: 9))
@@ -1612,6 +1653,8 @@ private struct StudioView: View {
                 .disabled(!model.canExportRally(rally))
             Button("仅导出此回合…") { model.requestExport(.combined, ids: [rally.id]) }
                 .disabled(!model.canExportRally(rally) || model.operation != nil)
+            Button("裁剪为 GIF…") { model.draftGIF(from: rally) }
+                .disabled(!model.canDraftGIF(rally))
         }
     }
 
@@ -1729,6 +1772,11 @@ private struct StudioView: View {
                     RallyStarRating(rating: rally.starRating) { model.setRallyRating($0, for: rally.id) }
                         .background(canvas, in: RoundedRectangle(cornerRadius: 5))
                     Spacer(minLength: 3)
+                    Button("GIF") { model.draftGIF(from: rally) }
+                        .fixedSize()
+                        .disabled(!model.canDraftGIF(rally))
+                        .help("裁剪本球并导出 GIF（⌥⌘G）")
+                        .accessibilityLabel("裁剪本球并导出 GIF")
                     Menu {
                         rallyMarkActions(rally)
                         highlightReviewActions(rally)
@@ -1763,7 +1811,7 @@ private struct StudioView: View {
                 }
                 .buttonStyle(RallyReviewButtonStyle())
                 if checkingClip {
-                    Text("从发球看到结束，再点「确认完整」")
+                    Text("从发球看到结束，再点「待确认」")
                         .font(.caption2).foregroundStyle(steel).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }.controlSize(.small)
@@ -1844,6 +1892,13 @@ private struct StudioView: View {
                     } label: {
                         Text(turn.map { ($0.player == .left ? model.scoreboard.leftName : model.scoreboard.rightName) + "发球" } ?? "待识别")
                     }.menuStyle(.borderlessButton).help(turn?.source ?? "选择或识别发球方")
+                    if rally.isBoundaryConfirmed && !rally.excludedAsDuplicate {
+                        Spacer(minLength: 2)
+                        Button(rally.serveReceiveNote == nil ? "发接发记录" : "发接发已记") {
+                            openServeReview(for: rally)
+                        }
+                        .fixedSize()
+                    }
                     if step == .boundaries || step == .winner {
                         Spacer(minLength: 4)
                         Menu("不计分") { nonPointOptions(rally) }.fixedSize()
@@ -1967,7 +2022,11 @@ private struct StudioView: View {
                                 ForEach(scenarios, id: \.self) { scene in
                                     Button {
                                         techniquePicker = nil
-                                        model.reviewStroke(stage, scenario: scene, for: rally)
+                                        if scene == ReviewStroke.receivePopup, reason != ReviewStroke.receivePopup {
+                                            openServeReview(for: rally, marksPopupLoss: true)
+                                        } else if reason != ReviewStroke.sceneLabel(scene) {
+                                            model.reviewStroke(stage, scenario: scene, for: rally)
+                                        }
                                     } label: {
                                         Text(ReviewStroke.sceneLabel(scene))
                                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2001,6 +2060,11 @@ private struct StudioView: View {
         }
     }
 
+    private func openServeReview(for rally: Rally, marksPopupLoss: Bool = false) {
+        model.pausePlayback()
+        serveReviewRequest = ServeReviewRequest(id: rally.id, marksPopupLoss: marksPopupLoss)
+    }
+
     private func boundary(_ label: String, seconds: Double, start: Bool) -> some View {
         HStack {
             Text(label).foregroundStyle(.secondary)
@@ -2028,7 +2092,7 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == "快速筛选精彩片段"
+        operation == "导出 GIF" || operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == "快速筛选精彩片段"
     }
 
     private var footer: some View {
@@ -2775,6 +2839,207 @@ private struct RallyReviewGuide: View {
     }
 }
 
+private struct ServeReceivePlayback: View {
+    let sample: ServeLibrarySample
+    @State private var player = AVPlayer()
+    @State private var ready = false
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(spacing: 6) {
+            ZStack {
+                PlayerSurface(player: player, scoreboard: nil, score: .init(), showControls: false)
+                if let failure {
+                    Text(failure).font(.callout).padding()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).background(canvas)
+                }
+            }
+            .frame(minHeight: 210)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            HStack(spacing: 5) {
+                Button("看发接发") { play(until: min(sample.end, sample.start + 6)) }
+                    .buttonStyle(RallyReviewButtonStyle(emphasized: true))
+                Button("看整球") { play(until: sample.end) }.buttonStyle(RallyReviewButtonStyle())
+                Button("暂停") { player.pause() }.buttonStyle(RallyReviewButtonStyle())
+            }
+            .disabled(!ready)
+        }
+        .task(id: sample.id) {
+            ready = false
+            failure = nil
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            do {
+                let info = try await VideoInfo.load(sample.source)
+                try Task.checkCancellation()
+                let item = AVPlayerItem(url: sample.source)
+                if sample.turns != 0 {
+                    item.videoComposition = info.geometry.rotated(sample.turns)
+                        .composition(trackID: info.trackID, crop: .full, duration: info.duration)
+                }
+                player.replaceCurrentItem(with: item)
+                let start = CMTime(seconds: sample.start, preferredTimescale: 600)
+                let positioned = await player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
+                try Task.checkCancellation()
+                ready = positioned
+                if !positioned { failure = "无法定位到这段录像。" }
+            } catch is CancellationError {
+            } catch {
+                failure = "找不到原录像或无法播放。"
+            }
+        }
+        .onDisappear { player.pause() }
+    }
+
+    private func play(until end: Double) {
+        guard let item = player.currentItem else { return }
+        item.forwardPlaybackEndTime = CMTime(seconds: end, preferredTimescale: 600)
+        let start = CMTime(seconds: sample.start, preferredTimescale: 600)
+        player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
+        player.play()
+    }
+}
+
+private struct ServeReceiveForm: View {
+    let sample: ServeLibrarySample
+    let left: String
+    let right: String
+    let marksPopupLoss: Bool
+    let save: (ServeReceiveNote?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var note = ServeReceiveNote()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(marksPopupLoss ? "接发冒高复盘" : "发接发记录").font(.title3.weight(.semibold))
+            HStack(alignment: .top, spacing: 14) {
+                ServeReceivePlayback(sample: sample)
+                    .frame(width: 444, height: 288)
+                Form {
+                    Section("发球") {
+                        Picker("发球人", selection: $note.server) {
+                            Text("沿用回合发球方").tag(nil as MatchSide?)
+                            Text(left).tag(Optional(MatchSide.left))
+                            Text(right).tag(Optional(MatchSide.right))
+                        }
+                        choices("旋转", selection: $note.spin)
+                        choices("长短", selection: $note.length)
+                        choices("落点", selection: $note.placement)
+                    }
+                    Section("接发球") {
+                        choices("接法", selection: $note.response)
+                        choices("复盘疑点", selection: $note.check)
+                    }
+                }
+                .formStyle(.grouped)
+                .frame(width: 292, height: 306)
+            }
+            HStack {
+                Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                if marksPopupLoss {
+                    Button("只记失分原因") { finish(nil) }
+                }
+                Button("保存记录") { finish(note) }
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .onAppear { note = sample.note ?? ServeReceiveNote() }
+    }
+
+    private func choices<T: CaseIterable & RawRepresentable & Hashable>(_ title: String, selection: Binding<T?>) -> some View
+        where T.RawValue == String {
+        Picker(title, selection: selection) {
+            Text("未标注").tag(nil as T?)
+            ForEach(Array(T.allCases), id: \.self) { option in
+                Text(option.rawValue).tag(Optional(option))
+            }
+        }
+    }
+
+    private func finish(_ value: ServeReceiveNote?) {
+        dismiss()
+        save(value)
+    }
+}
+
+private struct ServeLibraryPane: View {
+    let samples: [ServeLibrarySample]
+    @Environment(\.dismiss) private var dismiss
+    @State private var server: String?
+    @State private var spin: ServeReceiveNote.Spin?
+    @State private var popupOnly = false
+    @State private var selected: UUID?
+
+    var body: some View {
+        let visible = samples.filter {
+            (server == nil || $0.server == server) && (spin == nil || $0.note?.spin == spin) &&
+                (!popupOnly || $0.popupLoss)
+        }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("发球库").font(.title3.weight(.semibold))
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            HStack(spacing: 10) {
+                Picker("发球人", selection: $server) {
+                    Text("全部").tag(nil as String?)
+                    ForEach(Array(Set(samples.map(\.server))).sorted(), id: \.self) { name in
+                        Text(name).tag(Optional(name))
+                    }
+                }.fixedSize()
+                Picker("旋转", selection: $spin) {
+                    Text("全部").tag(nil as ServeReceiveNote.Spin?)
+                    ForEach(ServeReceiveNote.Spin.allCases, id: \.self) { choice in
+                        Text(choice.rawValue).tag(Optional(choice))
+                    }
+                }.fixedSize()
+                Toggle("接发冒高", isOn: $popupOnly)
+                Spacer()
+                Text("\(visible.count) 段").monospacedDigit().foregroundStyle(.secondary)
+            }
+            HStack(alignment: .top, spacing: 12) {
+                List(visible, selection: $selected) { sample in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(sample.server + " → " + sample.receiver).font(.callout.weight(.semibold))
+                        let details = sample.note?.serveDescription ?? ""
+                        Text(details.isEmpty ? sample.project : details + " · " + sample.project)
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }.tag(sample.id)
+                }
+                .frame(width: 254)
+                if let sample = visible.first(where: { $0.id == selected }) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ServeReceivePlayback(sample: sample).id(sample.id)
+                        Text(sample.project + " · 原片 " + formatTime(sample.start) + " · " + sample.serverSource)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        if sample.popupLoss || sample.note?.response != nil || sample.note?.check != nil {
+                            Text([sample.popupLoss ? "接发冒高被抢攻" : nil,
+                                  sample.note?.response?.rawValue, sample.note?.check?.rawValue]
+                                .compactMap { $0 }.joined(separator: " · "))
+                                .font(.callout.weight(.medium)).foregroundStyle(accent)
+                        }
+                    }
+                } else {
+                    ContentUnavailableView(samples.isEmpty ? "还没有可用的发球样本" : "没有符合筛选条件的样本",
+                                           systemImage: "tray",
+                                           description: samples.isEmpty ? Text("确认回合后，可以在「发接发记录」里标注。") : nil)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .frame(height: 330)
+        }
+        .padding(16)
+        .frame(width: 786)
+        .onChange(of: visible.map(\.id), initial: true) { _, ids in
+            if let selected, ids.contains(selected) { return }
+            selected = ids.first
+        }
+    }
+}
+
 private struct RallyNonPointOptions: View {
     let mark: (Bool) -> Void
     var restore: (() -> Void)?
@@ -3002,10 +3267,168 @@ private struct RallyFramingSheet: View {
     }
 }
 
+private struct GIFClipSheet: View {
+    let clip: GIFClip
+    let confirm: (GIFClip) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var range: AnalysisRange
+    @State private var crop: FrameCrop
+    @State private var cursor = 0.0
+    @State private var frame: CGImage?
+    @State private var error: String?
+    @State private var previewing = false
+    @State private var player = AVPlayer()
+
+    init(clip: GIFClip, confirm: @escaping (GIFClip) -> Void) {
+        self.clip = clip
+        self.confirm = confirm
+        _range = State(initialValue: AnalysisRange(start: 0, end: clip.range.duration))
+        _crop = State(initialValue: FrameCrop(rect: clip.crop.rect, aspect: .free))
+    }
+
+    private var span: AnalysisRange { AnalysisRange(start: 0, end: clip.range.duration) }
+    private var sourceRange: AnalysisRange {
+        AnalysisRange(start: clip.range.start + range.start, end: clip.range.start + range.end)
+    }
+    private var frameTime: Double {
+        // Show the last frame inside the selection when the cursor is on the end handle.
+        clip.range.start + min(max(0, span.end - 0.02), max(0, cursor))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("裁剪 GIF", systemImage: "film").font(.title2.bold()).foregroundStyle(accent)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    step(1, "选时间", hint: "拖两侧把手")
+                    Spacer()
+                    Text("\(range.duration, specifier: "%.1f") 秒").font(.caption.monospacedDigit()).foregroundStyle(steel)
+                }
+                TrimTimeline(range: range, visible: span, position: cursor, nearby: [], canEdit: true,
+                             minimumLength: AnalysisRange.minimumLength, trackHeight: 27, seek: seek) { range = $0 }
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    step(2, "裁画面", hint: "拖框或四角")
+                    Spacer()
+                    Button("完整画面") {
+                        stopPreview()
+                        crop = FrameCrop(rect: FrameCrop.fullRect, aspect: .free)
+                    }
+                    .disabled(crop.isFullFrame || frame == nil)
+                }
+                ZStack {
+                    Color.black
+                    if previewing {
+                        PlayerSurface(player: player, scoreboard: nil, score: MatchScore(), showControls: false)
+                    } else if let frame {
+                        ZStack {
+                            Image(decorative: frame, scale: 1).resizable().scaledToFit()
+                            CropGuide(source: CGSize(width: frame.width, height: frame.height), crop: crop,
+                                      drawsNewFrame: true) { crop = $0 }
+                        }
+                        .padding(10)
+                    } else if error == nil {
+                        ProgressView().tint(.white)
+                    }
+                }
+                .padding(.vertical, 2)
+                .frame(height: 310)
+                .background(.black, in: RoundedRectangle(cornerRadius: 9))
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+                if let error { Text(error).font(.caption).foregroundStyle(amberInk) }
+            }
+            HStack(spacing: 10) {
+                Button {
+                    if previewing { stopPreview() }
+                    else { previewing = true }
+                } label: {
+                    Label(previewing ? "返回裁剪" : "预览裁剪", systemImage: previewing ? "crop" : "play.fill")
+                }
+                .disabled(frame == nil)
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("导出 GIF…") {
+                    var edited = clip
+                    edited.range = sourceRange
+                    edited.crop = crop
+                    confirm(edited)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(frame == nil)
+            }
+        }
+        .padding(18)
+        .frame(width: 620)
+        .task(id: frameTime) { await loadFrame(at: frameTime) }
+        .task(id: previewing) { if previewing { await playPreview() } }
+        .onDisappear { stopPreview() }
+    }
+
+    private func step(_ number: Int, _ title: String, hint: String) -> some View {
+        HStack(spacing: 7) {
+            Text("\(number)").font(.caption.bold()).foregroundStyle(accent)
+                .frame(width: 19, height: 19).background(gold, in: Circle())
+            Text(title).font(.callout.bold()).foregroundStyle(accent)
+            Text(hint).font(.caption).foregroundStyle(steel)
+        }
+    }
+
+    private func seek(_ time: Double) {
+        stopPreview()
+        cursor = min(span.end, max(span.start, time))
+    }
+
+    private func stopPreview() {
+        player.pause()
+        previewing = false
+    }
+
+    private func loadFrame(at seconds: Double) async {
+        do {
+            if frame != nil { try await Task.sleep(for: .milliseconds(70)) }
+            let image = try await SourceScoreReader.preview(clip.source, turns: clip.turns, at: seconds,
+                                                            maximumSize: CGSize(width: 960, height: 960))
+            try Task.checkCancellation()
+            frame = image
+            error = nil
+        } catch {
+            if !Task.isCancelled { self.error = "无法读取此帧，拖动时间轴换一帧。" }
+        }
+    }
+
+    private func playPreview() async {
+        do {
+            let info = try await VideoInfo.load(clip.source)
+            try Task.checkCancellation()
+            let item = AVPlayerItem(url: clip.source)
+            if clip.turns != 0 || !crop.isFullFrame {
+                item.videoComposition = info.geometry.rotated(clip.turns)
+                    .composition(trackID: info.trackID, crop: crop, duration: info.duration)
+            }
+            let start = CMTime(seconds: sourceRange.start, preferredTimescale: 60_000)
+            item.forwardPlaybackEndTime = CMTime(seconds: sourceRange.end, preferredTimescale: 60_000)
+            player.replaceCurrentItem(with: item)
+            player.isMuted = true
+            let ready = await player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
+            try Task.checkCancellation()
+            if ready { player.play() }
+        } catch {
+            if !Task.isCancelled {
+                stopPreview()
+                self.error = "无法播放这段预览。"
+            }
+        }
+    }
+}
+
 private struct CropGuide: View {
     let source: CGSize
     let crop: FrameCrop
     var lockedRatio: CGFloat? = nil
+    var drawsNewFrame = false
     let commit: (FrameCrop) -> Void
 
     @State private var draft: FrameCrop?
@@ -3026,6 +3449,11 @@ private struct CropGuide: View {
                 let box = CGRect(x: current.minX * size.width, y: current.minY * size.height,
                                  width: current.width * size.width, height: current.height * size.height)
                 ZStack(alignment: .topLeading) {
+                    if drawsNewFrame {
+                        Rectangle().fill(.clear).frame(width: size.width, height: size.height)
+                            .contentShape(Rectangle())
+                            .gesture(draw(in: size))
+                    }
                     Path { path in
                         path.addRect(CGRect(origin: .zero, size: size))
                         path.addRect(box)
@@ -3052,6 +3480,7 @@ private struct CropGuide: View {
                         .frame(width: box.width, height: box.height)
                         .position(x: box.midX, y: box.midY)
                         .gesture(drag(in: size, corner: nil))
+                        .allowsHitTesting(!drawsNewFrame || !crop.isFullFrame)
                         .help("拖动画面裁剪框")
                     ForEach(Corner.allCases, id: \.self) { corner in
                         RoundedRectangle(cornerRadius: 4)
@@ -3067,10 +3496,29 @@ private struct CropGuide: View {
                     }
                 }
                 .frame(width: size.width, height: size.height)
+                .coordinateSpace(name: "cropImage")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .coordinateSpace(name: "cropPreview")
             }
         }
+    }
+
+    private func draw(in size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .named("cropImage"))
+            .onChanged { draft = drawn(from: $0.startLocation, to: $0.location, in: size) }
+            .onEnded {
+                if let result = drawn(from: $0.startLocation, to: $0.location, in: size) { commit(result) }
+                draft = nil
+            }
+    }
+
+    private func drawn(from start: CGPoint, to end: CGPoint, in size: CGSize) -> FrameCrop? {
+        let x = max(0, min(start.x, end.x)) / size.width
+        let y = max(0, min(start.y, end.y)) / size.height
+        let width = min(size.width, max(start.x, end.x)) / size.width - x
+        let height = min(size.height, max(start.y, end.y)) / size.height - y
+        guard width >= 0.03, height >= 0.03 else { return nil }
+        return FrameCrop(rect: CGRect(x: x, y: y, width: width, height: height), aspect: .free)
     }
 
     private func drag(in size: CGSize, corner: Corner?) -> some Gesture {
@@ -3097,7 +3545,7 @@ private struct CropGuide: View {
         let maxHeight = corner.isTop ? anchorY : 1 - anchorY
         var width = rect.width + (corner.isLeft ? -dx : dx)
         var height = rect.height + (corner.isTop ? -dy : dy)
-        let minimum = 0.12
+        let minimum = drawsNewFrame ? 0.03 : 0.12
         if let ratio = lockedRatio ?? crop.aspect.ratio(in: size) {
             let limit = min(maxWidth * size.width, maxHeight * size.height * ratio)
             let proposed = (width * size.width + height * size.height / ratio) / (1 + 1 / (ratio * ratio))

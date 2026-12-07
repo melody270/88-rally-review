@@ -1,5 +1,7 @@
 import AVFoundation
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 struct Rally: Identifiable, Equatable, Codable, Sendable {
     var id = UUID()
@@ -23,6 +25,7 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var serverOverride: MatchSide?
     var suggestedLossStage: LossStage?
     var reviewSuggestion: RallyReviewSuggestion?
+    var serveReceiveNote: ServeReceiveNote?
     var lossStage: LossStage?
     var boundariesConfirmed: Bool?
     var softAudioRecovery: Bool?
@@ -546,6 +549,62 @@ enum RallyDetector {
 }
 
 enum ClipExporter {
+    static func exportGIF(
+        _ clip: AnalysisRange, source: URL, to destination: URL, crop: FrameCrop, turns: Int,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws {
+        let asset = AVURLAsset(url: source)
+        let info = try await VideoInfo.load(source)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
+        let available = try await track.load(.timeRange)
+        let requested = CMTimeRange(start: CMTime(seconds: clip.start, preferredTimescale: 60_000),
+                                    end: CMTime(seconds: clip.end, preferredTimescale: 60_000))
+        let range = requested.intersection(available)
+        let seconds = range.duration.seconds
+        guard range.isValid, seconds.isFinite, seconds > 0 else { throw MediaError.noSelection }
+        let generator = AVAssetImageGenerator(asset: asset)
+        if crop.isFullFrame && turns == 0 {
+            generator.appliesPreferredTrackTransform = true
+        } else {
+            generator.videoComposition = info.geometry.rotated(turns)
+                .composition(trackID: info.trackID, crop: crop, duration: info.duration)
+        }
+        generator.maximumSize = CGSize(width: 540, height: 540)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+
+        let frames = max(2, Int(min(240, (seconds * 12).rounded())))
+        let delay = seconds / Double(frames)
+        let staging = destination.deletingLastPathComponent()
+            .appendingPathComponent(".rally-gif-\(UUID().uuidString).gif")
+        let files = FileManager.default
+        defer { try? files.removeItem(at: staging) }
+        guard let output = CGImageDestinationCreateWithURL(staging as CFURL, UTType.gif.identifier as CFString, frames, nil)
+        else { throw MediaError.cannotExport }
+        let settings = [kCGImagePropertyGIFDictionary as String: [kCGImagePropertyGIFLoopCount as String: 0]] as CFDictionary
+        let timing = [kCGImagePropertyGIFDictionary as String: [
+            kCGImagePropertyGIFUnclampedDelayTime as String: delay, kCGImagePropertyGIFDelayTime as String: delay,
+        ]] as CFDictionary
+        CGImageDestinationSetProperties(output, settings)
+        for index in 0..<frames {
+            try Task.checkCancellation()
+            let offset = (Double(index) + 0.5) * delay
+            let time = range.start + CMTime(seconds: offset, preferredTimescale: 60_000)
+            let image = try await generator.image(at: time).image
+            CGImageDestinationAddImage(output, image, timing)
+            if index.isMultiple(of: 4) { await progress(Double(index + 1) / Double(frames)) }
+        }
+        try Task.checkCancellation()
+        guard CGImageDestinationFinalize(output) else { throw MediaError.cannotExport }
+        try Task.checkCancellation()
+        if files.fileExists(atPath: destination.path) {
+            _ = try files.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try files.moveItem(at: staging, to: destination)
+        }
+        await progress(1)
+    }
+
     static func framingSpans(_ rallies: [Rally], within available: CMTimeRange, crop: FrameCrop,
                              sourceScore: SourceScoreRegion?) -> [FramingSpan] {
         let base = crop.preservingScore(sourceScore)
