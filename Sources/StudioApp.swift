@@ -1220,7 +1220,7 @@ private struct StudioView: View {
                 }
                 if model.clipMode == .allRallies {
                     let current = model.selection.flatMap { rowIDs.contains($0.id) && !$0.excludedAsDuplicate ? $0 : nil }
-                    RallyReviewGuide(step: current.map(model.reviewStep))
+                    reviewGuide(for: current)
                         .padding(.horizontal, 9).padding(.bottom, 4)
                     rallyColumns("回合", note: (model.scoreboard.markedPlayer.map { $0 == .left ? model.scoreboard.leftName : model.scoreboard.rightName } ?? "选手") + "得失分点", symbol: nil) { side in
                         Text(side == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
@@ -1268,6 +1268,30 @@ private struct StudioView: View {
             if let anchor = rallySelectionAnchor, !rowIDs.contains(anchor) { rallySelectionAnchor = nil }
         }
         .modifier(PanelStyle())
+    }
+
+    private func reviewGuide(for rally: Rally?) -> some View {
+        let guideStep: RallyReviewGuide.Step
+        switch rally.map(model.reviewStep) {
+        case .boundaries: guideStep = .boundaries
+        case .winner: guideStep = .winner
+        case .lossStage:
+            if let rally, let award = model.scoreboard.award(for: rally) {
+                let player = model.pointReasonPlayer(for: award)
+                if let stroke = chosenStroke(for: rally, award: award, player: player) {
+                    guideStep = .reason(confirmOnly: stroke.scenarios(won: player == award.winner).isEmpty)
+                } else {
+                    guideStep = .stroke
+                }
+            } else {
+                guideStep = .stroke
+            }
+        case .complete: guideStep = .complete
+        case .nonPoint: guideStep = .nonPoint
+        case nil: guideStep = .select
+        }
+        return RallyReviewGuide(step: guideStep, hasNext: model.nextRallyToReview != nil,
+                                autoAdvance: model.autoAdvanceReview)
     }
 
     private var rallyDetectionSettings: some View {
@@ -1606,11 +1630,11 @@ private struct StudioView: View {
                         }
                         .disabled(previous == nil).accessibilityLabel("上一球").help("上一球")
                         Button { model.preview(rally) } label: {
-                            RallyControlLabel(title: "播放", symbol: "play.fill")
+                            RallyControlLabel(title: "播放本球", symbol: "play.fill")
                                 .frame(minWidth: 29)
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!model.playbackReady).accessibilityLabel("预览本球").help("预览本球")
+                        .disabled(!model.playbackReady).accessibilityLabel("播放本球").help("播放本球")
                         Button { if let next { model.select(next) } } label: {
                             RallyControlLabel(title: "下一球", symbol: "forward.end.fill")
                                 .frame(minWidth: 29)
@@ -1735,30 +1759,39 @@ private struct StudioView: View {
                             restore: allowRestore ? { model.setNonPoint(rally, ignored: false) } : nil)
     }
 
+    private func chosenStroke(for rally: Rally, award: PointAward, player: MatchSide) -> ReviewStroke? {
+        award.strokeReviews?[player.rawValue]?.stroke ??
+            (player == award.winner ? nil : rally.lossStage.map(ReviewStroke.from))
+    }
+
     private func strokeEditor(_ rally: Rally, award: PointAward, player: MatchSide) -> some View {
         let won = award.winner == player
         let entry = award.strokeReviews?[player.rawValue]
         let name = player == .left ? model.scoreboard.leftName : model.scoreboard.rightName
-        let previousStage = won ? nil : rally.lossStage.map(ReviewStroke.from)
-        let stage = entry?.stroke ?? previousStage
+        let stage = chosenStroke(for: rally, award: award, player: player)
+        let reason = entry?.scenario.map(ReviewStroke.sceneLabel)
         return VStack(alignment: .leading, spacing: 6) {
-            Text(name + (stage == nil ? (won ? "在哪一板拿分？" : "在哪一板丢分？") : (won ? "这球怎么拿分的？" : "这球怎么丢分的？")))
+            Text(name + (won ? "得分" : "失分") + (stage == nil ? " · 选拍次" : " · 选原因"))
                 .font(.subheadline.weight(.semibold)).foregroundStyle(accent)
             if let stage {
-                HStack {
+                let scenarios = stage.scenarios(won: won)
+                HStack(spacing: 5) {
                     Menu(stage.rawValue) {
                         ForEach(ReviewStroke.stages(won: won), id: \.self) { choice in
                             Button(choice.rawValue) { model.reviewStroke(choice, for: rally) }
                         }
-                    }.fixedSize()
-                    if !stage.scenarios(won: won).isEmpty {
-                        Menu(entry?.scenario.map(ReviewStroke.sceneLabel) ?? "选一个原因") {
-                            ForEach(stage.scenarios(won: won), id: \.self) { scene in
+                    }.fixedSize().help("更改拍次")
+                    if !scenarios.isEmpty {
+                        Menu(reason ?? "选择原因") {
+                            ForEach(scenarios, id: \.self) { scene in
                                 Button(ReviewStroke.sceneLabel(scene)) { model.reviewStroke(stage, scenario: scene, for: rally) }
                             }
                         }
+                        .padding(3)
+                        .background(reason == nil ? gold.opacity(0.55) : .clear, in: RoundedRectangle(cornerRadius: 5))
                     } else if entry == nil {
-                        Button("确认") { model.reviewStroke(stage, for: rally) }
+                        Button("确认原因") { model.reviewStroke(stage, for: rally) }
+                            .buttonStyle(.borderedProminent)
                     }
                 }
             } else {
@@ -2430,26 +2463,50 @@ private struct RallyControlLabel: View {
 }
 
 private struct RallyReviewGuide: View {
-    let step: RallyReviewStep?
+    enum Step {
+        case select, boundaries, winner, stroke, reason(confirmOnly: Bool), complete, nonPoint
+    }
+
+    let step: Step
+    let hasNext: Bool
+    let autoAdvance: Bool
 
     private var current: Int? {
         switch step {
         case .boundaries: 1
         case .winner: 2
-        case .lossStage: 3
-        case .complete: 4
-        case .nonPoint, nil: nil
+        case .stroke: 3
+        case .reason: 4
+        case .complete: 5
+        case .nonPoint, .select: nil
         }
     }
 
     private var instruction: String {
         switch step {
-        case .boundaries: "先播放本球，看发球到结束是否都在片段里。"
-        case .winner: "点得分选手那一列的「+1」。"
-        case .lossStage: "在下方先选第几板，再选得失分原因。"
-        case .complete: "这球已核对。"
-        case .nonPoint: "此片段已标为不计分。"
-        case nil: "点「开始核对」或选一个回合。"
+        case .select: "点「开始核对」，也可以点任意回合。"
+        case .boundaries: "点「播放本球」，从发球看到结束。"
+        case .winner: "点得分选手名字下方的「+1」。"
+        case .stroke: "在下方选第几板。看不清可选「无法判断」。"
+        case .reason(let confirmOnly):
+            confirmOnly ? "核对下方记录，点「确认原因」。" : "展开下方的「选择原因」，选最符合的一项。"
+        case .complete: "这球已核对"
+        case .nonPoint: "这段已标为不计分"
+        }
+    }
+
+    private var nextInstruction: String? {
+        switch step {
+        case .select: "从该回合的待办步骤开始"
+        case .boundaries: "点球号旁的「确认完整」，再选得分方"
+        case .winner: "记下得失分的拍次和原因"
+        case .stroke: "选了拍次，再选原因"
+        case .reason:
+            if !hasNext { "选完就完成这一球" }
+            else if autoAdvance { "选完自动到下一待核对回合" }
+            else { "选完可点「核对下一球」" }
+        case .complete, .nonPoint:
+            hasNext ? "点「核对下一球」继续" : nil
         }
     }
 
@@ -2460,14 +2517,21 @@ private struct RallyReviewGuide: View {
                 separator
                 phase(2, "谁得分")
                 separator
-                phase(3, "记原因")
+                phase(3, "选拍次")
+                separator
+                phase(4, "选原因")
                 Spacer(minLength: 0)
             }
             Text(instruction)
-                .font(.caption2).foregroundStyle(steel)
+                .font(.caption.weight(.medium)).foregroundStyle(accent)
                 .padding(.horizontal, 4)
+            if let nextInstruction {
+                Label(nextInstruction, systemImage: "arrow.turn.down.right")
+                    .font(.caption2).foregroundStyle(steel)
+                    .padding(.horizontal, 4)
+            }
         }
-        .padding(.horizontal, 5).padding(.vertical, 4)
+        .padding(.horizontal, 5).padding(.vertical, 5)
         .background(canvas, in: RoundedRectangle(cornerRadius: 5))
         .accessibilityElement(children: .combine)
     }
