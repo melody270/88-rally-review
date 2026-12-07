@@ -5,6 +5,9 @@ import UniformTypeIdentifiers
 
 private let accent = Color(red: 0.082, green: 0.176, blue: 0.282)
 private let gold = Color(red: 1, green: 0.827, blue: 0.471)
+private let stepFill = Color(red: 1, green: 0.68, blue: 0.61)
+private let stepInk = Color(red: 0.40, green: 0.15, blue: 0.12)
+private let stepOutline = Color(red: 0.73, green: 0.33, blue: 0.27)
 private let steel = Color(red: 0.32, green: 0.42, blue: 0.53)
 private let amberInk = Color(red: 0.49, green: 0.32, blue: 0.09)
 private let canvas = Color(red: 0.949, green: 0.957, blue: 0.965)
@@ -853,8 +856,8 @@ private struct StudioView: View {
 
     private func gameStep(_ number: Int, _ title: String) -> some View {
         HStack(spacing:8) {
-            Text("\(number)").font(.caption.bold()).foregroundStyle(.white)
-                .frame(width:20,height:20).background(accent,in:Circle())
+            Text("\(number)").font(.caption.bold()).foregroundStyle(stepInk)
+                .frame(width:20,height:20).background(stepFill,in:Circle())
             Text(title).font(.callout.bold())
         }
     }
@@ -972,10 +975,15 @@ private struct StudioView: View {
                     .accessibilityHidden(true)
             }
             .font(.caption2.weight(confirmed == nil ? .semibold : .medium))
-            .foregroundStyle(confirmed == nil ? accent : steel)
+            .foregroundStyle(confirmed == nil ? stepInk : steel)
             .padding(.horizontal, 5)
             .frame(minHeight: 19)
-            .background(confirmed == nil ? gold : .clear, in: RoundedRectangle(cornerRadius: 4))
+            .background(confirmed == nil ? stepFill : .clear, in: RoundedRectangle(cornerRadius: 4))
+            .overlay {
+                if confirmed == nil {
+                    RoundedRectangle(cornerRadius: 4).strokeBorder(stepOutline).allowsHitTesting(false)
+                }
+            }
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -1760,13 +1768,16 @@ private struct StudioView: View {
                     selectedRallyFilter = .highlight(.all)
                 }
             }
-            Menu("改为不计分") {
+            Menu {
                 RallyNonPointOptions(mark: { noServe in
                     editingRallyScore = nil
                     model.setNonPoint(rally, ignored: true, noServe: noServe)
                 })
+            } label: {
+                Text("改为不计分").foregroundStyle(accent)
             }
         }
+        .foregroundStyle(accent)
         .controlSize(.small).padding(9)
     }
 
@@ -2633,9 +2644,10 @@ private struct StudioStepIndicator: View {
             HStack(spacing: 7) {
                 Text("\(current.rawValue)/\(StudioPage.allCases.count)")
                     .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(gold)
+                    .foregroundStyle(stepInk)
                     .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(accent, in: RoundedRectangle(cornerRadius: 4))
+                    .background(stepFill, in: RoundedRectangle(cornerRadius: 4))
+                    .overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(stepOutline).allowsHitTesting(false) }
                 Text(title(for: current)).font(.headline)
                 Image(systemName: "chevron.down")
                     .font(.caption2).foregroundStyle(.secondary)
@@ -2656,7 +2668,7 @@ private struct StudioStepIndicator: View {
                         Spacer()
                         if step == current { Image(systemName: "circle.fill").font(.system(size: 6)) }
                     }
-                    .foregroundStyle(step == current ? accent : Color.secondary)
+                    .foregroundStyle(step == current ? stepInk : Color.secondary)
                     .fontWeight(step == current ? .semibold : .regular)
                 }
             }
@@ -2909,15 +2921,17 @@ private struct RallyReviewCue: View {
     var body: some View {
         HStack(spacing: 3) {
             Text(String(step.number)).monospacedDigit().frame(width: 12, height: 13)
-                .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 3))
+                .foregroundStyle(.white)
+                .background(stepInk, in: RoundedRectangle(cornerRadius: 3))
                 .accessibilityHidden(true)
             Text(step.title)
         }
         .font(.system(size: 10, weight: .semibold))
-        .foregroundStyle(accent)
+        .foregroundStyle(stepInk)
         .padding(.horizontal, 4)
         .frame(minHeight: 21)
-        .background(gold, in: RoundedRectangle(cornerRadius: 4))
+        .background(stepFill, in: RoundedRectangle(cornerRadius: 4))
+        .overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(stepOutline).allowsHitTesting(false) }
         .contentShape(Rectangle())
         .fixedSize()
         .accessibilityElement(children: .ignore)
@@ -3449,8 +3463,8 @@ private struct GIFClipSheet: View {
 
     private func step(_ number: Int, _ title: String, hint: String) -> some View {
         HStack(spacing: 7) {
-            Text("\(number)").font(.caption.bold()).foregroundStyle(accent)
-                .frame(width: 19, height: 19).background(gold, in: Circle())
+            Text("\(number)").font(.caption.bold()).foregroundStyle(stepInk)
+                .frame(width: 19, height: 19).background(stepFill, in: Circle())
             Text(title).font(.callout.bold()).foregroundStyle(accent)
             Text(hint).font(.caption).foregroundStyle(steel)
         }
