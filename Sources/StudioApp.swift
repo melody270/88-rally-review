@@ -125,6 +125,11 @@ private struct StudioView: View {
     @State private var previousTool: EditorPane = .rallies
     @State private var showingClipSettings = false
     @AppStorage("showRallyTechniqueColumn") private var showRallyTechniqueColumn = false
+    @AppStorage("workspaceSidebarWidth") private var sidebarWidth = 0.0
+    @AppStorage("workspaceEditTrackHeight") private var editTrackHeight = 84.0
+    @AppStorage("workspaceTrimTrackHeight") private var trimTrackHeight = 33.0
+    @AppStorage("workspaceGameTrackHeight") private var gameTrackHeight = 32.0
+    @AppStorage("workspaceRallyListHeight") private var rallyListHeight = 0.0
     @State private var showingDetectionSettings = false
     @State private var showingExportPicker = false
     @State private var editingPointReason: UUID?
@@ -164,19 +169,7 @@ private struct StudioView: View {
                 if model.page == .importVideo {
                     importPane
                 } else {
-                    HStack(spacing: 14) {
-                        previewPane.frame(maxWidth: .infinity, maxHeight: .infinity)
-                        switch model.page {
-                        case .selectRanges:
-                            selectionSidebar.frame(width: 330)
-                        case .cropFrame:
-                            cropSidebar.frame(width: 330)
-                        case .markGames:
-                            gameMarkerSidebar.frame(width: 330)
-                        case .editor, .importVideo:
-                            editorSidebar.frame(width: model.editorPane == .rallies ? 300 : 330)
-                        }
-                    }
+                    workspace
                 }
             }
             .padding(16)
@@ -328,6 +321,9 @@ private struct StudioView: View {
                 }
                 Button("比赛与选手资料…") { showingProfiles = true }
                     .disabled(model.source == nil)
+                if model.page != .importVideo {
+                    Button("恢复默认布局") { resetWorkspaceLayout() }
+                }
             } label: { Label("项目", systemImage: "doc") }
             .onAppear { model.loadProjectHistory() }
             .onChange(of: model.source) { model.loadProjectHistory() }
@@ -463,8 +459,42 @@ private struct StudioView: View {
         .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(line).allowsHitTesting(false) }
     }
 
-    private var previewPane: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private var workspace: some View {
+        GeometryReader { geometry in
+            let available = geometry.size
+            let limits = WorkspaceSizing.sidebarLimits(for: available.width)
+            let defaultWidth = model.showingEditor && model.editorPane == .rallies ? 300.0 : 330.0
+            let width = WorkspaceSizing.clamp(sidebarWidth > 0 ? sidebarWidth : defaultWidth, to: limits)
+            HStack(spacing: 0) {
+                previewPane(availableHeight: available.height)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                WorkspaceDivider(axis: .horizontal, label: "右侧面板宽度", size: width,
+                                 limits: limits, reversed: true,
+                                 change: { sidebarWidth = $0 }, reset: { sidebarWidth = 0 })
+                Group {
+                    switch model.page {
+                    case .selectRanges: selectionSidebar
+                    case .cropFrame: cropSidebar
+                    case .markGames: gameMarkerSidebar
+                    case .editor, .importVideo: editorSidebar
+                    }
+                }
+                .frame(width: width)
+                .frame(maxHeight: .infinity, alignment: .top)
+            }
+        }
+    }
+
+    private func resetWorkspaceLayout() {
+        sidebarWidth = 0
+        editTrackHeight = 84
+        trimTrackHeight = 33
+        gameTrackHeight = 32
+        rallyListHeight = 0
+    }
+
+    private func previewPane(availableHeight: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(model.source?.lastPathComponent ?? "比赛录像")
                     .font(.headline).lineLimit(1).truncationMode(.middle)
@@ -527,16 +557,9 @@ private struct StudioView: View {
                 }
             }
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(line).allowsHitTesting(false) }
-            .frame(maxHeight: .infinity)
+            .frame(minHeight: 100, maxHeight: .infinity)
             if model.source != nil {
-                if model.page == .selectRanges || (model.showingEditor && model.editorPane == .scope) {
-                    RangeTrimTimeline(model: model)
-                } else if model.showingEditor {
-                    RallyEditTimeline(model: model)
-                        .id(model.source)
-                } else if model.showingEditor || model.page == .markGames {
-                    timeline
-                }
+                workspaceTimeline(availableHeight: availableHeight)
                 HStack {
                     Button { model.togglePlayback() } label: {
                         Label(model.isPlaying ? "暂停" : "播放",
@@ -597,7 +620,37 @@ private struct StudioView: View {
         .modifier(PanelStyle())
     }
 
-    private var timeline: some View {
+    @ViewBuilder private func workspaceTimeline(availableHeight: CGFloat) -> some View {
+        if model.page == .selectRanges || (model.showingEditor && model.editorPane == .scope) {
+            resizableTrack($trimTrackHeight, initial: 33, minimum: 24, availableHeight: availableHeight) { height in
+                RangeTrimTimeline(model: model, trackHeight: height)
+            }
+        } else if model.showingEditor {
+            resizableTrack($editTrackHeight, initial: 84, minimum: 66, availableHeight: availableHeight) { height in
+                RallyEditTimeline(model: model, trackHeight: height).id(model.source)
+            }
+        } else if model.page == .markGames {
+            resizableTrack($gameTrackHeight, initial: 32, minimum: 24, availableHeight: availableHeight) { height in
+                timeline(trackHeight: height)
+            }
+        }
+    }
+
+    private func resizableTrack<Content: View>(
+        _ preference: Binding<Double>, initial: CGFloat, minimum: CGFloat, availableHeight: CGFloat,
+        @ViewBuilder content: (CGFloat) -> Content
+    ) -> some View {
+        let limits = WorkspaceSizing.timelineLimits(for: availableHeight, minimum: minimum)
+        let height = WorkspaceSizing.clamp(preference.wrappedValue, to: limits)
+        return VStack(spacing: 4) {
+            WorkspaceDivider(axis: .vertical, label: "时间轴高度", size: height,
+                             limits: limits, reversed: true, change: { preference.wrappedValue = $0 },
+                             reset: { preference.wrappedValue = initial })
+            content(height)
+        }
+    }
+
+    private func timeline(trackHeight: CGFloat) -> some View {
         let length = max(0.001, model.navigationDuration)
         let next = model.selectedGameNumber(at:model.position) + 1
         let marked = model.scoreboard.games.first { game in
@@ -633,7 +686,7 @@ private struct StudioView: View {
                     .gesture(DragGesture(minimumDistance:0).onChanged { drag in
                         model.seek(to:model.sourceTime(atOffset:length*drag.location.x/max(1,width)))
                     })
-            }.frame(height:32)
+            }.frame(height: trackHeight)
                 .accessibilityElement(children:.ignore)
                 .accessibilityLabel("拖动播放线")
                 .accessibilityValue(formatTime(model.position))
@@ -1258,38 +1311,30 @@ private struct StudioView: View {
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 3)
                 }
-                ScrollViewReader { reader in
-                    ScrollView {
-                        LazyVStack(spacing: 2) {
-                            ForEach(rows, id: \.element.id) { index, rally in
-                                Group {
-                                    if model.clipMode == .highlights {
-                                        highlightRow(rally, number: index + 1, rowIDs: rowIDs)
-                                    } else {
-                                        row(rally, number: index + 1, needsReview: risky.contains(rally.id),
-                                            turn: turns[rally.id], rowIDs: rowIDs)
-                                    }
-                                }.id(rally.id)
+                GeometryReader { geometry in
+                    let list = rallyRows(rows, ids: rowIDs, risky: risky, turns: turns)
+                    if let rally = model.selection, rowIDs.contains(rally.id) {
+                        let rowHeight: CGFloat = model.clipMode == .highlights ? 43 : 30
+                        let limits = WorkspaceSizing.listLimits(for: geometry.size.height, rowHeight: rowHeight,
+                                                                 count: rows.count)
+                        let preferred = rallyListHeight > 0 ? rallyListHeight : rowHeight * 6
+                        let height = WorkspaceSizing.clamp(preferred, to: limits)
+                        VStack(spacing: 0) {
+                            list.frame(height: height)
+                            if limits.lowerBound < limits.upperBound {
+                                WorkspaceDivider(axis: .vertical, label: "回合列表高度", size: height, limits: limits,
+                                                 change: { rallyListHeight = $0 }, reset: { rallyListHeight = 0 })
+                            } else {
+                                Divider().overlay(line)
                             }
+                            ScrollView { editor(rally) }
+                                .frame(maxHeight: .infinity, alignment: .top)
+                                .disabled(model.operation != nil)
                         }
-                        .padding(.horizontal, 6)
-                    }
-                    .frame(maxHeight: CGFloat(min(6, rows.count)) * (model.clipMode == .highlights ? 43 : 30))
-                    .onAppear { if let id = model.selectedID { reader.scrollTo(id, anchor: .center) } }
-                    .onChange(of: model.selectedID) { _, id in
-                        if let id { reader.scrollTo(id) }
+                    } else {
+                        list
                     }
                 }
-                .disabled(model.operation != nil)
-            }
-            if let rally = model.selection, rowIDs.contains(rally.id) {
-                Divider().overlay(line)
-                ViewThatFits(in: .vertical) {
-                    editor(rally).fixedSize(horizontal: false, vertical: true)
-                    ScrollView { editor(rally) }
-                }
-                .frame(maxHeight: .infinity, alignment: .top)
-                .disabled(model.operation != nil)
             }
         }
         .frame(maxHeight: .infinity)
@@ -1298,6 +1343,32 @@ private struct StudioView: View {
             if let anchor = rallySelectionAnchor, !rowIDs.contains(anchor) { rallySelectionAnchor = nil }
         }
         .modifier(PanelStyle())
+    }
+
+    private func rallyRows(_ rows: [(offset: Int, element: Rally)], ids: [UUID], risky: Set<UUID>,
+                           turns: [UUID: Scoreboard.ServiceTurn]) -> some View {
+        ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(rows, id: \.element.id) { index, rally in
+                        Group {
+                            if model.clipMode == .highlights {
+                                highlightRow(rally, number: index + 1, rowIDs: ids)
+                            } else {
+                                row(rally, number: index + 1, needsReview: risky.contains(rally.id),
+                                    turn: turns[rally.id], rowIDs: ids)
+                            }
+                        }.id(rally.id)
+                    }
+                }
+                .padding(.horizontal, 6)
+            }
+            .onAppear { if let id = model.selectedID { reader.scrollTo(id, anchor: .center) } }
+            .onChange(of: model.selectedID) { _, id in
+                if let id { reader.scrollTo(id) }
+            }
+        }
+        .disabled(model.operation != nil)
     }
 
     private func reviewGuide(for rally: Rally?) -> some View {
@@ -3045,6 +3116,7 @@ private struct CropGuide: View {
 
 private struct RallyEditTimeline: View {
     @ObservedObject var model: StudioModel
+    let trackHeight: CGFloat
     @State private var pinchStart: Double?
     @State private var activeScore: ScoreMarker.ID?
     @State private var drag: EditDrag?
@@ -3069,8 +3141,14 @@ private struct RallyEditTimeline: View {
         let sourceAt: (Double) -> Double
         let visible: (Double) -> Bool
         let width: CGFloat
+        let height: CGFloat
         let margin: CGFloat = 12
+        let rulerHeight: CGFloat = 20
         var usable: CGFloat { max(1, width - 2 * margin) }
+        var laneHeight: CGFloat { (height - rulerHeight) / 2 }
+        var laneDivider: CGFloat { rulerHeight + laneHeight }
+        var rallyY: CGFloat { rulerHeight + laneHeight / 2 }
+        var scoreY: CGFloat { laneDivider + laneHeight / 2 }
 
         func contains(_ time: Double) -> Bool { visible(time) && range.start <= sourceOffset(time) && sourceOffset(time) <= range.end }
         func x(_ time: Double) -> CGFloat {
@@ -3129,13 +3207,13 @@ private struct RallyEditTimeline: View {
             }
             HStack(alignment: .top, spacing: 5) {
                 VStack(spacing: 0) {
-                    Text("回合").frame(height: 30)
-                    Text("比分").frame(height: 29)
+                    Text("回合").frame(height: (trackHeight - 20) / 2)
+                    Text("比分").frame(height: (trackHeight - 20) / 2)
                 }
                 .font(.caption).foregroundStyle(.secondary)
                 .padding(.top, 20)
                 GeometryReader { geometry in
-                    let rail = Rail(range:window, sourceOffset:model.navigationOffset, sourceAt:{ model.sourceTime(atOffset:$0) }, visible:{ t in !model.usesSelectionClock || model.analysisRanges.contains { $0.start <= t && t <= $0.end } }, width:geometry.size.width)
+                    let rail = Rail(range:window, sourceOffset:model.navigationOffset, sourceAt:{ model.sourceTime(atOffset:$0) }, visible:{ t in !model.usesSelectionClock || model.analysisRanges.contains { $0.start <= t && t <= $0.end } }, width:geometry.size.width, height:geometry.size.height)
                     track(rail, markers: markers, focusedID: focusedID)
                         .background(TimelineScrollMonitor { delta in
                             guard model.operation == nil, drag == nil else { return }
@@ -3148,7 +3226,7 @@ private struct RallyEditTimeline: View {
                             setWindow(span: span, around: zoomAnchor)
                         }.onEnded { _ in pinchStart = nil })
                 }
-                .frame(height: 84)
+                .frame(height: trackHeight)
             }
             HStack(spacing: 6) {
                 Text("平移").foregroundStyle(.secondary)
@@ -3275,7 +3353,8 @@ private struct RallyEditTimeline: View {
             ruler(rail)
             ForEach(model.scoreboard.gameStarts.filter(rail.contains), id: \.self) { time in
                 Rectangle().fill(accent.opacity(0.30))
-                    .frame(width: 1, height: 60).position(x: rail.x(time), y: 51)
+                    .frame(width: 1, height: rail.height - rail.rulerHeight)
+                    .position(x: rail.x(time), y: rail.laneDivider)
                     .allowsHitTesting(false)
             }
             ForEach(model.rallies.filter { rail.sourceOffset($0.start) < rail.range.end && rail.sourceOffset($0.end) > rail.range.start && rail.sourceOffset($0.end) > rail.sourceOffset($0.start) }) { clip in
@@ -3287,7 +3366,8 @@ private struct RallyEditTimeline: View {
             }
             if rail.contains(model.position) {
                 Rectangle().fill(Color.primary.opacity(0.85))
-                    .frame(width: 1.5, height: 65).position(x: rail.x(model.position), y: 50)
+                    .frame(width: 1.5, height: rail.height - rail.rulerHeight)
+                    .position(x: rail.x(model.position), y: rail.laneDivider)
                     .allowsHitTesting(false).accessibilityHidden(true).zIndex(5)
             }
         }
@@ -3300,12 +3380,13 @@ private struct RallyEditTimeline: View {
             ForEach(0...divisions, id: \.self) { index in
                 let seconds = rail.range.start + rail.range.duration * Double(index) / Double(divisions)
                 let x = rail.xOffset(seconds)
-                Rectangle().fill(line).frame(width: 1, height: 65).position(x: x, y: 50)
+                Rectangle().fill(line).frame(width: 1, height: rail.height - rail.rulerHeight)
+                    .position(x: x, y: rail.laneDivider)
                 Text(preciseTime(seconds, digits: rail.range.duration < 5 ? 2 : 0))
                     .monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
                     .position(x: max(28, min(rail.width - 28, x)), y: 10)
             }
-            Rectangle().fill(line).frame(height: 1).position(x: rail.width / 2, y: 54)
+            Rectangle().fill(line).frame(height: 1).position(x: rail.width / 2, y: rail.laneDivider)
         }
         .allowsHitTesting(false).accessibilityHidden(true)
     }
@@ -3349,8 +3430,8 @@ private struct RallyEditTimeline: View {
                     }
             }
             .buttonStyle(.plain)
-            .frame(width: max(4, endX - startX), height: 20)
-            .position(x: (startX + endX) / 2, y: 37)
+            .frame(width: max(4, endX - startX), height: min(34, rail.laneHeight - 8))
+            .position(x: (startX + endX) / 2, y: rail.rallyY)
             .accessibilityLabel("回合 \(preciseTime(model.navigationOffset(at:bounds.start))) 至 \(preciseTime(model.navigationOffset(at:bounds.end)))，\(step.title(for: clip, noServe: noServe))")
             .accessibilityHint(marks)
             if selected {
@@ -3369,7 +3450,7 @@ private struct RallyEditTimeline: View {
         let label = start ? "入点" : "出点"
         return RoundedRectangle(cornerRadius: 3).fill(accent)
             .overlay { Capsule().fill(.white).frame(width: 2, height: 12).allowsHitTesting(false) }
-            .frame(width: 12, height: 25)
+            .frame(width: 12, height: min(40, rail.laneHeight - 5))
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("rallyTimeline"))
                 .onChanged { value in
                         let range = trimmedOnRail(clip, start: start, by: rail.offset(value.translation.width), rail: rail)
@@ -3382,7 +3463,7 @@ private struct RallyEditTimeline: View {
                     model.seek(to: start ? range.start : range.end)
                     drag = nil
                 })
-            .position(x: x, y: 37)
+            .position(x: x, y: rail.rallyY)
             .help("拖动调整" + label)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(label + "把手")
@@ -3433,7 +3514,7 @@ private struct RallyEditTimeline: View {
                     if abs(value.translation.width) >= 1 { adjust(marker, to: time) }
                     drag = nil
                 })
-            .position(x: rail.x(displayTime(marker)), y: 69)
+            .position(x: rail.x(displayTime(marker)), y: rail.scoreY)
             .help(marker.label + " · " + preciseTime(model.navigationOffset(at:marker.time)) + "，拖动可调整")
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(marker.label)
@@ -3514,6 +3595,7 @@ private struct TimelineScrollMonitor: NSViewRepresentable {
 
 private struct RangeTrimTimeline: View {
     @ObservedObject var model: StudioModel
+    let trackHeight: CGFloat
 
     @State private var window: AnalysisRange?
     @State private var pinchSpan: Double?
@@ -3542,7 +3624,7 @@ private struct RangeTrimTimeline: View {
             TrimTimeline(range: focused ?? whole, visible: visible, position: model.position,
                          nearby: model.analysisRanges.filter { $0.id != focused?.id },
                          pendingStart: model.rangeStart, canEdit: model.canDragRange,
-                         minimumLength: AnalysisRange.minimumLength, seek: model.seek) { result in
+                         minimumLength: AnalysisRange.minimumLength, trackHeight: trackHeight, seek: model.seek) { result in
                 model.trimRange(result, replacing: focused)
             }.simultaneousGesture(MagnifyGesture().onChanged { gesture in
                 if pinchSpan == nil { pinchSpan = visible.duration }
@@ -3574,11 +3656,11 @@ private struct TrimTimeline: View {
     var pendingStart: Double?
     let canEdit: Bool
     let minimumLength: Double
+    let trackHeight: CGFloat
     let seek: (Double) -> Void
     let commit: (AnalysisRange) -> Void
     @State private var drag: TrimDrag?
     private let handleWidth: CGFloat = 19
-    private let trackHeight: CGFloat = 33
 
     private let startLabel = "起点"
     private let endLabel = "终点"
@@ -4237,6 +4319,97 @@ private final class PlaybackScoreOverlay: NSView {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         badge.frame = displayedScoreRect
+    }
+}
+
+private enum WorkspaceSizing {
+    static let dividerThickness: CGFloat = 12
+
+    static func clamp(_ size: CGFloat, to limits: ClosedRange<CGFloat>) -> CGFloat {
+        guard size.isFinite else { return limits.lowerBound }
+        return min(limits.upperBound, max(limits.lowerBound, size))
+    }
+
+    static func sidebarLimits(for width: CGFloat) -> ClosedRange<CGFloat> {
+        284...max(284, min(680, width - 495 - dividerThickness))
+    }
+
+    static func timelineLimits(for height: CGFloat, minimum: CGFloat) -> ClosedRange<CGFloat> {
+        minimum...max(minimum, min(minimum + 150, height * 0.47 - 36))
+    }
+
+    static func listLimits(for height: CGFloat, rowHeight: CGFloat, count: Int) -> ClosedRange<CGFloat> {
+        rowHeight...max(rowHeight, min(rowHeight * CGFloat(count), height - 110 - dividerThickness))
+    }
+}
+
+private struct WorkspaceDivider: View {
+    let axis: Axis
+    let label: String
+    let size: CGFloat
+    let limits: ClosedRange<CGFloat>
+    var reversed = false
+    let change: (CGFloat) -> Void
+    let reset: () -> Void
+    @State private var initialSize: CGFloat?
+    @State private var hovering = false
+
+    private var alongWidth: Bool { axis == .horizontal }
+    private var active: Bool { hovering || initialSize != nil }
+    private var cursor: NSCursor { alongWidth ? .resizeLeftRight : .resizeUpDown }
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(line)
+                .frame(width: alongWidth ? 1 : nil, height: alongWidth ? nil : 1)
+            Capsule().fill(active ? gold : steel.opacity(0.56))
+                .frame(width: alongWidth ? 4 : 28, height: alongWidth ? 28 : 4)
+        }
+        .frame(width: alongWidth ? WorkspaceSizing.dividerThickness : nil,
+               height: alongWidth ? nil : WorkspaceSizing.dividerThickness)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            hovering = inside
+            updateCursor()
+        }
+        .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+            .onChanged { value in
+                if initialSize == nil {
+                    initialSize = size
+                    updateCursor()
+                }
+                let delta = alongWidth ? value.translation.width : value.translation.height
+                update((initialSize ?? size) + (reversed ? -delta : delta))
+            }
+            .onEnded { _ in
+                initialSize = nil
+                updateCursor()
+            })
+        .simultaneousGesture(TapGesture(count: 2).onEnded { reset() })
+        .onDisappear {
+            if active { NSCursor.arrow.set() }
+        }
+        .help("拖动调整" + label + "，双击恢复")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue("\(Int(size.rounded())) 点")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: update(size + 20)
+            case .decrement: update(size - 20)
+            @unknown default: break
+            }
+        }
+        .accessibilityAction(named: Text("恢复默认尺寸"), reset)
+    }
+
+    private func update(_ value: CGFloat) {
+        let next = WorkspaceSizing.clamp(value, to: limits)
+        if next != size { change(next) }
+    }
+
+    private func updateCursor() {
+        (active ? cursor : .arrow).set()
     }
 }
 
