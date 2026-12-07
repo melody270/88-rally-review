@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 private let accent = Color(red: 0.082, green: 0.176, blue: 0.282)
 private let gold = Color(red: 1, green: 0.827, blue: 0.471)
+private let pointRed = Color(red: 0.74, green: 0.16, blue: 0.23)
 private let stepFill = Color(red: 1, green: 0.68, blue: 0.61)
 private let stepInk = Color(red: 0.40, green: 0.15, blue: 0.12)
 private let stepOutline = Color(red: 0.73, green: 0.33, blue: 0.27)
@@ -628,6 +629,17 @@ private struct StudioView: View {
                     .help(model.source?.lastPathComponent ?? "比赛录像")
                 Spacer()
                 if model.showingEditor {
+                    if model.editorPane == .rallies || model.isPreviewingRallies {
+                        Button { model.toggleRallyPreview() } label: {
+                            Label(model.isPreviewingRallies ? "停止连播" : "连播勾选",
+                                  systemImage: model.isPreviewingRallies ? "stop.fill" : "play.rectangle.on.rectangle")
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(!model.playbackReady || model.operation != nil ||
+                                  (model.includedCount == 0 && !model.isPreviewingRallies))
+                        .help("按原片顺序播放勾选成片的回合，跳过其余片段与空档")
+                    }
                     Button {
                         guard let rally = model.selection else { return }
                         model.pausePlayback()
@@ -662,7 +674,8 @@ private struct StudioView: View {
                 } else {
                     PlayerSurface(player: model.player,
                                   scoreboard: model.showingEditor && model.scoreboard.enabled && model.scoreboard.sourceRegion == nil ? model.scoreboard : nil,
-                                  score: model.liveScore, sourceTime: model.position, rallies: model.rallies, showControls: !model.usesSelectionClock)
+                                  score: model.liveScore, sourceTime: model.position, rallies: model.rallies,
+                                  showControls: !model.usesSelectionClock && !model.isPreviewingRallies)
                 }
                 if let reason = model.playbackFailure {
                     ContentUnavailableView(
@@ -1400,7 +1413,12 @@ private struct StudioView: View {
                     .font(.caption.weight(.semibold))
                 Spacer(minLength: 4)
                 if picked.count > 1 {
-                    Text("已选 \(picked.count)").monospacedDigit().foregroundStyle(.secondary)
+                    Button { model.toggleRallyPreview(ids: picked) } label: {
+                        Label("连播 \(picked.count) 段", systemImage: "play.fill").monospacedDigit()
+                    }
+                    .fixedSize()
+                    .disabled(!canInclude || !model.playbackReady)
+                    .help("播放在这个列表中多选的片段")
                 }
                 if model.clipMode == .allRallies, picked.count <= 1 {
                     Button("复盘建议") { model.requestRallySuggestions() }
@@ -1417,6 +1435,8 @@ private struct StudioView: View {
                         rallySelectionAnchor = rowIDs.first
                     }
                     .keyboardShortcut("a", modifiers: .command).disabled(rowIDs.isEmpty)
+                    Button("连播所选回合") { model.toggleRallyPreview(ids: picked) }
+                        .disabled(!canInclude || !model.playbackReady)
                     Button("加入所选回合到成片") { model.setIncluded(true, ids: picked) }.disabled(!canInclude)
                     Button("从成片移除所选回合") { model.setIncluded(false, ids: picked) }.disabled(!canInclude)
                     Button("对比所选回合的发接发…") { openServeStudy(selected: picked) }
@@ -1517,8 +1537,7 @@ private struct StudioView: View {
                 HStack(spacing: 2) {
                     servicePaddle
                     Text("发球")
-                    Text("+1").fontWeight(.bold).foregroundStyle(accent)
-                        .padding(.horizontal, 3).background(gold, in: RoundedRectangle(cornerRadius: 3))
+                    pointBadge("+1")
                     Text("得分")
                 }.font(.caption2).fixedSize()
             }
@@ -1634,16 +1653,44 @@ private struct StudioView: View {
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+            if let marks {
+                rallyInclusionButton(marks, number: index, selected: selected)
+            } else {
+                Text("成片").font(.caption2).fixedSize().frame(width: 28)
+                    .help("勾选要加入成片的回合")
+            }
         }
         .lineLimit(1).padding(.horizontal, 8)
+    }
+
+    private func rallyInclusionButton(_ rally: Rally, number: String, selected: Bool = false) -> some View {
+        let eligible = model.canExportRally(rally)
+        let included = eligible && rally.included
+        return Button { model.toggle(rally.id) } label: {
+            Image(systemName: included ? "checkmark.square.fill" : "square")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(selected ? Color.white : (included ? accent : steel))
+                .frame(width: 28, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!eligible || model.operation != nil)
+        .opacity(eligible ? 1 : 0.42)
+        .accessibilityLabel("第 \(number) 段\(included ? "已加入成片" : "加入成片")")
+        .accessibilityAddTraits(included ? .isSelected : [])
+        .help(included ? "从成片移除" : eligible ? "加入成片" : "先核对该片段，再加入成片")
     }
 
     private var servicePaddle: some View {
         Canvas { context, size in
             context.translateBy(x: size.width / 2, y: size.height / 2)
             context.rotate(by: .degrees(34))
-            context.fill(Path(roundedRect: CGRect(x: -1.5, y: 2, width: 3, height: 6), cornerRadius: 1), with: .foreground)
-            context.fill(Path(ellipseIn: CGRect(x: -5.3, y: -7.5, width: 10.6, height: 12)), with: .foreground)
+            let handle = Path(roundedRect: CGRect(x: -1.5, y: 2, width: 3, height: 6), cornerRadius: 1)
+            let head = Path(ellipseIn: CGRect(x: -5.3, y: -7.5, width: 10.6, height: 12))
+            context.stroke(handle, with: .color(amberInk), lineWidth: 1.4)
+            context.stroke(head, with: .color(amberInk), lineWidth: 1.4)
+            context.fill(handle, with: .color(gold))
+            context.fill(head, with: .color(gold))
         }.frame(width: 18, height: 18)
     }
 
@@ -1679,6 +1726,7 @@ private struct StudioView: View {
             }
             .accessibilityLabel("删除第 \(number) 段")
             .help("删除误识别片段 · 可撤销")
+            rallyInclusionButton(rally, number: String(number))
         }
         .controlSize(.small)
         .padding(.horizontal, 7)
@@ -1788,7 +1836,8 @@ private struct StudioView: View {
             Button {
                 model.markWinner(side, for: rally)
             } label: {
-                pointBadge("+1", fill: suggested ? gold : canvas)
+                pointBadge("+1", fill: suggested ? Color(red: 1, green: 0.87, blue: 0.88) : panel,
+                           ink: pointRed, outline: pointRed)
                     .frame(minWidth: 29, minHeight: 26)
                     .contentShape(Rectangle())
             }
@@ -1799,7 +1848,7 @@ private struct StudioView: View {
             Button {
                 editingRallyScore = rally.id
             } label: {
-                pointBadge("+1", fill: gold).frame(minHeight: 26).contentShape(Rectangle())
+                pointBadge("+1").frame(minHeight: 26).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(name + "得分，改判")
@@ -1809,18 +1858,19 @@ private struct StudioView: View {
                 scoreCorrection(rally, award: award)
             }
         } else if step != .nonPoint, award?.automatic == false, award?.winner == side {
-            pointBadge("+1", fill: gold).allowsHitTesting(false)
+            pointBadge("+1").allowsHitTesting(false)
         } else if step != .nonPoint, award?.automatic != false, suggestion == side {
-            pointBadge("?", fill: canvas).allowsHitTesting(false)
+            pointBadge("?", fill: canvas, ink: accent).allowsHitTesting(false)
         } else {
             Color.clear.frame(width: 25, height: 18).allowsHitTesting(false)
         }
     }
 
-    private func pointBadge(_ text: String, fill: Color) -> some View {
-        Text(text).font(.caption.weight(.bold).monospacedDigit()).foregroundStyle(accent)
+    private func pointBadge(_ text: String, fill: Color = pointRed, ink: Color = .white, outline: Color = .clear) -> some View {
+        Text(text).font(.caption.weight(.bold).monospacedDigit()).foregroundStyle(ink)
             .frame(width: 25, height: 18)
             .background(fill, in: RoundedRectangle(cornerRadius: 4))
+            .overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(outline) }
     }
 
     private func scoreCorrection(_ rally: Rally, award: PointAward) -> some View {

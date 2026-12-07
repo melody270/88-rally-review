@@ -174,6 +174,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var playbackReady = false
     @Published private(set) var playbackFailure: String?
     @Published private(set) var isPlaying = false
+    @Published private(set) var isPreviewingRallies = false
     @Published private(set) var playbackRate: Float = 1
     @Published var errorMessage: String?
     @Published private var undoStack: [EditSnapshot] = []
@@ -187,6 +188,7 @@ final class StudioModel: ObservableObject {
     private var continuingThroughRanges = false
     private var previewEnd: Double?
     private var previewRequest: UUID?
+    private var remainingPreviewRallies: ArraySlice<Rally> = []
     private var job: Task<Void, Never>?
     private var videoInfo: VideoInfo?
     private var scoringGame: Double?
@@ -1488,14 +1490,18 @@ final class StudioModel: ObservableObject {
         recordEdit { rallies[index].included.toggle() }
     }
 
-    func select(_ rally: Rally, at seconds: Double? = nil) {
+    private func locate(_ rally: Rally, at target: Double) {
         selectedID = rally.id
         reviewGameStart = scoreboard.gameID(at: rally.pointTime)
-        let target = seconds ?? rally.start
         if let window = timelineWindow, target < window.start || target > window.end {
             let start = max(0, min(duration - window.duration, target - window.duration / 2))
             timelineWindow = AnalysisRange(start: start, end: start + window.duration)
         }
+    }
+
+    func select(_ rally: Rally, at seconds: Double? = nil) {
+        let target = seconds ?? rally.start
+        locate(rally, at: target)
         seek(to: target)
     }
 
@@ -1538,19 +1544,44 @@ final class StudioModel: ObservableObject {
         playPreview(from: range.start, to: range.end)
     }
 
+    func toggleRallyPreview(ids: Set<UUID>? = nil) {
+        if isPreviewingRallies, ids == nil {
+            pausePlayback()
+            return
+        }
+        guard showingEditor, editorPane == .rallies, playbackReady, operation == nil else { return }
+        let clips = exportClips(ids: ids)
+        guard let first = clips.first else { return }
+        pausePlayback()
+        remainingPreviewRallies = clips.dropFirst()
+        isPreviewingRallies = true
+        beginRallyPreview(first)
+    }
+
+    private func beginRallyPreview(_ rally: Rally) {
+        locate(rally, at: rally.start)
+        beginPreview(from: rally.start, to: rally.end)
+    }
+
     func playPreview(from start: Double, to end: Double, continueRanges: Bool = false) {
         guard playbackReady else { return }
         pausePlayback()
         continuingThroughRanges = continueRanges
+        beginPreview(from: start, to: end)
+    }
+
+    private func beginPreview(from start: Double, to end: Double) {
         let request = UUID()
         previewRequest = request
         player.seek(to: time(start), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] success in
             Task { @MainActor in
                 guard let self, self.previewRequest == request else { return }
                 self.previewRequest = nil
-                guard success else { return }
+                guard success else { self.pausePlayback(); return }
                 self.previewEnd = end
-                if self.usesSelectionClock { self.player.currentItem?.forwardPlaybackEndTime = self.time(end) }
+                if self.usesSelectionClock || self.isPreviewingRallies {
+                    self.player.currentItem?.forwardPlaybackEndTime = self.time(end)
+                }
                 self.player.play()
             }
         }
@@ -2707,13 +2738,20 @@ final class StudioModel: ObservableObject {
         continuingThroughRanges = false
         previewEnd = nil
         previewRequest = nil
+        remainingPreviewRallies = []
+        if isPreviewingRallies { isPreviewingRallies = false }
     }
 
     private func updatePlayhead(_ seconds: Double) {
         guard source != nil, seconds.isFinite else { return }
         position = boundedSourceTime(seconds)
         if let end = previewEnd, seconds >= end - 0.015 {
-            if usesSelectionClock, continuingThroughRanges, let next = analysisRanges.first(where: { $0.start >= end }) {
+            if let next = remainingPreviewRallies.popFirst() {
+                player.pause()
+                previewEnd = nil
+                player.currentItem?.forwardPlaybackEndTime = .invalid
+                beginRallyPreview(next)
+            } else if usesSelectionClock, continuingThroughRanges, let next = analysisRanges.first(where: { $0.start >= end }) {
                 playPreview(from:next.start,to:next.end,continueRanges:true)
             } else { seek(to: end) }
         } else if isPlaying && (previewEnd == nil || continuingThroughRanges) && showingEditor && editorPane != .scope,
