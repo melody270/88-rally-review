@@ -127,10 +127,15 @@ private struct StudioView: View {
     @State private var showingDetectionSettings = false
     @State private var showingExportPicker = false
     @State private var editingPointReason: UUID?
+    @State private var techniquePicker: TechniquePicker?
     @State private var editingRallyScore: UUID?
     @State private var showingProfiles = false
     @State private var framingRally: Rally?
     @State private var queuedExport: (ExportMode, Set<UUID>)?
+
+    private enum TechniquePicker: Equatable {
+        case stroke(UUID), reason(UUID)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1222,7 +1227,8 @@ private struct StudioView: View {
                     let current = model.selection.flatMap { rowIDs.contains($0.id) && !$0.excludedAsDuplicate ? $0 : nil }
                     reviewGuide(for: current)
                         .padding(.horizontal, 9).padding(.bottom, 4)
-                    rallyColumns("回合", note: (model.scoreboard.markedPlayer.map { $0 == .left ? model.scoreboard.leftName : model.scoreboard.rightName } ?? "选手") + "得失分点", symbol: nil) { side in
+                    let choosingWinner = current.map(model.reviewStep) == .winner
+                    rallyColumns(choosingWinner ? "点 +1" : "回合", note: (model.scoreboard.markedPlayer.map { $0 == .left ? model.scoreboard.leftName : model.scoreboard.rightName } ?? "选手") + "得失分点", symbol: nil) { side in
                         Text(side == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
                     }
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
@@ -1278,11 +1284,7 @@ private struct StudioView: View {
         case .lossStage:
             if let rally, let award = model.scoreboard.award(for: rally) {
                 let player = model.pointReasonPlayer(for: award)
-                if let stroke = chosenStroke(for: rally, award: award, player: player) {
-                    guideStep = .reason(confirmOnly: stroke.scenarios(won: player == award.winner).isEmpty)
-                } else {
-                    guideStep = .stroke
-                }
+                guideStep = chosenStroke(for: rally, award: award, player: player) == nil ? .stroke : .reason
             } else {
                 guideStep = .stroke
             }
@@ -1290,8 +1292,7 @@ private struct StudioView: View {
         case .nonPoint: guideStep = .nonPoint
         case nil: guideStep = .select
         }
-        return RallyReviewGuide(step: guideStep, hasNext: model.nextRallyToReview != nil,
-                                autoAdvance: model.autoAdvanceReview)
+        return RallyReviewGuide(step: guideStep)
     }
 
     private var rallyDetectionSettings: some View {
@@ -1610,6 +1611,8 @@ private struct StudioView: View {
     private func editor(_ rally: Rally) -> some View {
         let previous = model.adjacentRally(offset: -1)
         let next = model.adjacentRally(offset: 1)
+        let checkingClip = model.clipMode == .allRallies && model.reviewStep(for: rally) == .boundaries &&
+            !rally.excludedAsDuplicate
         return VStack(alignment: .leading, spacing: 7) {
             VStack(spacing: 4) {
                 HStack(spacing: 6) {
@@ -1620,28 +1623,6 @@ private struct StudioView: View {
                     RallyStarRating(rating: rally.starRating) { model.setRallyRating($0, for: rally.id) }
                         .background(canvas, in: RoundedRectangle(cornerRadius: 5))
                     Spacer(minLength: 3)
-                }
-                HStack(spacing: 5) {
-                    Spacer(minLength: 0)
-                    HStack(spacing: 4) {
-                        Button { if let previous { model.select(previous) } } label: {
-                            RallyControlLabel(title: "上一球", symbol: "backward.end.fill")
-                                .frame(minWidth: 29)
-                        }
-                        .disabled(previous == nil).accessibilityLabel("上一球").help("上一球")
-                        Button { model.preview(rally) } label: {
-                            RallyControlLabel(title: "播放本球", symbol: "play.fill")
-                                .frame(minWidth: 29)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!model.playbackReady).accessibilityLabel("播放本球").help("播放本球")
-                        Button { if let next { model.select(next) } } label: {
-                            RallyControlLabel(title: "下一球", symbol: "forward.end.fill")
-                                .frame(minWidth: 29)
-                        }
-                        .disabled(next == nil).accessibilityLabel("下一球").help("下一球")
-                    }
-                    .fixedSize()
                     Menu {
                         rallyMarkActions(rally)
                         highlightReviewActions(rally)
@@ -1658,6 +1639,26 @@ private struct StudioView: View {
                             .accessibilityLabel("片段操作")
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                }
+                HStack(spacing: 4) {
+                    Button { if let previous { model.select(previous) } } label: {
+                        Label("上一球", systemImage: "backward.end.fill")
+                    }
+                    .disabled(previous == nil)
+                    Button { model.preview(rally) } label: {
+                        Label("播放本球", systemImage: "play.fill")
+                    }
+                    .buttonStyle(RallyReviewButtonStyle(emphasized: true))
+                    .disabled(!model.playbackReady)
+                    Button { if let next { model.select(next) } } label: {
+                        Label("下一球", systemImage: "forward.end.fill")
+                    }
+                    .disabled(next == nil)
+                }
+                .buttonStyle(RallyReviewButtonStyle())
+                if checkingClip {
+                    Text("从发球看到结束，再点「确认完整」")
+                        .font(.caption2).foregroundStyle(steel).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }.controlSize(.small)
             if model.clipMode == .allRallies {
@@ -1764,6 +1765,20 @@ private struct StudioView: View {
             (player == award.winner ? nil : rally.lossStage.map(ReviewStroke.from))
     }
 
+    private func isTechniquePickerOpen(_ picker: TechniquePicker) -> Binding<Bool> {
+        Binding(get: { techniquePicker == picker },
+                set: { isOpen in if !isOpen, techniquePicker == picker { techniquePicker = nil } })
+    }
+
+    private func techniquePickerLabel(_ title: String) -> some View {
+        HStack {
+            Text(title).lineLimit(1)
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.down").font(.caption2)
+                .accessibilityHidden(true)
+        }
+    }
+
     private func strokeEditor(_ rally: Rally, award: PointAward, player: MatchSide) -> some View {
         let won = award.winner == player
         let entry = award.strokeReviews?[player.rawValue]
@@ -1771,35 +1786,70 @@ private struct StudioView: View {
         let stage = chosenStroke(for: rally, award: award, player: player)
         let reason = entry?.scenario.map(ReviewStroke.sceneLabel)
         return VStack(alignment: .leading, spacing: 6) {
-            Text(name + (won ? "得分" : "失分") + (stage == nil ? " · 选拍次" : " · 选原因"))
+            Text(name + (won ? "得分点" : "失分点"))
                 .font(.subheadline.weight(.semibold)).foregroundStyle(accent)
             if let stage {
                 let scenarios = stage.scenarios(won: won)
                 HStack(spacing: 5) {
-                    Menu(stage.rawValue) {
-                        ForEach(ReviewStroke.stages(won: won), id: \.self) { choice in
-                            Button(choice.rawValue) { model.reviewStroke(choice, for: rally) }
-                        }
-                    }.fixedSize().help("更改拍次")
-                    if !scenarios.isEmpty {
-                        Menu(reason ?? "选择原因") {
-                            ForEach(scenarios, id: \.self) { scene in
-                                Button(ReviewStroke.sceneLabel(scene)) { model.reviewStroke(stage, scenario: scene, for: rally) }
+                    Button {
+                        techniquePicker = .stroke(rally.id)
+                    } label: {
+                        techniquePickerLabel(stage.rawValue)
+                    }
+                    .buttonStyle(RallyReviewButtonStyle())
+                    .frame(width: 112)
+                    .help("更改拍次")
+                    .popover(isPresented: isTechniquePickerOpen(.stroke(rally.id))) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(ReviewStroke.stages(won: won), id: \.self) { choice in
+                                Button {
+                                    techniquePicker = nil
+                                    model.reviewStroke(choice, for: rally)
+                                } label: {
+                                    Text(choice.rawValue).frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(RallyReviewButtonStyle(emphasized: stage == choice))
                             }
                         }
-                        .padding(3)
-                        .background(reason == nil ? gold.opacity(0.55) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                        .padding(8).frame(width: 170)
+                    }
+                    if !scenarios.isEmpty {
+                        Button {
+                            techniquePicker = .reason(rally.id)
+                        } label: {
+                            techniquePickerLabel(reason ?? "选择原因")
+                        }
+                        .buttonStyle(RallyReviewButtonStyle(emphasized: reason == nil))
+                        .popover(isPresented: isTechniquePickerOpen(.reason(rally.id))) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(scenarios, id: \.self) { scene in
+                                    Button {
+                                        techniquePicker = nil
+                                        model.reviewStroke(stage, scenario: scene, for: rally)
+                                    } label: {
+                                        Text(ReviewStroke.sceneLabel(scene))
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .buttonStyle(RallyReviewButtonStyle(emphasized: reason == ReviewStroke.sceneLabel(scene)))
+                                }
+                            }
+                            .padding(8).frame(width: 224)
+                        }
                     } else if entry == nil {
                         Button("确认原因") { model.reviewStroke(stage, for: rally) }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(RallyReviewButtonStyle(emphasized: true))
                     }
                 }
             } else {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
                     ForEach(ReviewStroke.stages(won: won), id: \.self) { choice in
-                        Button(choice.rawValue) { model.reviewStroke(choice, for: rally) }
+                        Button(choice == .later ? "⑤ 五板及以后" : choice.rawValue) {
+                            model.reviewStroke(choice, for: rally)
+                        }
+                        .accessibilityLabel(choice.rawValue)
                     }
                 }
+                .buttonStyle(RallyReviewButtonStyle())
                 if !won, let suggested = rally.suggestedLossStage {
                     Button("采用建议拍次 · " + suggested.rawValue) {
                         model.reviewStroke(.from(suggested), for: rally)
@@ -2445,31 +2495,31 @@ private struct RallyMarkBadge: View {
     }
 }
 
-private struct RallyControlLabel: View {
-    let title: String
-    let symbol: String
+private struct RallyReviewButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    var emphasized = false
 
-    var body: some View {
-        VStack(spacing: 3) {
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: .semibold))
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.system(size: 9, weight: .medium))
-                .lineLimit(1)
-        }
-        .frame(minHeight: 34)
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 5)
+        configuration.label
+            .font(.caption.weight(.medium))
+            .lineLimit(1)
+            .foregroundStyle(emphasized ? Color.white : accent)
+            .padding(.horizontal, 5)
+            .frame(maxWidth: .infinity, minHeight: 25)
+            .background(emphasized ? accent : canvas, in: shape)
+            .overlay { shape.strokeBorder(emphasized ? Color.clear : line) }
+            .opacity(!isEnabled ? 0.48 : (configuration.isPressed ? 0.76 : 1))
+            .contentShape(shape)
     }
 }
 
 private struct RallyReviewGuide: View {
     enum Step {
-        case select, boundaries, winner, stroke, reason(confirmOnly: Bool), complete, nonPoint
+        case select, boundaries, winner, stroke, reason, complete, nonPoint
     }
 
     let step: Step
-    let hasNext: Bool
-    let autoAdvance: Bool
 
     private var current: Int? {
         switch step {
@@ -2482,57 +2532,19 @@ private struct RallyReviewGuide: View {
         }
     }
 
-    private var instruction: String {
-        switch step {
-        case .select: "点「开始核对」，也可以点任意回合。"
-        case .boundaries: "点「播放本球」，从发球看到结束。"
-        case .winner: "点得分选手名字下方的「+1」。"
-        case .stroke: "在下方选第几板。看不清可选「无法判断」。"
-        case .reason(let confirmOnly):
-            confirmOnly ? "核对下方记录，点「确认原因」。" : "展开下方的「选择原因」，选最符合的一项。"
-        case .complete: "这球已核对"
-        case .nonPoint: "这段已标为不计分"
-        }
-    }
-
-    private var nextInstruction: String? {
-        switch step {
-        case .select: "从该回合的待办步骤开始"
-        case .boundaries: "点球号旁的「确认完整」，再选得分方"
-        case .winner: "记下得失分的拍次和原因"
-        case .stroke: "选了拍次，再选原因"
-        case .reason:
-            if !hasNext { "选完就完成这一球" }
-            else if autoAdvance { "选完自动到下一待核对回合" }
-            else { "选完可点「核对下一球」" }
-        case .complete, .nonPoint:
-            hasNext ? "点「核对下一球」继续" : nil
-        }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 4) {
-                phase(1, "确认完整")
-                separator
-                phase(2, "谁得分")
-                separator
-                phase(3, "选拍次")
-                separator
-                phase(4, "选原因")
-                Spacer(minLength: 0)
-            }
-            Text(instruction)
-                .font(.caption.weight(.medium)).foregroundStyle(accent)
-                .padding(.horizontal, 4)
-            if let nextInstruction {
-                Label(nextInstruction, systemImage: "arrow.turn.down.right")
-                    .font(.caption2).foregroundStyle(steel)
-                    .padding(.horizontal, 4)
-            }
+        HStack(spacing: 3) {
+            phase(1, "确认完整")
+            separator
+            phase(2, "谁得分")
+            separator
+            phase(3, "选拍次")
+            separator
+            phase(4, "选原因")
         }
-        .padding(.horizontal, 5).padding(.vertical, 5)
+        .frame(maxWidth: .infinity, minHeight: 26)
         .background(canvas, in: RoundedRectangle(cornerRadius: 5))
+        .help("按顺序核对这一球")
         .accessibilityElement(children: .combine)
     }
 
