@@ -170,6 +170,14 @@ struct TableLayout: Sendable {
     // A wide region follows the closer player through a stroke. At the distant
     // end, sample the area around the receiver and the table rather than spectators.
     fileprivate var exchangeBounds: [CGRect] {
+        exchangeBounds(fartherFromNet: false)
+    }
+
+    fileprivate var fartherExchangeBounds: [CGRect] {
+        exchangeBounds(fartherFromNet: true)
+    }
+
+    private func exchangeBounds(fartherFromNet: Bool) -> [CGRect] {
         let left = Self.midpoint(points[leftEdge], points[(leftEdge + 1) % 4])
         let right = Self.midpoint(points[rightEdge], points[(rightEdge + 1) % 4])
         let xs = points.map(\.x)
@@ -183,11 +191,13 @@ struct TableLayout: Sendable {
         let near = nearOnLeft ? left : right
         let far = nearOnLeft ? right : left
         let height = span * frameAspect
+        let farOffset: CGFloat = fartherFromNet ? (nearOnLeft ? 0.015 : -0.415) : (nearOnLeft ? -0.165 : -0.145)
+        let farWidth: CGFloat = fartherFromNet ? 0.40 : 0.31
         return [
             CGRect(x: near.x - span * (nearOnLeft ? 0.51 : 0.20), y: near.y - height * 0.31,
                    width: span * 0.71, height: height * 0.60),
-            CGRect(x: far.x - span * (nearOnLeft ? 0.165 : 0.145), y: far.y - height * 0.305,
-                   width: span * 0.31, height: height * 0.40),
+            CGRect(x: far.x + span * farOffset, y: far.y - height * 0.305,
+                   width: span * farWidth, height: height * 0.40),
         ]
     }
 
@@ -899,11 +909,13 @@ enum PointDetector {
         var result: [Rally] = []
         let playerBounds = softImpacts.isEmpty && openingServes.isEmpty && !visualStarts && !checkingShortRallies ? [] : layout.playerBounds
         let exchangeBounds = layout.exchangeBounds
+        let fartherExchangeBounds = checkingShortRallies ? [] : layout.fartherExchangeBounds
         for scope in scopes {
             let opening = openingServes.first { scope.start <= $0 && $0 < scope.end }
             var signals: [RallySignal] = []
             var movement: [PlayerMotion] = []
             var exchangeMotion: [PlayerMotion] = []
+            var fartherExchangeMotion: [PlayerMotion] = []
             var start = scope.start
             while start < scope.end {
                 try Task.checkCancellation()
@@ -913,9 +925,11 @@ enum PointDetector {
                                           end: min(scope.end, end + 1.6), search: layout.searchBounds,
                                           transform: transform, players: playerBounds,
                                           exchangePlayers: exchangeBounds,
+                                          fartherExchangePlayers: fartherExchangeBounds,
                                           trackBall: !exchangeBounds.isEmpty || !visualStarts || opening.map { start < $0 + 30 } == true)
                 movement += batch.movement.filter { start <= $0.time && $0.time < end }
                 exchangeMotion += batch.exchangeMotion.filter { start <= $0.time && $0.time < end }
+                fartherExchangeMotion += batch.fartherExchangeMotion.filter { start <= $0.time && $0.time < end }
                 let detected = combinedSignals(traces: batch.traces, flights: batch.flights, table: layout)
                 signals.append(contentsOf: detected.filter { start <= $0.time && $0.time < end })
                 elapsed += end - start
@@ -951,7 +965,7 @@ enum PointDetector {
                 detected = repairAdjacentAudioCuts(checked, scope: scope, signals: signals,
                                                     movement: movement, softImpacts: localImpacts)
             }
-            let accepted: [Rally]
+            let candidates: [Rally]
             var markedOpeningClips: [Rally] = []
             if checkingShortRallies, let opening {
                 let alreadyDetected = Set(detected.map(\.id))
@@ -960,11 +974,39 @@ enum PointDetector {
             }
             if let exchanges = recoverExchanges(in: scope, movement: exchangeMotion, signals: signals,
                                                 impacts: Array(localImpacts), detected: detected, keepShortEvidence: checkingShortRallies) {
-                accepted = exchanges
+                candidates = exchanges
             } else if !checkingShortRallies, let opening {
-                accepted = recoverMarkedOpening(detected, at: opening, scope: scope, signals: signals, movement: movement)
+                candidates = recoverMarkedOpening(detected, at: opening, scope: scope, signals: signals, movement: movement)
             } else {
-                accepted = detected
+                candidates = detected
+            }
+            let accepted: [Rally]
+            if checkingShortRallies {
+                accepted = candidates
+            } else {
+                let withServe = restoreServeStarts(candidates, scope: scope, signals: signals, movement: movement,
+                                                   softImpacts: localImpacts)
+                let split = splitExchangesAtReset(withServe, signals: signals, movement: fartherExchangeMotion)
+                let joined = joinInterruptedExchangeCuts(split, signals: signals, movement: movement)
+                let complete = recoverExchangeTails(joined, scope: scope, signals: signals, movement: movement)
+                let withoutRetrieval = discardRetrieval(complete, signals: signals, players: movement)
+                let checked = discardPreparationOnly(withoutRetrieval, signals: signals, players: movement)
+                let wider = recoverFartherExchanges(checked, scope: scope, movement: fartherExchangeMotion,
+                                                    players: movement, signals: signals, impacts: Array(localImpacts))
+                let combined = preserveSupportedExchanges(detected, alongside: wider, scope: scope,
+                                                          signals: signals, motion: fartherExchangeMotion,
+                                                          impacts: localImpacts)
+                let clear = combined.filter { !hasObstructedExchange($0, movement: movement) }
+                let covered = discardRetrieval(clear, signals: signals, players: movement)
+                let completed = if let opening {
+                    keepMarkedOpening(covered, at: opening, scope: scope, signals: signals,
+                                      players: movement, impacts: localImpacts)
+                } else {
+                    covered
+                }
+                let withLeadIns = restoreMotionLeadIns(completed, scope: scope, signals: signals, movement: movement)
+                let preparation = softPreparationIDs(in: withLeadIns, signals: signals, movement: exchangeMotion)
+                accepted = withLeadIns.filter { !preparation.contains($0.id) }
             }
             if checkingShortRallies {
                 var visible = accepted.filter {
@@ -994,6 +1036,67 @@ enum PointDetector {
             }
         }
         return result.sorted { $0.start < $1.start }
+    }
+
+    // A passer-by can activate both ends at different times as they cross the
+    // frame. Require activity at both ends during at least one contact.
+    static func hasObstructedExchange(_ clip: Rally, movement: [PlayerMotion]) -> Bool {
+        guard !clip.visualVerified, let finish = clip.motionEnd, !clip.detectedImpacts.isEmpty else { return false }
+        let local = localMovement(movement, from: clip.start, to: finish)
+        let nearSweep = local.count { $0.near >= 0.42 && $0.far <= 0.06 }
+        let farSweep = local.count { $0.far >= 0.38 && $0.near <= 0.035 }
+        guard nearSweep >= 5 || (nearSweep >= 2 && farSweep >= 3) else { return false }
+        return !clip.detectedImpacts.contains { time in
+            localMovement(movement, from: time - 0.20, to: time + 0.20).contains {
+                $0.near >= 0.035 && $0.far >= 0.078
+            }
+        }
+    }
+
+    // An isolated foreground movement can generate both a sound and false
+    // net crossings. Keep the candidate when subsequent play is corroborated.
+    private static func discardRetrieval(_ rallies: [Rally], signals: [RallySignal],
+                                         players: [PlayerMotion]) -> [Rally] {
+        rallies.filter { clip in
+            guard clip.softAudioRecovery == true, !clip.visualVerified,
+                  (2...4).contains(clip.impulseCount), let first = clip.detectedImpacts.first,
+                  !signals.contains(where: { clip.start <= $0.time && $0.time <= clip.end && $0.kind != .crossing }),
+                  localMovement(players, from: first - 0.24, to: first + 0.19).contains(where: {
+                      $0.near >= 0.26 && $0.far <= 0.018
+                  }) else { return true }
+            return clip.detectedImpacts.dropFirst().contains { hit in
+                localMovement(players, from: hit - 0.22, to: hit + 0.22).contains {
+                    $0.near >= 0.050 && $0.far >= 0.10
+                }
+            } || localMovement(players, from: first + 0.28, to: clip.end).contains {
+                $0.near >= 0.14 && $0.far >= 0.12
+            }
+        }
+    }
+
+    static func discardPreparationOnly(_ rallies: [Rally], signals: [RallySignal],
+                                       players: [PlayerMotion]) -> [Rally] {
+        rallies.enumerated().compactMap { index, clip in
+            guard clip.softAudioRecovery == true, clip.motionEnd == nil, !clip.visualVerified,
+                  (2...3).contains(clip.impulseCount), let first = clip.detectedImpacts.first,
+                  let last = clip.detectedImpacts.last, last - first <= 0.36, first - clip.start >= 2.4,
+                  rallies.indices.contains(index + 1) else { return clip }
+            let next = rallies[index + 1]
+            guard abs(next.start - clip.end) <= 0.11, next.impulseCount >= 3,
+                  !signals.contains(where: { cue in
+                      first - 0.50 <= cue.time && cue.time <= clip.end && cue.kind != .serve
+                  }) else { return clip }
+            let preparation = localMovement(players, from: first - 0.18, to: last + 0.22)
+            guard preparation.count >= 5, preparation.allSatisfy({ $0.near < 0.076 }),
+                  let nextContact = next.detectedImpacts.first,
+                  (0.9...2.5).contains(nextContact - next.start),
+                  signals.contains(where: { cue in
+                      cue.kind == .crossing && nextContact <= cue.time && cue.time <= min(next.end, nextContact + 1.7)
+                  }),
+                  localMovement(players, from: nextContact, to: nextContact + 1.2)
+                    .count(where: { $0.near >= 0.036 && $0.far >= 0.09 }) >= 6 else { return clip }
+            return nil
+        }
     }
 
     private static func shortRallyCandidates(in scope: AnalysisRange, opening: Double?, signals: [RallySignal],
@@ -1046,6 +1149,349 @@ enum PointDetector {
 
     private static func localMovement(_ samples: [PlayerMotion], from start: Double, to end: Double) -> ArraySlice<PlayerMotion> {
         samples[samples.firstIndex(atOrAfter: start, by: \.time)...].prefix { $0.time <= end }
+    }
+
+    // Motion-based recovery can find a later return even when the serve and
+    // first strokes were too quiet. Check the preceding gap after all sources
+    // of candidates have been combined.
+    static func restoreMotionLeadIns(_ rallies: [Rally], scope: AnalysisRange, signals: [RallySignal],
+                                     movement: [PlayerMotion]) -> [Rally] {
+        let ordered = signals.sorted { $0.time < $1.time }
+        return rallies.enumerated().map { index, clip in
+            let previousEnd = index > 0 ? rallies[index - 1].end : scope.start
+            guard !clip.visualVerified, clip.softAudioRecovery == true, let finish = clip.motionEnd,
+                  finish - clip.start >= 2.1, clip.start - previousEnd >= 3.2 else { return clip }
+            let floor = max(previousEnd + 0.25, clip.start - 2.8)
+            let cues = ordered[ordered.firstIndex(atOrAfter: floor, by: \.time)...]
+                .prefix { $0.time <= clip.start + 0.42 }
+            let crossings = cues.filter { $0.kind == .crossing && $0.fromSide != nil }
+            let supported = crossings.filter { pass in
+                !crossings.contains { abs($0.time - pass.time) < 0.115 && $0.fromSide != pass.fromSide } &&
+                    localMovement(movement, from: pass.time - 0.20, to: pass.time + 0.22)
+                        .count(where: { $0.near >= 0.036 && $0.far >= 0.082 }) >= 2
+            }
+            for first in supported {
+                let start = max(floor, first.time - 0.64)
+                guard clip.start - start >= 0.65,
+                      !cues.contains(where: { first.time < $0.time && $0.kind != .crossing }) else { continue }
+                let bridge = localMovement(movement, from: first.time, to: clip.start + 0.15)
+                let engaged = bridge.count { $0.near >= 0.035 && $0.far >= 0.075 }
+                guard bridge.count >= 8, engaged * 3 >= bridge.count * 2,
+                      !localMovement(movement, from: start, to: first.time + 0.25)
+                        .contains(where: { $0.near >= 0.22 && $0.far <= 0.025 }) else { continue }
+                let alternates = supported.contains { middle in
+                    (0.17...1.10).contains(middle.time - first.time) && middle.fromSide != first.fromSide &&
+                        supported.contains { last in
+                            (0.17...1.10).contains(last.time - middle.time) && last.fromSide == first.fromSide &&
+                                last.time >= clip.start - 1.02
+                        }
+                }
+                guard alternates else { continue }
+                var recovered = clip
+                recovered.start = start
+                return recovered
+            }
+            return clip
+        }
+    }
+
+    // Repeated sounds during a one-sided wait can resemble a short rally.
+    // Keep the next clearly tracked exchange and discard the preceding wait.
+    private static func softPreparationIDs(in rallies: [Rally], signals: [RallySignal],
+                                           movement: [PlayerMotion]) -> Set<UUID> {
+        let ordered = signals.sorted { $0.time < $1.time }
+        return Set(zip(rallies, rallies.dropFirst()).compactMap { clip, next -> UUID? in
+            guard clip.softAudioRecovery == true, !clip.visualVerified, clip.motionEnd == nil,
+                  (2...5).contains(clip.detectedImpacts.count), (1.4...6.5).contains(clip.duration),
+                  (0...2.25).contains(next.start - clip.end),
+                  hasTrackedServeAndReturn(next, signals: ordered) else { return nil }
+
+            let firstCue = ordered[ordered.firstIndex(atOrAfter: clip.start, by: \.time)...].first
+            if let firstCue, firstCue.time <= clip.end { return nil }
+            let contacts = clip.detectedImpacts.map { localMovement(movement, from: $0 - 0.18, to: $0 + 0.18) }
+            guard contacts.allSatisfy({ $0.count >= 3 }) else { return nil }
+            let farStill = contacts.allSatisfy { $0.allSatisfy { $0.far < 0.045 } }
+            let nearStill = contacts.allSatisfy { $0.allSatisfy { $0.near < 0.035 } }
+            let nearActive = contacts.contains { $0.contains { $0.near >= 0.055 } }
+            let farActive = contacts.contains { $0.contains { $0.far >= 0.065 } }
+            return (farStill && nearActive) || (nearStill && farActive) ? clip.id : nil
+        })
+    }
+
+    private static func hasTrackedServeAndReturn(_ rally: Rally, signals: [RallySignal]) -> Bool {
+        let local = signals[signals.firstIndex(atOrAfter: rally.start, by: \.time)...]
+            .prefix { $0.time <= rally.pointTime }
+        for serve in local where serve.kind == .serve {
+            guard let side = serve.fromSide,
+                  let flight = local.first(where: {
+                      $0.kind == .crossing && $0.fromSide == side && (0.08...1.1).contains($0.time - serve.time)
+                  }) else { continue }
+            if local.contains(where: {
+                $0.kind == .crossing && $0.fromSide == side.opposite && (0.19...1.6).contains($0.time - flight.time)
+            }) { return true }
+        }
+        return false
+    }
+
+    private static func recoverFartherExchanges(_ rallies: [Rally], scope: AnalysisRange,
+                                                movement: [PlayerMotion], players: [PlayerMotion], signals: [RallySignal],
+                                                impacts: [Double]) -> [Rally] {
+        guard let patches = recoverExchanges(in: scope, movement: movement, signals: signals,
+                                              impacts: impacts, detected: [], isolatedOnly: true) else { return rallies }
+        // A second region covers a far player who stands beyond the table edge.
+        // It supplements uncovered exchanges without replacing the main cuts.
+        var result = rallies
+        for patch in patches {
+            guard let finish = patch.motionEnd, patch.softAudioRecovery != true, patch.impulseCount > 0 else { continue }
+            let index = result.firstIndex { $0.start > finish } ?? result.count
+            let lower = index > 0 ? result[index - 1].end : scope.start
+            let upper = index < result.count ? result[index].start : scope.end
+            let start = max(lower, patch.start)
+            guard patch.start >= lower - 0.20, patch.end <= upper + 0.20,
+                  finish >= start + 1.35,
+                  localMovement(players, from: start, to: finish).count(where: {
+                      $0.near >= 0.045 && $0.far >= 0.07
+                  }) >= 6 else { continue }
+            var candidate = patch
+            candidate.start = start
+            candidate.end = min(upper, patch.end)
+            guard candidate.end >= finish else { continue }
+            candidate.softAudioRecovery = true
+            candidate.detectedImpacts = patch.detectedImpacts.filter { candidate.start <= $0 && $0 <= finish }
+            candidate.impulseCount = candidate.detectedImpacts.count
+            candidate.lastImpact = candidate.detectedImpacts.last
+            result.insert(candidate, at: index)
+        }
+        return recoverExchangesWithAlignedContacts(result, scope: scope, movement: movement, players: players,
+                                                    signals: signals, impacts: impacts)
+    }
+
+    private static func recoverExchangesWithAlignedContacts(_ rallies: [Rally], scope: AnalysisRange,
+                                                             movement: [PlayerMotion], players: [PlayerMotion],
+                                                             signals: [RallySignal], impacts: [Double]) -> [Rally] {
+        guard let patches = recoverExchanges(in: scope, movement: movement, signals: signals,
+                                              impacts: impacts, detected: rallies) else { return rallies }
+        var result = rallies
+        for patch in patches {
+            guard let finish = patch.motionEnd, patch.softAudioRecovery == true,
+                  (3.5...7.25).contains(patch.duration) else { continue }
+            let index = result.firstIndex { $0.start > finish } ?? result.count
+            let lower = index > 0 ? result[index - 1].end : scope.start
+            let upper = index < result.count ? result[index].start : scope.end
+            guard lower - 0.20 <= patch.start, patch.end <= upper + 0.20,
+                  hasAlignedContacts(patch.detectedImpacts, movement: movement, players: players) else { continue }
+            var candidate = patch
+            candidate.start = max(lower, patch.start)
+            candidate.end = min(upper, patch.end)
+            guard candidate.start < finish, finish < candidate.end else { continue }
+            candidate.included = false
+            result.insert(candidate, at: index)
+        }
+        return result
+    }
+
+    static func hasAlignedContacts(_ hits: [Double], movement: [PlayerMotion], players: [PlayerMotion]) -> Bool {
+        let aligned = hits.filter { time in
+            let tableEnds = localMovement(movement, from: time - 0.18, to: time + 0.18)
+            let playerEnds = localMovement(players, from: time - 0.18, to: time + 0.18)
+            return tableEnds.contains { $0.near >= 0.075 } && tableEnds.contains { $0.far >= 0.075 } &&
+                playerEnds.contains { $0.near >= 0.036 } && playerEnds.contains { $0.far >= 0.075 }
+        }
+        return zip(aligned, aligned.dropFirst()).contains { (0.36...1.90).contains($1 - $0) }
+    }
+
+    private static func preserveSupportedExchanges(_ detected: [Rally], alongside rallies: [Rally],
+                                                    scope: AnalysisRange, signals: [RallySignal],
+                                                    motion: [PlayerMotion], impacts: ArraySlice<Double>) -> [Rally] {
+        var result = rallies
+        for clip in detected {
+            guard let finish = clip.motionEnd, clip.softAudioRecovery == true,
+                  (2.0...7.5).contains(clip.duration) else { continue }
+            let index = result.firstIndex { $0.start > finish } ?? result.endIndex
+            let prior = index > 0 ? result[index - 1].end : scope.start
+            let next = index < result.count ? result[index].start : scope.end
+            guard clip.start >= prior - 0.12, clip.end <= next + 0.12,
+                  max(prior, clip.start) < finish, finish < min(next, clip.end) else { continue }
+            let local = localMovement(motion, from: clip.start, to: finish)
+            guard local.count(where: { $0.near >= 0.065 && $0.far >= 0.075 }) >= 8 else { continue }
+            let aligned = impacts.filter { time in
+                clip.start <= time && time <= finish + 0.1 &&
+                    localMovement(motion, from: time - 0.18, to: time + 0.18).contains {
+                        $0.near >= 0.075 && $0.far >= 0.075
+                    }
+            }
+            let contactPair = zip(aligned, aligned.dropFirst()).contains { (0.4...2.3).contains($1 - $0) }
+            let trackedServe = signals.contains { cue in
+                cue.kind == .serve && clip.start <= cue.time && cue.time < finish &&
+                    signals.contains { flight in
+                        flight.kind == .crossing && flight.fromSide == cue.fromSide &&
+                            (0.22...1.15).contains(flight.time - cue.time) && flight.time <= finish
+                    }
+            }
+            guard contactPair || trackedServe else { continue }
+            var candidate = clip
+            candidate.start = max(prior, clip.start)
+            candidate.end = min(next, clip.end)
+            candidate.included = false
+            result.insert(candidate, at: index)
+        }
+        return result
+    }
+
+    static func keepMarkedOpening(_ rallies: [Rally], at opening: Double, scope: AnalysisRange,
+                                          signals: [RallySignal], players: [PlayerMotion],
+                                          impacts: ArraySlice<Double>) -> [Rally] {
+        let firstCut = rallies.first?.start ?? scope.end
+        guard firstCut >= opening + 4.2 else { return rallies }
+        let limit = min(firstCut - 0.25, opening + 8.5)
+        let crossings = signals.filter { $0.kind == .crossing }.sorted { $0.time < $1.time }
+        for pass in crossings where opening + 0.2 <= pass.time && pass.time <= min(limit, opening + 5.5) {
+            let around = localMovement(players, from: pass.time - 0.22, to: pass.time + 0.48)
+            guard around.count(where: { $0.near >= 0.025 && $0.far >= 0.055 }) >= 3,
+                  impacts.contains(where: { pass.time - 0.45 <= $0 && $0 <= pass.time + 1.5 }) else { continue }
+            let after = localMovement(players, from: pass.time + 0.5, to: limit)
+            guard let idle = after.first(where: { sample in
+                let quiet = localMovement(players, from: sample.time, to: min(limit, sample.time + 0.62))
+                return quiet.count >= 7 && quiet.allSatisfy { $0.near < 0.035 || $0.far < 0.055 }
+            }), !crossings.contains(where: { idle.time - 0.24 <= $0.time && $0.time <= idle.time + 0.42 }) else { continue }
+            let start = max(scope.start, opening - 0.25)
+            let end = min(limit, idle.time + 0.52)
+            let hits = impacts.filter { start <= $0 && $0 <= idle.time }
+            let recovered = Rally(start: start, end: end, score: 0, impulseCount: hits.count,
+                                  isHighlightCandidate: false, included: false, lastImpact: hits.last,
+                                  detectedImpacts: hits, softAudioRecovery: true, reactionStart: idle.time,
+                                  motionEnd: idle.time)
+            return [recovered] + rallies
+        }
+        return rallies
+    }
+
+    static func recoverExchangeTails(_ rallies: [Rally], scope: AnalysisRange, signals: [RallySignal],
+                                     movement: [PlayerMotion]) -> [Rally] {
+        let ordered = signals.sorted { $0.time < $1.time }
+        return rallies.enumerated().map { index, rally in
+            let next = index + 1 < rallies.count ? rallies[index + 1].start : scope.end
+            let limit = min(next, rally.end + 2.7)
+            guard !rally.visualVerified, rally.motionEnd == nil,
+                  (2...3).contains(rally.impulseCount), limit - rally.end >= 1.4,
+                  ordered.contains(where: { rally.start <= $0.time && $0.time <= rally.end && $0.kind == .serve }) else { return rally }
+            let bridge = ordered[ordered.firstIndex(atOrAfter: rally.end - 0.70, by: \.time)...]
+                .prefix { $0.time < limit && $0.kind == .crossing }
+            let passes = bridge.filter { pass in
+                pass.fromSide != nil && !bridge.contains {
+                    abs($0.time - pass.time) < 0.10 && $0.fromSide != pass.fromSide
+                }
+            }
+            var latest: Double?
+            for middle in passes {
+                guard let before = passes.last(where: {
+                          (0.20...0.95).contains(middle.time - $0.time) && $0.fromSide != middle.fromSide
+                      }), before.time <= rally.end + 0.55,
+                      let after = passes.first(where: {
+                          (0.20...0.95).contains($0.time - middle.time) && $0.fromSide != middle.fromSide
+                      }), rally.end + 0.27 <= after.time,
+                      localMovement(movement, from: before.time - 0.10, to: after.time + 0.35)
+                          .count(where: { $0.near >= 0.041 && $0.far >= 0.078 }) >= 8 else { continue }
+                latest = max(latest ?? after.time, after.time)
+            }
+            guard let latest else { return rally }
+            let tail = passes.last { latest < $0.time && $0.time <= latest + 0.55 }?.time ?? latest
+            let finish = min(limit - 0.25, tail + 0.42)
+            guard finish > rally.end + 0.4 else { return rally }
+            var extended = rally
+            extended.end = min(limit, finish + 0.6)
+            extended.motionEnd = finish
+            extended.reactionStart = finish
+            extended.softAudioRecovery = true
+            return extended
+        }
+    }
+
+    static func joinInterruptedExchangeCuts(_ rallies: [Rally], signals: [RallySignal],
+                                                     movement: [PlayerMotion]) -> [Rally] {
+        guard !movement.isEmpty else { return rallies }
+        let ordered = signals.sorted { $0.time < $1.time }
+        var result: [Rally] = []
+        for second in rallies {
+            guard var first = result.last, !first.visualVerified, !second.visualVerified,
+                  first.motionEnd == nil, second.motionEnd == nil,
+                  first.impulseCount >= 2, second.impulseCount >= 2,
+                  (0.32...2.2).contains(second.start - first.end) else {
+                result.append(second)
+                continue
+            }
+            let inFirst = ordered[ordered.firstIndex(atOrAfter: first.start, by: \.time)...]
+                .prefix { $0.time <= first.end }
+            let bridge = ordered[ordered.firstIndex(atOrAfter: first.end - 0.15, by: \.time)...]
+                .prefix { $0.time <= min(second.pointTime - 0.15, second.start + 1.2) }
+            let crossings = Array(bridge.filter { $0.kind == .crossing && $0.fromSide != nil })
+            let cleanPasses = crossings.filter { pass in
+                !crossings.contains { abs($0.time - pass.time) < 0.10 && $0.fromSide != pass.fromSide }
+            }
+            let chain = zip(zip(cleanPasses, cleanPasses.dropFirst()), cleanPasses.dropFirst(2))
+            let continuous = chain.first { pair, c in
+                let (a, b) = pair
+                return a.fromSide != b.fromSide && b.fromSide != c.fromSide &&
+                    (0.20...0.95).contains(b.time - a.time) && (0.20...0.95).contains(c.time - b.time)
+            }
+            guard let continuous, inFirst.contains(where: { $0.kind == .serve }),
+                  bridge.allSatisfy({ $0.kind == .crossing }),
+                  localMovement(movement, from: first.end, to: continuous.1.time + 0.26)
+                      .count(where: { $0.near >= 0.036 && $0.far >= 0.083 }) >= 6 else {
+                result.append(second)
+                continue
+            }
+            first.end = second.end
+            first.lastImpact = second.lastImpact
+            first.detectedImpacts += second.detectedImpacts
+            first.impulseCount = first.detectedImpacts.count
+            first.softAudioRecovery = true
+            result[result.count - 1] = first
+        }
+        return result
+    }
+
+    static func splitExchangesAtReset(_ rallies: [Rally], signals: [RallySignal],
+                                              movement: [PlayerMotion]) -> [Rally] {
+        guard !movement.isEmpty else { return rallies }
+        let ordered = signals.sorted { $0.time < $1.time }
+        return rallies.flatMap { clip -> [Rally] in
+            guard !clip.visualVerified, clip.duration >= 8.5, clip.impulseCount >= 6 else { return [clip] }
+            let local = ordered[ordered.firstIndex(atOrAfter: clip.start, by: \.time)...]
+                .prefix { $0.time <= clip.end }
+            let passes = distinctTimes(Array(local), kind: .crossing, separation: 0.15)
+            for (earlier, later) in zip(passes, passes.dropFirst()) {
+                guard (2.55...4.6).contains(later - earlier), earlier >= clip.start + 2.6,
+                      later + 0.85 <= clip.end,
+                      local.contains(where: { $0.kind == .serve && $0.time <= earlier - 0.4 }),
+                      local.contains(where: { $0.kind == .finish && later < $0.time && $0.time <= later + 1.15 }) else { continue }
+                let pause = localMovement(movement, from: earlier + 0.66, to: later - 0.63)
+                guard pause.contains(where: { sample in
+                    let calm = localMovement(movement, from: sample.time, to: min(later - 0.5, sample.time + 0.42))
+                    return calm.count >= 5 && calm.allSatisfy { $0.near <= 0.078 }
+                }) else { continue }
+                let earlierEnd = earlier + 0.64
+                let laterStart = max(earlierEnd + 0.35, later - 1.8)
+                let firstHits = clip.detectedImpacts.filter { $0 <= earlierEnd }
+                let nextHits = clip.detectedImpacts.filter { $0 >= laterStart }
+                guard firstHits.count >= 3, nextHits.count >= 2 else { continue }
+                var first = clip
+                first.end = earlierEnd
+                first.motionEnd = earlier
+                first.reactionStart = earlier
+                first.detectedImpacts = firstHits
+                first.impulseCount = firstHits.count
+                first.lastImpact = firstHits.last
+                var next = clip
+                next.id = UUID()
+                next.start = laterStart
+                next.detectedImpacts = nextHits
+                next.impulseCount = nextHits.count
+                next.lastImpact = nextHits.last
+                return [first, next]
+            }
+            return [clip]
+        }
     }
 
     private static func recoverExchanges(in scope: AnalysisRange, movement: [PlayerMotion],
@@ -1556,6 +2002,138 @@ enum PointDetector {
                 later.lastImpact = later.detectedImpacts.last
                 result[i - 1] = earlier
                 result[i] = later
+                break
+            }
+        }
+        return result
+    }
+
+    // Sound-based cuts can start at a return, or at a loose ball after the point.
+    // Search the preceding gap for an exchange and a settled stance before it.
+    private static func restoreServeStarts(_ rallies: [Rally], scope: AnalysisRange,
+                                           signals: [RallySignal], movement: [PlayerMotion],
+                                           softImpacts: ArraySlice<Double>) -> [Rally] {
+        guard !movement.isEmpty else { return rallies }
+        let ordered = signals.sorted { $0.time < $1.time }
+        let passes = ordered.filter { $0.kind == .crossing && $0.fromSide != nil }
+        let sounds = Array(softImpacts)
+        func motion(_ start: Double, _ end: Double) -> ArraySlice<PlayerMotion> {
+            movement[movement.firstIndex(atOrAfter: start, by: \.time)...].prefix { $0.time <= end }
+        }
+        func stanceBefore(_ time: Double, floor: Double, window: Double,
+                          quietDuration: Double) -> Double? {
+            var quietStart: Double?
+            var lastQuiet: Double?
+            var found: Double?
+            for sample in motion(max(floor, time - window), time) {
+                if sample.near <= 0.038 {
+                    if lastQuiet.map({ sample.time - $0 > 0.18 }) ?? true { quietStart = sample.time }
+                    lastQuiet = sample.time
+                    if let quietStart, sample.time - quietStart >= quietDuration { found = quietStart }
+                } else {
+                    lastQuiet = nil
+                }
+            }
+            return found.map { max(floor, $0 - 0.08) }
+        }
+
+        var result = rallies
+        for i in result.indices {
+            let clip = result[i]
+            let floor = i == 0 ? scope.start : max(scope.start, result[i - 1].end)
+            guard !clip.visualVerified, clip.motionEnd == nil, (1...3).contains(clip.impulseCount),
+                  clip.start - floor >= 1.6 else { continue }
+            let before = passes[passes.firstIndex(atOrAfter: max(floor + 0.5, clip.start - 2.0), by: \.time)...]
+                .prefix { $0.time <= clip.start - 0.35 }
+
+            if clip.impulseCount == 1, let noise = clip.lastImpact,
+               motion(noise - 0.22, noise + 0.24).count(where: { $0.near > 0.11 && $0.far <= 0.06 }) >= 3,
+               let serve = ordered.last(where: { $0.kind == .serve && max(floor + 0.55, clip.start - 4.2) <= $0.time &&
+                   $0.time <= clip.start - 1.6 }),
+               before.contains(where: { serve.time <= $0.time && $0.time <= serve.time + 0.85 && $0.fromSide == serve.fromSide }) {
+                let hits = sounds.filter { serve.time + 0.3 <= $0 && $0 <= clip.start - 0.35 }
+                let supported = hits.filter { hit in
+                    motion(hit - 0.18, hit + 0.19).count { $0.near >= 0.075 && $0.far >= 0.11 } >= 3
+                }
+                if let first = supported.first, let last = supported.last, (0.32...1.55).contains(last - first),
+                   let reset = motion(last + 0.30, clip.start).first(where: { sample in
+                       let lull = motion(sample.time, sample.time + 0.26)
+                       return lull.count >= 4 && lull.allSatisfy { $0.near <= 0.025 }
+                   }), !ordered.contains(where: { $0.kind == .serve && serve.time < $0.time && $0.time <= clip.end }) {
+                    let start = stanceBefore(serve.time, floor: floor, window: 1.7, quietDuration: 0.30)
+                        ?? max(floor, serve.time - 1.65)
+                    result[i].start = start
+                    result[i].end = reset.time + 0.62
+                    result[i].motionEnd = reset.time
+                    result[i].reactionStart = reset.time
+                    result[i].softAudioRecovery = true
+                    result[i].lastImpact = last
+                    result[i].detectedImpacts = hits
+                    result[i].impulseCount = hits.count
+                    continue
+                }
+            }
+            for crossing in before.reversed() {
+                guard motion(crossing.time - 0.25, crossing.time + 0.25).contains(where: {
+                    $0.near >= 0.035 && $0.far >= 0.12
+                }) else { continue }
+                let from = sounds.firstIndex(atOrAfter: max(floor, crossing.time - 3.4), by: \.self)
+                let hits = Array(sounds[from...].prefix { $0 < crossing.time })
+                // A close pair just before an over-net flight can mark the serve.
+                if clip.impulseCount >= 2, let contact = hits.last, crossing.time - contact <= 0.33,
+                   hits.dropLast().last.map({ (0.19...0.42).contains(contact - $0) }) == true,
+                   !ordered[ordered.firstIndex(atOrAfter: crossing.time, by: \.time)...]
+                       .prefix(while: { $0.time <= clip.start }).contains(where: { $0.kind != .crossing }),
+                   motion(clip.start, min(clip.end, clip.start + 0.65)).count(where: {
+                       $0.near >= 0.035 && $0.far >= 0.12
+                   }) >= 3,
+                   let start = stanceBefore(contact, floor: floor, window: 1.55, quietDuration: 0.32),
+                   clip.start - start >= 0.8 {
+                    result[i].start = start
+                    break
+                }
+
+                // A visible flight through the cut can supply the cue when the
+                // corresponding hit is below the audio threshold.
+                if clip.impulseCount >= 2, hits.last.map({ crossing.time - $0 > 0.55 }) ?? true,
+                   (0.45...1.30).contains(clip.start - crossing.time),
+                   !ordered[ordered.firstIndex(atOrAfter: crossing.time, by: \.time)...]
+                       .prefix(while: { $0.time <= clip.start }).contains(where: { $0.kind != .crossing }),
+                   motion(crossing.time - 0.10, clip.start + 0.45).count(where: {
+                       $0.near >= 0.035 && $0.far >= 0.12
+                   }) >= 10,
+                   passes.contains(where: { clip.start <= $0.time && $0.time <= clip.end &&
+                       motion($0.time - 0.18, $0.time + 0.18).contains { $0.near >= 0.045 && $0.far >= 0.12 } }),
+                   let start = stanceBefore(crossing.time, floor: floor, window: 1.85, quietDuration: 0.32),
+                   clip.start - start >= 0.8 {
+                    result[i].start = start
+                    break
+                }
+
+                // A lone late sound can more closely match a pickup than an
+                // exchange. Use a separate preceding burst and a visible reset.
+                guard clip.impulseCount == 1, clip.start - floor >= 5.0, hits.count >= 4,
+                      let lastHit = hits.last, crossing.time - lastHit <= 1.25,
+                      clip.detectedImpacts.contains(where: { hit in
+                          motion(hit - 0.05, hit + 0.28).count(where: { $0.far <= 0.015 }) >= 3
+                      }), motion(hits[1], crossing.time).contains(where: { $0.near >= 0.13 && $0.far >= 0.16 }),
+                      let start = stanceBefore(hits[1], floor: floor, window: 0.9, quietDuration: 0.15),
+                      let reset = motion(crossing.time + 0.30, clip.start).first(where: { sample in
+                          let settled = motion(sample.time, sample.time + 0.24)
+                          return settled.count >= 3 && settled.allSatisfy { $0.near <= 0.038 }
+                      }), !passes[passes.firstIndex(atOrAfter: crossing.time + 0.18, by: \.time)...]
+                          .contains(where: { $0.time <= reset.time }) else { continue }
+                let finish = motion(crossing.time, reset.time).last(where: { $0.near > 0.038 })?.time ?? crossing.time
+                var recovered = clip
+                recovered.start = start
+                recovered.end = min(clip.start, finish + 0.70)
+                recovered.motionEnd = finish
+                recovered.reactionStart = finish
+                recovered.softAudioRecovery = true
+                recovered.detectedImpacts = hits
+                recovered.impulseCount = hits.count
+                recovered.lastImpact = lastHit
+                result[i] = recovered
                 break
             }
         }
@@ -2331,9 +2909,10 @@ enum PointDetector {
     private static func readVideo(
         _ asset: AVURLAsset, track: AVAssetTrack, start: Double, end: Double,
         search: CGRect, transform: DisplayTransform, players: [CGRect] = [],
-        exchangePlayers: [CGRect] = [], trackBall: Bool = true,
+        exchangePlayers: [CGRect] = [], fartherExchangePlayers: [CGRect] = [], trackBall: Bool = true,
         motionInterval: Double = PlayerMotion.interval, sampleSize: Int = 680, recoveryTable: TableLayout? = nil
-    ) throws -> (traces: [[BallSample]], flights: [[BallSample]], movement: [PlayerMotion], exchangeMotion: [PlayerMotion], transients: [[BallSample]], obstructions: [Double]) {
+    ) throws -> (traces: [[BallSample]], flights: [[BallSample]], movement: [PlayerMotion], exchangeMotion: [PlayerMotion],
+                 fartherExchangeMotion: [PlayerMotion], transients: [[BallSample]], obstructions: [Double]) {
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(
             start: CMTime(seconds: start, preferredTimescale: 60_000),
@@ -2375,12 +2954,14 @@ enum PointDetector {
         }
         let playerBounds = visibleBounds(for: players)
         let exchangeBounds = visibleBounds(for: exchangePlayers)
+        let fartherExchangeBounds = visibleBounds(for: fartherExchangePlayers)
         let nearIndex = players.count == 2 && players[0].height < players[1].height ? 1 : 0
         let background = transform.sourceBounds(for: CGRect(x: 0.08, y: 0.04, width: 0.84, height: 0.16))
         var motionFrame: GrayFrame?
         var motionTick = -1
         var movement: [PlayerMotion] = []
         var exchanges: [PlayerMotion] = []
+        var fartherExchanges: [PlayerMotion] = []
         while let frame = output.copyNextSampleBuffer() {
             try Task.checkCancellation()
             let time = frame.presentationTimeStamp.seconds
@@ -2401,7 +2982,7 @@ enum PointDetector {
                     older = previous
                 }
             }
-            if (!playerBounds.isEmpty || !exchangeBounds.isEmpty) && tick != motionTick {
+            if (!playerBounds.isEmpty || !exchangeBounds.isEmpty || !fartherExchangeBounds.isEmpty) && tick != motionTick {
                 if let motionFrame, tick == motionTick + 1,
                    gray.width == motionFrame.width, gray.height == motionFrame.height {
                     let jitter = gray.changedFraction(from: motionFrame, in: background)
@@ -2414,10 +2995,16 @@ enum PointDetector {
                             let far = gray.changedFraction(from: motionFrame, in: playerBounds[1 - nearIndex])
                             movement.append(PlayerMotion(time: time, near: near, far: far))
                         }
-                        if !exchangeBounds.isEmpty {
-                            let near = gray.changedFraction(from: motionFrame, in: exchangeBounds[0])
-                            let far = gray.changedFraction(from: motionFrame, in: exchangeBounds[1])
-                            exchanges.append(PlayerMotion(time: time, near: near, far: far))
+                        if let nearBounds = exchangeBounds.first ?? fartherExchangeBounds.first {
+                            let near = gray.changedFraction(from: motionFrame, in: nearBounds)
+                            if !exchangeBounds.isEmpty {
+                                let far = gray.changedFraction(from: motionFrame, in: exchangeBounds[1])
+                                exchanges.append(PlayerMotion(time: time, near: near, far: far))
+                            }
+                            if !fartherExchangeBounds.isEmpty {
+                                let far = gray.changedFraction(from: motionFrame, in: fartherExchangeBounds[1])
+                                fartherExchanges.append(PlayerMotion(time: time, near: near, far: far))
+                            }
                         }
                     }
                 }
@@ -2429,7 +3016,7 @@ enum PointDetector {
         }
         try Task.checkCancellation()
         guard reader.status == .completed else { throw reader.error ?? MediaError.cannotTrackVideo }
-        return (tracks.traces, flights.traces, movement, exchanges, transientTracks.traces, obstructions)
+        return (tracks.traces, flights.traces, movement, exchanges, fartherExchanges, transientTracks.traces, obstructions)
     }
 }
 

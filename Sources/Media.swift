@@ -63,6 +63,26 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var isBoundaryConfirmed: Bool { boundariesConfirmed == true }
     var keepsTimingOnAnalysis: Bool { timingEdited || isBoundaryConfirmed || !isAutomatic }
 
+    func repeatsReviewedExchange(_ reviewed: Rally) -> Bool {
+        guard reviewed.isBoundaryConfirmed else { return false }
+        let overlap = min(endWithoutReaction, reviewed.end) - max(start, reviewed.start)
+        let playLength = endWithoutReaction - start
+        guard overlap > 0.45 else { return false }
+        if abs(pointTime - reviewed.pointTime) <= 0.60,
+           overlap >= min(playLength, reviewed.duration) * 0.65 { return true }
+        guard !visualVerified else { return false }
+
+        // The inferred ending can drift into a reaction or a pickup. Compare
+        // the active part of the new cut with the interval the user reviewed.
+        if overlap >= playLength * 0.72, pointTime <= reviewed.end + 0.95 { return true }
+        guard overlap >= reviewed.duration * 0.75, pointTime <= reviewed.end + 2.0 else { return false }
+        let sharedContacts = reviewed.detectedImpacts.count { time in
+            reviewed.start <= time && time <= reviewed.end &&
+                detectedImpacts.contains { abs($0 - time) <= 0.17 }
+        }
+        return sharedContacts >= (pointTime <= reviewed.end + 1.6 ? 2 : 3)
+    }
+
     mutating func extendForReaction(to seconds: Double) {
         guard seconds.isFinite, seconds > end else { return }
         reactionStart = endWithoutReaction

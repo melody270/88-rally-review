@@ -923,7 +923,6 @@ struct MatchAnalysisPane: View {
         panel.allowedContentTypes = [format]
         panel.canCreateDirectories = true
         panel.nameFieldStringValue = "\(board.leftName)对\(board.rightName)-\(scope)复盘.\(format.preferredFilenameExtension ?? "html")".replacingOccurrences(of: "/", with: "／")
-        let html = report.document(board: board, scope: scope)
         panel.begin { result in
             guard result == .OK, let url = panel.url else { return }
             if format != .html {
@@ -934,7 +933,7 @@ struct MatchAnalysisPane: View {
                 return
             }
             do {
-                try html.write(to: url, atomically: true, encoding: .utf8)
+                try report.document(board: board, scope: scope).write(to: url, atomically: true, encoding: .utf8)
                 NSWorkspace.shared.open(url)
             } catch { NSApp.presentError(error) }
         }
@@ -1182,8 +1181,35 @@ private struct AnalysisBar: View {
     }
 }
 
+@MainActor
+private enum ReportBrand {
+    static let title = "88 复盘台"
+    static let icon = Bundle.main.url(forResource: "AppIcon", withExtension: "icns")
+        .flatMap { NSImage(contentsOf: $0) }
+
+    static let htmlLogo: String = {
+        let size = NSRect(x: 0, y: 0, width: 64, height: 64)
+        guard let image = icon?.bestRepresentation(for: size, context: nil, hints: nil) as? NSBitmapImageRep,
+              let png = image.representation(using: .png, properties: [:]) else { return "" }
+        return "<img class='report-logo' src='data:image/png;base64,\(png.base64EncodedString())' alt='' width='28' height='28'>"
+    }()
+
+    static func heading(iconSize: CGFloat) -> some View {
+        HStack(spacing: 7) {
+            if let icon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: iconSize, height: iconSize)
+                    .accessibilityHidden(true)
+            }
+            Text(title).bold()
+        }
+    }
+}
+
 extension MatchAnalysis {
-    func document(board: Scoreboard, scope: String) -> String {
+    @MainActor func document(board: Scoreboard, scope: String) -> String {
         func escape(_ text: String) -> String {
             text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
         }
@@ -1214,7 +1240,7 @@ extension MatchAnalysis {
         let matchScore = board.format.showsGames
             ? "<p>\(result.winsLabel)　\(playerTag(.left, points: result.wins.left)) \(playerTag(.right, points: result.wins.right))</p>" : ""
         let resultHeader = """
-        <div class="hero"><small>88 复盘台　／　\(escape(scope))技术报告</small><h1>比赛结果</h1><b>\(escape(result.status(board: board)))</b>\(matchScore)</div>
+        <div class="hero"><div class="report-brand">\(ReportBrand.htmlLogo)<small>\(ReportBrand.title)　／　\(escape(scope))技术报告</small></div><h1>比赛结果</h1><b>\(escape(result.status(board: board)))</b>\(matchScore)</div>
         <article class="results"><table><thead><tr><th scope='col'>各局比分</th><th scope='col'>\(playerTag(.left))</th><th scope='col'>\(playerTag(.right))</th><th scope='col'>状态</th></tr></thead><tbody>\(results)</tbody></table></article>
         """
         if points == 0 {
@@ -1332,6 +1358,8 @@ extension MatchAnalysis {
         <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>\(title) · \(scope)复盘</title>
         <style>*{box-sizing:border-box}body{margin:0;background:#edf1f4;color:#142d44;font:15px/1.6 -apple-system,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}main{max-width:1040px;margin:auto;padding:32px 22px}.hero{background:#112b45;color:white;border-top:4px solid #efbe58;border-radius:12px;padding:26px 32px}h1{font-size:clamp(26px,5vw,48px);line-height:1.25;margin:10px 0}h2{font-size:23px;margin:24px 0 6px}article{background:white;padding:20px;border:1px solid #d9e2e9;border-radius:12px;min-width:0}article h2,header h3{margin:0}header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:12px}small{color:#576c7c}.hero small{color:#dde7ef}h3{font-size:16px}h4{margin:12px 0 3px}svg{width:100%;display:block}svg text{font:12px sans-serif;fill:#506477}.row{font-size:13px}.row i{flex:1;height:7px;border-radius:6px;background:#eef1f4;overflow:hidden}.row em{display:block;background:#28567b;height:100%}.row em.gold{background:#ce982d}aside{background:#fff5da;padding:12px;margin-top:16px;border-radius:6px}@media(max-width:700px){.grid{grid-template-columns:1fr}main{padding:12px}}@media print{*{-webkit-print-color-adjust:exact}body{font-size:12px;background:white}.grid{grid-template-columns:1fr 1fr}main>h2:last-of-type{break-before:page}h4{margin-top:5px}article{padding:12px}main{padding:0}*{print-color-adjust:exact}article{break-inside:avoid}}</style>
         <style>
+        .report-brand { display:flex; align-items:center; gap:8px; }
+        .report-logo { display:block; flex:none; }
         .stage-chart { width:100%; font-size:12px; border-spacing:4px 5px; margin-bottom:12px; }
         .stage-chart th:first-child { text-align:left; }
         .stage-chart td { text-align:center; }
@@ -1631,7 +1659,11 @@ extension MatchAnalysis {
         var cards: [CGImage] = []
         for page in pages {
             let view = VStack(alignment:.leading,spacing:14) {
-                HStack { Text("88  复盘台"); Spacer(); Text((side == .left ? board.leftName : board.rightName) + " ／ 赛后复盘") }.font(.system(size:22,weight:.bold)).foregroundStyle(yellow)
+                HStack {
+                    ReportBrand.heading(iconSize: 28)
+                    Spacer()
+                    Text((side == .left ? board.leftName : board.rightName) + " ／ 赛后复盘")
+                }.font(.system(size:22,weight:.bold)).foregroundStyle(yellow)
                 Divider().overlay(yellow)
                 switch page {
                 case .result(let games):
@@ -1712,7 +1744,7 @@ extension MatchAnalysis {
         let gold = Color(red: 0.98, green: 0.77, blue: 0.28)
         let content = VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("88 复盘台").bold()
+                ReportBrand.heading(iconSize: 26)
                 Spacer()
                 Text(scope + " · 技术复盘")
             }

@@ -2179,6 +2179,7 @@ final class StudioModel: ObservableObject {
         let fresh = candidates.filter { candidate in
             !kept.contains { existing in
                 if existing.start <= candidate.pointTime && candidate.pointTime <= existing.end { return true }
+                if candidate.repeatsReviewedExchange(existing) { return true }
                 // A recovered clip can trail a reviewed point with unrelated sound.
                 // Keep the reviewed cut when the candidate covers nearly all of it.
                 guard candidate.softAudioRecovery == true, existing.isBoundaryConfirmed else { return false }
@@ -2982,17 +2983,6 @@ final class StudioModel: ObservableObject {
         }.prefix(2).map(\.key)
     }
 
-    func pointStrokeChoices(for rally: Rally, award: PointAward) -> [ReviewStroke] {
-        let player = pointReasonPlayer(for: award)
-        let won = award.winner == player
-        let choices = ReviewStroke.stages(won: won)
-        let turn = rally.serverOverride ?? rally.serveReceiveNote?.server ??
-            scoreboard.serviceTurns(in: rallies(in: reviewGame))[rally.id]?.player
-        guard let turn else { return choices }
-        let preferred: [ReviewStroke] = turn == player ? [.serve, .third, .later] : [.receive, .fourth, .later, .opponentServe]
-        return preferred.filter(choices.contains) + choices.filter { !preferred.contains($0) }
-    }
-
     func commonPointReasonPairs(for rally: Rally, award: PointAward) -> [StrokeReview] {
         let player = pointReasonPlayer(for: award)
         let won = award.winner == player
@@ -3391,14 +3381,31 @@ final class StudioModel: ObservableObject {
         let point: Double
 
         func matches(_ clip: Rally) -> Bool {
-            func overlaps(_ time: Double, _ trimmedEnd: Double) -> Bool {
-                abs(point - time) <= 0.45 &&
-                    min(end, trimmedEnd) - max(start, clip.start) >= (trimmedEnd - clip.start) * 0.70
+            let trimmedEnd = clip.endWithoutReaction
+            let overlap = min(end, trimmedEnd) - max(start, clip.start)
+            let difference = abs(point - clip.pointTime)
+            if difference <= 0.45 && overlap >= (trimmedEnd - clip.start) * 0.70 { return true }
+            if let originalPoint = clip.reconstruction?.originalAudioPoint,
+               let originalEnd = clip.reconstruction?.originalAudioEnd,
+               abs(point - originalPoint) <= 0.45,
+               min(end, originalEnd) - max(start, clip.start) >= (originalEnd - clip.start) * 0.70 {
+                return true
             }
-            if overlaps(clip.pointTime, clip.endWithoutReaction) { return true }
-            guard let original = clip.reconstruction?.originalAudioPoint,
-                  let previousEnd = clip.reconstruction?.originalAudioEnd else { return false }
-            return overlaps(original, previousEnd)
+
+            // Added lead-in must not revive a rejected sound-only cut. Match
+            // the old ending and its last contact, while allowing new visual evidence.
+            if clip.softAudioRecovery == true, !clip.visualVerified, clip.motionEnd == nil,
+               let last = clip.lastImpact, start <= last, last <= end,
+               difference <= 0.45, trimmedEnd <= end + 0.45,
+               overlap >= (end - start) * 0.85 {
+                return true
+            }
+
+            // A motion-only recheck can grow a previously rejected pickup
+            // around its old cut. An independent contact or trace stays eligible.
+            return clip.motionEnd != nil && !clip.visualVerified && clip.detectedImpacts.isEmpty &&
+                difference <= 1.5 && overlap >= (end - start) * 0.85 &&
+                clip.start >= start - 1.6 && trimmedEnd <= end + 1.6
         }
     }
 

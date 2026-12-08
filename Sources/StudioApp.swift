@@ -615,6 +615,14 @@ private struct StudioView: View {
                 Button("选择录像…") { importer = true }.buttonStyle(.borderedProminent)
                 Button("重新选择用途") { model.importMode = nil }.buttonStyle(.link)
             } else {
+                if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+                   let icon = NSImage(contentsOf: iconURL) {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 88, height: 88)
+                        .accessibilityHidden(true)
+                }
                 Text("这次想做什么？").font(.title.bold())
                 HStack(spacing: 16) {
                     taskCard(.highlights, "剪精彩视频", "挑出精彩回合，导出集锦", "scissors")
@@ -2615,7 +2623,7 @@ private struct StudioView: View {
         let needsReason = isReviewing && entry?.complete(won: won) != true
         let suggestion = isReviewing ? model.pointReasonSuggestion(for: rally) : nil
         let common = stage.map { model.commonPointReasons(for: $0, won: won) } ?? []
-        let strokes = model.pointStrokeChoices(for: rally, award: award)
+        let strokes = ReviewStroke.stages(won: won)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 if isReviewing, stage == nil { RallyReviewCue(.stroke) }
