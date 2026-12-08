@@ -307,11 +307,35 @@ struct PlayerProfile: Equatable, Codable, Sendable {
     var rating = ""
 }
 
+struct CoverageFinding: Identifiable, Equatable, Codable, Sendable {
+    enum Kind: String, Codable, Sendable {
+        case opening = "开局疑似漏球"
+        case gap = "空档可能漏球"
+        case recovered = "画面发现疑似漏球"
+        case preparation = "疑似只有发球准备"
+        case restart = "疑似连着两个球"
+        case overlap = "疑似重复"
+        case boundary = "片段跨局"
+    }
+    let kind: Kind
+    let range: AnalysisRange
+    var rally: UUID? = nil
+    var split: Double? = nil
+    var shortRally = false
+    var id: String { "\(kind.rawValue)-\(rally?.uuidString ?? String(range.start))" }
+
+    var label: String {
+        if kind == .preparation { return "发球片段待核对" }
+        return shortRally ? "疑似短回合" : kind.rawValue
+    }
+}
+
 struct GameMark: Identifiable, Equatable, Codable, Sendable {
     let start: Double
     var expected: GamePoints?
     var openingServeTime: Double?
     var openingServer: MatchSide?
+    var reviewedCoverage: [CoverageFinding]?
     var id: Double { start }
 }
 
@@ -386,6 +410,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
     private(set) var awards: [PointAward] = []
     private var nonPoints: [UUID: Double] = [:]
     private var noServeSegments: Set<UUID>?
+    private var serviceLets: Set<UUID>?
 
     init(format: MatchFormat = .singleGame, onlyConfirmedPoints: Bool = false) {
         if onlyConfirmedPoints { position = .topCenter }
@@ -533,6 +558,14 @@ struct Scoreboard: Equatable, Codable, Sendable {
         noServeSegments?.contains(rally.id) == true
     }
 
+    func isServiceLet(_ rally: Rally) -> Bool { serviceLets?.contains(rally.id) == true }
+
+    mutating func markServiceLet(_ rally: Rally) {
+        setNonPoint(rally, ignored: true)
+        if serviceLets == nil { serviceLets = [] }
+        serviceLets?.insert(rally.id)
+    }
+
     func recordedTechnique(for rally: Rally, won: Bool) -> StrokeReview? {
         guard rally.isBoundaryConfirmed, !rally.excludedAsDuplicate, !isNonPoint(rally),
               let award = award(for: rally), !award.automatic else { return nil }
@@ -597,6 +630,8 @@ struct Scoreboard: Equatable, Codable, Sendable {
     }
 
     mutating func setNonPoint(_ rally: Rally, ignored: Bool, noServe: Bool = false) {
+        serviceLets?.remove(rally.id)
+        if serviceLets?.isEmpty == true { serviceLets = nil }
         if ignored {
             if let award = award(for: rally) { removeAward(award.id) }
             nonPoints[rally.id] = rally.pointTime

@@ -2088,12 +2088,14 @@ private struct StudioView: View {
             suggestion.map { name($0) + "（建议）" }) ?? "待判分"
         let selected = model.selectedID == rally.id
         let step = model.reviewStep(for: rally)
-        let status = step.title(for: rally, noServe: noServe)
+        let serviceLet = board.isServiceLet(rally)
+        let status = serviceLet ? "发球擦网重发 · 不计分" : step.title(for: rally, noServe: noServe)
         let mark = rally.markDescription.isEmpty ? "" : " · " + rally.markDescription
         let unclear = board.sourceRegion != nil && board.sourceUnclear?.contains(rally.id) == true && !board.isConfirmed(rally)
         let symbol = noServe ? "film" : needsReview || unclear ? "exclamationmark.triangle" : (model.needsReview(rally) ? nil : "checkmark")
         let note: String
-        if board.isNonPoint(rally) { note = noServe ? "无发球" : "不计分" }
+        if serviceLet { note = "擦网重发" }
+        else if board.isNonPoint(rally) { note = noServe ? "无发球" : "不计分" }
         else if unclear { note = "比分变化未匹配 · 待核对" }
         else if let award, !award.automatic {
             let player = model.pointReasonPlayer(for: award)
@@ -2470,7 +2472,9 @@ private struct StudioView: View {
                 }
             case .nonPoint:
                 HStack {
-                    Label(noServe ? "无发球 · 不计分" : "此片段不计分",
+                    let title = model.scoreboard.isServiceLet(rally) ? "发球擦网重发 · 不计分" :
+                        (noServe ? "无发球 · 不计分" : "此片段不计分")
+                    Label(title,
                           systemImage: noServe ? "film" : "minus.circle")
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
@@ -4370,10 +4374,9 @@ private struct CoverageReviewPane: View {
             } else {
                 summary
             }
-            Spacer(minLength: 0)
         }
         .padding(12)
-        .frame(maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(PanelStyle())
         .onChange(of: session.index, initial: true) { preview() }
         .onChange(of: session.summary) { preview() }
@@ -4387,34 +4390,50 @@ private struct CoverageReviewPane: View {
                 Text("\(session.index + 1) / \(session.findings.count)").monospacedDigit().foregroundStyle(steel)
             }
             Text(formattedRange(finding)).font(.caption.monospacedDigit()).foregroundStyle(steel)
-            if session.decisions[finding.id] != nil {
-                Label("已暂存", systemImage: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(accent)
+            if let decision = session.decisions[finding.id],
+               let title = model.coverageRepairLabel(finding, choice: decision.choice) {
+                Label("已暂存 · " + title, systemImage: "checkmark")
+                    .font(.caption.weight(.semibold)).foregroundStyle(accent)
             }
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
+                Button { preview() } label: {
+                    Label("重播", systemImage: "play.fill")
+                }
+                Button("慢放 0.5×") { preview(rate: 0.5) }
+                Button(finding.range.duration > 9 && finding.rally == nil ? "看整个空档" : "看前后") {
+                    model.previewCoverage(finding, in: session.game, context: true)
+                }
+            }
+            if let label = model.coverageRepairLabel(finding, choice: .keep) {
+                Button { stage(.keep, finding: finding) } label: {
+                    Label(label, systemImage: "checkmark")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(RallyReviewButtonStyle(emphasized: true))
+            }
+            HStack(spacing: 6) {
+                if let label = model.coverageRepairLabel(finding, choice: .serviceLet) {
+                    Button { stage(.serviceLet, finding: finding) } label: {
+                        Label(label, systemImage: "arrow.counterclockwise")
+                    }
+                    .help("片段里只有擦网重发时使用。保留片段和发球人，不计分。")
+                }
+                if let label = model.coverageRepairLabel(finding) {
+                    if finding.kind == .preparation {
+                        Button(label, role: .destructive) { stage(.suggested, finding: finding) }
+                    } else {
+                        Button(label) { stage(.suggested, finding: finding) }
+                    }
+                }
+            }
+            Divider()
+            HStack {
                 Button { session.index -= 1 } label: {
                     Label("上一处", systemImage: "chevron.left")
                 }
                 .disabled(session.index == 0)
-                Button { preview() } label: {
-                    Label("重播", systemImage: "play.fill")
-                }
-                if finding.range.duration > 9 && (finding.kind == .gap || finding.kind == .opening) {
-                    Button("看整个空档") { model.previewCoverage(finding, in: session.game) }
-                }
-            }
-            if let label = model.coverageRepairLabel(finding) {
-                Button {
-                    session.decisions[finding.id] = CoverageRepair(finding: finding, game: session.game.id, position: model.position)
-                    session.index += 1
-                } label: {
-                    Label("暂存" + label, systemImage: "checkmark").frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(RallyReviewButtonStyle(guidance: true))
-            }
-            HStack {
-                Button(session.decisions[finding.id] == nil ? "略过" : "取消暂存并略过") {
-                    session.decisions.removeValue(forKey: finding.id)
-                    session.index += 1
+                Button(session.decisions[finding.id] == nil ? "稍后核对" : "取消暂存") {
+                    if session.decisions.removeValue(forKey: finding.id) == nil { session.index += 1 }
                 }
                 Spacer(minLength: 3)
                 Button("查看暂存 \(session.decisions.count) 项") { session.summary = true }
@@ -4423,6 +4442,12 @@ private struct CoverageReviewPane: View {
         }
         .controlSize(.small)
         .disabled(model.operation != nil || !model.playbackReady)
+    }
+
+    private func stage(_ choice: CoverageRepair.Choice, finding: CoverageFinding) {
+        session.decisions[finding.id] = CoverageRepair(finding: finding, game: session.game.id,
+                                                       position: model.position, choice: choice)
+        session.index += 1
     }
 
     private var summary: some View {
@@ -4439,7 +4464,7 @@ private struct CoverageReviewPane: View {
                                 session.summary = false
                             } label: {
                                 HStack {
-                                    Text(model.coverageRepairLabel(decision.finding) ?? decision.finding.label)
+                                    Text(model.coverageRepairLabel(decision.finding, choice: decision.choice) ?? decision.finding.label)
                                     Spacer(minLength: 3)
                                     Text(formattedRange(decision.finding)).font(.caption2.monospacedDigit())
                                     Image(systemName: "chevron.right").font(.caption2)
@@ -4479,9 +4504,9 @@ private struct CoverageReviewPane: View {
             formatTime(model.navigationOffset(at: finding.range.end))
     }
 
-    private func preview() {
+    private func preview(rate: Float? = nil) {
         guard let finding = session.current, !session.summary else { model.pausePlayback(); return }
-        model.previewCoverage(finding, in: session.game, focused: true)
+        model.previewCoverage(finding, in: session.game, focused: true, rate: rate)
     }
 }
 
@@ -4617,6 +4642,12 @@ private struct GameAuditPanel: View {
             }
             .disabled(!model.playbackReady || model.operation != nil)
             Menu {
+                if let title = model.coverageRepairLabel(finding, choice: .keep) {
+                    Button(title) { model.repairCoverage(finding, in: game, choice: .keep) }
+                }
+                if let title = model.coverageRepairLabel(finding, choice: .serviceLet) {
+                    Button(title) { model.repairCoverage(finding, in: game, choice: .serviceLet) }
+                }
                 if let label {
                     Button(label) { model.repairCoverage(finding, in: game) }
                 }

@@ -136,30 +136,12 @@ struct GameAudit {
     let gaps: [AnalysisRange]
 }
 
-struct CoverageFinding: Identifiable, Equatable {
-    enum Kind: String {
-        case opening = "开局疑似漏球"
-        case gap = "空档可能漏球"
-        case recovered = "画面发现疑似漏球"
-        case preparation = "疑似只有发球准备"
-        case restart = "疑似连着两个球"
-        case overlap = "疑似重复"
-        case boundary = "片段跨局"
-    }
-    let kind: Kind
-    let range: AnalysisRange
-    var rally: UUID? = nil
-    var split: Double? = nil
-    var shortRally = false
-    var id: String { "\(kind.rawValue)-\(rally?.uuidString ?? String(range.start))" }
-
-    var label: String { shortRally ? "疑似短回合" : kind.rawValue }
-}
-
 struct CoverageRepair: Equatable {
+    enum Choice: Equatable { case suggested, keep, serviceLet }
     let finding: CoverageFinding
     let game: Double
     let position: Double
+    var choice: Choice = .suggested
 }
 
 enum RallyReviewStep: String {
@@ -940,16 +922,20 @@ final class StudioModel: ObservableObject {
         advanceIfReviewed(rally)
     }
 
-    func openingCoverageGap(for game: GameMark) -> AnalysisRange? {
+    func openingCoverageGap(for game: GameMark, includingReviewed: Bool = false) -> AnalysisRange? {
         let spans = selectedSpans(for: game)
         guard let span = spans.first(where: { $0.end > (game.openingServeTime ?? $0.start) }) else { return nil }
         let start = max(span.start, game.openingServeTime ?? span.start)
         let clips = rallies(in: game).filter {
-            !$0.excludedAsDuplicate && !scoreboard.isNonPoint($0) && $0.end > start && $0.start < span.end
+            !$0.excludedAsDuplicate && (!scoreboard.isNonPoint($0) || scoreboard.isServiceLet($0)) &&
+                $0.end > start && $0.start < span.end
         }
         let end = min(span.end, clips.map(\.start).min() ?? span.end)
         let minimum = game.openingServeTime == nil ? 4.0 : 2.5
-        return end - start >= minimum ? AnalysisRange(start: start, end: end) : nil
+        guard end - start >= minimum else { return nil }
+        let range = AnalysisRange(start: start, end: end)
+        let finding = CoverageFinding(kind: .opening, range: range)
+        return includingReviewed || !reviewedCoverage(in: game).contains(finding) ? range : nil
     }
 
     var offersOpeningCheck: Bool {
@@ -978,6 +964,7 @@ final class StudioModel: ObservableObject {
     func audit(for game: GameMark) -> GameAudit {
         let clips = rallies(in: game)
         let active = clips.filter { !scoreboard.isNonPoint($0) }
+        let coverage = clips.filter { !$0.excludedAsDuplicate && (!scoreboard.isNonPoint($0) || scoreboard.isServiceLet($0)) }
         let range = gameRange(game)
         let pending = active.filter { reviewStep(for: $0) == .winner }
         let pendingLoss = active.filter { reviewStep(for: $0) == .lossStage }
@@ -1006,7 +993,7 @@ final class StudioModel: ObservableObject {
         let gaps = scopes.flatMap { scope -> [AnalysisRange] in
             var result: [AnalysisRange] = []
             var cursor = scope.start
-            for clip in active where clip.start < scope.end && clip.end > scope.start {
+            for clip in coverage where clip.start < scope.end && clip.end > scope.start {
                 if clip.start - cursor >= (cursor == scope.start ? 4 : GameAudit.longGapSeconds) {
                     result.append(AnalysisRange(start: cursor, end: clip.start))
                 }
@@ -1021,7 +1008,7 @@ final class StudioModel: ObservableObject {
     }
 
     func coverageFindings(for game: GameMark, audit: GameAudit) -> [CoverageFinding] {
-        let opening = openingCoverageGap(for: game)
+        let opening = openingCoverageGap(for: game, includingReviewed: true)
         let gaps = audit.gaps.filter { gap in opening.map { min($0.end, gap.end) <= max($0.start, gap.start) } ?? true }
         let gapsToCheck = coverageScanRanges(for: game)
         let recovered = (coverageCandidates[game.id] ?? []).filter { clip in
@@ -1049,7 +1036,13 @@ final class StudioModel: ObservableObject {
         }
         result += audit.duplicates.map { CoverageFinding(kind: .overlap, range: AnalysisRange(start: $0.start, end: $0.end), rally: $0.id) }
         result += audit.crossingBoundary.map { CoverageFinding(kind: .boundary, range: AnalysisRange(start: $0.start, end: $0.end), rally: $0.id) }
-        return result.sorted { $0.range.start == $1.range.start ? $0.kind.rawValue < $1.kind.rawValue : $0.range.start < $1.range.start }
+        let reviewed = reviewedCoverage(in: game)
+        return result.filter { !reviewed.contains($0) }
+            .sorted { $0.range.start == $1.range.start ? $0.kind.rawValue < $1.kind.rawValue : $0.range.start < $1.range.start }
+    }
+
+    private func reviewedCoverage(in game: GameMark) -> [CoverageFinding] {
+        scoreboard.games.first(where: { $0.id == game.id })?.reviewedCoverage ?? []
     }
 
     private func coverageScanRanges(for game: GameMark) -> [AnalysisRange] {
@@ -1090,7 +1083,8 @@ final class StudioModel: ObservableObject {
             !scoreboard.isConfirmed(rally) && !scoreboard.isNonPoint(rally)
     }
 
-    func previewCoverage(_ finding: CoverageFinding, in game: GameMark, focused: Bool = false) {
+    func previewCoverage(_ finding: CoverageFinding, in game: GameMark, focused: Bool = false,
+                         context: Bool = false, rate: Float? = nil) {
         guard operation == nil, playbackReady else { return }
         showReviewGame(game.id)
         editorPane = .rallies
@@ -1098,17 +1092,32 @@ final class StudioModel: ObservableObject {
         if let rally = rallies.first(where: { $0.id == finding.rally }) {
             locate(rally, at: finding.split ?? rally.start)
         } else { selectedID = nil }
-        let start = finding.split.map { $0 - 3 } ?? (finding.range.start - 0.9)
-        let end = finding.split.map { $0 + 3 } ?? (finding.range.end + 0.9)
+        let padding = context ? 3.0 : 0.9
+        let start = (context ? nil : finding.split).map { $0 - 3 } ?? (finding.range.start - padding)
+        let end = (context ? nil : finding.split).map { $0 + 3 } ?? (finding.range.end + padding)
         let previewEnd = focused && finding.split == nil ? min(end, start + 9) : end
-        playPreview(from: max(scope.start, start), to: min(scope.end, previewEnd))
+        playPreview(from: max(scope.start, start), to: min(scope.end, previewEnd), rate: rate)
     }
 
-    func repairCoverage(_ finding: CoverageFinding, in game: GameMark) {
-        applyCoverageRepairs([CoverageRepair(finding: finding, game: game.id, position: position)])
+    func repairCoverage(_ finding: CoverageFinding, in game: GameMark, choice: CoverageRepair.Choice = .suggested) {
+        applyCoverageRepairs([CoverageRepair(finding: finding, game: game.id, position: position, choice: choice)])
     }
 
-    func coverageRepairLabel(_ finding: CoverageFinding) -> String? {
+    func coverageRepairLabel(_ finding: CoverageFinding, choice: CoverageRepair.Choice = .suggested) -> String? {
+        switch choice {
+        case .keep:
+            switch finding.kind {
+            case .opening, .gap, .recovered: return "确认无需补球"
+            case .preparation, .restart: return "确认保留回合"
+            case .overlap, .boundary: return "保留现有剪点"
+            }
+        case .serviceLet:
+            guard finding.kind == .preparation,
+                  let clip = rallies.first(where: { $0.id == finding.rally }),
+                  canRepairCoverage(clip) else { return nil }
+            return "发球擦网重发"
+        case .suggested: break
+        }
         switch finding.kind {
         case .recovered: return "补入回合"
         case .opening, .gap: return "从播放点补球"
@@ -1134,10 +1143,39 @@ final class StudioModel: ObservableObject {
         var board = scoreboard
         var exclusions = rejectedRallies
         var treated: Set<UUID> = []
+        var handled: Set<String> = []
         var firstChange: Rally?
         var applied = 0
-        for decision in decisions where valid[decision.game]?.contains(decision.finding) == true {
+        // A deliberate decision to keep a clip takes precedence over another finding's suggested edit.
+        let ordered = decisions.filter { $0.choice == .serviceLet } + decisions.filter { $0.choice == .keep } +
+            decisions.filter { $0.choice == .suggested }
+        for decision in ordered where valid[decision.game]?.contains(decision.finding) == true {
             let finding = decision.finding
+            guard handled.insert(finding.id).inserted else { continue }
+            if decision.choice != .suggested {
+                guard let gameIndex = board.games.firstIndex(where: { $0.id == decision.game }),
+                      coverageRepairLabel(finding, choice: decision.choice) != nil else { continue }
+                if let id = finding.rally {
+                    guard let index = updated.firstIndex(where: { $0.id == id }), !treated.contains(id),
+                          !updated[index].excludedAsDuplicate else { continue }
+                    let clip = updated[index]
+                    if decision.choice == .serviceLet {
+                        guard canRepairCoverage(clip) else { continue }
+                        updated[index].boundariesConfirmed = true
+                        board.markServiceLet(clip)
+                    } else if finding.kind == .preparation || finding.kind == .restart {
+                        updated[index].boundariesConfirmed = true
+                        if needsRallyConfirmation(clip), clipMode == .allRallies { updated[index].included = true }
+                    }
+                    firstChange = firstChange ?? updated[index]
+                    treated.insert(id)
+                }
+                if decision.choice == .keep {
+                    board.games[gameIndex].reviewedCoverage = (board.games[gameIndex].reviewedCoverage ?? []) + [finding]
+                }
+                applied += 1
+                continue
+            }
             switch finding.kind {
             case .opening, .gap, .recovered:
                 let gap = finding.range
@@ -2220,14 +2258,14 @@ final class StudioModel: ObservableObject {
         beginPreview(from: rally.start, to: rally.end)
     }
 
-    func playPreview(from start: Double, to end: Double, continueRanges: Bool = false) {
+    func playPreview(from start: Double, to end: Double, continueRanges: Bool = false, rate: Float? = nil) {
         guard playbackReady else { return }
         pausePlayback()
         continuingThroughRanges = continueRanges
-        beginPreview(from: start, to: end)
+        beginPreview(from: start, to: end, rate: rate)
     }
 
-    private func beginPreview(from start: Double, to end: Double) {
+    private func beginPreview(from start: Double, to end: Double, rate: Float? = nil) {
         let request = UUID()
         previewRequest = request
         player.seek(to: time(start), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] success in
@@ -2239,7 +2277,7 @@ final class StudioModel: ObservableObject {
                 if self.usesSelectionClock || self.isPreviewingRallies {
                     self.player.currentItem?.forwardPlaybackEndTime = self.time(end)
                 }
-                self.player.play()
+                if let rate { self.player.rate = rate } else { self.player.play() }
             }
         }
     }
