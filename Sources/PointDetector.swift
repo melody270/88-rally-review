@@ -902,7 +902,8 @@ enum PointDetector {
                 let combined = preserveSupportedExchanges(detected, alongside: wider, scope: scope,
                                                           signals: signals, motion: fartherExchangeMotion,
                                                           impacts: localImpacts)
-                let covered = discardRetrieval(combined, signals: signals, players: movement)
+                let clear = combined.filter { !hasObstructedExchange($0, movement: movement) }
+                let covered = discardRetrieval(clear, signals: signals, players: movement)
                 if let opening {
                     accepted = keepMarkedOpening(covered, at: opening, scope: scope, signals: signals,
                                                  players: movement, impacts: localImpacts)
@@ -938,6 +939,21 @@ enum PointDetector {
             }
         }
         return result.sorted { $0.start < $1.start }
+    }
+
+    // A passer-by can activate both ends at different times as they cross the
+    // frame. Require activity at both ends during at least one contact.
+    static func hasObstructedExchange(_ clip: Rally, movement: [PlayerMotion]) -> Bool {
+        guard !clip.visualVerified, let finish = clip.motionEnd, !clip.detectedImpacts.isEmpty else { return false }
+        let local = localMovement(movement, from: clip.start, to: finish)
+        let nearSweep = local.count { $0.near >= 0.42 && $0.far <= 0.06 }
+        let farSweep = local.count { $0.far >= 0.38 && $0.near <= 0.035 }
+        guard nearSweep >= 5 || (nearSweep >= 2 && farSweep >= 3) else { return false }
+        return !clip.detectedImpacts.contains { time in
+            localMovement(movement, from: time - 0.20, to: time + 0.20).contains {
+                $0.near >= 0.035 && $0.far >= 0.078
+            }
+        }
     }
 
     // An isolated foreground movement can generate both a sound and false

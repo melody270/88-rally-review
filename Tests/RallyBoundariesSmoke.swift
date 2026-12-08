@@ -8,6 +8,7 @@ struct RallyBoundariesSmoke {
         checkSilentContinuation()
         checkSeparateServes()
         checkPreparation()
+        checkForegroundObstruction()
         checkAlignedContacts()
         checkReviewedExchange()
         print("PASS: marked openings, continuous play, separate serves, preparation, aligned contacts, and reviewed exchanges")
@@ -114,6 +115,19 @@ struct RallyBoundariesSmoke {
         precondition(!newServe.repeatsReviewedExchange(reviewed))
         reviewed.boundariesConfirmed = false
         precondition(!repeated.repeatsReviewedExchange(reviewed))
+    }
+
+    private static func checkForegroundObstruction() {
+        var clip = rally(1, 7, hits: [2.3, 3.15])
+        clip.motionEnd = 6
+        let motion = samples(upTo: 7) { time in
+            (1.15...1.65).contains(time) ? (0.52, 0.01) : (0.015, 0.12)
+        }
+        precondition(PointDetector.hasObstructedExchange(clip, movement: motion))
+        let corroborated = motion.map { sample in
+            abs(sample.time - 2.3) > 0.12 ? sample : PlayerMotion(time: sample.time, near: 0.07, far: 0.12)
+        }
+        precondition(!PointDetector.hasObstructedExchange(clip, movement: corroborated))
     }
 
     private static func samples(upTo end: Double, levels: (Double) -> (Double, Double)) -> [PlayerMotion] {
