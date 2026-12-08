@@ -9,7 +9,7 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var start: Double
     var end: Double
     let score: Double
-    let impulseCount: Int
+    var impulseCount: Int
     var isHighlightCandidate = true
     var highlightReview: Bool?
     var starRating: Int?

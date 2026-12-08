@@ -1225,6 +1225,27 @@ enum PointDetector {
         }
 
         let crossings = signals.filter { $0.kind == .crossing }.sorted { $0.time < $1.time }
+        func withoutIsolatedPreparation(_ clip: Rally) -> Rally {
+            let hits = clip.detectedImpacts
+            guard clip.softAudioRecovery == true, !clip.visualVerified, clip.motionEnd == nil,
+                  hits.count >= 4, hits[1] - hits[0] >= 2.8,
+                  (0.40...1.6).contains(hits[3] - hits[1]) else { return clip }
+            // An isolated tap before the exchange can come from returning the ball.
+            let earlyPlay = signals.contains {
+                clip.start <= $0.time && $0.time <= hits[0] + 0.8 && $0.kind != .crossing
+            }
+            let laterCrossings = crossings[crossings.firstIndex(atOrAfter: hits[1] - 0.14, by: \.time)...]
+                .prefix { $0.time <= hits[3] + 0.35 }
+            let engagedHits = hits[1...3].count { hit in
+                motion(hit - 0.22, hit + 0.22).count(where: bothActive) >= 2
+            }
+            guard !earlyPlay, !laterCrossings.isEmpty || engagedHits >= 2 else { return clip }
+            var trimmed = clip
+            trimmed.start = max(clip.start, hits[1] - 1.15)
+            trimmed.detectedImpacts.removeFirst()
+            trimmed.impulseCount = trimmed.detectedImpacts.count
+            return trimmed
+        }
         var checked: [Rally] = rallies.enumerated().compactMap { index, clip in
             if clip.impulseCount == 0, clip.softAudioRecovery == true, !clip.visualVerified, index > 0,
                abs(clip.start - rallies[index - 1].end) < 0.08 {
@@ -1307,16 +1328,22 @@ enum PointDetector {
                 .prefix { $0 <= supportEnd }
             let passes = crossings[crossings.firstIndex(atOrAfter: bout.start, by: \.time)...]
                 .prefix { $0.time <= supportEnd }
-            let trackedExchange = passes.contains { pass in
-                passes.contains { other in other.time - pass.time >= 0.32 }
-            }
-            // A cluster of taps while collecting a ball can accompany visible motion.
-            // Look for separated sounds during the exchange with both ends active.
             let aligned = hits.filter { hit in
                 hit <= bout.end + 0.18 && motion(hit - 0.24, hit + 0.24).count(where: bothActive) >= 2
             }
+            let serve = signals.first { $0.kind == .serve && bout.start - 0.6 <= $0.time && $0.time < bout.end }
+            let visibleExchange = serve.map { serve in
+                passes.contains { pass in
+                    serve.time < pass.time && pass.time - serve.time <= 1.15 &&
+                    pass.fromSide == serve.fromSide && signals.contains {
+                        $0.kind == .finish && pass.time < $0.time && $0.time <= supportEnd
+                    }
+                }
+            } ?? false
+            // Moving players and loose-ball traces can mimic an exchange during retrieval.
+            // Require a tracked serve through finish or spaced contacts with both ends active.
             let supportedImpacts = aligned.first.map { (aligned.last ?? $0) - $0 >= 0.72 } ?? false
-            guard trackedExchange || supportedImpacts else { continue }
+            guard visibleExchange || supportedImpacts else { continue }
 
             var index = checked.firstIndex { $0.end > bout.start } ?? checked.endIndex
             if index < checked.count, checked[index].end <= bout.start + 0.30,
@@ -1333,7 +1360,7 @@ enum PointDetector {
         }
         return checked.enumerated().map { index, clip in
             guard !clip.visualVerified, clip.motionEnd == nil, clip.impulseCount == 1,
-                  let last = clip.lastImpact else { return clip }
+                  let last = clip.lastImpact else { return withoutIsolatedPreparation(clip) }
             let nextStart = index + 1 < checked.count ? checked[index + 1].start : scope.end
             let start = max(last + 0.25, clip.end - 0.18)
             let limit = min(nextStart, scope.end)
