@@ -643,8 +643,17 @@ struct Scoreboard: Equatable, Codable, Sendable {
     var allChanges: [ScoreCue] { buildTimeline().all }
     var cues: [ScoreCue] { buildTimeline().manual }
 
-    private func buildTimeline() -> (all: [ScoreCue], manual: [ScoreCue]) {
-        var points = awards.filter { !onlyConfirmedPoints || !$0.automatic }.sorted { $0.time < $1.time }[...]
+    func confirmedGameScores(for rallies: Set<UUID>) -> [ScoreCue] {
+        buildTimeline(confirmedRallies: rallies).all
+    }
+
+    private func buildTimeline(confirmedRallies: Set<UUID>? = nil) -> (all: [ScoreCue], manual: [ScoreCue]) {
+        // Reports tally within the marked game boundaries without inferring unmarked games.
+        let format = confirmedRallies == nil ? self.format : .singleGame
+        var points = awards.filter { award in
+            if let confirmedRallies { return !award.automatic && confirmedRallies.contains(award.id) }
+            return !onlyConfirmedPoints || !award.automatic
+        }.sorted { $0.time < $1.time }[...]
         var changes = manualEntries[...]
         var games = gameStarts[...]
         let markedGames = !games.isEmpty
