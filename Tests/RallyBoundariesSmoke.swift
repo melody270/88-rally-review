@@ -6,6 +6,7 @@ struct RallyBoundariesSmoke {
         checkMarkedOpening()
         checkInterruptedExchange()
         checkSilentContinuation()
+        checkRecoveredLeadIn()
         checkSeparateServes()
         checkPreparation()
         checkForegroundObstruction()
@@ -73,6 +74,27 @@ struct RallyBoundariesSmoke {
         precondition(recovered[0].detectedImpacts == clip.detectedImpacts)
         let restarted = passes + [signal(5.1, .serve, .left)]
         precondition(PointDetector.recoverExchangeTails([clip], scope: scope, signals: restarted, movement: motion) == [clip])
+    }
+
+    private static func checkRecoveredLeadIn() {
+        let previous = rally(1, 4, hits: [2.2, 3.5])
+        var late = rally(9, 15, hits: [13.9])
+        late.motionEnd = 14.3
+        late.softAudioRecovery = true
+        let clips = [previous, late]
+        let scope = AnalysisRange(start: 0, end: 20)
+        let crossings = [signal(6.65, .crossing, .right), signal(7.45, .crossing, .left),
+                         signal(8.14, .crossing, .right)]
+        let continuous = samples(upTo: 15) { _ in (0.06, 0.13) }
+        let recovered = PointDetector.restoreMotionLeadIns(clips, scope: scope, signals: crossings, movement: continuous)
+        precondition(recovered.count == 2 && recovered[0] == previous)
+        precondition(abs(recovered[1].start - 6.2) < 0.01 && recovered[1].id == late.id && recovered[1].end == late.end)
+        let waiting = samples(upTo: 15) { time in
+            time < 8.24 ? (0.06, 0.13) : (0.01, 0.03)
+        }
+        precondition(PointDetector.restoreMotionLeadIns(clips, scope: scope, signals: crossings, movement: waiting) == clips)
+        let nextServe = crossings + [signal(8.55, .serve, .left)]
+        precondition(PointDetector.restoreMotionLeadIns(clips, scope: scope, signals: nextServe, movement: continuous) == clips)
     }
 
     private static func checkAlignedContacts() {

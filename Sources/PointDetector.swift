@@ -904,12 +904,13 @@ enum PointDetector {
                                                           impacts: localImpacts)
                 let clear = combined.filter { !hasObstructedExchange($0, movement: movement) }
                 let covered = discardRetrieval(clear, signals: signals, players: movement)
-                if let opening {
-                    accepted = keepMarkedOpening(covered, at: opening, scope: scope, signals: signals,
-                                                 players: movement, impacts: localImpacts)
+                let completed = if let opening {
+                    keepMarkedOpening(covered, at: opening, scope: scope, signals: signals,
+                                      players: movement, impacts: localImpacts)
                 } else {
-                    accepted = covered
+                    covered
                 }
+                accepted = restoreMotionLeadIns(completed, scope: scope, signals: signals, movement: movement)
             }
             if checkingShortRallies {
                 var visible = accepted.filter {
@@ -1052,6 +1053,50 @@ enum PointDetector {
 
     private static func localMovement(_ samples: [PlayerMotion], from start: Double, to end: Double) -> ArraySlice<PlayerMotion> {
         samples[samples.firstIndex(atOrAfter: start, by: \.time)...].prefix { $0.time <= end }
+    }
+
+    // Motion-based recovery can find a later return even when the serve and
+    // first strokes were too quiet. Check the preceding gap after all sources
+    // of candidates have been combined.
+    static func restoreMotionLeadIns(_ rallies: [Rally], scope: AnalysisRange, signals: [RallySignal],
+                                     movement: [PlayerMotion]) -> [Rally] {
+        let ordered = signals.sorted { $0.time < $1.time }
+        return rallies.enumerated().map { index, clip in
+            let previousEnd = index > 0 ? rallies[index - 1].end : scope.start
+            guard !clip.visualVerified, clip.softAudioRecovery == true, let finish = clip.motionEnd,
+                  finish - clip.start >= 2.1, clip.start - previousEnd >= 3.2 else { return clip }
+            let floor = max(previousEnd + 0.25, clip.start - 2.8)
+            let cues = ordered[ordered.firstIndex(atOrAfter: floor, by: \.time)...]
+                .prefix { $0.time <= clip.start + 0.42 }
+            let crossings = cues.filter { $0.kind == .crossing && $0.fromSide != nil }
+            let supported = crossings.filter { pass in
+                !crossings.contains { abs($0.time - pass.time) < 0.115 && $0.fromSide != pass.fromSide } &&
+                    localMovement(movement, from: pass.time - 0.20, to: pass.time + 0.22)
+                        .count(where: { $0.near >= 0.036 && $0.far >= 0.082 }) >= 2
+            }
+            for first in supported {
+                let start = max(floor, first.time - 0.64)
+                guard clip.start - start >= 0.65,
+                      !cues.contains(where: { first.time < $0.time && $0.kind != .crossing }) else { continue }
+                let bridge = localMovement(movement, from: first.time, to: clip.start + 0.15)
+                let engaged = bridge.count { $0.near >= 0.035 && $0.far >= 0.075 }
+                guard bridge.count >= 8, engaged * 3 >= bridge.count * 2,
+                      !localMovement(movement, from: start, to: first.time + 0.25)
+                        .contains(where: { $0.near >= 0.22 && $0.far <= 0.025 }) else { continue }
+                let alternates = supported.contains { middle in
+                    (0.17...1.10).contains(middle.time - first.time) && middle.fromSide != first.fromSide &&
+                        supported.contains { last in
+                            (0.17...1.10).contains(last.time - middle.time) && last.fromSide == first.fromSide &&
+                                last.time >= clip.start - 1.02
+                        }
+                }
+                guard alternates else { continue }
+                var recovered = clip
+                recovered.start = start
+                return recovered
+            }
+            return clip
+        }
     }
 
     private static func recoverFartherExchanges(_ rallies: [Rally], scope: AnalysisRange,
