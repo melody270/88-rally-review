@@ -1,0 +1,850 @@
+import Foundation
+
+func sequenceTime(_ seconds: Double) -> String {
+    let hundredths = Int((seconds * 100).rounded())
+    return String(format: "%02d:%02d.%02d", hundredths / 6000, hundredths / 100 % 60, hundredths % 100)
+}
+
+struct RallyDecision: Codable, Equatable, Sendable {
+    let time: Double
+    let title: String
+    let detail: String
+    var sources: [TimelineEvent.Key] = []
+}
+
+/// Evidence used for the last automatic cut. Older projects have no explanation.
+struct RallyExplanation: Codable, Equatable, Sendable {
+    let existence: String
+    let start: String
+    var end: String
+    let outcome: String
+    let transitions: [String]
+    let first: Double
+    var last: Double
+    var requiresReview: Bool?
+    var decisions: [RallyDecision]?
+    var qualification: RallyDecision?
+    var proposedRange: AnalysisRange?
+    var cutNotes: [String]?
+    var hasExchange: Bool?
+    var continuation: RallyDecision?
+    var endingReview: [RallyDecision]?
+    var originalAudioPoint: Double?
+    var originalAudioEnd: Double?
+    var nextService: Double?
+}
+
+extension TimelineEvent {
+    static func chronological(_ a: Self, _ b: Self) -> Bool {
+        if a.time != b.time { return a.time < b.time }
+        if a.kind != b.kind {
+            // A crossing and a bounce can share a video frame.
+            if a.kind == .crossing { return true }
+            if b.kind == .crossing { return false }
+            return a.kind.rawValue < b.kind.rawValue
+        }
+        if a.side != b.side { return (a.side?.rawValue ?? "") < (b.side?.rawValue ?? "") }
+        return a.status.rawValue < b.status.rawValue
+    }
+
+    var sideLabel: String {
+        guard let side else { return "" }
+        if kind == .crossing { return side == .left ? " · 左→右" : " · 右→左" }
+        return side == .left ? " · 画面左侧" : " · 画面右侧"
+    }
+
+    static func flight(_ signal: RallySignal, samples: ArraySlice<BallSample>, table: TableLayout) -> Self {
+        var event = Self(time: signal.time, kind: .crossing, side: signal.fromSide)
+        let velocities = zip(samples, samples.dropFirst()).map { a, b in
+            let dt = max(0.001, b.time - a.time)
+            return CGPoint(x: (b.point.x - a.point.x) / dt, y: (b.point.y - a.point.y) / (dt * table.frameAspect))
+        }
+        let speeds = velocities.map { hypot($0.x, $0.y) }
+        guard let slow = speeds.min(), let fast = speeds.max(), slow > 0 else {
+            event.status = .uncertain
+            event.reason = "网区轨迹缺少稳定速度。"
+            return event
+        }
+        let mean = speeds.reduce(0, +) / CGFloat(speeds.count)
+        let jump = zip(velocities, velocities.dropFirst()).map { hypot($0.x - $1.x, $0.y - $1.y) }.max() ?? 0
+        let ratio = fast / slow
+        let detail = String(format: "网区速度最大与最小之比 %.1f，最大速度变化为均速的 %.1f 倍。", ratio, jump / mean)
+        if ratio >= 5 || (ratio >= 3.5 && jump > mean) {
+            event.status = .excluded
+            event.reason = detail + "速度突变，可能串到手臂或背景，排除这条轨迹。"
+        } else if jump > mean || (mean > table.length * 3.5 && jump > mean * 0.55) {
+            event.status = .uncertain
+            event.reason = detail + "飞行速度或方向变化较大，需核对球点。"
+        } else {
+            event.reason = "连续亮点从球网上方通过，按画面网区中心估时。" + detail
+        }
+        return event
+    }
+
+    var observationReason: String {
+        if !reason.isEmpty { return reason }
+        switch kind {
+        case .serve: return "检测到端线附近的上抛、下降和后续过网。标记在抛球附近。"
+        case .crossing: return "轨迹穿越投影网段附近，沿台长轴的运动方向与穿越方向一致。"
+        case .bounce: return "球点在台面投影内先降后升，落台侧由画面估计。"
+        case .tableExit: return "落台后越过端线。仍需观察是否被救回。"
+        case .net: return "球靠近网后折返并下降。"
+        case .long: return "球过网后持续下降并越过端线，未识别到反弹。"
+        case .impact, .softImpact: return "录音中的短促峰值，来源可能是击球、触台或环境声。"
+        case .strike: return "端线附近的球路发生反向变化。"
+        case .toss: return "端线附近出现上升后下降的短轨迹，需结合后续击球核对。"
+        case .start, .end: return "根据交手顺序估计的边界。"
+        case .activity: return "主桌两端出现持续活动。"
+        case .pause: return "主桌两端的活动减弱。"
+        case .doubleBounce: return "同侧连续两次落台，需确认中间有没有回击。"
+        case .serviceLet: return "该片段已标为重发球，不计分。"
+        }
+    }
+}
+
+struct RallyReconstruction: Sendable {
+    typealias Event = TimelineEvent
+    enum Decision: String, Codable, Sendable { case retain, exclude }
+    var events: [Event] = []
+    var proposals: [Rally] = []
+    var rejectedSequences: [RallyExplanation] = []
+
+    static func evaluate(_ raw: [Event], scopes: [AnalysisRange], gap: Double,
+                         decisions: [Event.Key: Decision] = [:], lets: [AnalysisRange] = []) -> Self {
+        var result = Self()
+        for scope in scopes {
+            // A reviewed let is a hard boundary. Its observations remain available for inspection.
+            var cursor = scope.start
+            for replay in lets.sorted(by: { $0.start < $1.start }) where replay.end > cursor && replay.start < scope.end {
+                let start = max(cursor, replay.start), end = min(scope.end, replay.end)
+                if cursor < start {
+                    result.process(raw, scope: .init(start: cursor, end: start), gap: gap, decisions: decisions)
+                }
+                result.events += raw.filter { start <= $0.time && $0.time < end }
+                result.events.append(Event(time: start, kind: .serviceLet, interval: start...end))
+                cursor = end
+            }
+            if cursor < scope.end {
+                result.process(raw, scope: .init(start: cursor, end: scope.end), gap: gap, decisions: decisions)
+            }
+        }
+        result.events.sort(by: Event.chronological)
+        return result
+    }
+
+    // A quiet interval followed by renewed activity is a proxy for a reset.
+    // Apply the same boundary to inferences and cuts, including opposite passes.
+    fileprivate static func breaksExchange(_ cues: [Event]) -> Bool {
+        var stopped: Double?
+        for cue in cues where cue.status == .observed {
+            switch cue.kind {
+            case .serve, .toss, .serviceLet, .net, .long: return true
+            case .pause: stopped = cue.time
+            case .activity:
+                if let stopped, cue.time - stopped >= 0.85 { return true }
+            default: break
+            }
+        }
+        return false
+    }
+
+    private mutating func process(_ raw: [Event], scope: AnalysisRange, gap: Double,
+                                  decisions: [Event.Key: Decision]) {
+        var observations = raw.filter { scope.start <= $0.time && $0.time < scope.end && $0.status != .inferred }
+            .sorted(by: Event.chronological)
+        for i in observations.indices {
+            if observations[i].followedByReturn == true {
+                observations[i].followedByReturn = nil
+                observations[i].sources.removeAll()
+                observations[i].reason = ""
+            }
+            guard let decision = decisions[observations[i].id] else { continue }
+            let reason = observations[i].observationReason
+            observations[i].status = decision == .retain ? .observed : .excluded
+            observations[i].reason = (decision == .retain ? "人工保留。 " : "人工排除。 ") + reason
+        }
+        var lastPass: Event?
+        for i in observations.indices where observations[i].kind == .crossing && observations[i].status == .observed {
+            let e = observations[i]
+            if let earlier = lastPass, decisions[e.id] == nil,
+               e.time - earlier.time < (earlier.side == e.side ? 0.28 : 0.14) {
+                observations[i].status = .uncertain
+                observations[i].reason = "相邻过网过于接近，可能重复或串轨。"
+                observations[i].sources = [earlier.id]
+            } else {
+                lastPass = e
+            }
+        }
+        let visible = observations.filter { $0.status == .observed }
+        for i in observations.indices where observations[i].transientFlight == true &&
+            observations[i].status == .observed && decisions[observations[i].id] == nil {
+            let pass = observations[i]
+            let supported = visible.contains { cue in
+                guard cue.id != pass.id, abs(cue.time - pass.time) <= 1.7 else { return false }
+                switch cue.kind {
+                case .crossing, .bounce, .tableExit: return true
+                case .serve, .toss: return cue.side == pass.side && cue.time < pass.time
+                case .activity: return cue.time <= pass.time
+                default: return false
+                }
+            }
+            if !supported {
+                observations[i].status = .uncertain
+                observations[i].reason += "附近缺少主桌交手支持，可能是邻桌或传球。"
+            }
+        }
+        let direct = observations.filter { $0.status == .observed }
+        for i in observations.indices where observations[i].kind == .strike && decisions[observations[i].id] == nil {
+            let hit = observations[i]
+            let incoming = direct.contains { $0.kind == .crossing && $0.side == hit.side?.opposite &&
+                (0.06...1.20).contains(hit.time - $0.time) }
+            let outgoing = direct.contains { $0.kind == .crossing && $0.side == hit.side &&
+                (0.05...1.15).contains($0.time - hit.time) }
+            let contact = direct.contains { ($0.kind == .bounce && $0.side == hit.side ||
+                $0.kind == .impact || $0.kind == .softImpact) && (0...0.65).contains(hit.time - $0.time) }
+            if !(incoming && (outgoing || contact)) {
+                observations[i].status = .uncertain
+                observations[i].reason = "只看到端线附近的轨迹折返，来球、回球或触球证据不足。"
+            }
+        }
+        let supported = observations.filter { $0.status == .observed }
+        var lastService: Double?
+        for i in observations.indices {
+            let e = observations[i]
+            guard e.status == .observed, decisions[e.id] == nil else { continue }
+            if e.kind == .serve || e.kind == .toss {
+                let nearby = supported.filter { e.time - gap <= $0.time && $0.time <= e.time + 1.55 }
+                let prior = supported.last { $0.kind == .crossing && $0.time < e.time }
+                let priorPlay = prior.map { pass in
+                    let since = e.time - pass.time
+                    guard since <= gap * 2 else { return false }
+                    let between = supported.filter { pass.time < $0.time && $0.time < e.time }
+                    let stopped = between.contains { [.pause, .long, .net].contains($0.kind) }
+                    return !stopped && (since <= gap || supported.contains { activity in
+                        activity.kind == .activity && activity.time <= pass.time &&
+                        !supported.contains { $0.kind == .pause && activity.time < $0.time && $0.time < pass.time }
+                    })
+                } ?? false
+                let next = nearby.first { $0.time >= e.time && [.crossing, .net, .long].contains($0.kind) }
+                // A short fall in activity can be caused by a player waiting for
+                // the incoming ball. Look for the preceding shot and rapid return.
+                let returnHit = supported.last { shot in
+                    shot.kind == .strike && shot.side == e.side?.opposite &&
+                        (0.08...0.60).contains(e.time - shot.time)
+                }
+                if let side = e.side, let returnHit, let next,
+                   next.kind == .crossing, next.side == side, (0.05...0.42).contains(next.time - e.time),
+                   let incoming = observations.last(where: {
+                       $0.kind == .crossing && $0.side == side.opposite && $0.status != .excluded &&
+                       returnHit.time <= $0.time && (0.06...0.44).contains(e.time - $0.time)
+                   }),
+                   !Self.breaksExchange(supported.filter {
+                       returnHit.time < $0.time && $0.time < next.time && $0.id != e.id
+                   }) {
+                    observations[i].status = .uncertain
+                    observations[i].reason = "对面刚击球，随后有来球和快速反向过网。这次上升更符合回击，暂不结束前一分。"
+                    observations[i].sources = [returnHit.id, incoming.id, next.id]
+                    continue
+                }
+                let plausible = next.map { $0.side == e.side && ($0.kind != .crossing || $0.time - e.time >= 0.18) } ?? false
+                if priorPlay || !plausible || lastService.map({ e.time - $0 < 1.3 }) == true {
+                    observations[i].status = .uncertain
+                    observations[i].reason = priorPlay ? "前面仍有过网，可能是相持中的普通击球。" : "发球线索重复或与后续出球不吻合。"
+                } else {
+                    lastService = e.time
+                }
+            }
+        }
+        for i in observations.indices where observations[i].kind == .tableExit && observations[i].status == .observed {
+            let time = observations[i].time
+            guard let before = observations.last(where: { $0.status == .observed && $0.kind == .crossing && $0.time < time }),
+                  let after = observations.first(where: { $0.status == .observed && $0.kind == .crossing && $0.time > time }),
+                  before.side == after.side?.opposite, after.time - before.time <= gap + 0.25,
+                  !Self.breaksExchange(observations.filter { before.time < $0.time && $0.time < after.time }) else { continue }
+            observations[i].reason = "球越过端线后又出现反向过网，保留出台记录，继续跟踪这一分。"
+            observations[i].followedByReturn = true
+            observations[i].sources = [before.id, after.id]
+        }
+        let trusted = observations.filter { $0.status == .observed }
+        let passes = trusted.filter { $0.kind == .crossing }
+        var inferred: [Event] = []
+        var bridgedPasses = Set<Event.Key>()
+        for toss in trusted where toss.kind == .toss {
+            let following = trusted.filter { toss.time < $0.time && $0.time <= toss.time + 1.55 }
+            guard !following.contains(where: { $0.kind == .serve }),
+                  let next = following.first(where: { [.crossing, .net, .long].contains($0.kind) && $0.side == toss.side }),
+                  let side = toss.side else { continue }
+            inferred.append(inference(.serve, side: side, from: toss.time, to: next.time, evidence: [toss, next],
+                reason: "端线附近抛球后，同侧出现出球或发球失误迹象。发球合法性待核对。", estimate: toss.time))
+        }
+        var doubleEvidence: [Event.Key: [Event.Key]] = [:]
+        let bounces = trusted.filter { $0.kind == .bounce }
+        for (a, b) in zip(bounces, bounces.dropFirst()) where a.side == b.side && (0.15...0.95).contains(b.time - a.time) {
+            guard let side = b.side, let incoming = passes.last(where: { $0.time <= a.time }), a.time - incoming.time < 1, incoming.side == side.opposite,
+                  !trusted.contains(where: { incoming.time < $0.time && $0.time <= b.time + 0.25 && [.strike,.crossing,.serve,.toss,.pause].contains($0.kind) }) else { continue }
+            let continuation = trusted.first { b.time < $0.time && $0.time <= b.time + gap &&
+                [.crossing, .strike, .serve, .toss, .pause].contains($0.kind) }
+            guard b.previousLanding == a.time, continuation?.kind != .crossing, continuation?.kind != .strike else {
+                if let i = observations.firstIndex(where: { $0.id == b.id }) {
+                    observations[i].reason = b.previousLanding != a.time
+                        ? "两次同侧落台缺少连续同向轨迹，暂不判二跳。"
+                        : "后续仍有交手线索，暂不判二跳。"
+                }
+                continue
+            }
+            doubleEvidence[b.id] = [incoming.id, a.id, b.id]
+            inferred.append(inference(.doubleBounce, side: side, from: a.time, to: b.time, evidence: [incoming,a,b],
+                reason: "同一条连续同向轨迹两次落在接球侧，未见后续回击，待核对。", estimate: b.time))
+        }
+        // Every inference cites original observations. The machine never feeds inferred
+        // events back as fresh observations, even when several events are missing.
+        for (a, b) in zip(passes, passes.dropFirst()) {
+            guard let side = a.side?.opposite, b.time - a.time >= 0.16, b.time - a.time <= gap + 0.25 else { continue }
+            let between = trusted.filter { a.time < $0.time && $0.time < b.time }
+            guard !Self.breaksExchange(between) else { continue }
+            let landings = between.filter { $0.kind == .bounce }
+            if b.side == a.side {
+                if let first = landings.first(where: { $0.side == side }),
+                   let second = landings.first(where: { $0.time > first.time && $0.side == a.side }),
+                   second.time - first.time >= 0.18 {
+                    bridgedPasses.insert(b.id)
+                    inferred.append(inference(.crossing, side: side, from: first.time, to: second.time,
+                        evidence: [a, first, second, b], reason: "两次同向过网之间，两侧依次出现落台，可能漏掉一次反向回球。"))
+                }
+                continue
+            }
+            guard b.side == side else { continue }
+            let bounce = trusted.first { $0.kind == .bounce && $0.side == side && $0.time >= a.time && $0.time < b.time }
+            let strike = between.first { $0.kind == .strike && $0.side == side }
+            let exit = between.first { $0.kind == .tableExit }
+            let evidence = [a] + [bounce, strike, exit].compactMap { $0 } + [b]
+            let lower = bounce?.time ?? a.time
+            let sound = between.filter { ($0.kind == .impact || $0.kind == .softImpact) && $0.time > lower }
+                .min { abs($0.time - (lower + b.time) / 2) < abs($1.time - (lower + b.time) / 2) }
+            if strike == nil {
+                inferred.append(inference(.strike, side: side, from: lower, to: b.time,
+                    evidence: evidence + [sound].compactMap { $0 },
+                    reason: "来球与下一次过网方向相反，推测接球方在此区间回击。" +
+                        (sound == nil ? "标记取区间中点。" : "标记靠近区间内的声音峰值。"), estimate: sound?.time))
+            }
+            if bounce == nil && (strike != nil || sound != nil || exit != nil ||
+                passes.contains(where: { $0.time > b.time && $0.time - b.time <= gap && $0.side == a.side })) {
+                let upper = strike?.time ?? b.time
+                inferred.append(inference(.bounce, side: side, from: a.time, to: upper,
+                    evidence: evidence, reason: "依据两次反向过网，按正常回球顺序推测接球侧曾触台。落点和触台时刻待核对。",
+                    estimate: a.time + (upper - a.time) * 0.33))
+            }
+        }
+        events += observations + inferred
+        var machine = RallyMachine(scope: scope, gap: gap, observations: observations)
+        for event in trusted { machine.observe(event, missingReturn: bridgedPasses.contains(event.id), doubleEvidence: doubleEvidence[event.id]) }
+        machine.finish(reason: "到达选段或分局边界")
+        rejectedSequences += machine.rejected
+        for clip in machine.clips {
+            guard let summary = clip.reconstruction else { continue }
+            let evidence = trusted.filter { summary.first <= $0.time && $0.time <= summary.last &&
+                ![.activity, .pause, .impact, .softImpact].contains($0.kind) }.map(\.id)
+            events.append(Event(time: (clip.start + summary.first) / 2, kind: .start, status: .inferred, reason: summary.start,
+                                interval: clip.start...summary.first, sources: Array(evidence.prefix(3))))
+            events.append(Event(time: (summary.last + clip.end) / 2, kind: .end, status: .inferred, reason: summary.end,
+                                interval: summary.last...clip.end, sources: Array(evidence.suffix(3))))
+        }
+        proposals += machine.clips
+    }
+
+    private func inference(_ kind: Event.Kind, side: MatchSide, from start: Double, to end: Double,
+                           evidence: [Event], reason: String, estimate: Double? = nil) -> Event {
+        Event(time: estimate ?? (start + end) / 2, kind: kind, side: side, status: .inferred,
+              reason: reason, interval: start...end, sources: evidence.sorted { $0.time < $1.time }.map(\.id))
+    }
+}
+
+private struct RallyMachine {
+    enum Phase { case idle, preparing, playing, pendingEnd, ended }
+    let scope: AnalysisRange
+    let gap: Double
+    private(set) var clips: [Rally] = []
+    private(set) var rejected: [RallyExplanation] = []
+    private var phase = Phase.idle
+    private var activity: Double?
+    private var lastPause: Double?
+    private var sequence: [TimelineEvent] = []
+    private var steps: [RallyDecision] = []
+    private var terminal: TimelineEvent?
+    private var extended = false
+    private var secondBounce = false
+    private var missingReturnEvidence: [TimelineEvent.Key] = []
+
+    private let observations: [TimelineEvent]
+    init(scope: AnalysisRange, gap: Double, observations: [TimelineEvent]) {
+        self.observations = observations
+        self.scope = scope
+        self.gap = gap
+    }
+
+    private func stamp(_ time: Double) -> String {
+        String(format: "%02d:%05.2f", Int(time / 60), time.truncatingRemainder(dividingBy: 60))
+    }
+
+    private func continuity(from last: TimelineEvent, to next: TimelineEvent) -> [TimelineEvent.Key] {
+        let duration = next.time - last.time
+        guard duration <= gap * 2, terminal == nil,
+              [.crossing, .strike, .bounce].contains(next.kind) else { return [] }
+        let cues = observations.filter { $0.status == .observed && last.time < $0.time && $0.time < next.time }
+        if RallyReconstruction.breaksExchange(cues) { return [] }
+        if let moving = observations.last(where: { $0.status == .observed && $0.kind == .activity && $0.time <= last.time }) {
+            if (next.kind == .crossing && moving.continuity.map({ $0.contains(last.time) && $0.contains(next.time) }) == true) ||
+                moving.time > (lastPause ?? -1) { return [moving.id] }
+            if duration <= gap * 1.65, next.kind == .crossing,
+               let previous = sequence.last(where: { $0.kind == .crossing }), previous.side == next.side?.opposite,
+               let pause = cues.last(where: { $0.kind == .pause }), next.time - pause.time < 1,
+               let sound = cues.last(where: { [.impact, .softImpact].contains($0.kind) && next.time - $0.time < 0.55 }) {
+                return [previous.id, pause.id, sound.id]
+            }
+        }
+        return []
+    }
+
+    mutating func observe(_ event: TimelineEvent, missingReturn: Bool, doubleEvidence: [TimelineEvent.Key]?) {
+        switch event.kind {
+        case .activity:
+            activity = event.time
+            if sequence.isEmpty { phase = .preparing }
+            return
+        case .pause:
+            lastPause = event.time
+            if phase == .playing {
+                phase = .pendingEnd
+                steps.append(.init(time: event.time, title: "疑似结束", detail: "两端活动减弱，等待后续回球。", sources: [event.id]))
+            }
+            return
+        case .impact, .softImpact, .start, .end: return
+        default: break
+        }
+
+        if let last = sequence.last {
+            let pause = event.time - last.time
+            if let stopped = lastPause, stopped > last.time, let resumed = activity, resumed - stopped >= 0.85 {
+                finish(reason: "两端活动减弱后重新开始，疑似复位。", trigger: event)
+            } else if pause > gap + 0.25 {
+                let support = continuity(from: last, to: event)
+                if !support.isEmpty {
+                    extended = true
+                    steps.append(.init(time: event.time, title: "跨过漏检区间",
+                        detail: String(format: "球路线索相隔 %.2f 秒。两端活动或反向回球支持接续，未见明确复位或新发球。中间板数待核对。", pause),
+                        sources: [last.id] + support + [event.id]))
+                } else {
+                    finish(reason: String(format: "相隔 %.2f 秒，超过常规窗口 %.2f 秒，缺少接续依据或已有重新准备迹象。", pause, gap + 0.25), trigger: event)
+                }
+            }
+        }
+
+        switch event.kind {
+        case .serviceLet:
+            finish(reason: "重发球")
+            return
+        case .toss, .serve:
+            if event.kind == .serve && sequence.last?.kind == .toss && event.side == sequence.last?.side {
+                phase = .playing
+            } else {
+                finish(reason: "出现新的发球动作。", trigger: event)
+                phase = event.kind == .toss ? .preparing : .playing
+                steps.append(.init(time: event.time, title: "开始跟踪", detail: "检测到发球动作。", sources: [event.id]))
+            }
+        case .crossing, .strike, .bounce:
+            let priorPass = sequence.last { $0.kind == .crossing }
+            if missingReturn {
+                let since = priorPass?.time ?? event.time
+                missingReturnEvidence = sequence.filter { $0.time >= since && [.crossing, .bounce].contains($0.kind) }.map(\.id) + [event.id]
+                steps.append(.init(time: event.time, title: "接续交手", detail: "两侧依次落台，可能漏掉一次反向过网。", sources: missingReturnEvidence))
+            } else if let terminal, event.kind == .crossing, priorPass?.side == event.side,
+                      (terminal.kind != .tableExit || event.time - terminal.time > 0.65),
+               !sequence.contains(where: { $0.time > terminal.time && $0.kind == .strike }) {
+                finish(reason: "疑似结束后出现同向新球，分界待核对。", trigger: event)
+            } else if event.kind == .crossing, let priorPass, priorPass.side == event.side,
+                      let lastPause, lastPause > priorPass.time, let activity, activity > lastPause {
+                finish(reason: "同向来球之间有停顿和重新准备，暂分成两段。", trigger: event)
+            }
+            if sequence.isEmpty {
+                steps.append(.init(time: event.time, title: "开始跟踪", detail: "从首个交手线索向前估计起点。", sources: [event.id]))
+            } else if phase == .pendingEnd && event.kind != .bounce {
+                steps.append(.init(time: event.time, title: "撤销疑似结束", detail: "后续出现回击线索，继续同一回合。",
+                                   sources: [terminal?.id, event.id].compactMap { $0 }))
+                terminal = nil
+                secondBounce = false
+            }
+            if let doubleEvidence {
+                secondBounce = true
+                terminal = event
+                steps.append(.init(time: event.time, title: "疑似二跳", detail: "同一轨迹两次同向落台，暂未见回击。", sources: doubleEvidence))
+            }
+            phase = terminal == nil ? .playing : .pendingEnd
+        case .tableExit, .net, .long, .doubleBounce:
+            guard !sequence.isEmpty else { return }
+            terminal = event
+            phase = .pendingEnd
+            steps.append(.init(time: event.time, title: "疑似结束", detail: event.observationReason, sources: [event.id]))
+        case .activity, .pause, .impact, .softImpact, .start, .end: return
+        }
+        sequence.append(event)
+    }
+
+    mutating func finish(reason: String, trigger: TimelineEvent? = nil) {
+        defer {
+            sequence.removeAll()
+            steps.removeAll()
+            terminal = nil
+            secondBounce = false
+            extended = false
+            missingReturnEvidence.removeAll()
+            phase = .ended
+        }
+        guard let first = sequence.first, let last = sequence.last else { return }
+        let passes = sequence.filter { $0.kind == .crossing }
+        let pair = zip(passes, passes.dropFirst()).first { a, b in
+            a.side != nil && a.side == b.side?.opposite && b.time - a.time >= 0.16
+        }
+        let served = first.kind == .serve || first.kind == .toss
+        let hit = sequence.first { hit in
+            hit.kind == .strike && passes.contains { $0.time > hit.time && $0.side == hit.side }
+        }
+        let landing = sequence.first { $0.kind == .bounce }
+        let active = activity.map { $0 <= last.time && $0 >= first.time - 1.4 } ?? false
+        var weakRange: ClosedRange<Double>?
+        let basis: RallyDecision
+        if let (a, b) = pair {
+            basis = .init(time: b.time, title: "双向过网",
+                          detail: String(format: "相邻两次有效过网方向相反，相隔 %.2f 秒，满足至少 0.16 秒的间隔。", b.time - a.time),
+                          sources: [a.id, b.id])
+        } else if let hit, let pass = passes.first(where: { $0.time > hit.time && $0.side == hit.side }) {
+            basis = .init(time: pass.time, title: "击球后过网", detail: "击球侧与随后过网的出球侧一致。", sources: [hit.id, pass.id])
+        } else if let key = missingReturnEvidence.last {
+            basis = .init(time: key.time, title: "落台支持接续", detail: "两次同向过网之间出现两侧落台，支持中间漏掉了一次回击。", sources: missingReturnEvidence)
+        } else if served, let next = terminal ?? passes.first ?? landing {
+            basis = .init(time: next.time, title: "发球及后续球路", detail: "发球动作后出现了" + next.title + "，短回合也可成立。", sources: [first.id, next.id])
+        } else if let pass = passes.first, let landing, terminal != nil || active {
+            var sources = [pass.id, landing.id]
+            if let terminal { sources.append(terminal.id) }
+            else if let activity { sources.append(.init(time: activity, kind: .activity, side: nil)) }
+            basis = .init(time: sources.map(\.time).max() ?? last.time, title: "局部球路",
+                          detail: terminal == nil ? "过网、落台和双方活动互相支持。" : "过网和落台之后出现结束线索。", sources: sources)
+        } else if passes.count == 1, let pass = passes.first,
+                  let onset = observations.last(where: { $0.status == .observed && $0.kind == .activity &&
+                      (0...1.4).contains(pass.time - $0.time) }),
+                  let stop = observations.first(where: { $0.status == .observed && $0.kind == .pause && $0.time > onset.time }),
+                  (0.45...2.4).contains(stop.time - pass.time),
+                  let turn = observations.first(where: { $0.status == .uncertain && $0.kind == .strike &&
+                      $0.side == pass.side?.opposite && (0.08...1.15).contains($0.time - pass.time) && $0.time < stop.time }) {
+            // The weak reversal is context for review only. It never becomes a hit or a score.
+            weakRange = onset.time...stop.time
+            basis = .init(time: turn.time, title: "单次过网与接球侧动作",
+                detail: "双方活动期间出现一次过网，接球端随后有存疑折返。保留片段供核对，发球、回击和得分均未确认。",
+                sources: [onset.id, pass.id, turn.id, stop.id])
+        } else {
+            let failed = RallyDecision(time: last.time, title: "未独立成段",
+                detail: "这段有 \(passes.count) 次过网。发球、往返或落台与后续动作的组合均未满足成段条件。",
+                sources: sequence.map(\.id))
+            rejected.append(RallyExplanation(existence: failed.title, start: "", end: reason, outcome: "",
+                transitions: [], first: first.time, last: last.time, decisions: steps + [failed]))
+            return
+        }
+
+        let lead = activity.flatMap { $0 <= first.time && first.time - $0 <= 2 ? $0 : nil } ?? first.time
+        let start = max(scope.start, weakRange.map { $0.lowerBound - 1.9 } ?? (lead - (served ? 0.55 : 1.25)))
+        let end = min(scope.end, weakRange?.upperBound ?? (last.time + (terminal == nil ? 0.85 : 0.45)))
+        guard end - start >= Rally.minimumLength else { return }
+        let strength = pair != nil && !extended ? "较高 · 双向过网" : basis.title + "，待核对"
+        var outcome = "待判分"
+        if let terminal, let side = terminal.side, secondBounce || terminal.kind == .net || terminal.kind == .long {
+            outcome = "疑似画面" + (side == .left ? "右侧" : "左侧") + "得分，需确认"
+        }
+        steps.append(basis)
+        let finalTime = weakRange?.upperBound ?? last.time
+        steps.append(.init(time: finalTime, title: "结束本段", detail: reason, sources: [last.id, trigger?.id].compactMap { $0 }))
+        let explanation = RallyExplanation(existence: strength, start: served ? "发球动作附近" : "向前估计，待核对",
+            end: weakRange != nil ? "按两端活动减弱估计，待核对" : (terminal == nil ? "末次球路附近，待核对" : "疑似结束，待核对"), outcome: outcome,
+            transitions: steps.map { stamp($0.time) + " " + $0.detail }, first: first.time, last: finalTime,
+            requiresReview: pair == nil || extended, decisions: steps, qualification: basis, proposedRange: .init(start: start, end: end), hasExchange: pair != nil)
+        clips.append(Rally(start: start, end: end, score: Double(passes.count) * 3, impulseCount: 0,
+                           isHighlightCandidate: passes.count >= 3, reactionStart: finalTime, motionEnd: finalTime,
+                           reconstruction: explanation))
+    }
+}
+
+struct EndingFlight: Codable, Equatable, Sendable {
+    let start: Double
+    var end: Double
+    let from: MatchSide
+
+    static func coalesced(_ windows: [Self]) -> [Self] {
+        var result: [Self] = []
+        for side in [MatchSide.left, .right] {
+            for window in windows.filter({ $0.from == side }).sorted(by: { $0.start < $1.start }) {
+                if let last = result.last, last.from == side, window.start <= last.end {
+                    result[result.count - 1].end = max(last.end, window.end)
+                } else {
+                    result.append(window)
+                }
+            }
+        }
+        return result.sorted { $0.start < $1.start }
+    }
+}
+
+extension RallyReconstruction {
+    // Only revisit sound-only fallback clips after their neighbours are fixed.
+    // A short flight is evidence of continuing play, never an inferred hit or point.
+    private func reconsiderEnding(_ clip: inout Rally, flights: [EndingFlight], limit: Double) {
+        guard !clip.keepsTimingOnAnalysis, !clip.visualVerified, clip.motionEnd == nil,
+              let impact = clip.lastImpact, var explanation = clip.reconstruction else { return }
+        let stop = min(limit, impact + 3.2)
+        let local = events.filter { impact <= $0.time && $0.time < stop && $0.status != .inferred }
+        guard !local.contains(where: { $0.kind == .impact && $0.time == impact && $0.status == .excluded }),
+              let pass = local.first(where: { $0.kind == .crossing && $0.status != .excluded &&
+                  $0.time <= min(clip.end + 0.20, impact + 1.4) }),
+              let anchor = flights.first(where: { $0.from == pass.side && $0.start >= clip.start &&
+                  $0.start <= pass.time + 0.12 && $0.end >= pass.time - 0.12 && $0.end < stop }) else { return }
+
+        // Stop at a new service, a reviewed interruption, a rejected crossing,
+        // or an observed end. Never connect motion through a sustained reset.
+        let boundary = local.first { event in
+            if event.kind == .serviceLet || (event.kind == .crossing && event.status == .excluded) { return true }
+            guard event.status == .observed else { return false }
+            if event.kind == .tableExit { return event.followedByReturn != true }
+            if event.kind == .activity {
+                return local.contains { $0.status == .observed && $0.kind == .pause &&
+                    event.time - $0.time >= 0.85 }
+            }
+            return [.serve, .toss, .net, .long].contains(event.kind)
+        }?.time ?? stop
+        // A pause is soft evidence. Allow time for the receiver to finish the
+        // stroke, but do not borrow tracks from the lull before a restart.
+        let trackLimit = local.first { pause in
+            pause.kind == .pause && pause.status == .observed &&
+                local.contains { $0.kind == .activity && $0.status == .observed && $0.time - pause.time >= 0.85 }
+        }.map { min(boundary, $0.time) } ?? boundary
+        guard anchor.end < trackLimit else { return }
+        var chain = [anchor]
+        var last = anchor
+        for flight in flights where flight.start > anchor.end && flight.end < trackLimit {
+            guard flight.start - last.end <= 1.25 else { break }
+            guard flight.end > last.end else { continue }
+            chain.append(flight)
+            last = flight
+        }
+        // An uncertain pass alone cannot move the cut. Require independent
+        // opposite travel later, without promoting either observation to a hit.
+        guard pass.status == .observed || chain.contains(where: { $0.from != pass.side }) else { return }
+        let estimate = min(boundary, last.end + 0.45)
+        guard estimate > clip.endWithoutReaction, estimate > clip.pointTime + 0.35 else { return }
+        let sound = local.first { $0.kind == .impact && $0.time == impact && $0.status == .observed }
+        let sources = [sound?.id, pass.id].compactMap { $0 }
+        var steps = [RallyDecision(time: clip.pointTime, title: "原声音结束估计",
+            detail: "末次声音峰值在 " + sequenceTime(impact) + "，原估计结束于 " + sequenceTime(clip.pointTime) + "。后续仍有主桌附近的移动轨迹。",
+            sources: sources)]
+        for flight in chain {
+            let direction = flight.from == .left ? "左→右" : "右→左"
+            steps.append(.init(time: flight.end, title: "末段短轨迹 · " + direction,
+                detail: sequenceTime(flight.start) + " – " + sequenceTime(flight.end) +
+                    "，连续亮点沿球台长轴移动。仅用于检查是否截尾，无法单独确认过网或击球。"))
+        }
+        let note = "最后一段可用轨迹到 " + sequenceTime(last.end) + "，向后最多预留 0.45 秒供接球，估计结束于 " +
+            sequenceTime(estimate) + "。另按设置保留回合后画面。请核对末板和实际得分时刻。"
+        steps.append(.init(time: estimate, title: "推迟结束 · 待核对", detail: note, sources: sources))
+        explanation.originalAudioPoint = clip.pointTime
+        explanation.originalAudioEnd = clip.endWithoutReaction
+        explanation.nextService = events.first { event in
+            event.time > estimate && event.status == .observed &&
+                [.serve, .toss, .serviceLet].contains(event.kind)
+        }?.time
+        clip.end = max(clip.end, estimate)
+        clip.motionEnd = estimate
+        clip.reactionStart = estimate
+        explanation.last = estimate
+        explanation.end = note
+        explanation.requiresReview = true
+        explanation.endingReview = steps
+        explanation.cutNotes = (explanation.cutNotes ?? []) + [note]
+        clip.reconstruction = explanation
+    }
+
+    private func limitAudioOverhang(_ audio: Rally, in clip: inout Rally) {
+        guard !audio.visualVerified, audio.motionEnd == nil, let evidence = clip.reconstruction,
+              evidence.hasExchange == true, let originalRange = evidence.proposedRange,
+              let pause = events.first(where: {
+                  $0.kind == .pause && $0.status == .observed && (0.55...1.55).contains($0.time - evidence.last)
+              }),
+              audio.end - pause.time >= 2.3 else { return }
+        let impactsAfterPause = audio.detectedImpacts.filter { $0 > pause.time }
+        guard impactsAfterPause.count >= 2,
+              !events.contains(where: {
+                  pause.time < $0.time && $0.time < audio.end && $0.status == .observed &&
+                      [.activity, .serve, .toss, .crossing, .strike, .bounce].contains($0.kind)
+              }) else { return }
+
+        // The sound candidate outlives the exchange and the activity pause.
+        // Keep the visual evidence, estimate the boundary, and let the configured
+        // reaction time be added separately.
+        var explanation = evidence
+        let lastSupported = audio.detectedImpacts.last {
+            evidence.last <= $0 && $0 <= pause.time
+        } ?? evidence.last
+        let estimate = max(evidence.last, min(pause.time, lastSupported + 0.30))
+        let note = "双方活动在 " + sequenceTime(pause.time) + " 减弱，后续响声缺少新交手证据。原声音候选到 " +
+            sequenceTime(audio.end) + "，将结束估计收回至 " + sequenceTime(estimate) + "，另按设置保留回合后画面。"
+        let noteSources = [pause.id] + events.filter {
+            $0.status == .observed && $0.kind == .impact && impactsAfterPause.contains($0.time)
+        }.map(\.id)
+        explanation.end = "按结束前活动与声音估计，待核对"
+        explanation.requiresReview = true
+        explanation.endingReview = [.init(time: estimate, title: "缩短声音候选尾部 · 待核对",
+                                           detail: note, sources: noteSources)]
+        explanation.cutNotes = (explanation.cutNotes ?? []) + [note]
+        clip.reconstruction = explanation
+        clip.end = max(originalRange.end, estimate)
+        clip.motionEnd = estimate
+        clip.reactionStart = estimate
+        clip.detectedImpacts = audio.detectedImpacts.filter { $0 <= estimate }
+        clip.impulseCount = clip.detectedImpacts.count
+        clip.lastImpact = clip.detectedImpacts.last
+    }
+
+    // A peak can be a footstep, a ball on the floor, or a real one-shot
+    // point. In video mode retain a candidate only if another observation
+    // helps distinguish the latter.
+    private func isolatedImpact(in clip: Rally, scope: AnalysisRange, flights: [EndingFlight]) -> Event.Key? {
+        guard !clip.visualVerified, clip.motionEnd == nil, clip.impulseCount == 1,
+              let impact = clip.lastImpact else { return nil }
+        let start = max(scope.start, clip.start - 0.5)
+        let end = min(scope.end, clip.end + 0.5)
+        let local = events.filter { start <= $0.time && $0.time < end && $0.status != .excluded && $0.status != .inferred }
+        guard let peak = local.first(where: { $0.kind == .impact && abs($0.time - impact) < 0.12 }),
+              !local.contains(where: { event in
+                  switch event.kind {
+                  case .impact, .softImpact: return abs(event.time - peak.time) > 0.12
+                  case .crossing: return true
+                  case .serve, .toss, .bounce, .strike, .tableExit, .net, .long:
+                      return event.status == .observed
+                  default: return false
+                  }
+              }),
+              !flights.contains(where: { start <= $0.start && $0.end < end }) else { return nil }
+        return peak.id
+    }
+
+    /// Retain legacy candidates with supporting evidence. Bound padding by adjacent evidence.
+    func reconcile(_ legacy: [Rally], scopes: [AnalysisRange], protected: [Rally],
+                   flights: [EndingFlight] = [], onIsolatedImpact: (Event.Key) -> Void = { _ in }) -> [Rally] {
+        var result: [Rally] = []
+        for scope in scopes {
+            let fixed = protected.filter { $0.end > scope.start && $0.start < scope.end }
+            let original = legacy.filter { scope.start <= $0.pointTime && $0.pointTime < scope.end }
+            var proposed = proposals.filter { clip in
+                guard let evidence = clip.reconstruction, scope.start <= evidence.first, evidence.last < scope.end else { return false }
+                return !fixed.contains { $0.start <= evidence.last && evidence.first < $0.end }
+            }
+            var remaining: [Rally] = []
+            for var old in original {
+                if fixed.contains(where: { $0.start <= old.pointTime && old.pointTime <= $0.end }) { continue }
+                let matches = proposed.indices.filter { i in
+                    guard let evidence = proposed[i].reconstruction else { return false }
+                    return old.start <= evidence.last && old.end >= evidence.first
+                }
+                if let first = matches.first, let last = matches.last {
+                    let note = "合并原检测片段 " + sequenceTime(old.start) + " – " + sequenceTime(old.end)
+                    for i in matches {
+                        let notes = proposed[i].reconstruction?.cutNotes ?? []
+                        proposed[i].reconstruction?.cutNotes = notes + [note]
+                    }
+                    proposed[first].start = min(proposed[first].start, old.start)
+                    proposed[last].end = max(proposed[last].end, old.end)
+                    if first == last {
+                        proposed[first].detectedImpacts = old.detectedImpacts
+                        proposed[first].impulseCount = old.impulseCount
+                        proposed[first].lastImpact = old.lastImpact
+                        proposed[first].observedServeSide = old.observedServeSide
+                        limitAudioOverhang(old, in: &proposed[first])
+                    }
+                    continue
+                }
+                let related = events.filter { old.start <= $0.time && $0.time < old.end && $0.status != .inferred }
+                if related.contains(where: { $0.status == .excluded }),
+                   !related.contains(where: { $0.status == .observed && [.crossing, .strike, .impact, .softImpact].contains($0.kind) }) {
+                    continue
+                }
+                if let peak = isolatedImpact(in: old, scope: scope, flights: flights) {
+                    onIsolatedImpact(peak)
+                    continue
+                }
+                old.reconstruction = RallyExplanation(existence: old.visualVerified ? "完整球路" : "原检测候选，待核对",
+                    start: "沿用原检测入点", end: "沿用原检测出点", outcome: "待判分",
+                    transitions: ["保留画面或声音检测到的片段，未形成更完整的交手序列。"],
+                    first: old.start, last: old.pointTime)
+                remaining.append(old)
+            }
+            // An audio clip may start inside a continuing exchange after visual tracking
+            // disappears. Require motion across the seam and close to its first impact.
+            remaining = remaining.filter { tail in
+                guard let hit = tail.detectedImpacts.first, tail.end <= scope.end,
+                      !events.contains(where: { $0.kind == .impact && $0.time == hit && $0.status == .excluded }),
+                      let i = proposed.lastIndex(where: { ($0.reconstruction?.last ?? .infinity) <= tail.start }),
+                      var explanation = proposed[i].reconstruction,
+                      explanation.hasExchange == true, explanation.continuation == nil,
+                      (0...1.0).contains(tail.start - explanation.last),
+                      (0...4.0).contains(hit - explanation.last),
+                      !fixed.contains(where: { $0.start < tail.end && $0.end > explanation.last }),
+                      !proposed.contains(where: { $0.start > explanation.last && $0.start < tail.end }),
+                      let motion = events.last(where: { e in
+                          guard e.kind == .activity, e.status == .observed, e.time >= scope.start,
+                                e.time <= explanation.last, let span = e.continuity else { return false }
+                          return span.contains(explanation.last) && span.upperBound >= max(tail.start + 0.4, hit - 1.0)
+                      }),
+                      !events.contains(where: { e in
+                          explanation.last < e.time && e.time < tail.end &&
+                          (e.kind == .serviceLet || (e.status == .observed && [.toss, .serve, .net, .long, .tableExit].contains(e.kind)))
+                      }) else { return true }
+                let note = "接续待核对 · " + sequenceTime(explanation.last) + " 后球路中断，但两端扩大观察区的活动覆盖原片段交界，未见新发球。接入 " +
+                    sequenceTime(tail.start) + " 起的声音片段，首个峰值 " + sequenceTime(hit) + "。未补造中间击球。"
+                explanation.requiresReview = true
+                explanation.cutNotes = (explanation.cutNotes ?? []) + [note]
+                explanation.continuation = .init(time: tail.start, title: "上次剪辑接续声音片段", detail: note,
+                    sources: [motion.id] + events.filter { $0.time == hit && $0.kind == .impact && $0.status == .observed }.map(\.id))
+                proposed[i].reconstruction = explanation
+                proposed[i].end = max(proposed[i].end, tail.end)
+                proposed[i].motionEnd = tail.pointTime
+                proposed[i].reactionStart = tail.endWithoutReaction
+                proposed[i].detectedImpacts += tail.detectedImpacts
+                proposed[i].impulseCount += tail.impulseCount
+                proposed[i].lastImpact = tail.lastImpact
+                return false
+            }
+            var ordered = (proposed + remaining).sorted { $0.pointTime < $1.pointTime }
+            for i in ordered.indices {
+                let point = ordered[i].pointTime
+                let lower = fixed.filter { $0.end <= point }.map(\.end).max() ?? scope.start
+                let upper = fixed.filter { $0.start > point }.map(\.start).min() ?? scope.end
+                ordered[i].start = max(scope.start, lower, ordered[i].start)
+                ordered[i].end = min(scope.end, upper, ordered[i].end)
+                let notes = ordered[i].reconstruction?.cutNotes ?? []
+                ordered[i].reconstruction?.cutNotes = notes +
+                    ["可用范围受选段、分局和保留剪点限制，范围为 " + sequenceTime(lower) + " – " + sequenceTime(upper)]
+            }
+            for i in ordered.indices where i > 0 && ordered[i - 1].end > ordered[i].start {
+                let a = ordered[i - 1], b = ordered[i]
+                let cut = max(b.start, min(a.end, (a.pointTime + max(b.start, b.reconstruction?.first ?? b.start)) / 2))
+                ordered[i - 1].end = cut
+                ordered[i].start = cut
+                ordered[i - 1].reconstruction?.cutNotes?.append("与下一段重叠，在 " + sequenceTime(cut) + " 分开")
+                ordered[i].reconstruction?.cutNotes?.append("与上一段重叠，在 " + sequenceTime(cut) + " 分开")
+            }
+            let fallback = Set(remaining.map(\.id))
+            for i in ordered.indices where fallback.contains(ordered[i].id) && !flights.isEmpty {
+                let next = i + 1 < ordered.count ? ordered[i + 1].start : scope.end
+                let protectedStart = fixed.filter { $0.start > ordered[i].pointTime }.map(\.start).min() ?? scope.end
+                reconsiderEnding(&ordered[i], flights: flights, limit: min(next, protectedStart, scope.end))
+            }
+            result += ordered.filter { $0.duration >= Rally.minimumLength }
+        }
+        return result.sorted { $0.start < $1.start }
+    }
+}

@@ -16,7 +16,7 @@ enum TableEnds: String, Codable, Sendable {
     var other: Self { self == .firstAndThird ? .secondAndFourth : .firstAndThird }
 }
 
-struct TableCorners: Codable, Sendable {
+struct TableCorners: Codable, Equatable, Sendable {
     // Consecutive corners along the table outline, in upright video coordinates.
     let points: [CGPoint]
     var frameAspect: CGFloat = 1
@@ -88,11 +88,17 @@ struct TableLayout: Sendable {
         searchBounds = bounds.insetBy(dx: -span * 0.45, dy: -span * 0.50)
     }
 
-    func contains(_ point: CGPoint) -> Bool {
-        let cross = points.indices.map { index in
-            (points[(index + 1) % 4] - points[index]).cross(point - points[index])
+    func contains(_ point: CGPoint, margin: CGFloat = 0) -> Bool {
+        let distances = points.indices.map { index in
+            let edge = scaled(points[(index + 1) % 4] - points[index])
+            return edge.cross(scaled(point - points[index])) / hypot(edge.x, edge.y)
         }
-        return cross.allSatisfy { $0 >= 0 } || cross.allSatisfy { $0 <= 0 }
+        return distances.allSatisfy { $0 >= -margin } || distances.allSatisfy { $0 <= margin }
+    }
+
+    var sideViewNetCentre: CGPoint? {
+        guard abs(axis.x) >= 0.65 else { return nil }
+        return Self.midpoint(net.0, net.1)
     }
 
     func side(at point: CGPoint) -> MatchSide {
@@ -122,6 +128,22 @@ struct TableLayout: Sendable {
     func netDistance(_ point: CGPoint) -> CGFloat {
         let line = scaled(net.1 - net.0)
         return abs(line.cross(scaled(point - net.0))) / hypot(line.x, line.y)
+    }
+
+    func crossesNearNet(from start: CGPoint, to end: CGPoint) -> Bool {
+        let line = scaled(net.1 - net.0)
+        let before = scaled(start - net.0)
+        let after = scaled(end - net.0)
+        let startOffset = line.cross(before)
+        let endOffset = line.cross(after)
+        guard startOffset != endOffset else { return false }
+        let fraction = startOffset / (startOffset - endOffset)
+        guard (0...1).contains(fraction) else { return false }
+        let x = before.x + (after.x - before.x) * fraction
+        let y = before.y + (after.y - before.y) * fraction
+        let alongNet = (x * line.x + y * line.y) / (line.x * line.x + line.y * line.y)
+        // Allow some projection shift for a ball above the tabletop.
+        return (-0.20...1.20).contains(alongNet)
     }
 
     func tableVerticalChange(from start: CGPoint, to end: CGPoint) -> CGFloat {
@@ -226,6 +248,67 @@ struct RallySignal: Sendable {
     var fromSide: MatchSide?
 }
 
+struct TimelineEvent: Identifiable, Hashable, Codable, Sendable {
+    enum Kind: String, CaseIterable, Codable, Sendable {
+        case serve = "疑似发球"
+        case crossing = "过网候选"
+        case bounce = "疑似落台"
+        case tableExit = "落台后出台候选"
+        case net = "疑似下网"
+        case long = "疑似直接出界"
+        case impact = "强声音峰值"
+        case softImpact = "弱声音峰值"
+        case strike = "击球"
+        case toss = "疑似抛球"
+        case start = "回合开始"
+        case end = "回合结束"
+        case activity = "双方活动"
+        case pause = "活动减弱"
+        case doubleBounce = "疑似二跳"
+        case serviceLet = "重发球"
+    }
+
+    enum Status: String, Codable, CaseIterable, Sendable {
+        case observed = "检测", inferred = "推断", uncertain = "存疑", excluded = "排除"
+    }
+
+    struct Key: Hashable, Codable, Sendable {
+        let time: Double
+        let kind: Kind
+        let side: MatchSide?
+        var inferred = false
+    }
+
+    let time: Double
+    let kind: Kind
+    var side: MatchSide?
+    var status: Status = .observed
+    var reason = ""
+    var interval: ClosedRange<Double>?
+    var sources: [Key] = []
+    var followedByReturn: Bool?
+    // Direct track provenance and wider player motion are supporting evidence only.
+    var transientFlight: Bool?
+    var previousLanding: Double?
+    var continuity: ClosedRange<Double>?
+    var id: Key { Key(time: time, kind: kind, side: side, inferred: status == .inferred) }
+    var title: String {
+        let name = status == .inferred ? kind.rawValue.replacingOccurrences(of: "疑似", with: "")
+            .replacingOccurrences(of: "候选", with: "") : kind.rawValue
+        return status == .observed ? name : name + "【" + status.rawValue + "】"
+    }
+
+    static func audioMarkers(_ evidence: RallyDetector.AudioEvidence) -> [Self] {
+        let strong = evidence.impacts.map { Self(time: $0, kind: .impact) }
+        let weak = evidence.softImpacts.compactMap { time -> Self? in
+            let index = evidence.impacts.firstIndex(atOrAfter: time - 0.12, by: \.self)
+            if index < evidence.impacts.endIndex, evidence.impacts[index] <= time + 0.12 { return nil }
+            return Self(time: time, kind: .softImpact)
+        }
+        return strong + weak
+    }
+}
+
 struct PlayerMotion: Codable, Sendable {
     static let interval = 1.0 / 12
     let time: Double
@@ -250,11 +333,24 @@ private struct PlayerActivity {
             return Sample(time: time, strength: min((nearby.map(\.near).max() ?? 0) / nearFloor,
                                                      (nearby.map(\.far).max() ?? 0) / farFloor))
         }
+        bouts = Self.intervals(samples, maximumGap: 0.66)
+    }
+
+    static func wideActivity(_ movement: [PlayerMotion]) -> [AnalysisRange] {
+        // Use simultaneous changes. Taking separate peaks over neighbouring
+        // frames here can join unrelated activity across many successive points.
+        let simultaneous = movement.map { m in
+            Sample(time: m.time, strength: min((m.near + m.far) / 0.070, min(m.near, m.far) / 0.013))
+        }
+        return intervals(simultaneous, maximumGap: 0.55)
+    }
+
+    private static func intervals(_ samples: [Sample], maximumGap: Double) -> [AnalysisRange] {
         var result: [AnalysisRange] = []
         var start: Double?
         var previous = 0.0
         for sample in samples where sample.strength >= 1 {
-            if let first = start, sample.time - previous >= 0.66 {
+            if let first = start, sample.time - previous >= maximumGap {
                 if previous - first >= 0.72 { result.append(AnalysisRange(start: first, end: previous)) }
                 start = nil
             }
@@ -264,7 +360,7 @@ private struct PlayerActivity {
         if let start, previous - start >= 0.72 {
             result.append(AnalysisRange(start: start, end: previous))
         }
-        bouts = result
+        return result
     }
 
     func strength(at time: Double) -> Double? {
@@ -575,7 +671,7 @@ enum PointDetector {
             let video = try readVideo(asset, track: track, start: rally.start, end: rally.end,
                                       search: layout.searchBounds, transform: transform,
                                       exchangePlayers: regions)
-            let signals = video.traces.flatMap { rallySignals(in: $0, table: layout) }
+            let signals = combinedSignals(traces: video.traces, flights: video.flights, table: layout)
                 .filter { $0.time <= rally.endWithoutReaction }
                 .sorted { $0.time < $1.time }
             let expected = rally.visualVerified || rally.motionEnd != nil || rally.lastImpact != nil ? rally.pointTime : nil
@@ -621,7 +717,7 @@ enum PointDetector {
                                              transform: transform, sampleSize: 1100) {
                     // Read only the finish at higher resolution. Combine the earlier
                     // serve with the sharper terminal trace without counting passes twice.
-                    let fineSignals = fine.traces.flatMap { rallySignals(in: $0, table: layout) }
+                    let fineSignals = combinedSignals(traces: fine.traces, flights: fine.flights, table: layout)
                     let boundary = start + 0.30
                     let merged = (signals.filter { $0.time < boundary } + fineSignals.filter { $0.time >= boundary })
                         .sorted { $0.time < $1.time }
@@ -697,7 +793,7 @@ enum PointDetector {
             return RallyEndingEvidence(kind: .net, time: impact.time, hitter: side)
         }
         guard let crossing = samples.indices.dropFirst(4).dropLast(6).last(where: {
-            table.side(at: samples[$0 - 1].point) != table.side(at: samples[$0].point)
+            crossingSide(in: samples, at: $0, table: table) != nil
         }) else { return nil }
         let receiver = table.side(at: samples[crossing].point)
         let direction: CGFloat = receiver == .right ? 1 : -1
@@ -820,10 +916,8 @@ enum PointDetector {
                                           trackBall: !exchangeBounds.isEmpty || !visualStarts || opening.map { start < $0 + 30 } == true)
                 movement += batch.movement.filter { start <= $0.time && $0.time < end }
                 exchangeMotion += batch.exchangeMotion.filter { start <= $0.time && $0.time < end }
-                for trace in batch.traces {
-                    let detected = rallySignals(in: trace, table: layout)
-                    signals.append(contentsOf: detected.filter { start <= $0.time && $0.time < end })
-                }
+                let detected = combinedSignals(traces: batch.traces, flights: batch.flights, table: layout)
+                signals.append(contentsOf: detected.filter { start <= $0.time && $0.time < end })
                 elapsed += end - start
                 let motionFraction = visualStarts ? 0.30 : 1
                 await progress(min(1, (elapsed - (end - scope.start) * (1 - motionFraction)) / total))
@@ -1618,18 +1712,297 @@ enum PointDetector {
         return result
     }
 
+    // Short, directed tracks can disprove an early audio cut even when they do
+    // not span the net. Keep them separate from scoring and event inference.
+    static func endingFlights(_ tracks: [[BallSample]], table: TableLayout,
+                              obstructions: [Double]) -> [EndingFlight] {
+        guard let centre = table.sideViewNetCentre else { return [] }
+        var windows: [EndingFlight] = []
+        for track in tracks where track.count >= 5 {
+            for i in 4..<track.count {
+                let path = track[(i - 4)...i]
+                let first = track[i - 4], last = track[i]
+                let duration = last.time - first.time
+                guard (0.055...0.30).contains(duration) else { continue }
+                let travel = table.travel(from: first.point, to: last.point)
+                guard abs(travel) >= table.length * 0.20,
+                      path.contains(where: { table.contains($0.point, margin: table.length * 0.10) }),
+                      path.contains(where: { abs(table.travel(from: centre, to: $0.point)) < table.length * 0.33 })
+                else { continue }
+                var slow = CGFloat.infinity, fast: CGFloat = 0
+                for (a, b) in zip(path, path.dropFirst()) {
+                    let dt = b.time - a.time
+                    let step = table.travel(from: a.point, to: b.point)
+                    guard dt > 0, dt <= 0.09, step * travel > 0,
+                          abs(b.point.y - a.point.y) / table.frameAspect < abs(step) * 2 else {
+                        slow = 0
+                        break
+                    }
+                    slow = min(slow, abs(step) / dt)
+                    fast = max(fast, abs(step) / dt)
+                }
+                guard slow > 0, fast <= 3.6 * slow,
+                      obstructions.filter({ abs($0 - last.time) <= 0.75 }).count < 2 else { continue }
+                windows.append(EndingFlight(start: first.time, end: last.time, from: travel > 0 ? .left : .right))
+            }
+        }
+        return windows
+    }
+
+    static func scanTimelineEvents(
+        _ url: URL, duration: Double, ranges: [AnalysisRange], gameStarts: [Double],
+        table: TableLayout, turns: Int, progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> (events: [TimelineEvent], flights: [EndingFlight]) {
+        let asset = AVURLAsset(url: url)
+        guard let video = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
+        let (size, orientation) = try await video.load(.naturalSize, .preferredTransform)
+        guard size.width > 0, size.height > 0 else { throw MediaError.cannotTrackVideo }
+        let display = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: 0).rotated(turns).orientation
+        let transform = DisplayTransform(source: size, rotation: display)
+        let scopes = analysisScopes(duration: duration, ranges: ranges, gameStarts: gameStarts)
+        let total = scopes.reduce(0) { $0 + $1.duration }
+        var completed = 0.0
+        var events: [TimelineEvent] = []
+        var flights: [EndingFlight] = []
+        for scope in scopes {
+            var start = scope.start
+            var candidates: [TimelineEvent] = []
+            var movement: [PlayerMotion] = []
+            var wideMovement: [PlayerMotion] = []
+            while start < scope.end {
+                try Task.checkCancellation()
+                let end = min(scope.end, start + 16)
+                let batch = try readVideo(asset, track: video, start: max(scope.start, start - 1.6),
+                                          end: min(scope.end, end + 1.6), search: table.searchBounds,
+                                          transform: transform, players: table.exchangeBounds.map {
+                                              $0.insetBy(dx: -table.length * 0.26, dy: 0)
+                                          }, exchangePlayers: table.exchangeBounds, recoveryTable: table)
+                wideMovement += batch.movement.filter { start <= $0.time && $0.time < end }
+                movement += batch.exchangeMotion.filter { start <= $0.time && $0.time < end }
+                let ordinary = batch.traces.flatMap { timelineEvents(in: $0, table: table) }
+                let crossings = ordinary.filter { $0.kind == .crossing }.map {
+                    RallySignal(time: $0.time, kind: .crossing, fromSide: $0.side)
+                }
+                var extra: [TimelineEvent] = []
+                _ = additionalCrossings(in: batch.flights, table: table, existing: crossings) { signal, window in
+                    extra.append(TimelineEvent.flight(signal, samples: window, table: table))
+                }
+                flights += endingFlights(batch.transients, table: table, obstructions: batch.obstructions)
+                    .filter { start <= $0.end && $0.end < end }
+                let recovered = transientCrossings(batch.transients, table: table, existing: ordinary + extra)
+                for var event in ordinary + extra + recovered where start <= event.time && event.time < end {
+                    if batch.obstructions.filter({ abs($0 - event.time) <= 0.75 }).count >= 2 {
+                        event.status = .excluded
+                        event.reason = "网下前景连续大面积移动，主桌可能被遮挡，暂不采用这条轨迹。可逐帧核对后人工保留。" + event.reason
+                    }
+                    candidates.append(event)
+                }
+                completed += end - start
+                await progress(min(1, completed / total))
+                start = end
+            }
+            // Players can retreat outside the close zones during a long exchange.
+            // Wider motion can corroborate continuity, but never starts a point alone.
+            let wide = PlayerActivity.wideActivity(wideMovement)
+            for bout in PlayerActivity(movement, nearFloor: 0.045, farFloor: 0.04).bouts {
+                let span = wide.filter { $0.start <= bout.end && $0.end >= bout.start }.max { a, b in
+                    min(a.end, bout.end) - max(a.start, bout.start) < min(b.end, bout.end) - max(b.start, bout.start)
+                }
+                candidates.append(TimelineEvent(time: bout.start, kind: .activity,
+                    reason: "主桌两端的画面变化持续增强，可能进入准备或交手。",
+                    continuity: span.map { $0.start...$0.end }))
+                candidates.append(TimelineEvent(time: bout.end, kind: .pause, reason: "两端持续活动到这里减弱，结合后续球路判断是否停拍。"))
+            }
+            let grouped = Dictionary(grouping: candidates) { TimelineEvent.Key(time: 0, kind: $0.kind, side: $0.side) }
+            for group in grouped.values {
+                var last = -Double.infinity
+                for event in group.sorted(by: { $0.time < $1.time }) where event.time - last >= 0.12 {
+                    events.append(event)
+                    last = event.time
+                }
+            }
+        }
+        return (events.sorted { $0.time < $1.time }, EndingFlight.coalesced(flights))
+    }
+
+    // A separate track uses highlights visible in the middle of three frames only.
+    // It cannot generate tosses, landings or endings. Require a smooth, directed
+    // flight spanning the main net, with support close to the calibrated tabletop.
+    static func transientCrossings(_ tracks: [[BallSample]], table: TableLayout,
+                                   existing: [TimelineEvent]) -> [TimelineEvent] {
+        guard let centre = table.sideViewNetCentre else { return [] }
+        var result: [TimelineEvent] = []
+        let known = existing.filter { $0.kind == .crossing }
+        for samples in tracks where samples.count >= 5 {
+            for i in 2..<(samples.count - 1) {
+                let a = samples[i - 1], b = samples[i]
+                guard (a.point.x < centre.x) != (b.point.x < centre.x) else { continue }
+                let t = (centre.x - a.point.x) / (b.point.x - a.point.x)
+                let time = a.time + t * (b.time - a.time)
+                let height = (centre.y - a.point.y - t * (b.point.y - a.point.y)) / table.frameAspect
+                guard (-0.05...0.43).contains(height / table.length) else { continue }
+                let lo = samples.firstIndex(atOrAfter: time - 0.16, by: \.time)
+                let hi = samples.firstIndex(atOrAfter: time + 0.16, by: \.time)
+                let window = samples[lo..<hi]
+                guard window.count >= 5, i - lo >= 2, hi - i >= 2,
+                      let first = window.first, let last = window.last else { continue }
+                let travel = table.travel(from: first.point, to: last.point)
+                let sign: CGFloat = travel > 0 ? 1 : -1
+                let side: MatchSide = travel > 0 ? .left : .right
+                guard abs(travel) >= table.length * 0.32,
+                      sign * (centre.x - first.point.x) > table.length * 0.10,
+                      sign * (last.point.x - centre.x) > table.length * 0.10,
+                      zip(window, window.dropFirst()).allSatisfy({ u, v in
+                          v.time - u.time <= 0.105 && sign * table.travel(from: u.point, to: v.point) > 0
+                      }),
+                      samples.contains(where: { abs($0.time - time) < 0.32 && table.contains($0.point, margin: table.length * 0.09) }),
+                      !(known + result).contains(where: { abs($0.time - time) < ($0.side == side ? 0.35 : 0.14) }) else { continue }
+                let signal = RallySignal(time: time, kind: .crossing, fromSide: side)
+                var event = TimelineEvent.flight(signal, samples: window, table: table)
+                guard event.status == .observed else { continue }
+                event.transientFlight = true
+                event.reason = "前后帧对照补检。网区有 \(window.count) 个短暂亮点沿球台长轴连续移动，轨迹靠近主桌。过网时刻按网区中心估计。"
+                result.append(event)
+            }
+        }
+        return result
+    }
+
+    static func timelineEvents(in samples: [BallSample], table: TableLayout) -> [TimelineEvent] {
+        guard samples.count >= 11, let first = samples.first, let last = samples.last else { return [] }
+        let centre = CGPoint(x: (table.net.0.x + table.net.1.x) / 2, y: (table.net.0.y + table.net.1.y) / 2)
+        var events = rallySignals(in: samples, table: table).map { signal in
+            let kind: TimelineEvent.Kind = switch signal.kind {
+            case .serve: .serve
+            case .crossing: .crossing
+            case .finish: .tableExit
+            }
+            var event = TimelineEvent(time: signal.time, kind: kind, side: signal.fromSide)
+            if kind == .serve, let launch = samples.first(where: { $0.time == signal.time }) {
+                let sign: CGFloat = signal.fromSide == .right ? 1 : -1
+                if sign * table.travel(from: centre, to: launch.point) < table.length * 0.28 {
+                    event.status = .uncertain
+                    event.reason = "抛球位置与发球端不吻合，可能来自邻桌。"
+                }
+            }
+            return event
+        }
+        // A toss can end in a failed serve before any crossing is visible.
+        for i in 3..<(samples.count - 3) {
+            let top = samples[i], before = samples[i - 3], after = samples[i + 3]
+            let distance = table.travel(from: centre, to: top.point)
+            let rising = samples[(i - 3)...i]
+            let falling = samples[i...(i + 3)]
+            guard abs(distance) >= table.length * 0.38, abs(distance) <= table.length,
+                  top.point.y < centre.y, before.point.y - top.point.y >= table.length * table.frameAspect * 0.045,
+                  after.point.y - top.point.y >= table.length * table.frameAspect * 0.03,
+                  zip(rising, rising.dropFirst()).allSatisfy({ $0.point.y >= $1.point.y - 0.004 }),
+                  zip(falling, falling.dropFirst()).allSatisfy({ $0.point.y <= $1.point.y + 0.004 }),
+                  samples[(i - 3)...(i + 3)].allSatisfy({ abs(table.travel(from: top.point, to: $0.point)) < table.length * 0.08 }),
+                  continuousTrack(samples[(i - 3)...(i + 3)], gap: 0.075) else { continue }
+            events.append(TimelineEvent(time: before.time, kind: .toss, side: distance > 0 ? .right : .left))
+            break
+        }
+        var previousLanding: Int?
+        for index in 2..<(samples.count - 2) {
+            guard let side = bounceSide(in: samples, at: index, table: table),
+                  samples[index + 2].time - samples[index - 2].time <= 0.20 else { continue }
+            var landing = TimelineEvent(time: samples[index].time, kind: .bounce, side: side)
+            if let prior = previousLanding {
+                let path = samples[prior...index]
+                let sign: CGFloat = side == .right ? 1 : -1
+                if continuousTrack(path, gap: 0.08), zip(path, path.dropFirst()).allSatisfy({ a, b in
+                    sign * table.travel(from: a.point, to: b.point) >= -0.01 * table.length
+                }) { landing.previousLanding = samples[prior].time }
+            }
+            previousLanding = index
+            events.append(landing)
+        }
+        for i in 3..<(samples.count - 3) {
+            let point = samples[i].point
+            let distance = table.travel(from: centre, to: point)
+            let sign: CGFloat = distance > 0 ? 1 : -1
+            guard abs(distance) >= table.length * 0.32,
+                  sign * table.travel(from: samples[i - 1].point, to: point) > 0,
+                  sign * table.travel(from: point, to: samples[i + 1].point) <= 0,
+                  sign * table.travel(from: samples[i - 3].point, to: point) >= table.length * 0.12,
+                  sign * table.travel(from: point, to: samples[i + 3].point) <= -table.length * 0.12,
+                  continuousTrack(samples[(i - 3)...(i + 3)], gap: 0.075) else { continue }
+            events.append(TimelineEvent(time: samples[i].time, kind: .strike, side: sign > 0 ? .right : .left))
+        }
+        if let ending = terminalEvidence(in: samples, table: table, from: first.time, through: last.time) {
+            switch ending.kind {
+            case .net: events.append(TimelineEvent(time: ending.time, kind: .net, side: ending.hitter))
+            case .long: events.append(TimelineEvent(time: ending.time, kind: .long, side: ending.hitter))
+            case .unreturned: break
+            }
+        }
+        return events
+    }
+
+    private static func combinedSignals(traces: [[BallSample]], flights: [[BallSample]], table: TableLayout) -> [RallySignal] {
+        let signals = traces.flatMap { rallySignals(in: $0, table: table) }
+        return signals + additionalCrossings(in: flights, table: table, existing: signals)
+    }
+
+    // In a side view an airborne ball can pass above the entire projected net.
+    // Estimate the crossing time at the net centre, requiring sustained travel on both sides.
+    static func additionalCrossings(in flights: [[BallSample]], table: TableLayout, existing: [RallySignal],
+                                    inspect: ((RallySignal, ArraySlice<BallSample>) -> Void)? = nil) -> [RallySignal] {
+        guard let centre = table.sideViewNetCentre else { return [] }
+        var crossings = existing.filter { $0.kind == .crossing }
+        let originalCount = crossings.count
+        for samples in flights where samples.count >= 6 {
+            for index in 2..<(samples.count - 1) {
+                let a = samples[index - 1], b = samples[index]
+                guard (a.point.x < centre.x) != (b.point.x < centre.x) else { continue }
+                let fraction = (centre.x - a.point.x) / (b.point.x - a.point.x)
+                let height = (centre.y - a.point.y - fraction * (b.point.y - a.point.y)) / table.frameAspect
+                guard height >= table.length * 0.04, height <= table.length * 0.48 else { continue }
+                let time = a.time + fraction * (b.time - a.time)
+                let start = samples.firstIndex(atOrAfter: time - 0.14, by: \.time)
+                let end = samples.firstIndex(atOrAfter: time + 0.14, by: \.time)
+                let window = samples[start..<end]
+                guard window.count >= 6, let first = window.first, let last = window.last else { continue }
+                let travel = table.travel(from: first.point, to: last.point)
+                let direction: CGFloat = travel > 0 ? 1 : -1
+                // Require movement across the centre on both sides. Reject tracks that
+                // switch from a mostly vertical background movement to a sideways one.
+                guard abs(travel) >= table.length * 0.32,
+                      direction * (centre.x - first.point.x) >= table.length * 0.12,
+                      direction * (last.point.x - centre.x) >= table.length * 0.12,
+                      zip(window, window.dropFirst()).allSatisfy({ previous, next in
+                          let step = next.point - previous.point
+                          return next.time - previous.time <= 0.08 &&
+                          direction * step.x >= 0.6 * abs(step.y) / table.frameAspect &&
+                          direction * table.travel(from: previous.point, to: next.point) > 0
+                      }) else { continue }
+                let side: MatchSide = travel > 0 ? .left : .right
+                // Require the same track to approach the main table before or after the flight.
+                guard samples.contains(where: {
+                    abs($0.time - time) <= 0.35 && table.contains($0.point, margin: table.length * 0.13)
+                }) else { continue }
+                guard !crossings.contains(where: {
+                    abs($0.time - time) < ($0.fromSide == side ? 0.35 : 0.12)
+                }) else { continue }
+                let signal = RallySignal(time: time, kind: .crossing, fromSide: side)
+                crossings.append(signal)
+                inspect?(signal, window)
+            }
+        }
+        return Array(crossings.dropFirst(originalCount))
+    }
+
     static func rallySignals(in samples: [BallSample], table: TableLayout) -> [RallySignal] {
         guard samples.count >= 11 else { return [] }
         var result: [RallySignal] = []
         var crossings: [Int] = []
         for index in 2..<(samples.count - 2) {
-            let a = samples[index - 1], b = samples[index]
-            guard table.side(at: a.point) != table.side(at: b.point), b.time - a.time <= 0.12,
-                  abs(table.travel(from: samples[index - 2].point, to: samples[index + 2].point)) >= table.length * 0.065,
-                  samples[max(0, index - 5)...min(samples.count - 1, index + 6)].contains(where: { table.contains($0.point) }),
-                  crossings.last.map({ b.time - samples[$0].time > 0.13 }) ?? true else { continue }
+            let time = samples[index].time
+            guard crossings.last.map({ time - samples[$0].time > 0.13 }) ?? true,
+                  let from = crossingSide(in: samples, at: index, table: table) else { continue }
             crossings.append(index)
-            result.append(RallySignal(time: b.time, kind: .crossing, fromSide: table.side(at: a.point)))
+            result.append(RallySignal(time: time, kind: .crossing, fromSide: from))
         }
         if let crossing = crossings.first, let serve = serveTime(in: samples, crossing: crossing, table: table) {
             result.append(RallySignal(time: serve, kind: .serve, fromSide: table.side(at: samples[crossing - 1].point)))
@@ -1638,6 +2011,21 @@ enum PointDetector {
             result.append(RallySignal(time: finish.time, kind: .finish))
         }
         return result
+    }
+
+    private static func crossingSide(in samples: [BallSample], at index: Int, table: TableLayout) -> MatchSide? {
+        let before = samples[index - 1]
+        let after = samples[index]
+        guard after.time - before.time <= 0.12, table.side(at: before.point) != table.side(at: after.point) else { return nil }
+        let travel = table.travel(from: samples[index - 2].point, to: samples[index + 2].point)
+        let from: MatchSide = travel > 0 ? .left : .right
+        guard abs(travel) >= table.length * 0.065,
+              table.side(at: before.point) == from,
+              travel * table.travel(from: before.point, to: after.point) > 0,
+              table.crossesNearNet(from: before.point, to: after.point),
+              samples[max(0, index - 5)...min(samples.count - 1, index + 6)].contains(where: { table.contains($0.point) })
+        else { return nil }
+        return from
     }
 
     private static func serveTime(in samples: [BallSample], crossing: Int, table: TableLayout) -> Double? {
@@ -1891,21 +2279,28 @@ enum PointDetector {
         visibleFinish(in: samples, table: table, near: rallyEnd)?.winner
     }
 
+    private static func bounceSide(in samples: [BallSample], at index: Int, table: TableLayout) -> MatchSide? {
+        let bounce = samples[index].point
+        guard table.contains(bounce) else { return nil }
+        let side = table.side(at: bounce)
+        let direction: CGFloat = side == .right ? 1 : -1
+        let before = samples[index - 2].point
+        let after = samples[index + 2].point
+        guard table.drops(from: before, to: bounce), table.drops(from: after, to: bounce),
+              direction * table.travel(from: before, to: bounce) >= table.length * 0.035,
+              direction * table.travel(from: bounce, to: after) >= table.length * 0.035 else { return nil }
+        return side
+    }
+
     private static func visibleFinish(in samples: [BallSample], table: TableLayout,
                                       near rallyEnd: Double?) -> (time: Double, winner: MatchSide)? {
         guard samples.count >= 11 else { return nil }
         let length = table.length
         for index in stride(from: samples.count - 5, through: 4, by: -1) {
             let bounce = samples[index]
-            guard table.contains(bounce.point), rallyEnd.map({ abs(bounce.time - $0) < 1.15 }) ?? true else { continue }
-            let receiving = table.side(at: bounce.point)
+            guard rallyEnd.map({ abs(bounce.time - $0) < 1.15 }) ?? true,
+                  let receiving = bounceSide(in: samples, at: index, table: table) else { continue }
             let direction: CGFloat = receiving == .right ? 1 : -1
-            let before = samples[index - 2]
-            let after = samples[index + 2]
-            guard table.drops(from: before.point, to: bounce.point),
-                  table.drops(from: after.point, to: bounce.point),
-                  direction * table.travel(from: before.point, to: bounce.point) >= length * 0.035,
-                  direction * table.travel(from: bounce.point, to: after.point) >= length * 0.035 else { continue }
 
             let prior = samples[..<(index - 1)]
             let subsequent = samples[(index + 2)...]
@@ -1937,8 +2332,8 @@ enum PointDetector {
         _ asset: AVURLAsset, track: AVAssetTrack, start: Double, end: Double,
         search: CGRect, transform: DisplayTransform, players: [CGRect] = [],
         exchangePlayers: [CGRect] = [], trackBall: Bool = true,
-        motionInterval: Double = PlayerMotion.interval, sampleSize: Int = 680
-    ) throws -> (traces: [[BallSample]], movement: [PlayerMotion], exchangeMotion: [PlayerMotion]) {
+        motionInterval: Double = PlayerMotion.interval, sampleSize: Int = 680, recoveryTable: TableLayout? = nil
+    ) throws -> (traces: [[BallSample]], flights: [[BallSample]], movement: [PlayerMotion], exchangeMotion: [PlayerMotion], transients: [[BallSample]], obstructions: [Double]) {
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(
             start: CMTime(seconds: start, preferredTimescale: 60_000),
@@ -1956,6 +2351,20 @@ enum PointDetector {
         var previous: GrayFrame?
         var lastTime = -1.0
         var tracks = BallTracks()
+        var flights = BallTracks(minimumSamples: 6)
+        var transientTracks = BallTracks(minimumSamples: 5)
+        var older: GrayFrame?
+        var obstructions: [Double] = []
+        // In a side view a player walking across the camera changes a broad
+        // area below the net. A ball passing over the table cannot do that.
+        let foreground = recoveryTable.flatMap { table -> CGRect? in
+            guard let centre = table.sideViewNetCentre else { return nil }
+            let span = table.length
+            let box = CGRect(x: centre.x - span * 0.27, y: centre.y + span * table.frameAspect * 0.07,
+                             width: span * 0.54, height: span * table.frameAspect * 0.19)
+            let bounds = transform.sourceBounds(for: box)
+            return bounds.isEmpty ? nil : bounds
+        }
         let sourceBounds = transform.sourceBounds(for: search)
         func visibleBounds(for areas: [CGRect]) -> [CGRect] {
             let boxes = areas.map { transform.sourceBounds(for: $0) }
@@ -1982,12 +2391,23 @@ enum PointDetector {
             if trackBall, let previous, gray.width == previous.width, gray.height == previous.height {
                 let spots = gray.movingDots(comparedWith: previous, transform: transform, search: search,
                                            sourceBounds: sourceBounds)
-                tracks.add(spots, at: time)
+                tracks.add(spots.dots, at: time)
+                flights.add(spots.dots + spots.streaks, at: time)
+                if recoveryTable != nil {
+                    if let older, older.width == gray.width, older.height == gray.height {
+                        transientTracks.add(previous.transientDots(before: older, after: gray, transform: transform,
+                                                                 sourceBounds: sourceBounds), at: lastTime)
+                    }
+                    older = previous
+                }
             }
             if (!playerBounds.isEmpty || !exchangeBounds.isEmpty) && tick != motionTick {
                 if let motionFrame, tick == motionTick + 1,
                    gray.width == motionFrame.width, gray.height == motionFrame.height {
                     let jitter = gray.changedFraction(from: motionFrame, in: background)
+                    if let foreground, gray.changedFraction(from: motionFrame, in: foreground) > 0.10 {
+                        obstructions.append(time)
+                    }
                     if jitter < 0.09 {
                         if !playerBounds.isEmpty {
                             let near = gray.changedFraction(from: motionFrame, in: playerBounds[nearIndex])
@@ -2009,7 +2429,7 @@ enum PointDetector {
         }
         try Task.checkCancellation()
         guard reader.status == .completed else { throw reader.error ?? MediaError.cannotTrackVideo }
-        return (tracks.finished + tracks.active.filter { $0.count >= 11 }, movement, exchanges)
+        return (tracks.traces, flights.traces, movement, exchanges, transientTracks.traces, obstructions)
     }
 }
 
@@ -2089,29 +2509,78 @@ private struct GrayFrame {
         return Double(changed) / Double(total)
     }
 
+    func transientDots(before: Self, after: Self, transform: DisplayTransform, sourceBounds: CGRect) -> [CGPoint] {
+        let r = max(4, min(width, height) / 64)
+        let x0 = max(r, Int(sourceBounds.minX * CGFloat(width)))
+        let x1 = min(width - r, Int(ceil(sourceBounds.maxX * CGFloat(width))))
+        let y0 = max(r, Int(sourceBounds.minY * CGFloat(height)))
+        let y1 = min(height - r, Int(ceil(sourceBounds.maxY * CGFloat(height))))
+        guard x0 < x1, y0 < y1 else { return [] }
+        let ring = [-r, r, -r * width, r * width, -r * width - r, -r * width + r, r * width - r, r * width + r]
+        var found: [(point: CGPoint, strength: Int)] = []
+        for y in y0..<y1 {
+            for x in x0..<x1 {
+                let i = y * width + x
+                let level = Int(luma[i])
+                guard level >= 135 else { continue }
+                let contrast = level - Int(max(before.luma[i], after.luma[i]))
+                guard contrast >= 18 else { continue }
+                // A small ball or blur changes the centre but leaves most of its surroundings stable.
+                var moving = 0
+                for offset in ring {
+                    let j = i + offset
+                    if abs(Int(luma[j]) - Int(before.luma[j])) > 22 ||
+                        abs(Int(luma[j]) - Int(after.luma[j])) > 22 { moving += 1 }
+                }
+                guard moving <= 3 else { continue }
+                let point = transform.map(CGPoint(x: Double(x) / Double(width), y: Double(y) / Double(height)))
+                found.append((point, contrast * 2 + level - moving * 12))
+            }
+        }
+        return distinctSpots(found)
+    }
+
     func movingDots(comparedWith before: Self, transform: DisplayTransform, search: CGRect,
-                    sourceBounds: CGRect) -> [CGPoint] {
+                    sourceBounds: CGRect) -> (dots: [CGPoint], streaks: [CGPoint]) {
         let rim = max(3, min(width, height) / 80)
-        guard !sourceBounds.isEmpty else { return [] }
+        guard !sourceBounds.isEmpty else { return ([], []) }
         let xStart = max(rim, Int(sourceBounds.minX * CGFloat(width)))
         let xEnd = min(width - rim, Int(ceil(sourceBounds.maxX * CGFloat(width))))
         let yStart = max(rim, Int(sourceBounds.minY * CGFloat(height)))
         let yEnd = min(height - rim, Int(ceil(sourceBounds.maxY * CGFloat(height))))
-        guard xStart < xEnd, yStart < yEnd else { return [] }
+        guard xStart < xEnd, yStart < yEnd else { return ([], []) }
         var found: [(point: CGPoint, strength: Int)] = []
+        var streaks: [(point: CGPoint, strength: Int)] = []
         for y in yStart..<yEnd {
             for x in xStart..<xEnd {
                 let index = y * width + x
                 let level = Int(luma[index])
                 let motion = level - Int(before.luma[index])
                 guard level >= 173, motion >= 25 else { continue }
-                let neighbors = [index - rim, index + rim, index - rim * width, index + rim * width]
-                guard neighbors.allSatisfy({ level - Int(luma[$0]) >= 17 }) else { continue }
+                let vertical = level - max(Int(luma[index - rim * width]), Int(luma[index + rim * width])) >= 17
+                let horizontal = level - max(Int(luma[index - rim]), Int(luma[index + rim])) >= 17
+                guard vertical || horizontal else { continue }
                 let point = transform.map(CGPoint(x: Double(x) / Double(width), y: Double(y) / Double(height)))
                 guard search.contains(point) else { continue }
-                found.append((point, motion + level))
+                if vertical && horizontal {
+                    found.append((point, motion + level))
+                } else {
+                    // Sample farther along the blurred dimension, including rotated footage.
+                    let radius = 3 * rim
+                    let coordinate = vertical ? x : y
+                    let limit = vertical ? width : height
+                    let offset = vertical ? radius : radius * width
+                    if coordinate >= radius, coordinate + radius < limit,
+                       level - Int(luma[index - offset]) >= 17, level - Int(luma[index + offset]) >= 17 {
+                        streaks.append((point, motion + level))
+                    }
+                }
             }
         }
+        return (distinctSpots(found), distinctSpots(streaks))
+    }
+
+    private func distinctSpots(_ found: [(point: CGPoint, strength: Int)]) -> [CGPoint] {
         var distinct: [CGPoint] = []
         for candidate in found.sorted(by: { $0.strength > $1.strength }) {
             if !distinct.contains(where: { $0.distance(to: candidate.point) < 0.012 }) {
@@ -2124,8 +2593,13 @@ private struct GrayFrame {
 }
 
 private struct BallTracks {
+    let minimumSamples: Int
     var active: [[BallSample]] = []
     var finished: [[BallSample]] = []
+
+    init(minimumSamples: Int = 11) { self.minimumSamples = minimumSamples }
+
+    var traces: [[BallSample]] { finished + active.filter { $0.count >= minimumSamples } }
 
     mutating func add(_ spots: [CGPoint], at time: Double) {
         var available = spots
@@ -2134,7 +2608,7 @@ private struct BallTracks {
             guard let last = track.last else { continue }
             let gap = time - last.time
             if gap > 0.105 {
-                if track.count >= 11 { finished.append(track) }
+                if track.count >= minimumSamples { finished.append(track) }
                 continue
             }
             var estimate = last.point

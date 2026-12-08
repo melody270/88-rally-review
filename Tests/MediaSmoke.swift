@@ -4,7 +4,15 @@ import Foundation
 @main
 struct MediaSmoke {
     static func main() async throws {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--timeline-events"]) {
+            try checkTimelineEvents()
+            try checkReconstruction()
+            print("Timeline event checks passed")
+            return
+        }
         try checkObliqueTable()
+        try checkTimelineEvents()
+        try checkReconstruction()
         for format in [MatchFormat.bestOfThree, .bestOfFive, .bestOfSeven] {
             var board = Scoreboard(format: format)
             board.openingScore = MatchScore(left: 4, right: 4, leftGames: format.winsRequired-1, rightGames: format.winsRequired-1)
@@ -342,6 +350,377 @@ struct MediaSmoke {
 
     static func check(_ condition: Bool, _ message: String) throws {
         if !condition { throw TestFailure(message) }
+    }
+
+    static func checkAudioEndings() throws {
+        typealias E = TimelineEvent
+        let scope = AnalysisRange(start: 0, end: 10)
+        let sound = E(time: 2, kind: .impact)
+        let pass = E(time: 2.35, kind: .crossing, side: .left, status: .uncertain)
+        let first = EndingFlight(start: 2.25, end: 2.48, from: .left)
+        let back = EndingFlight(start: 3.1, end: 3.35, from: .right)
+        let final = EndingFlight(start: 4.25, end: 4.45, from: .right)
+        let flights = [first, back, final]
+        let audio = Rally(start: 1, end: 3, score: 1, impulseCount: 1, lastImpact: 2, detectedImpacts: [2])
+        func cut(_ events: [E], _ tracks: [EndingFlight], fixed: [Rally] = []) throws -> Rally {
+            let result = RallyReconstruction.evaluate(events, scopes: [scope], gap: 1.7)
+            guard let clip = result.reconcile([audio], scopes: [scope], protected: fixed, flights: tracks).first
+            else { throw TestFailure("expected an audio fallback") }
+            return clip
+        }
+        let extended = try cut([sound, pass], flights)
+        try check(abs(extended.pointTime - 4.90) < 0.001 && extended.start == audio.start &&
+                  extended.reconstruction?.endingReview?.count == 5 && extended.reconstruction?.requiresReview == true,
+                  "follow connected short tracks beyond the last sound, with a reviewable end estimate")
+        try check(extended.visualEnd == nil && extended.lastImpact == audio.lastImpact &&
+                  extended.reconstruction?.outcome == "待判分", "short tracks cannot certify a score or invent impacts")
+        var padded = extended
+        padded.extendForReaction(to: padded.pointTime + 1.2)
+        try check(abs(padded.end - 6.1) < 0.001 && padded.endWithoutReaction == extended.pointTime,
+                  "the configured reaction tail starts after the new estimate and is applied once")
+        let lone = try cut([sound, pass], [first, final])
+        try check(lone.end == audio.end, "an uncertain crossing and disconnected movement cannot extend the cut")
+        var excluded = pass
+        excluded.status = .excluded
+        let ignored = try cut([sound, excluded], flights)
+        try check(ignored.end == audio.end, "excluded anchor cannot extend an audio cut")
+        let next = Rally(start: 3.9, end: 6, score: 1, impulseCount: 1)
+        let bounded = try cut([sound, pass], flights, fixed: [next])
+        try check(bounded.end < next.start && bounded.pointTime < 4, "never borrow tracks across a protected neighbour")
+        let restart = [E(time: 2.6, kind: .pause), E(time: 3.6, kind: .activity)]
+        let stopped = try cut([sound, pass] + restart, flights)
+        try check(stopped.end == audio.end, "do not connect a weak pass across a reset")
+        let late = E(time: 3.01, kind: .crossing, side: .left)
+        let lateTrack = EndingFlight(start: 2.9, end: 3.26, from: .left)
+        let received = try cut([sound, late, E(time: 3.46, kind: .pause), E(time: 4.8, kind: .activity)], [lateTrack])
+        try check(received.pointTime > 3.46 && received.pointTime < 4,
+                  "allow the receiver to finish after a late observed pass even when nearby motion briefly drops")
+        let newServe = E(time: 3.95, kind: .serve, side: .right)
+        let afterServe = E(time: 4.4, kind: .crossing, side: .right)
+        let separated = try cut([sound, pass, newServe, afterServe], flights)
+        try check(separated.pointTime < newServe.time && separated.reconstruction?.nextService == newServe.time,
+                  "a new service bounds both the evidence and reaction padding")
+        let restored = try JSONDecoder().decode(Rally.self, from: JSONEncoder().encode(extended))
+        try check(restored.reconstruction?.endingReview == extended.reconstruction?.endingReview &&
+                  restored.reconstruction?.originalAudioPoint == audio.pointTime &&
+                  restored.reconstruction?.originalAudioEnd == audio.endWithoutReaction,
+                  "persist the original audio boundary and the evidence for its revision")
+        let unchanged = try cut([sound, late], [])
+        try check(unchanged.end == audio.end, "without a matching flight preserve the previous cut")
+    }
+
+    static func checkRallyContinuationAndTail() throws {
+        typealias E = TimelineEvent
+        let scope = AnalysisRange(start: 0, end: 20)
+        let rightPass = E(time: 3.73, kind: .crossing, side: .right)
+        let leftHit = E(time: 4.43, kind: .strike, side: .left)
+        let quiet = E(time: 4.46, kind: .pause)
+        let leftPass = E(time: 4.58, kind: .crossing, side: .left, status: .uncertain)
+        let toss = E(time: 4.83, kind: .toss, side: .right)
+        let reply = E(time: 5.02, kind: .crossing, side: .right)
+        let start = E(time: 2.3, kind: .toss, side: .left)
+        let first = E(time: 2.9, kind: .crossing, side: .left)
+        let sound = E(time: 4.1, kind: .impact)
+        let end = E(time: 5.9, kind: .tableExit)
+        let events = [start, first, rightPass, sound, leftHit, quiet, leftPass, toss, reply, end]
+        let result = RallyReconstruction.evaluate(events, scopes: [scope], gap: 1.7)
+        try check(result.proposals.count == 1 &&
+                  result.events.contains { $0.id == toss.id && $0.status == .uncertain &&
+                      $0.sources == [leftHit.id, leftPass.id, reply.id] },
+                  "a momentary pause does not turn a well-supported return into a new serve")
+        try check(!result.events.contains { $0.kind == .serve && $0.sources.contains(toss.id) },
+                  "do not infer a new service from a rejected split")
+        let confirmed = RallyReconstruction.evaluate(events, scopes: [scope], gap: 1.7, decisions: [toss.id: .retain])
+        try check(confirmed.proposals.count == 2, "manual confirmation can still declare a fresh service")
+
+        let a = E(time: 10.5, kind: .crossing, side: .right)
+        let b = E(time: 11.2, kind: .crossing, side: .left)
+        let stop = E(time: 12.35, kind: .pause)
+        let hits = [10.6, 11.44, 12.05, 13.3, 14.25, 15.4]
+        let peaks = hits.map { E(time: $0, kind: .impact) }
+        let legacy = Rally(start: 9.1, end: 16.4, score: 1, impulseCount: hits.count,
+                           lastImpact: hits.last, detectedImpacts: hits)
+        let evidence = RallyReconstruction.evaluate([a, b, stop] + peaks, scopes: [scope], gap: 1.7)
+        guard let trimmed = evidence.reconcile([legacy], scopes: [scope], protected: []).first else {
+            throw TestFailure("missing exchange")
+        }
+        try check(trimmed.end < 13 && trimmed.pointTime < 13 && trimmed.start == legacy.start &&
+                  trimmed.detectedImpacts == Array(hits.prefix(3)) &&
+                  trimmed.reconstruction?.endingReview?.first?.sources.contains(stop.id) == true,
+                  "activity and a verified exchange limit the later audio overhang")
+        let nextActivity = E(time: 13.1, kind: .activity)
+        let active = RallyReconstruction.evaluate([a, b, stop, nextActivity] + peaks, scopes: [scope], gap: 1.7)
+        try check(active.reconcile([legacy], scopes: [scope], protected: []).first?.end == legacy.end,
+                  "when players resume before the old cut ends, keep the later video available for review")
+        var manual = legacy
+        manual.timingEdited = true
+        try check(evidence.reconcile([legacy], scopes: [scope], protected: [manual]).isEmpty,
+                  "a manually protected range remains outside automatic adjustment")
+    }
+
+    static func checkIsolatedImpact() throws {
+        typealias E = TimelineEvent
+        let scope = AnalysisRange(start: 0, end: 20)
+        let peak = E(time: 12.22, kind: .impact)
+        let motion = [E(time: 11.77, kind: .strike, side: .left),
+                      E(time: 12.67, kind: .toss, side: .right), E(time: 12.73, kind: .pause)]
+        let audio = Rally(start: 11.07, end: 13.22, score: 1, impulseCount: 1,
+                          lastImpact: peak.time, detectedImpacts: [peak.time])
+        let result = RallyReconstruction.evaluate(motion + [peak], scopes: [scope], gap: 1.7)
+        var isolated: [E.Key] = []
+        let cuts = result.reconcile([audio], scopes: [scope], protected: []) { isolated.append($0) }
+        try check(cuts.isEmpty && isolated == [peak.id] && result.events.contains { $0.id == peak.id },
+                  "a single sound with no credible ball cue stays on the timeline without generating a point")
+        let weakPeak = E(time: 12.52, kind: .softImpact)
+        let crossing = E(time: 12.35, kind: .crossing, side: .left, status: .uncertain)
+        for support in [weakPeak, crossing] {
+            let supported = RallyReconstruction.evaluate([peak, support], scopes: [scope], gap: 1.7)
+            try check(supported.reconcile([audio], scopes: [scope], protected: []).count == 1,
+                      "an independent sound or crossing keeps a short point available for review")
+        }
+        let track = EndingFlight(start: 12.20, end: 12.45, from: .left)
+        try check(result.reconcile([audio], scopes: [scope], protected: [], flights: [track]).count == 1,
+                  "a short net-area track is enough to retain the audio candidate for review")
+        var decisions: [E.Key] = []
+        _ = result.reconcile([audio], scopes: [scope], protected: [audio]) { decisions.append($0) }
+        try check(decisions.isEmpty, "do not suppress a protected point")
+    }
+
+    static func checkReconstruction() throws {
+        try checkAudioEndings()
+        try checkIsolatedImpact()
+        try checkRallyContinuationAndTail()
+        typealias E = TimelineEvent
+        let scope = AnalysisRange(start: 0, end: 20)
+        let incoming = E(time: 3, kind: .crossing, side: .right)
+        let bounce = E(time: 3.1, kind: .bounce, side: .left)
+        let exit = E(time: 3.3, kind: .tableExit)
+        let reply = E(time: 3.6, kind: .crossing, side: .left)
+        let raw = [incoming, bounce, exit, reply]
+        let result = RallyReconstruction.evaluate(raw, scopes: [scope], gap: 1.7)
+        try check(result.proposals.count == 1 && result.proposals[0].end > reply.time,
+                  "a return after an exit keeps the rally alive")
+        try check(result.events.contains { $0.id == exit.id && $0.followedByReturn == true },
+                  "an exit followed by a return cannot settle the score")
+        let trace = result.proposals[0].reconstruction
+        try check(trace?.qualification?.sources == [incoming.id, reply.id] &&
+                  trace?.decisions?.contains { $0.title == "撤销疑似结束" && $0.sources == [exit.id, reply.id] } == true,
+                  "show the qualifying pair and the evidence that reversed a pending ending")
+        guard let hit = result.events.first(where: { $0.kind == .strike && $0.status == .inferred }) else {
+            throw TestFailure("missing inferred return")
+        }
+        try check(hit.title == "击球【推断】" && hit.side == .left && hit.interval == bounce.time...reply.time &&
+                  hit.sources.contains(reply.id), "show the receiving side, uncertainty interval and direct evidence")
+        let rejected = RallyReconstruction.evaluate(result.events, scopes: [scope], gap: 1.7, decisions: [reply.id: .exclude])
+        try check(!rejected.events.contains { $0.sources.contains(reply.id) } &&
+                  rejected.events.contains { $0.id == reply.id && $0.status == .excluded },
+                  "retract dependent inferences while keeping the rejected observation inspectable")
+        try check(rejected.proposals.first?.reconstruction?.qualification?.sources.contains(reply.id) != true,
+                  "an excluded pass cannot remain a deciding event")
+        let split = RallyReconstruction.evaluate(raw, scopes: [.init(start: 0, end: 3.5), .init(start: 3.5, end: 20)], gap: 1.7)
+        try check(!split.events.contains { $0.kind == .strike }, "never infer across a game or selection boundary")
+        let short = [E(time: 1, kind: .toss, side: .left), E(time: 1.4, kind: .net, side: .left)]
+        try check(RallyReconstruction.evaluate(short, scopes: [scope], gap: 1.7).proposals.count == 1,
+                  "a failed serve can form a rally with zero crossings")
+        let letResult = RallyReconstruction.evaluate(short, scopes: [scope], gap: 1.7, lets: [.init(start: 0, end: 2)])
+        try check(letResult.proposals.isEmpty && letResult.events.contains { $0.kind == .serviceLet },
+                  "a reviewed let separates exchanges and does not create a scored candidate")
+        let two = RallyReconstruction.evaluate([incoming, reply], scopes: [scope], gap: 1.7)
+        try check(two.proposals.count == 1 && two.events.contains { $0.kind == .strike && $0.status == .inferred },
+                  "opposite passes can recover a silent exchange without a detected bounce")
+        let repeatBounce = E(time: 3.5, kind: .bounce, side: .left, previousLanding: bounce.time)
+        let double = RallyReconstruction.evaluate([incoming, bounce, repeatBounce], scopes: [scope], gap: 1.7)
+        try check(double.events.contains { $0.kind == .doubleBounce } && double.proposals.count == 1,
+                  "two observed bounces on the receiving side support a tentative ending")
+        let unrelated = E(time: 3.5, kind: .bounce, side: .left)
+        for observations in [[incoming, bounce, unrelated], [incoming, bounce, repeatBounce, reply]] {
+            let checked = RallyReconstruction.evaluate(observations, scopes: [scope], gap: 1.7)
+            try check(!checked.events.contains { $0.kind == .doubleBounce } &&
+                      !checked.proposals.contains { $0.reconstruction?.outcome.contains("得分") == true },
+                      "disconnected landings or a subsequent return cannot settle a double bounce")
+        }
+        let moving = E(time: 2.8, kind: .activity, continuity: 2.8...8)
+        let pause = E(time: 4.8, kind: .pause)
+        let late = E(time: 5.47, kind: .crossing, side: .left)
+        let bridged = RallyReconstruction.evaluate([moving, incoming, pause, late], scopes: [scope], gap: 1.7)
+        try check(bridged.proposals.count == 1 && bridged.proposals[0].reconstruction?.requiresReview == true &&
+                  !bridged.events.contains { $0.kind == .strike }, "bridge motion gaps without inventing a stroke count")
+        let reset = E(time: 5.7, kind: .activity)
+        let fresh = E(time: 5.8, kind: .serve, side: .left)
+        let later = E(time: 6.2, kind: .crossing, side: .left)
+        let restarted = RallyReconstruction.evaluate([moving, incoming, reply, pause, reset, fresh, later], scopes: [scope], gap: 1.7)
+        try check(restarted.proposals.count == 2, "a fresh service after both players pause overrides wide motion")
+        let suspect = E(time: 3.7, kind: .strike, side: .left)
+        let weak = [moving, incoming, suspect, pause]
+        let candidate = RallyReconstruction.evaluate(weak, scopes: [scope], gap: 1.7)
+        try check(candidate.proposals.count == 1 && candidate.proposals[0].reconstruction?.requiresReview == true &&
+                  !candidate.events.contains { $0.kind == .strike && $0.status == .inferred },
+                  "retain a weak short point without promoting an uncertain contact")
+        try check(RallyReconstruction.evaluate(weak, scopes: [scope], gap: 1.7,
+                  decisions: [suspect.id: .exclude]).proposals.isEmpty, "rejecting weak support withdraws the candidate")
+        let tail = Rally(start: 4.1, end: 7.8, score: 1, impulseCount: 1, lastImpact: 6.3, detectedImpacts: [6.3])
+        let exchange = RallyReconstruction.evaluate([moving, incoming, reply], scopes: [scope], gap: 1.7)
+        let joined = exchange.reconcile([tail], scopes: [scope], protected: [])
+        try check(joined.count == 1 && joined.first?.reconstruction?.continuation != nil &&
+                  joined.first?.end == tail.end, "explain a motion-supported audio continuation")
+        let excludedAudio = E(time: 6.3, kind: .impact, status: .excluded)
+        // Another observed peak keeps the legacy clip eligible on its own.
+        let blockedJoin = RallyReconstruction.evaluate([moving, incoming, reply, excludedAudio, E(time: 6.9, kind: .impact)],
+                                                      scopes: [scope], gap: 1.7)
+        try check(blockedJoin.reconcile([tail], scopes: [scope], protected: []).count == 2,
+                  "an excluded sound cannot reconnect an audio segment")
+        let withoutMotion = two.reconcile([tail], scopes: [scope], protected: [])
+        try check(withoutMotion.count == 2, "close cut times alone cannot merge two clips")
+        let stop = E(time: 3.2, kind: .pause)
+        let resume = E(time: 4.1, kind: .activity)
+        let opposite = E(time: 4.4, kind: .crossing, side: .left)
+        let boundary = RallyReconstruction.evaluate([incoming, stop, resume, opposite], scopes: [scope], gap: 1.7)
+        try check(boundary.proposals.isEmpty && !boundary.events.contains { $0.kind == .strike },
+                  "a sustained reset prevents both an inferred return and a rally across it")
+        let same = E(time: 4.2, kind: .crossing, side: .right)
+        let oppositeBounce = E(time: 3.9, kind: .bounce, side: .right)
+        let missing = RallyReconstruction.evaluate([incoming, bounce, oppositeBounce, same], scopes: [scope], gap: 1.7)
+        try check(missing.events.contains { $0.kind == .crossing && $0.status == .inferred && $0.side == .left },
+                  "opposite landings between same-direction passes support a missing crossing")
+        try check(missing.proposals.count == 1, "the underlying landings support a single exchange across the missed return")
+        try check(RallyReconstruction.evaluate([incoming, same], scopes: [scope], gap: 1.7).proposals.isEmpty,
+                  "two same-direction observations alone do not establish a rally")
+        let failed = RallyReconstruction.evaluate([incoming, same], scopes: [scope], gap: 1.7).rejectedSequences
+        try check(failed.first?.decisions?.last?.sources == [incoming.id, same.id],
+                  "retain rejected sequence evidence for diagnosing a legacy cut")
+        let observed = Set(raw.map(\.id))
+        try check(result.events.filter { $0.status == .inferred }.allSatisfy {
+            !$0.sources.isEmpty && Set($0.sources).isSubset(of: observed)
+        }, "all inferred events are backed directly by observations")
+        let early = Rally(start: 2.4, end: 3.4, score: 0, impulseCount: 1, lastImpact: 3.1)
+        let corrected = result.reconcile([early], scopes: [scope], protected: [])
+        try check(corrected.count == 1 && corrected[0].end > reply.time, "extend a premature automatic cut")
+        let restored = try JSONDecoder().decode(Rally.self, from: JSONEncoder().encode(corrected[0]))
+        try check(restored.reconstruction?.qualification == trace?.qualification &&
+                  restored.reconstruction?.cutNotes?.isEmpty == false, "persist the decision and cut adjustments")
+        try check(result.reconcile([early], scopes: [scope], protected: [early]).isEmpty,
+                  "do not duplicate a protected cut across its old endpoint")
+        let second = [E(time: 8, kind: .serve, side: .right), E(time: 8.5, kind: .crossing, side: .right)]
+        let separate = RallyReconstruction.evaluate(raw + second, scopes: [scope], gap: 1.7)
+        try check(separate.proposals.count == 2, "a fresh serve starts another rally even with one crossing")
+        let cut = E(time: 3.55, kind: .crossing, side: .left, status: .excluded)
+        let noReturn = RallyReconstruction.evaluate([incoming, cut], scopes: [scope], gap: 1.7)
+        try check(noReturn.proposals.isEmpty && !noReturn.events.contains { $0.status == .inferred },
+                  "an excluded crossing cannot create a return")
+    }
+
+    static func checkTimelineEvents() throws {
+        let table = testTable()
+        guard let layout = table.layout else { throw TestFailure("fixture table must be valid") }
+        let samples = (0..<24).map { index in
+            let time = 1 + Double(index) / 30
+            return BallSample(time: time, point: CGPoint(x: 0.20 + (time - 1) * 1.10,
+                                                         y: 0.58 - abs(time - 1.4) * 0.55))
+        }
+        let events = PointDetector.timelineEvents(in: samples, table: layout).sorted { $0.time < $1.time }
+        let crossing = events.first { $0.kind == .crossing }
+        let bounce = events.first { $0.kind == .bounce }
+        let exit = events.first { $0.kind == .tableExit }
+        try check(events.allSatisfy { $0.kind != .serve } && crossing?.side == .left && bounce?.side == .right &&
+                  (crossing?.time ?? 2) < (bounce?.time ?? 0) && (bounce?.time ?? 2) < (exit?.time ?? 0),
+                  "the timeline retains crossing, bounce and exit evidence in order without a visible serve")
+        let rightToLeft = samples.map {
+            BallSample(time: $0.time, point: CGPoint(x: 0.99 - $0.point.x, y: $0.point.y))
+        }
+        try check(PointDetector.rallySignals(in: rightToLeft, table: layout)
+            .contains { $0.kind == .crossing && $0.fromSide == .right }, "signed travel recognizes the opposite direction")
+
+        let netJitter = [0.65, 0.58, 0.52, 0.50, 0.49, 0.60, 0.64, 0.67, 0.71, 0.75, 0.80].enumerated().map {
+            BallSample(time: Double($0.offset) / 30, point: CGPoint(x: $0.element, y: 0.55))
+        }
+        let jitterCrossings = PointDetector.rallySignals(in: netJitter, table: layout).filter { $0.kind == .crossing }
+        try check(jitterCrossings.count == 1 && jitterCrossings[0].fromSide == .left,
+                  "a short wrong-way wobble does not override the direction of travel near the net")
+
+        let outsideNet = (0..<15).map { index in
+            BallSample(time: Double(index) / 30,
+                       point: CGPoint(x: 0.25 + Double(index) * 0.035, y: index < 9 ? 0.29 : 0.49))
+        }
+        try check(!PointDetector.rallySignals(in: outsideNet, table: layout).contains { $0.kind == .crossing },
+                  "crossing the extension beyond the net is not enough, even with consistent travel and later table samples")
+
+        let recordedCorners = [
+            CGPoint(x: 0.29784, y: 0.49705), CGPoint(x: 0.48084, y: 0.56401),
+            CGPoint(x: 0.83500, y: 0.46900), CGPoint(x: 0.63265, y: 0.43820),
+        ]
+        guard let recordedTable = TableCorners(points: recordedCorners, frameAspect: 960.0 / 544).layout else {
+            throw TestFailure("recorded fixture table must be valid")
+        }
+        // The same ball keeps moving left after the real crossing, then crosses the extension at frame 670.
+        let recordedTrack: [(Int, CGFloat, CGFloat)] = [
+            (662, 0.58088, 0.40779), (663, 0.56324, 0.41558), (664, 0.52794, 0.44935),
+            (665, 0.49265, 0.48571), (666, 0.47206, 0.50909), (667, 0.44706, 0.48831),
+            (668, 0.42206, 0.46494), (669, 0.39265, 0.44675), (670, 0.35735, 0.43117),
+            (672, 0.30000, 0.42857), (673, 0.27206, 0.43377), (674, 0.24706, 0.43636),
+            (675, 0.21471, 0.45714), (676, 0.16324, 0.47792), (677, 0.14853, 0.45714),
+        ]
+        let recordedSamples = recordedTrack.map { frame, x, y in
+            BallSample(time: Double(frame) / 30, point: CGPoint(x: x, y: y))
+        }
+        let tailPoints: [(CGFloat, CGFloat)] = [(537,233), (506,265), (474,276), (437,265), (399,258), (347,257)]
+        let tailTrack = tailPoints.enumerated().map {
+            BallSample(time: 207.70 + Double($0.offset) / 30, point: CGPoint(x: $0.element.0 / 960, y: $0.element.1 / 544))
+        }
+        let fragments = PointDetector.endingFlights([tailTrack], table: recordedTable, obstructions: [])
+        let joined = EndingFlight.coalesced(fragments)
+        try check(joined.count == 1 && joined[0].from == .right && joined[0].end > 207.84,
+                  "1547_raw retains the late right-to-left fragment even without a full net crossing")
+        try check(PointDetector.endingFlights([tailTrack], table: recordedTable, obstructions: [207.7,207.8]).isEmpty,
+                  "foreground obstruction invalidates a late track")
+        let recordedCrossings = PointDetector.rallySignals(in: recordedSamples, table: recordedTable)
+            .filter { $0.kind == .crossing }
+        try check(recordedCrossings.count == 1 && recordedCrossings[0].fromSide == .right &&
+                  abs(recordedCrossings[0].time - 22.17) < 0.01,
+                  "1547_raw keeps the 22.17 right-to-left crossing and drops the spurious one at 22.33")
+
+        // The return flies above the tabletop line in every frame.
+        let highPoints: [(CGFloat, CGFloat)] = [
+            (481, 169), (519, 168), (552, 171), (577, 177),
+            (603, 187), (623, 196), (644, 209), (656, 222),
+        ]
+        let highFlight = highPoints.enumerated().map { index, point in
+            BallSample(time: 22.70 + Double(index) / 30,
+                       point: CGPoint(x: point.0 / 960, y: point.1 / 544))
+        }
+        let high = PointDetector.additionalCrossings(in: [highFlight], table: recordedTable, existing: [])
+        try check(high.count == 1 && high[0].fromSide == .left && (22.76...22.81).contains(high[0].time),
+                  "1547_raw detects the high left-to-right return above the projected net")
+        let recovered = PointDetector.transientCrossings([highFlight], table: recordedTable, existing: [])
+        try check(recovered.count == 1 && recovered.first?.side == .left &&
+                  PointDetector.transientCrossings([highFlight], table: recordedTable, existing: recovered).isEmpty,
+                  "transient flight recovery respects direction and existing observations")
+        let lone = RallyReconstruction.evaluate(recovered, scopes: [.init(start: 20, end: 25)], gap: 1.7)
+        try check(lone.events.first?.status == .uncertain && lone.proposals.isEmpty,
+                  "an isolated transient track without main-table context stays uncertain")
+        let reverseFlight = zip(highFlight, highFlight.reversed()).map { BallSample(time: $0.time, point: $1.point) }
+        let reverse = PointDetector.additionalCrossings(in: [reverseFlight], table: recordedTable, existing: [])
+        try check(reverse.count == 1 && reverse[0].fromSide == .right, "high crossings work in both directions")
+        try check(PointDetector.additionalCrossings(in: [highFlight], table: recordedTable, existing: high).isEmpty,
+                  "a previously identified crossing is counted once")
+        let background = highFlight.map { BallSample(time: $0.time, point: CGPoint(x: $0.point.x, y: 0.30)) }
+        let broken = highFlight.map { BallSample(time: $0.time < 22.80 ? $0.time : $0.time + 0.25, point: $0.point) }
+        try check(PointDetector.additionalCrossings(in: [recordedSamples, background, broken], table: recordedTable,
+                                                    existing: []).isEmpty,
+                  "reject net extensions, distant background trajectories and broken tracks")
+        let backgroundTurn: [(CGFloat, CGFloat)] = [
+            (514, 192), (517, 208), (529, 233), (545, 236), (566, 237),
+            (611, 240), (647, 243), (664, 244), (679, 247),
+        ]
+        let falseFlight = backgroundTurn.enumerated().map { index, point in
+            BallSample(time: 141.90 + Double(index) / 30,
+                       point: CGPoint(x: point.0 / 960, y: point.1 / 544))
+        }
+        try check(PointDetector.additionalCrossings(in: [falseFlight], table: recordedTable, existing: []).isEmpty,
+                  "1547_raw rejects background movement while the near player retrieves the ball at 02:22.04")
+
+        let sounds = TimelineEvent.audioMarkers(.init(impacts: [1.0], softImpacts: [1.03, 1.8]))
+        try check(sounds == [TimelineEvent(time: 1.0, kind: .impact), TimelineEvent(time: 1.8, kind: .softImpact)],
+                  "strong and weak audio traces are visible without duplicate marks or accepted rallies")
     }
 
     static func trackCount(_ url: URL, type: AVMediaType) async throws -> Int {
