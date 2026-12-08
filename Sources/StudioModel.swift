@@ -109,7 +109,7 @@ struct TechniqueMontageCandidate: Identifiable {
 }
 
 enum CalibrationAction {
-    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies, reviewCoverage
+    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies, reviewCoverage, indexHighlights
 }
 
 enum StudioPage: Int, CaseIterable, Codable {
@@ -131,7 +131,7 @@ struct GameAudit {
     let gaps: [AnalysisRange]
 }
 
-struct CoverageFinding: Identifiable {
+struct CoverageFinding: Identifiable, Equatable {
     enum Kind: String {
         case opening = "开局疑似漏球"
         case gap = "空档可能漏球"
@@ -145,7 +145,16 @@ struct CoverageFinding: Identifiable {
     let range: AnalysisRange
     var rally: UUID? = nil
     var split: Double? = nil
+    var shortRally = false
     var id: String { "\(kind.rawValue)-\(rally?.uuidString ?? String(range.start))" }
+
+    var label: String { shortRally ? "疑似短回合" : kind.rawValue }
+}
+
+struct CoverageRepair: Equatable {
+    let finding: CoverageFinding
+    let game: Double
+    let position: Double
 }
 
 enum RallyReviewStep: String {
@@ -435,6 +444,9 @@ final class StudioModel: ObservableObject {
     }
 
     private let recoveryURL: URL
+    private var highlightCache: URL {
+        recoveryURL.deletingLastPathComponent().appending(path: "VideoMotionCache", directoryHint: .isDirectory)
+    }
 
     var selection: Rally? { rallies.first { $0.id == selectedID } }
     var canSplitSelection: Bool {
@@ -961,11 +973,15 @@ final class StudioModel: ObservableObject {
     func coverageFindings(for game: GameMark, audit: GameAudit) -> [CoverageFinding] {
         let opening = openingCoverageGap(for: game)
         let gaps = audit.gaps.filter { gap in opening.map { min($0.end, gap.end) <= max($0.start, gap.start) } ?? true }
-        let gapsToCheck = ([opening].compactMap { $0 }) + gaps
+        let gapsToCheck = coverageScanRanges(for: game)
         let recovered = (coverageCandidates[game.id] ?? []).filter { clip in
-            gapsToCheck.contains { $0.start <= clip.start && clip.end <= $0.end + 0.001 }
+            !rejectedRallies.contains { $0.matches(clip) } &&
+                gapsToCheck.contains { $0.start <= clip.start && clip.end <= $0.end + 0.001 }
         }
-        var result = recovered.map { CoverageFinding(kind: .recovered, range: AnalysisRange(start: $0.start, end: $0.end)) }
+        var result = recovered.map {
+            CoverageFinding(kind: .recovered, range: AnalysisRange(start: $0.start, end: $0.end),
+                            shortRally: $0.reviewSuggestion?.shortRally == true)
+        }
         if let opening { result.append(CoverageFinding(kind: .opening, range: opening)) }
         result += gaps.map { CoverageFinding(kind: .gap, range: $0) }
         for rally in rallies(in: game) where canRepairCoverage(rally) {
@@ -986,6 +1002,26 @@ final class StudioModel: ObservableObject {
         return result.sorted { $0.range.start == $1.range.start ? $0.kind.rawValue < $1.kind.rawValue : $0.range.start < $1.range.start }
     }
 
+    private func coverageScanRanges(for game: GameMark) -> [AnalysisRange] {
+        let clips = rallies.filter { !$0.excludedAsDuplicate }
+        return selectedSpans(for: game).flatMap { scope in
+            let opening = max(scope.start, game.openingServeTime ?? scope.start)
+            let scanStart = max(scope.start, min(scope.end, opening - 0.85))
+            var windows: [AnalysisRange] = []
+            var cursor = scanStart
+            func appendGap(until end: Double) {
+                let minimum = cursor < opening + 35 ? 1.4 : 2.8
+                if end - cursor >= minimum { windows.append(AnalysisRange(start: cursor, end: end)) }
+            }
+            for clip in clips where cursor < clip.end && clip.start < scope.end {
+                appendGap(until: clip.start)
+                cursor = max(cursor, min(clip.end, scope.end))
+            }
+            appendGap(until: scope.end)
+            return windows
+        }
+    }
+
     private func audioPause(in rally: Rally) -> Double? {
         let hits = rally.detectedImpacts.sorted()
         guard hits.count >= 4 else { return nil }
@@ -1004,7 +1040,7 @@ final class StudioModel: ObservableObject {
             !scoreboard.isConfirmed(rally) && !scoreboard.isNonPoint(rally)
     }
 
-    func previewCoverage(_ finding: CoverageFinding, in game: GameMark) {
+    func previewCoverage(_ finding: CoverageFinding, in game: GameMark, focused: Bool = false) {
         guard operation == nil, playbackReady else { return }
         showReviewGame(game.id)
         editorPane = .rallies
@@ -1014,34 +1050,101 @@ final class StudioModel: ObservableObject {
         } else { selectedID = nil }
         let start = finding.split.map { $0 - 3 } ?? (finding.range.start - 0.9)
         let end = finding.split.map { $0 + 3 } ?? (finding.range.end + 0.9)
-        playPreview(from: max(scope.start, start), to: min(scope.end, end))
+        let previewEnd = focused && finding.split == nil ? min(end, start + 9) : end
+        playPreview(from: max(scope.start, start), to: min(scope.end, previewEnd))
     }
 
     func repairCoverage(_ finding: CoverageFinding, in game: GameMark) {
-        guard operation == nil else { return }
-        let current = coverageFindings(for: game, audit: audit(for: game))
-        guard let finding = current.first(where: { $0.id == finding.id }) else { return }
-        if let clip = rallies.first(where: { $0.id == finding.rally }), canRepairCoverage(clip) {
+        applyCoverageRepairs([CoverageRepair(finding: finding, game: game.id, position: position)])
+    }
+
+    func coverageRepairLabel(_ finding: CoverageFinding) -> String? {
+        switch finding.kind {
+        case .recovered: return "补入回合"
+        case .opening, .gap: return "从播放点补球"
+        case .boundary: return nil
+        case .preparation, .restart, .overlap:
+            guard let clip = rallies.first(where: { $0.id == finding.rally }), canRepairCoverage(clip) else { return nil }
             switch finding.kind {
-            case .restart:
-                guard let split = finding.split else { return }
-                select(clip, at: split)
-                splitSelection()
-            case .preparation:
-                select(clip)
-                deleteSelection()
-            case .overlap: excludeDuplicate(clip)
-            default: break
+            case .preparation: return "移除误剪"
+            case .restart: return "按建议点拆开"
+            default: return "标为重复"
             }
-        } else if [.opening, .gap, .recovered].contains(finding.kind) {
-            let gap = finding.range
-            let remainder = min(gap.end, max(gap.start, position) + 4)
-            let start = finding.kind == .recovered ? gap.start : max(gap.start, min(position, gap.end - min(1, gap.duration)))
-            let end = finding.kind == .recovered ? gap.end : min(gap.end, max(start + 1, remainder))
-            guard end - start >= Rally.minimumLength else { return }
-            insertManual(in: AnalysisRange(start: start, end: end))
-            status = "已补入待核对回合，可以拖动剪点微调。"
         }
+    }
+
+    @discardableResult
+    func applyCoverageRepairs(_ decisions: [CoverageRepair]) -> Int {
+        guard operation == nil, !decisions.isEmpty else { return 0 }
+        let gameIDs = Set(decisions.map(\.game))
+        let valid = Dictionary(uniqueKeysWithValues: selectedGames.filter { gameIDs.contains($0.id) }.map { game in
+            (game.id, coverageFindings(for: game, audit: audit(for: game)))
+        })
+        var updated = rallies
+        var board = scoreboard
+        var exclusions = rejectedRallies
+        var treated: Set<UUID> = []
+        var firstChange: Rally?
+        var applied = 0
+        for decision in decisions where valid[decision.game]?.contains(decision.finding) == true {
+            let finding = decision.finding
+            switch finding.kind {
+            case .opening, .gap, .recovered:
+                let gap = finding.range
+                let position = decision.position.isFinite && gap.start <= decision.position && decision.position < gap.end
+                    ? decision.position : gap.start
+                let start = finding.kind == .recovered ? gap.start : min(position, gap.end - min(1, gap.duration))
+                let end = finding.kind == .recovered ? gap.end : min(gap.end, start + 4)
+                guard end - start >= Rally.minimumLength,
+                      !updated.contains(where: { !$0.excludedAsDuplicate && $0.start < end - 0.001 && start < $0.end - 0.001 }) else { continue }
+                let clip = Rally(start: start, end: end, score: 0, impulseCount: 0)
+                updated.append(clip)
+                firstChange = firstChange ?? clip
+            case .preparation, .restart, .overlap:
+                guard let index = updated.firstIndex(where: { $0.id == finding.rally }),
+                      canRepairCoverage(updated[index]), !treated.contains(updated[index].id) else { continue }
+                let clip = updated[index]
+                if finding.kind == .restart {
+                    guard let cut = finding.split, cut - clip.start >= Rally.minimumLength,
+                          clip.end - cut >= Rally.minimumLength else { continue }
+                    let parts = splitParts(of: clip, at: cut)
+                    updated[index] = parts.original
+                    updated.append(parts.added)
+                    board.updateReviewTime(for: parts.original)
+                    firstChange = firstChange ?? parts.second
+                } else if finding.kind == .overlap {
+                    guard updated.contains(where: { other in
+                        !other.excludedAsDuplicate && other.id != clip.id && !board.isNonPoint(other) &&
+                            min(other.end, clip.end) - max(other.start, clip.start) > 0
+                    }) else { continue }
+                    board.setNonPoint(clip, ignored: true)
+                    updated[index].included = false
+                    updated[index].excludedAsDuplicate = true
+                } else {
+                    exclusions.append(RallyExclusion(start: clip.start, end: clip.endWithoutReaction, point: clip.pointTime))
+                    board.removeReview(for: clip)
+                    updated.remove(at: index)
+                }
+                treated.insert(clip.id)
+            case .boundary: continue
+            }
+            applied += 1
+        }
+        guard applied > 0 else {
+            status = "暂存处理已失效，可重新打开疑点清单。"
+            return 0
+        }
+        pausePlayback()
+        recordEdit {
+            rallies = updated.sorted { $0.start < $1.start }
+            scoreboard = board
+            rejectedRallies = exclusions
+            if let firstChange { select(firstChange) }
+            else if selection == nil { selectedID = nil }
+        }
+        status = applied == decisions.count ? "已应用 \(applied) 项疑点处理，可一次撤回。" :
+            "已应用 \(applied) 项，\(decisions.count - applied) 项因片段已变化或重叠而跳过。"
+        return applied
     }
 
     func scanCoverage(for game: GameMark) {
@@ -1058,7 +1161,7 @@ final class StudioModel: ObservableObject {
     private func scanCoverage(table: TableCorners, game: GameMark) {
         guard operation == nil, let source else { return }
         let audit = audit(for: game)
-        let gaps = coverageFindings(for: game, audit: audit).filter { $0.kind == .opening || $0.kind == .gap }.map(\.range)
+        let gaps = coverageScanRanges(for: game)
         let clips = audit.pendingBoundaries.filter { canRepairCoverage($0) && $0.duration >= 3 }
         guard !gaps.isEmpty || !clips.isEmpty else { status = "本局没有待补查的片段。"; return }
         pausePlayback()
@@ -1087,9 +1190,10 @@ final class StudioModel: ObservableObject {
                     } catch MediaError.noAudio { audio = .init() }
                     extra = try await PointDetector.findRallies(source, duration: duration, ranges: gaps, audio: audio.rallies,
                                                                softImpacts: audio.softImpacts, table: table, gameStarts: gameStarts,
-                                                               openingServes: openings, rallyGap: rallyGap, turns: turns) {
+                                                               openingServes: openings, rallyGap: rallyGap,
+                                                               checkingShortRallies: true, turns: turns) {
                         [weak self] fraction in await self?.setProgress(0.5 + fraction * 0.5)
-                    }.filter { $0.visualVerified || ($0.motionEnd != nil && $0.impulseCount >= 3) }
+                    }
                 }
                 try Task.checkCancellation()
                 await self?.finishCoverageScan(game: gameID, reviews: reviews, extra: extra)
@@ -1106,7 +1210,8 @@ final class StudioModel: ObservableObject {
             }
         }
         coverageCandidates[game] = extra
-        status = "本局补查完成 · \(extra.count) 段疑似漏球，\(reviews.values.count { $0.restart != nil }) 处疑似连剪"
+        let short = extra.count { $0.reviewSuggestion?.shortRally == true }
+        status = "本局补查完成 · \(extra.count) 段疑似漏球（短球 \(short) 段）"
         endOperation()
     }
 
@@ -1390,19 +1495,74 @@ final class StudioModel: ObservableObject {
         pausePlayback()
         let turns = scoreboard.turns
         let sensitivity = sensitivity
+        let cache = highlightCache
         operation = "快速筛选精彩片段"
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let result = try await PointDetector.findHighlights(source, ranges: ranges, table: table,
-                                                                    turns: turns, sensitivity: sensitivity) {
+                                                                    turns: turns, sensitivity: sensitivity, cache: cache) {
                     [weak self] fraction in await self?.setProgress(fraction)
                 }
                 try Task.checkCancellation()
-                await self?.applyAnalysis(result.clips, checkedVideo: true, visualStarts: false, quick: true)
+                await self?.finishQuickHighlights(result)
             } catch { await self?.endOperation(error) }
         }
+    }
+
+    private func finishQuickHighlights(_ result: PointDetector.HighlightSearchResult) {
+        applyAnalysis(result.clips, checkedVideo: true, visualStarts: false, quick: true)
+        if result.reusedBlocks > 0 { status += " · 复用了原片画面扫描" }
+    }
+
+    func reuseHighlightCalibration() {
+        guard operation == nil, let source else { return }
+        let original = source.resolvingSymlinksInPath().standardizedFileURL
+        for entry in recentProjects where entry.id != currentProjectHistoryID {
+            guard let project = try? readProject(at: entry.id),
+                  project.source.resolvingSymlinksInPath().standardizedFileURL == original,
+                  project.edit.scoreboard.turns == scoreboard.turns,
+                  let table = project.table, table.layout != nil else { continue }
+            scoringTable = table
+            status = "已沿用「\(entry.title)」的球台，可以复用相同范围的画面扫描。"
+            scheduleRecovery()
+            return
+        }
+        status = "这段原片没有可沿用的同方向球台标记。"
+    }
+
+    func prepareHighlightIndex() {
+        guard showingEditor, source != nil, operation == nil else { return }
+        if let scoringTable { prepareHighlightIndex(table: scoringTable) }
+        else {
+            pausePlayback()
+            calibrationAction = .indexHighlights
+            calibrationRequest = UUID()
+        }
+    }
+
+    private func prepareHighlightIndex(table: TableCorners) {
+        guard let source, operation == nil else { return }
+        pausePlayback()
+        let turns = scoreboard.turns
+        let cache = highlightCache
+        operation = "预扫整段录像"
+        progress = 0
+        job = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let count = try await PointDetector.prepareHighlightIndex(source, table: table, turns: turns, cache: cache) {
+                    [weak self] fraction in await self?.setProgress(fraction)
+                }
+                try Task.checkCancellation()
+                await self?.finishHighlightIndex(count)
+            } catch { await self?.endOperation(error) }
+        }
+    }
+
+    private func finishHighlightIndex(_ count: PointDetector.HighlightScanCount) {
+        status = count.indexed == 0 ? "整段录像已有画面扫描。" : "整段画面已预扫，可在这段原片的其他比赛中复用。"
+        endOperation()
     }
 
     func checkOpenings() {
@@ -1940,7 +2100,19 @@ final class StudioModel: ObservableObject {
 
     func splitSelection() {
         guard let rally = selection, canSplitSelection else { return }
-        let cut = position
+        let parts = splitParts(of: rally, at: position)
+        recordEdit {
+            rallies.removeAll { $0.id == rally.id }
+            rallies.append(contentsOf: [parts.original, parts.added])
+            scoreboard.updateReviewTime(for: parts.original)
+            rallies.sort { $0.start < $1.start }
+            selectedID = parts.second.id
+            reviewGameStart = scoreboard.gameID(at: parts.second.pointTime)
+        }
+        status = "已在播放位置拆成两段。"
+    }
+
+    private func splitParts(of rally: Rally, at cut: Double) -> (original: Rally, added: Rally, second: Rally) {
         let pointIsInFirst = rally.pointTime <= cut
         var original = rally
         original.timingEdited = true
@@ -1955,16 +2127,7 @@ final class StudioModel: ObservableObject {
                           end: pointIsInFirst ? rally.end : cut,
                           score: 0, impulseCount: 0, framing: rally.framing, included: rally.included, timingEdited: true,
                           serveReceiveNote: pointIsInFirst ? nil : rally.serveReceiveNote)
-        recordEdit {
-            rallies.removeAll { $0.id == rally.id }
-            rallies.append(contentsOf: [original, added])
-            scoreboard.updateReviewTime(for: original)
-            rallies.sort { $0.start < $1.start }
-            let second = pointIsInFirst ? added : original
-            selectedID = second.id
-            reviewGameStart = scoreboard.gameID(at: second.pointTime)
-        }
-        status = "已在播放位置拆成两段。"
+        return (original, added, pointIsInFirst ? added : original)
     }
 
     func mergeSelectionWithNext() {
@@ -2101,6 +2264,9 @@ final class StudioModel: ObservableObject {
         case .reviewCoverage:
             scoringTable = table
             if let game = selectedGames.first(where: { $0.id == coverageGame }) { scanCoverage(table: table, game: game) }
+        case .indexHighlights:
+            scoringTable = table
+            prepareHighlightIndex(table: table)
         }
     }
 

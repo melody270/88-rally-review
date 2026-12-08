@@ -95,6 +95,7 @@ struct RallyReviewSuggestion: Equatable, Codable, Sendable {
     var fastPasses: Int?
     var deepReturn: Bool?
     var reactionStrength: Double?
+    var shortRally: Bool?
 }
 
 enum HighlightFocus: String, CaseIterable, Identifiable, Sendable {

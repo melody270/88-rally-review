@@ -87,9 +87,16 @@ struct ReviewRegression {
             let recovered = findings.filter { $0.kind == .recovered }.map(\.range)
             let restarts = findings.count { $0.kind == .restart }
             let preparation = findings.count { $0.kind == .preparation }
+            let shorts = findings.count { $0.shortRally }
+            let firstTwo = Array(expected.sorted { $0.start < $1.start }.prefix(2))
+            let shortReferences = expected.filter { $0.endWithoutReaction - $0.start <= 3.5 }
+            let withCandidates = originalCuts + recovered
             print("Game \(model.selectedGameNumber(at: game.start)) · \(expected.count) reviewed cuts")
             print("  Before  \(Metrics(originalCuts, reference: expected).summary)")
-            print("  With candidates  \(Metrics(originalCuts + recovered, reference: expected).summary)")
+            print("  With candidates  \(Metrics(withCandidates, reference: expected).summary)")
+            print("  Opening two missed  \(Metrics(originalCuts, reference: firstTwo).missed) → \(Metrics(withCandidates, reference: firstTwo).missed)")
+            print("  Short reviewed cuts missed  \(Metrics(originalCuts, reference: shortReferences).missed) → \(Metrics(withCandidates, reference: shortReferences).missed) of \(shortReferences.count)")
+            print("  Added short candidates  \(shorts)")
             print("  Flagged for review  \(restarts) possible combined, \(preparation) possible preparation")
         }
         guard scoreboard == model.scoreboard, protected.allSatisfy({ model.rallies.contains($0) }) else {

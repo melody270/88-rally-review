@@ -139,6 +139,7 @@ private struct StudioView: View {
     @State private var dropTargeted = false
     @State private var showingCalibration = false
     @State private var showingGameAudit = false
+    @State private var coverageReview: CoverageReviewSession?
     @State private var choosingSourceScore = false
     @State private var showingSteps = false
     @State private var showingBoardSettings = false
@@ -235,7 +236,7 @@ private struct StudioView: View {
                 model.togglePlayback()
                 return true
             }
-            if (key == 51 || key == 117), model.showingEditor, model.editorPane != .scope, model.selection != nil {
+            if (key == 51 || key == 117), coverageReview == nil, model.showingEditor, model.editorPane != .scope, model.selection != nil {
                 model.deleteSelection()
                 return true
             }
@@ -243,6 +244,8 @@ private struct StudioView: View {
         })
         .contentShape(Rectangle())
         .tint(accent)
+        .onChange(of: model.currentProjectHistoryID) { coverageReview = nil }
+        .onChange(of: model.page) { if !model.showingEditor { coverageReview = nil } }
         .fileImporter(isPresented: $importer, allowedContentTypes: [.movie]) { result in
             switch result {
             case .success(let url): model.requestImport(url)
@@ -450,6 +453,9 @@ private struct StudioView: View {
                                 startClipping()
                             }
                         }
+                        Divider()
+                        Button("预扫整段录像…") { model.prepareHighlightIndex() }
+                        Button("沿用同录像的球台") { model.reuseHighlightCalibration() }
                     } label: { Label("快速找精彩", systemImage: "star") }
                     .fixedSize()
                     .disabled(model.operation != nil || model.rangeStart != nil)
@@ -1122,7 +1128,14 @@ private struct StudioView: View {
             case .scope:
                 rangePane
             case .rallies:
-                sidebar
+                if let review = Binding($coverageReview) {
+                    CoverageReviewPane(model: model, session: review) {
+                        model.pausePlayback()
+                        coverageReview = nil
+                    }
+                } else {
+                    sidebar
+                }
             case .scoreboard:
                 ScoreboardPane(model: model)
             case .analysis:
@@ -1578,7 +1591,10 @@ private struct StudioView: View {
                     Button("按比分分局") { model.splitGamesFromScores() }
                 }
                 Button("待核对清单") { showingGameAudit.toggle() }.popover(isPresented: $showingGameAudit) {
-                    GameAuditPanel(model: model, game: model.reviewGame) { showingGameAudit = false }.id(model.reviewGame.id)
+                    GameAuditPanel(model: model, game: model.reviewGame, start: { game, findings in
+                        showingGameAudit = false
+                        coverageReview = CoverageReviewSession(game: game, findings: findings)
+                    }, dismiss: { showingGameAudit = false }).id(model.reviewGame.id)
                 }
             }
             Spacer(minLength: 0)
@@ -2413,7 +2429,7 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation == "导出 GIF" || operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == "快速筛选精彩片段"
+        operation == "导出 GIF" || operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == "快速筛选精彩片段" || operation == "预扫整段录像"
     }
 
     private var footer: some View {
@@ -3808,9 +3824,168 @@ private struct RallyNonPointOptions: View {
     }
 }
 
+private struct CoverageReviewSession {
+    let game: GameMark
+    let findings: [CoverageFinding]
+    var index = 0
+    var decisions: [String: CoverageRepair] = [:]
+    var summary = false
+
+    init(game: GameMark, findings: [CoverageFinding]) {
+        self.game = game
+        let precise = findings.filter { $0.kind == .recovered }
+        self.findings = findings.filter { finding in
+            guard finding.kind == .gap || finding.kind == .opening else { return true }
+            return !precise.contains { finding.range.start <= $0.range.start && $0.range.end <= finding.range.end }
+        }
+    }
+
+    var current: CoverageFinding? { findings.indices.contains(index) ? findings[index] : nil }
+    var staged: [CoverageRepair] { findings.compactMap { decisions[$0.id] } }
+}
+
+private struct CoverageReviewPane: View {
+    @ObservedObject var model: StudioModel
+    @Binding var session: CoverageReviewSession
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Label("只核对疑点", systemImage: "viewfinder").font(.headline)
+                Spacer(minLength: 3)
+                Text("第 \(model.selectedGameNumber(at: session.game.start)) 局").font(.caption.weight(.semibold))
+                Button(action: close) {
+                    Image(systemName: "xmark").accessibilityLabel("退出疑点核对，放弃暂存")
+                }
+                .buttonStyle(.borderless)
+                .help("退出核对，放弃未应用的处理")
+            }
+            Divider()
+            if let finding = session.current, !session.summary {
+                review(finding)
+            } else {
+                summary
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .modifier(PanelStyle())
+        .onChange(of: session.index, initial: true) { preview() }
+        .onChange(of: session.summary) { preview() }
+    }
+
+    private func review(_ finding: CoverageFinding) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text(finding.label).font(.subheadline.weight(.semibold))
+                Spacer(minLength: 3)
+                Text("\(session.index + 1) / \(session.findings.count)").monospacedDigit().foregroundStyle(steel)
+            }
+            Text(formattedRange(finding)).font(.caption.monospacedDigit()).foregroundStyle(steel)
+            if session.decisions[finding.id] != nil {
+                Label("已暂存", systemImage: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(accent)
+            }
+            HStack(spacing: 5) {
+                Button { session.index -= 1 } label: {
+                    Label("上一处", systemImage: "chevron.left")
+                }
+                .disabled(session.index == 0)
+                Button { preview() } label: {
+                    Label("重播", systemImage: "play.fill")
+                }
+                if finding.range.duration > 9 && (finding.kind == .gap || finding.kind == .opening) {
+                    Button("看整个空档") { model.previewCoverage(finding, in: session.game) }
+                }
+            }
+            if let label = model.coverageRepairLabel(finding) {
+                Button {
+                    session.decisions[finding.id] = CoverageRepair(finding: finding, game: session.game.id, position: model.position)
+                    session.index += 1
+                } label: {
+                    Label("暂存" + label, systemImage: "checkmark").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(RallyReviewButtonStyle(guidance: true))
+            }
+            HStack {
+                Button(session.decisions[finding.id] == nil ? "略过" : "取消暂存并略过") {
+                    session.decisions.removeValue(forKey: finding.id)
+                    session.index += 1
+                }
+                Spacer(minLength: 3)
+                Button("查看暂存 \(session.decisions.count) 项") { session.summary = true }
+                    .disabled(session.decisions.isEmpty)
+            }
+        }
+        .controlSize(.small)
+        .disabled(model.operation != nil || !model.playbackReady)
+    }
+
+    private var summary: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(session.staged.isEmpty ? "没有要应用的处理" : "待应用 \(session.staged.count) 项")
+                .font(.subheadline.weight(.semibold))
+            if !session.staged.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(session.staged, id: \.finding.id) { decision in
+                            Button {
+                                guard let index = session.findings.firstIndex(of: decision.finding) else { return }
+                                session.index = index
+                                session.summary = false
+                            } label: {
+                                HStack {
+                                    Text(model.coverageRepairLabel(decision.finding) ?? decision.finding.label)
+                                    Spacer(minLength: 3)
+                                    Text(formattedRange(decision.finding)).font(.caption2.monospacedDigit())
+                                    Image(systemName: "chevron.right").font(.caption2)
+                                }.padding(5).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .background(canvas, in: RoundedRectangle(cornerRadius: 4))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 165)
+                Button {
+                    model.applyCoverageRepairs(session.staged)
+                    close()
+                } label: {
+                    Label("应用全部处理", systemImage: "checkmark").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(RallyReviewButtonStyle(emphasized: true))
+                .disabled(model.operation != nil)
+            }
+            HStack {
+                if session.current != nil {
+                    Button("继续核对") { session.summary = false }
+                } else if !session.findings.isEmpty {
+                    Button("回到最后一处") { session.index = session.findings.count - 1 }
+                }
+                Spacer(minLength: 3)
+                Button(session.staged.isEmpty ? "完成" : "放弃暂存", action: close)
+            }
+        }
+        .controlSize(.small)
+    }
+
+    private func formattedRange(_ finding: CoverageFinding) -> String {
+        formatTime(model.navigationOffset(at: finding.range.start)) + " – " +
+            formatTime(model.navigationOffset(at: finding.range.end))
+    }
+
+    private func preview() {
+        guard let finding = session.current, !session.summary else { model.pausePlayback(); return }
+        model.previewCoverage(finding, in: session.game, focused: true)
+    }
+}
+
 private struct GameAuditPanel: View {
     @ObservedObject var model: StudioModel
     let game: GameMark
+    let start: (GameMark, [CoverageFinding]) -> Void
     let dismiss: () -> Void
     @State private var left = ""
     @State private var right = ""
@@ -3888,7 +4063,15 @@ private struct GameAuditPanel: View {
                 if findings.isEmpty {
                     Label("暂未发现剪点异常", systemImage: "checkmark.circle").foregroundStyle(.secondary)
                 } else {
-                    Text("剪点异常 · \(findings.count)").font(.subheadline.weight(.semibold))
+                    HStack {
+                        Text("剪点异常 · \(findings.count)").font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button { start(game, findings) } label: {
+                            Label("只核对疑点", systemImage: "play.rectangle.on.rectangle")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!model.playbackReady || model.operation != nil)
+                    }
                     ForEach(findings) { finding in
                         findingRow(finding, game: game)
                     }
@@ -3917,18 +4100,10 @@ private struct GameAuditPanel: View {
     }
 
     private func findingRow(_ finding: CoverageFinding, game: GameMark) -> some View {
-        let clip = model.rallies.first { $0.id == finding.rally }
-        let label = switch finding.kind {
-        case .opening, .gap: "从播放点补球"
-        case .recovered: "补入候选"
-        case .preparation: clip.map(model.canRepairCoverage) == true ? "移除误剪" : nil
-        case .restart: clip.map(model.canRepairCoverage) == true ? "按建议点拆开" : nil
-        case .overlap: clip.map(model.canRepairCoverage) == true ? "标为重复" : nil
-        case .boundary: nil as String?
-        }
+        let label = model.coverageRepairLabel(finding)
         return HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(finding.kind.rawValue).font(.caption.weight(.semibold))
+                Text(finding.label).font(.caption.weight(.semibold))
                 Text(formatTime(model.navigationOffset(at: finding.range.start)) + " – " +
                      formatTime(model.navigationOffset(at: finding.range.end)))
                     .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
@@ -5467,6 +5642,7 @@ private struct TableCalibrationSheet: View {
         case .scorePoints: "开始判分"
         case .reviewRallies: "生成复盘建议"
         case .reviewCoverage: "开始补查本局"
+        case .indexHighlights: "预扫整段录像"
         }
     }
 }

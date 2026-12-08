@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import CryptoKit
 import Foundation
 
 enum MatchSide: String, Codable, Sendable, Hashable {
@@ -216,7 +217,7 @@ struct RallySignal: Sendable {
     var fromSide: MatchSide?
 }
 
-struct PlayerMotion {
+struct PlayerMotion: Codable, Sendable {
     static let interval = 1.0 / 12
     let time: Double
     let near: Double
@@ -285,6 +286,12 @@ enum PointDetector {
     struct HighlightSearchResult: Sendable {
         let clips: [Rally]
         let inspectedDuration: Double
+        var reusedBlocks = 0
+    }
+
+    struct HighlightScanCount: Sendable {
+        var reused = 0
+        var indexed = 0
     }
 
     static func calibrationFrame(_ url: URL, at seconds: Double, turns: Int = 0) async throws -> CGImage {
@@ -342,37 +349,17 @@ enum PointDetector {
 
     static func findHighlights(
         _ url: URL, ranges: [AnalysisRange], table: TableCorners, turns: Int, sensitivity: Double,
+        cache: URL? = nil,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> HighlightSearchResult {
-        guard let layout = table.rotated(turns).layout, !ranges.isEmpty else {
+        guard !ranges.isEmpty else {
             return HighlightSearchResult(clips: [], inspectedDuration: 0)
         }
-        let regions = layout.exchangeBounds.isEmpty ? layout.playerBounds : layout.exchangeBounds
-        guard regions.count == 2 else { throw MediaError.unsupportedHighlightView }
-        let asset = AVURLAsset(url: url)
-        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
-        let (size, orientation) = try await track.load(.naturalSize, .preferredTransform)
-        guard size.width > 0, size.height > 0 else { throw MediaError.cannotTrackVideo }
-        let display = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: 0).rotated(turns).orientation
-        let transform = DisplayTransform(source: size, rotation: display)
         let total = ranges.reduce(0) { $0 + $1.duration }
         let budget = min(72, max(14, Int(ceil(total / 146))))
-        var coarseCandidates: [(range: AnalysisRange, strength: Double)] = []
-        var scanned = 0.0
-        for scope in ranges {
-            var start = scope.start
-            while start < scope.end {
-                try Task.checkCancellation()
-                let end = min(scope.end, start + 48)
-                let firstPass = try readVideo(asset, track: track, start: max(scope.start, start - 7),
-                                              end: min(scope.end, end + 7), search: layout.searchBounds,
-                                              transform: transform, exchangePlayers: regions, trackBall: false,
-                                              motionInterval: 1.0 / 6, sampleSize: 240)
-                coarseCandidates += highlightWindows(in: firstPass.exchangeMotion, within: scope, start: start, end: end)
-                scanned += end - start
-                await progress(0.58 * scanned / total)
-                start = end
-            }
+        let (coarseCandidates, blocks) = try await highlightMotion(url, ranges: ranges, table: table, turns: turns,
+                                                                  cache: cache, collectWindows: true) {
+            await progress(0.58 * $0)
         }
         var windows: [AnalysisRange] = []
         var selectedBuckets: [Int: Int] = [:]
@@ -388,7 +375,7 @@ enum PointDetector {
         windows.sort { $0.start < $1.start }
         let inspected = windows.reduce(0) { $0 + $1.duration }
         guard let lastWindow = windows.last else {
-            return HighlightSearchResult(clips: [], inspectedDuration: 0)
+            return HighlightSearchResult(clips: [], inspectedDuration: 0, reusedBlocks: blocks.reused)
         }
         let audio: RallyDetector.AudioEvidence
         do {
@@ -424,7 +411,105 @@ enum PointDetector {
             }.sorted { $0.score == $1.score ? $0.start < $1.start : $0.score > $1.score }.prefix(24).map(\.id)
         })
         return HighlightSearchResult(clips: candidates.filter { ids.contains($0.id) }.sorted { $0.start < $1.start },
-                                     inspectedDuration: inspected)
+                                     inspectedDuration: inspected, reusedBlocks: blocks.reused)
+    }
+
+    static func prepareHighlightIndex(_ url: URL, table: TableCorners, turns: Int, cache: URL,
+                                      progress: @escaping @Sendable (Double) async -> Void) async throws -> HighlightScanCount {
+        try await highlightMotion(url, ranges: [], table: table, turns: turns, cache: cache,
+                                  collectWindows: false, progress: progress).1
+    }
+
+    private static func highlightMotion(_ url: URL, ranges: [AnalysisRange], table: TableCorners, turns: Int,
+                                        cache: URL?, collectWindows: Bool,
+                                        progress: @escaping @Sendable (Double) async -> Void) async throws
+        -> ([(range: AnalysisRange, strength: Double)], HighlightScanCount) {
+        guard let layout = table.rotated(turns).layout else { throw MediaError.unsupportedHighlightView }
+        let regions = layout.exchangeBounds.isEmpty ? layout.playerBounds : layout.exchangeBounds
+        guard regions.count == 2 else { throw MediaError.unsupportedHighlightView }
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
+        let (size, orientation) = try await track.load(.naturalSize, .preferredTransform)
+        let duration = try await asset.load(.duration).seconds
+        guard size.width > 0, size.height > 0, duration.isFinite, duration > 0 else { throw MediaError.cannotTrackVideo }
+        let display = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: 0).rotated(turns).orientation
+        let transform = DisplayTransform(source: size, rotation: display)
+        var folder: URL?
+        if let cache {
+            do { folder = try highlightCacheFolder(url, table: table, turns: turns, cache: cache) }
+            catch where collectWindows { folder = nil }
+        }
+        let scopes: [AnalysisRange]
+        if ranges.isEmpty {
+            scopes = [AnalysisRange(start: 0, end: duration)]
+        } else {
+            scopes = AnalysisRange.merged(ranges.compactMap { range in
+                let start = max(0, range.start), end = min(duration, range.end)
+                return start < end ? AnalysisRange(start: start, end: end) : nil
+            })
+        }
+        let total = scopes.reduce(0) { $0 + $1.duration }
+        let blockDuration = 48.0
+        var cachedBlock: (number: Int, samples: [PlayerMotion])?
+        var candidates: [(range: AnalysisRange, strength: Double)] = []
+        var scanned = 0.0
+        var counts = HighlightScanCount()
+        for scope in scopes {
+            var start = scope.start
+            while start < scope.end {
+                try Task.checkCancellation()
+                let number = Int(start / blockDuration)
+                let blockStart = Double(number) * blockDuration
+                let blockEnd = blockStart + blockDuration
+                let end = min(scope.end, blockEnd)
+                let samples: [PlayerMotion]
+                let file = folder?.appending(path: "\(number).json")
+                if let cachedBlock, cachedBlock.number == number {
+                    samples = cachedBlock.samples
+                } else if let file, let data = try? Data(contentsOf: file),
+                          let saved = try? JSONDecoder().decode([PlayerMotion].self, from: data) {
+                    samples = saved
+                    counts.reused += 1
+                } else {
+                    samples = try readVideo(asset, track: track, start: max(0, blockStart - 7),
+                                            end: min(duration, blockEnd + 7), search: layout.searchBounds,
+                                            transform: transform, exchangePlayers: regions, trackBall: false,
+                                            motionInterval: 1.0 / 6, sampleSize: 240).exchangeMotion
+                    if let file {
+                        do {
+                            try JSONEncoder().encode(samples).write(to: file, options: .atomic)
+                            counts.indexed += 1
+                        } catch where collectWindows { }
+                    }
+                }
+                cachedBlock = (number, samples)
+                if collectWindows {
+                    let local = samples.filter { scope.start <= $0.time && $0.time < scope.end }
+                    candidates += highlightWindows(in: local, within: scope, start: start, end: end)
+                }
+                scanned += end - start
+                await progress(scanned / max(0.001, total))
+                start = end
+            }
+        }
+        return (candidates, counts)
+    }
+
+    private static func highlightCacheFolder(_ url: URL, table: TableCorners, turns: Int, cache: URL) throws -> URL {
+        let source = url.resolvingSymlinksInPath().standardizedFileURL
+        let metadata = try FileManager.default.attributesOfItem(atPath: source.path)
+        let modified = metadata[.modificationDate] as? Date
+        guard let modified, let size = metadata[.size] as? NSNumber else { throw MediaError.cannotTrackVideo }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let signature = "highlight-motion-v1|\(source.path)|\(size)|\(modified.timeIntervalSinceReferenceDate)|" +
+            "\(metadata[.systemFileNumber] ?? "")|\(turns)|"
+        var identity = Data(signature.utf8)
+        identity.append(try encoder.encode(table))
+        let digest = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
+        let folder = cache.appending(path: digest, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
     }
 
     private static func reactionBoost(_ levels: [RallyDetector.AudioLevel], at finish: Double, in window: AnalysisRange) -> Double {
@@ -583,6 +668,7 @@ enum PointDetector {
         openingServes: [Double] = [],
         rallyGap: Double = RallyDetector.defaultRallyGap,
         visualStarts: Bool = false,
+        checkingShortRallies: Bool = false,
         turns: Int = 0,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
@@ -604,7 +690,7 @@ enum PointDetector {
         let total = scopes.reduce(0) { $0 + $1.duration }
         var elapsed = 0.0
         var result: [Rally] = []
-        let playerBounds = softImpacts.isEmpty && openingServes.isEmpty && !visualStarts ? [] : layout.playerBounds
+        let playerBounds = softImpacts.isEmpty && openingServes.isEmpty && !visualStarts && !checkingShortRallies ? [] : layout.playerBounds
         let exchangeBounds = layout.exchangeBounds
         for scope in scopes {
             let opening = openingServes.first { scope.start <= $0 && $0 < scope.end }
@@ -658,20 +744,95 @@ enum PointDetector {
                 detected = checkUnverifiedCuts(split, scope: scope, signals: signals,
                                                movement: movement, softImpacts: localImpacts)
             }
+            let accepted: [Rally]
+            var markedOpeningClips: [Rally] = []
+            if checkingShortRallies, let opening {
+                let alreadyDetected = Set(detected.map(\.id))
+                markedOpeningClips = recoverMarkedOpening(detected, at: opening, scope: scope, signals: signals, movement: movement)
+                    .filter { !alreadyDetected.contains($0.id) }
+            }
             if let exchanges = recoverExchanges(in: scope, movement: exchangeMotion, signals: signals,
-                                                impacts: Array(localImpacts), detected: detected) {
-                result += exchanges
-            } else if let opening {
-                result += recoverMarkedOpening(detected, at: opening, scope: scope, signals: signals, movement: movement)
+                                                impacts: Array(localImpacts), detected: detected, keepShortEvidence: checkingShortRallies) {
+                accepted = exchanges
+            } else if !checkingShortRallies, let opening {
+                accepted = recoverMarkedOpening(detected, at: opening, scope: scope, signals: signals, movement: movement)
             } else {
-                result += detected
+                accepted = detected
+            }
+            if checkingShortRallies {
+                var visible = accepted.filter {
+                    $0.visualVerified || $0.reviewSuggestion?.shortRally == true ||
+                        (scope.duration >= 8 && $0.motionEnd != nil && $0.impulseCount >= 3)
+                }
+                for clip in markedOpeningClips {
+                    guard !visible.contains(where: { min($0.end, clip.end) - max($0.start, clip.start) > 0.3 }) else { continue }
+                    visible.append(clip)
+                }
+                let short = shortRallyCandidates(in: scope, opening: opening, signals: signals, movement: movement,
+                                                 impacts: Array(localImpacts), existing: visible)
+                result += visible + short
+            } else {
+                result += accepted
             }
         }
-        return result
+        return result.sorted { $0.start < $1.start }
+    }
+
+    private static func shortRallyCandidates(in scope: AnalysisRange, opening: Double?, signals: [RallySignal],
+                                             movement: [PlayerMotion], impacts: [Double], existing: [Rally]) -> [Rally] {
+        let crossings = signals.filter { $0.kind == .crossing }.sorted { $0.time < $1.time }
+        let serves = signals.filter { $0.kind == .serve }.map(\.time)
+        let finishes = signals.filter { $0.kind == .finish }.map(\.time)
+        let play = PlayerActivity(movement, nearFloor: 0.030, farFloor: 0.068)
+        var clips: [Rally] = []
+        for bout in play.bouts where (0.72...3.3).contains(bout.duration) {
+            let local = localMovement(movement, from: bout.start - 0.3, to: bout.end + 0.3)
+            guard !local.contains(where: { max($0.near, $0.far) > 0.43 }),
+                  local.contains(where: { $0.near >= 0.043 }),
+                  local.contains(where: { $0.far >= 0.105 }) else { continue }
+            let inPlay = (max(scope.start, bout.start - 0.34))...(min(scope.end, bout.end + 0.30))
+            let firstCrossing = crossings.first { inPlay.contains($0.time) }
+            let serve = serves.last { bout.start - 0.85 <= $0 && $0 <= (firstCrossing?.time ?? bout.start + 0.2) }
+            let finish = finishes.first { (firstCrossing?.time ?? bout.start) < $0 && $0 <= bout.end + 0.65 }
+            let localHits = impacts.filter(inPlay.contains)
+            let settled = localMovement(movement, from: bout.end + 0.28, to: bout.end + 0.76)
+            let pause = settled.count(where: { $0.near < 0.032 && $0.far < 0.061 }) >= 3
+            let twoSided = local.count { $0.near >= 0.035 && $0.far >= 0.072 }
+            let nearMarkedServe = opening.map { abs($0 - bout.start) <= 1.55 } ?? false
+            // A crossing plus a serve, a tracked finish, or contact during a short
+            // exchange can support a one-shot point. Without a visible crossing,
+            // require tightly timed contacts, motion at both ends, and a reset.
+            let trackBacked = firstCrossing != nil && (
+                (serve != nil && (finish != nil || !localHits.isEmpty || nearMarkedServe)) ||
+                (finish != nil && pause && !localHits.isEmpty)
+            )
+            let shortContacts = (1...3).contains(localHits.count) && localHits.allSatisfy { $0 <= bout.start + 1.4 }
+            let distinctContacts = zip(localHits, localHits.dropFirst()).contains { (0.22...0.75).contains($1 - $0) }
+            let motionBacked = shortContacts && pause && twoSided >= (nearMarkedServe ? 3 : 6) &&
+                local.contains { $0.far >= 0.14 } &&
+                (nearMarkedServe || (distinctContacts && local.contains { $0.near >= 0.07 && $0.far >= 0.08 }))
+            guard trackBacked || motionBacked else { continue }
+            let point = max(finish ?? bout.end, firstCrossing?.time ?? bout.end)
+            let lead = min(serve ?? bout.start, nearMarkedServe ? opening ?? bout.start : bout.start)
+            let start = max(scope.start, lead - 1.12)
+            let end = min(scope.end, point + 0.62)
+            guard end - start >= 1.05,
+                  !(existing + clips).contains(where: { min($0.end, end) - max($0.start, start) > 0.30 }) else { continue }
+            clips.append(Rally(start: start, end: end, score: 0, impulseCount: localHits.count,
+                               isHighlightCandidate: false, included: false, lastImpact: localHits.last,
+                               detectedImpacts: localHits, reviewSuggestion: RallyReviewSuggestion(shortRally: true),
+                               softAudioRecovery: true, motionEnd: point))
+        }
+        return clips
+    }
+
+    private static func localMovement(_ samples: [PlayerMotion], from start: Double, to end: Double) -> ArraySlice<PlayerMotion> {
+        samples[samples.firstIndex(atOrAfter: start, by: \.time)...].prefix { $0.time <= end }
     }
 
     private static func recoverExchanges(in scope: AnalysisRange, movement: [PlayerMotion],
-                                         signals: [RallySignal], impacts: [Double], detected: [Rally]) -> [Rally]? {
+                                         signals: [RallySignal], impacts: [Double], detected: [Rally],
+                                         keepShortEvidence: Bool = false) -> [Rally]? {
         guard scope.duration >= 24, movement.count > Int(scope.duration * 8) else { return nil }
         let directional = signals.filter { $0.kind == .crossing }.sorted { $0.time < $1.time }
         let crossings = distinctTimes(directional, kind: .crossing, separation: 0.16)
@@ -768,10 +929,15 @@ enum PointDetector {
             let hits = impacts[impacts.firstIndex(atOrAfter: start, by: \.self)...].prefix { $0 <= finish }
             let passCount = evidence.passes.count
             let longExchange = finish - window.start >= 4.5 && passCount >= 3
+            let shortTwoWay = keepShortEvidence && passCount >= 2 && finish - window.start <= 3.5 &&
+                Set(directional.compactMap { crossing in
+                    window.start <= crossing.time && crossing.time <= finish ? crossing.fromSide : nil
+                }).count == 2
             result.append(Rally(start: start, end: end, score: min(85, (finish - window.start) * 5 + Double(passCount) * 3),
                                 impulseCount: hits.count, isHighlightCandidate: longExchange,
-                                lastImpact: hits.last, detectedImpacts: Array(hits), softAudioRecovery: passCount < 2,
-                                reactionStart: finish, motionEnd: finish))
+                                lastImpact: hits.last, detectedImpacts: Array(hits),
+                                reviewSuggestion: shortTwoWay ? RallyReviewSuggestion(shortRally: true) : nil,
+                                softAudioRecovery: passCount < 2, reactionStart: finish, motionEnd: finish))
         }
         return (result + precise.filter { tracked in
             !result.contains { $0.start <= tracked.pointTime && tracked.pointTime <= $0.end }
