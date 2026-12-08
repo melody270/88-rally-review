@@ -2623,7 +2623,12 @@ private struct StudioView: View {
         let reason = entry?.reasonLabel
         let needsReason = isReviewing && entry?.complete(won: won) != true
         let suggestion = isReviewing ? model.pointReasonSuggestion(for: rally) : nil
-        let common = stage.map { model.commonPointReasons(for: $0, won: won) } ?? []
+        let common: [StrokeReview]
+        if let stage {
+            common = model.commonPointReasons(for: stage, won: won).map { StrokeReview(stroke: stage, scenario: $0) }
+        } else {
+            common = isReviewing ? model.commonPointReasonPairs(for: rally, award: award) : []
+        }
         let strokes = ReviewStroke.stages(won: won)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -2637,29 +2642,6 @@ private struct StudioView: View {
                     } label: { Label("看末段", systemImage: "play.circle") }
                     .buttonStyle(.borderless)
                     .disabled(!model.playbackReady)
-                }
-            }
-            if let suggestion, suggestion.entry.complete(won: won) || stage == nil {
-                HStack(spacing: 4) {
-                    let text = suggestion.entry.reasonLabel ?? suggestion.entry.stroke.pickerTitle
-                    Button {
-                        model.acceptPointReason(suggestion, for: rally)
-                    } label: {
-                        Label("采用建议 · " + text, systemImage: "sparkle")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .buttonStyle(RallyReviewButtonStyle(maximumLines: 2, guidance: true))
-                    .help(suggestion.evidence)
-                    if let time = suggestion.time {
-                        Button {
-                            model.playPreview(from: max(rally.start, time - 1.45), to: min(rally.end, time + 0.55))
-                        } label: {
-                            Image(systemName: "play.circle").accessibilityLabel("回看判断依据")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("回看结束前后的球路")
-                        .disabled(!model.playbackReady)
-                    }
                 }
             }
             if let stage {
@@ -2711,26 +2693,7 @@ private struct StudioView: View {
                         .buttonStyle(RallyReviewButtonStyle(guidance: true))
                     }
                 }
-                if needsReason, !common.isEmpty {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 4) { commonReasonButtons(common, stage: stage, rally: rally) }
-                        VStack(alignment: .leading, spacing: 3) { commonReasonButtons(common, stage: stage, rally: rally) }
-                    }
-                }
             } else {
-                if isReviewing {
-                    let pairs = model.commonPointReasonPairs(for: rally, award: award)
-                    ForEach(Array(pairs.enumerated()), id: \.offset) { _, choice in
-                        Button {
-                            model.reviewStroke(choice.stroke, scenario: choice.scenario, for: rally)
-                        } label: {
-                            Text(["常用", choice.stroke.pickerTitle, choice.reasonLabel].compactMap { $0 }.joined(separator: " · "))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .buttonStyle(RallyReviewButtonStyle(maximumLines: 2))
-                        .help("本项目相同发接发轮次和得失分结果里，已用过的标注")
-                    }
-                }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
                     ForEach(strokes, id: \.self) { choice in
                         Button(choice.pickerTitle) {
@@ -2740,15 +2703,57 @@ private struct StudioView: View {
                 }
                 .buttonStyle(RallyReviewButtonStyle())
             }
+            if let suggestion, suggestion.entry.complete(won: won) || stage == nil {
+                HStack(spacing: 4) {
+                    let text = suggestion.entry.reasonLabel ?? suggestion.entry.stroke.pickerTitle
+                    Button {
+                        model.acceptPointReason(suggestion, for: rally)
+                    } label: {
+                        Label("建议 · " + text, systemImage: "sparkle")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("采用建议，" + text)
+                    .help(suggestion.evidence)
+                    if let time = suggestion.time {
+                        Button {
+                            model.playPreview(from: max(rally.start, time - 1.45), to: min(rally.end, time + 0.55))
+                        } label: {
+                            Image(systemName: "play.circle").accessibilityLabel("回看判断依据")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("回看结束前后的球路")
+                        .disabled(!model.playbackReady)
+                    }
+                }
+                .font(.caption)
+                .controlSize(.mini)
+            }
+            if needsReason, !common.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) { commonReasonButtons(common, showsStroke: stage == nil, rally: rally) }
+                        .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 3) { commonReasonButtons(common, showsStroke: stage == nil, rally: rally) }
+                }
+            }
         }
     }
 
-    private func commonReasonButtons(_ common: [String], stage: ReviewStroke, rally: Rally) -> some View {
+    private func commonReasonButtons(_ common: [StrokeReview], showsStroke: Bool, rally: Rally) -> some View {
         Group {
             Text("常用").font(.caption2.weight(.semibold)).foregroundStyle(steel)
-            ForEach(common, id: \.self) { scene in
-                Button(scene) { model.reviewStroke(stage, scenario: scene, for: rally) }
-                    .buttonStyle(.bordered).fixedSize()
+            ForEach(Array(common.enumerated()), id: \.offset) { _, choice in
+                let title = [showsStroke ? choice.stroke.pickerTitle : nil, choice.reasonLabel]
+                    .compactMap { $0 }.joined(separator: " · ")
+                Button {
+                    model.reviewStroke(choice.stroke, scenario: choice.scenario, for: rally)
+                } label: {
+                    Text(title).fixedSize(horizontal: false, vertical: true)
+                }
+                .buttonStyle(.bordered)
+                .font(.caption)
+                .controlSize(.mini)
+                .help("本项目已用过的标注")
             }
         }
     }
