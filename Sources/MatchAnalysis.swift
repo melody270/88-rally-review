@@ -2,6 +2,13 @@ import SwiftUI
 import Charts
 import UniformTypeIdentifiers
 
+struct AnalysisFootage: Identifiable {
+    var id: String { title + (rallies.first?.uuidString ?? "") }
+    let title: String
+    let rallies: [UUID]
+    var comparison: [UUID] = []
+}
+
 struct MatchAnalysis {
     struct Rate {
         var won = 0
@@ -84,6 +91,8 @@ struct MatchAnalysis {
         var receive = Rate()
         var wins: [Technique: Int] = [:]
         var losses: [Technique: Int] = [:]
+        var winClips: [Technique: [UUID]] = [:]
+        var lossClips: [Technique: [UUID]] = [:]
         func ranked(_ entries: [Technique: Int]) -> [(key: Technique, value: Int)] {
             entries.sorted { $0.value == $1.value ? $0.key.label < $1.key.label : $0.value > $1.value }
         }
@@ -98,6 +107,47 @@ struct MatchAnalysis {
     }
 
     private var receivePopups: [MatchSide: [ServeReceiveNote?]] = [:]
+    private var receiveWins: [MatchSide: [Rally]] = [:]
+    private var notes: [UUID: ServeReceiveNote] = [:]
+    private var clipStarts: [UUID: Double] = [:]
+    private var clipGames: [UUID: Double] = [:]
+
+    func footage(for side: MatchSide, won: Bool, technique: Technique? = nil, stage: ReviewStroke? = nil,
+                 game: Double? = nil, title: String) -> AnalysisFootage {
+        let list = (won ? players[side]?.winClips : players[side]?.lossClips) ?? [:]
+        let ids = list.filter { pair in
+            if let technique { return pair.key == technique }
+            return stage == nil || pair.key.stage == stage
+        }.values.flatMap { $0 }.filter { game == nil || clipGames[$0] == game }.sorted {
+            let a = clipStarts[$0] ?? 0, b = clipStarts[$1] ?? 0
+            return a == b ? $0.uuidString < $1.uuidString : a < b
+        }
+        let isReceive = technique?.stage == .receive || stage == .receive
+        let comparison: [UUID]
+        if !won, isReceive, !ids.isEmpty {
+            let references = ids.compactMap { notes[$0] }
+            func similarity(_ clip: Rally) -> Int {
+                guard let note = clip.serveReceiveNote else { return 0 }
+                return references.map { ref in
+                    (ref.spin != nil && ref.spin == note.spin ? 2 : 0) +
+                        (ref.length != nil && ref.length == note.length ? 1 : 0) +
+                        (ref.placement != nil && ref.placement == note.placement ? 1 : 0)
+                }.max() ?? 0
+            }
+            comparison = (receiveWins[side] ?? []).sorted {
+                let a = similarity($0), b = similarity($1)
+                return a == b ? $0.start < $1.start : a > b
+            }.prefix(2).map(\.id)
+        } else { comparison = [] }
+        return AnalysisFootage(title: title, rallies: ids, comparison: comparison)
+    }
+
+    func gameFootage(_ game: Double, title: String) -> AnalysisFootage {
+        let ids = clipGames.filter { $0.value == game }.map(\.key).sorted {
+            (clipStarts[$0] ?? 0) < (clipStarts[$1] ?? 0)
+        }
+        return AnalysisFootage(title: title, rallies: ids)
+    }
 
     func receivePopupSummary(for player: MatchSide) -> ReceivePopupSummary? {
         guard let cases = receivePopups[player], !cases.isEmpty else { return nil }
@@ -243,6 +293,9 @@ struct MatchAnalysis {
                 guard let award = board.award(for: rally), !award.automatic else { pending += 1; continue }
                 sequences[id, default: []].append(award.winner)
                 players[award.winner, default: Player()].points += 1
+                clipStarts[rally.id] = rally.start
+                clipGames[rally.id] = id
+                if let note = rally.serveReceiveNote { notes[rally.id] = note }
                 for side in [MatchSide.left, .right] {
                     let won = side == award.winner
                     if let server = turns[rally.id]?.player {
@@ -254,6 +307,11 @@ struct MatchAnalysis {
                     if review == nil, side == board.markedPlayer, !won, let stage = rally.lossStage {
                         review = StrokeReview(stroke: .from(stage), scenario: nil)
                     }
+                    if won, let server = turns[rally.id]?.player {
+                        if server != side { receiveWins[side, default: []].append(rally) }
+                    } else if won, review?.stroke == .receive {
+                        receiveWins[side, default: []].append(rally)
+                    }
                     let scene = review?.mainScenario
                     guard let review, review.stroke != .unclear else { continue }
                     if !won, review.stroke == .receive, scene == ReviewStroke.receivePopup {
@@ -262,8 +320,13 @@ struct MatchAnalysis {
                     let technique = Technique(stage: review.stroke, scene: scene == "只记拍次" ? nil : scene)
                     if won { gameTechniques[id,default: [:]][side,default:Player()].wins[technique,default:0] += 1 }
                     else { gameTechniques[id,default: [:]][side,default:Player()].losses[technique,default:0] += 1 }
-                    if won { players[side, default: Player()].wins[technique, default: 0] += 1 }
-                    else { players[side, default: Player()].losses[technique, default: 0] += 1 }
+                    if won {
+                        players[side, default: Player()].wins[technique, default: 0] += 1
+                        players[side, default: Player()].winClips[technique, default: []].append(rally.id)
+                    } else {
+                        players[side, default: Player()].losses[technique, default: 0] += 1
+                        players[side, default: Player()].lossClips[technique, default: []].append(rally.id)
+                    }
                 }
             }
         }
@@ -620,7 +683,12 @@ struct MatchAnalysisPane: View {
     let board: Scoreboard
     let rallies: [Rally]
     let games: [GameMark]
+    let canPlay: Bool
+    let play: ([UUID]) -> Void
+    let compare: (Set<UUID>) -> Void
+    let saveGroup: (String, [UUID]) -> Void
     @State private var game: Double?
+    @State private var footage: AnalysisFootage?
 
     var body: some View {
         let report = MatchAnalysis(board: board, rallies: rallies, games: games, game: game)
@@ -643,12 +711,44 @@ struct MatchAnalysisPane: View {
                         .controlSize(.small).disabled(report.points == 0)
                         .help("导出当前范围的图表报告")
                 }
-                MatchAnalysisContent(report: report, board: board)
+                MatchAnalysisContent(report: report, board: board, openFootage: { footage = $0 })
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(.background, in: RoundedRectangle(cornerRadius: 10))
+        .popover(item: $footage) { item in
+            VStack(alignment: .leading, spacing: 9) {
+                Text(item.title).font(.headline)
+                Button {
+                    footage = nil
+                    play(item.rallies)
+                } label: {
+                    Label("回看 \(item.rallies.count) 球", systemImage: "play.fill").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.borderedProminent).disabled(!canPlay)
+                let examples = item.comparison.isEmpty ? Array(item.rallies.prefix(4)) :
+                    Array(item.rallies.prefix(2)) + item.comparison
+                Button {
+                    footage = nil
+                    compare(Set(examples))
+                } label: {
+                    Label(item.comparison.isEmpty ? "打开多球对比" : "和接发轮赢球对比", systemImage: "rectangle.split.2x1")
+                }
+                .disabled(examples.count < 2)
+                if !item.comparison.isEmpty {
+                    Text("有发接发记录时，优先匹配旋转、长短和落点。").font(.caption).foregroundStyle(.secondary)
+                }
+                Button {
+                    let scope = game.flatMap(report.gameNumber(for:)).map { "第\($0)局" } ?? "整场"
+                    footage = nil
+                    saveGroup(scope + " · " + item.title, item.rallies + item.comparison)
+                } label: {
+                    Label("存到发球库", systemImage: "bookmark")
+                }
+            }
+            .controlSize(.small).padding(12).frame(width: 245, alignment: .leading)
+        }
         .onChange(of: games.map(\.id)) { _, ids in
             if let game, !ids.contains(game) { self.game = nil }
         }
@@ -683,6 +783,7 @@ private struct MatchAnalysisContent: View {
     let report: MatchAnalysis
     let board: Scoreboard
     var forExport = false
+    var openFootage: ((AnalysisFootage) -> Void)? = nil
     private let navy = Color(red: 0.08, green: 0.18, blue: 0.28)
     private let ochre = Color(red: 0.82, green: 0.58, blue: 0.12)
     private var players: AnalysisPlayers { AnalysisPlayers(board: board) }
@@ -705,7 +806,7 @@ private struct MatchAnalysisContent: View {
                 receivePopupAnalysis
                 Text("分局走势 · 已确认得分").font(.headline)
                 ForEach(report.scoredGames, id: \.id) { game in
-                    trend(game.sequence, title: "第 \(game.number) 局", scale: report.trendScale)
+                    trend(game.sequence, title: "第 \(game.number) 局", game: game.id, scale: report.trendScale)
                 }
                 Text("轮次按得分 / 已知发球方的回合数计算。").font(.caption).foregroundStyle(.secondary)
                 ForEach([MatchSide.left, .right], id: \.self) { side in
@@ -737,7 +838,9 @@ private struct MatchAnalysisContent: View {
                             players.tag(side)
                             Text("接发")
                             Spacer(minLength: 2)
-                            Text("\(summary.count) 球").monospacedDigit().fixedSize()
+                            footageCount("\(summary.count) 球", item: report.footage(for: side, won: false,
+                                technique: .init(stage: .receive, scene: ReviewStroke.receivePopup),
+                                title: players.name(side) + " · 接发冒高被抢攻"))
                         }.font(.caption)
                         Text("已补发接发细节 \(summary.annotated)/\(summary.count) 球")
                             .font(.caption2).foregroundStyle(.secondary)
@@ -792,18 +895,25 @@ private struct MatchAnalysisContent: View {
             Text(difference == 0 ? "本场发球轮和接发轮得分率持平。" :
                 (difference > 0 ? "本场发球轮更强，接发轮较弱。" : "本场接发轮更强，发球轮较弱。"))
         }
-        if !player.losses.isEmpty || !player.wins.isEmpty { stageProfile(player) }
+        if !player.losses.isEmpty || !player.wins.isEmpty { stageProfile(player, side: side) }
         let rounds = report.stageGames(side)
         if rounds.contains(where: \.hasLabels) {
             Text("逐局拍次对比").bold()
-            StageComparison(games: rounds, blue: navy, yellow: ochre, cellWidth: forExport ? 64 : 47, barHeight: forExport ? 6 : 5)
+            let show: ((MatchAnalysis.StageGame, ReviewStroke, Bool) -> Void)? = openFootage.map { open in
+                { game, stage, won in
+                    open(report.footage(for: side, won: won, stage: stage, game: game.id,
+                        title: "第\(game.number)局 · " + players.name(side) + " · " + stage.rawValue + (won ? "得分" : "失分")))
+                }
+            }
+            StageComparison(games: rounds, blue: navy, yellow: ochre, cellWidth: forExport ? 64 : 47,
+                            barHeight: forExport ? 6 : 5, open: show)
                 .font(.caption)
             if rounds.count >= 2, let change = MatchAnalysis.stageChange(rounds[rounds.count - 2], rounds[rounds.count - 1]) {
                 Text(change).font(.caption.bold())
             }
         }
-        observations(player, won: true)
-        observations(player, won: false)
+        observations(player, side: side, won: true)
+        observations(player, side: side, won: false)
     }
 
     @ViewBuilder private func training(_ side: MatchSide) -> some View {
@@ -829,7 +939,7 @@ private struct MatchAnalysisContent: View {
         }.font(.caption)
     }
 
-    private func trend(_ sequence: [MatchSide], title: String, scale: Int) -> some View {
+    private func trend(_ sequence: [MatchSide], title: String, game: Double, scale: Int) -> some View {
         var left = [0], right = [0]
         for winner in sequence {
             left.append((left.last ?? 0) + (winner == .left ? 1 : 0))
@@ -843,6 +953,12 @@ private struct MatchAnalysisContent: View {
                 Spacer(minLength: 1)
                 players.tag(.left, value: "\(leftScore)")
                 players.tag(.right, value: "\(rightScore)")
+                if let openFootage {
+                    Button {
+                        openFootage(report.gameFootage(game, title: title + " · 已确认回合"))
+                    } label: { Image(systemName: "play.circle") }
+                    .buttonStyle(.link).accessibilityLabel("回看" + title)
+                }
             }.font(.caption)
             Chart {
                 ForEach(left.indices, id: \.self) { i in
@@ -861,7 +977,7 @@ private struct MatchAnalysisContent: View {
         }
     }
 
-    private func stageProfile(_ player: MatchAnalysis.Player) -> some View {
+    private func stageProfile(_ player: MatchAnalysis.Player, side: MatchSide) -> some View {
         let wins = Dictionary(grouping: player.wins, by: { $0.key.stage }).mapValues { $0.reduce(0) { $0 + $1.value } }
         let losses = Dictionary(grouping: player.losses, by: { $0.key.stage }).mapValues { $0.reduce(0) { $0 + $1.value } }
         let stages = ReviewStroke.allCases.filter { wins[$0] != nil || losses[$0] != nil }
@@ -879,13 +995,29 @@ private struct MatchAnalysisContent: View {
                         AnalysisBar(value: wins[stage] ?? 0, total: peak, color: navy)
                         AnalysisBar(value: losses[stage] ?? 0, total: peak, color: ochre)
                     }
-                    Text("\(wins[stage] ?? 0) / \(losses[stage] ?? 0)").font(.caption.monospacedDigit())
+                    HStack(spacing: 4) {
+                        footageCount("\(wins[stage] ?? 0)", item: report.footage(for: side, won: true, stage: stage,
+                            title: players.name(side) + " · " + stage.rawValue + "得分"))
+                        Text("/")
+                        footageCount("\(losses[stage] ?? 0)", item: report.footage(for: side, won: false, stage: stage,
+                            title: players.name(side) + " · " + stage.rawValue + "失分"))
+                    }.font(.caption.monospacedDigit())
                 }
             }
         }
     }
 
-    @ViewBuilder private func observations(_ player: MatchAnalysis.Player, won: Bool) -> some View {
+    @ViewBuilder private func footageCount(_ title: String, item: AnalysisFootage) -> some View {
+        if let openFootage, !item.rallies.isEmpty {
+            Button { openFootage(item) } label: {
+                Label(title, systemImage: "play.circle").monospacedDigit().fixedSize()
+            }.buttonStyle(.link).help("回看" + item.title)
+        } else {
+            Text(title).monospacedDigit().fixedSize()
+        }
+    }
+
+    @ViewBuilder private func observations(_ player: MatchAnalysis.Player, side: MatchSide, won: Bool) -> some View {
         let ranked = player.ranked(won ? player.wins : player.losses)
         Text(won ? "得分强项" : "失分弱点").font(.subheadline.bold()).foregroundStyle(navy)
         if ranked.isEmpty {
@@ -893,12 +1025,18 @@ private struct MatchAnalysisContent: View {
         } else {
             let color = won ? navy : ochre
             let scale = ranked[0].value
-            TechniqueBars(entries: Array(ranked.prefix(4)), scale: scale, color: color)
+            let show: ((MatchAnalysis.Technique) -> Void)? = openFootage.map { open in
+                { technique in
+                    open(report.footage(for: side, won: won, technique: technique,
+                                        title: players.name(side) + " · " + technique.label + (won ? "得分" : "失分")))
+                }
+            }
+            TechniqueBars(entries: Array(ranked.prefix(4)), scale: scale, color: color, open: show)
             if ranked.count > 4, forExport {
                 TechniqueBars(entries: Array(ranked.dropFirst(4)), scale: scale, color: color)
             } else if ranked.count > 4 {
                 DisclosureGroup("查看其余 \(ranked.count - 4) 项") {
-                    TechniqueBars(entries: Array(ranked.dropFirst(4)), scale: scale, color: color).padding(.top, 5)
+                    TechniqueBars(entries: Array(ranked.dropFirst(4)), scale: scale, color: color, open: show).padding(.top, 5)
                 }.font(.caption)
             }
         }
@@ -1075,6 +1213,7 @@ private struct TechniqueBars: View {
     let entries: [(key: MatchAnalysis.Technique, value: Int)]
     let scale: Int
     let color: Color
+    var open: ((MatchAnalysis.Technique) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1083,7 +1222,13 @@ private struct TechniqueBars: View {
                     HStack(alignment: .firstTextBaseline) {
                         Text(entry.key.label).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 6)
-                        Text("\(entry.value) 分").fontWeight(.semibold).monospacedDigit().fixedSize()
+                        if let open {
+                            Button { open(entry.key) } label: {
+                                Label("\(entry.value) 分", systemImage: "play.circle").fontWeight(.semibold).monospacedDigit().fixedSize()
+                            }.buttonStyle(.link).help("回看" + entry.key.label)
+                        } else {
+                            Text("\(entry.value) 分").fontWeight(.semibold).monospacedDigit().fixedSize()
+                        }
                     }
                     AnalysisBar(value: entry.value, total: scale, color: color, height: 4)
                 }.font(.caption)
@@ -1101,6 +1246,7 @@ private struct StageComparison: View {
     var cellWidth: CGFloat = 47
     var barHeight: CGFloat = 5
     var legendFont: Font = .caption.weight(.medium)
+    var open: ((MatchAnalysis.StageGame, ReviewStroke, Bool) -> Void)? = nil
 
     var body: some View {
         let visible = stages.filter { stage in games.contains { let count = $0.tally(stage); return count.won + count.lost > 0 } }
@@ -1142,15 +1288,29 @@ private struct StageComparison: View {
         let counts = game.tally(stage)
         if game.hasLabels {
             HStack(spacing: 3) {
-                bar(counts.won, color: blue, peak: peak, alignment: .trailing)
-                bar(counts.lost, color: yellow, peak: peak, alignment: .leading)
+                cellBar(counts.won, game: game, stage: stage, won: true, color: blue, peak: peak)
+                cellBar(counts.lost, game: game, stage: stage, won: false, color: yellow, peak: peak)
             }
             .frame(width: cellWidth)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("第\(game.number)局，\(stage.rawValue)，得\(counts.won)分，失\(counts.lost)分")
         } else {
             Text("—").foregroundStyle(.secondary).frame(width: cellWidth)
                 .accessibilityLabel("第\(game.number)局未标拍次")
+        }
+    }
+
+    @ViewBuilder private func cellBar(_ count: Int, game: MatchAnalysis.StageGame, stage: ReviewStroke, won: Bool,
+                                     color: Color, peak: Int) -> some View {
+        let label = "第\(game.number)局 · " + stage.rawValue + (won ? "得" : "失") + "\(count)分"
+        if count > 0, let open {
+            Button { open(game, stage, won) } label: {
+                bar(count, color: color, peak: peak, alignment: won ? .trailing : .leading)
+                    .foregroundStyle(color)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).help("回看" + label).accessibilityLabel(label)
+        } else {
+            bar(count, color: color, peak: peak, alignment: won ? .trailing : .leading)
+                .accessibilityLabel(label)
         }
     }
 

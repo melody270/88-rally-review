@@ -286,7 +286,7 @@ private struct StudioView: View {
             if let source = model.source { RallyFramingSheet(model: model, rally: rally, source: source) }
         }
         .sheet(isPresented: $showingServeLibrary) {
-            ServeLibraryPane(samples: model.serveLibrarySamples())
+            ServeLibraryPane(samples: model.serveLibrarySamples(), groups: model.libraryReviewGroups())
         }
         .sheet(item: $serveStudyRequest) { request in
             ServeStudyPane(title: model.projectTitle ?? "比赛项目", board: model.scoreboard,
@@ -441,14 +441,25 @@ private struct StudioView: View {
             .fixedSize()
             .disabled(model.operation != nil)
             if model.showingEditor {
-                Button {
-                    startClipping()
-                } label: {
-                    Label(model.clipMode == .highlights ? "快速找精彩" : "开始自动剪辑",
-                          systemImage: model.clipMode == .highlights ? "star" : "waveform")
+                if model.clipMode == .highlights {
+                    Menu {
+                        ForEach(HighlightFocus.allCases) { focus in
+                            Button(focus.rawValue) {
+                                model.highlightFocus = focus
+                                model.scheduleRecovery()
+                                startClipping()
+                            }
+                        }
+                    } label: { Label("快速找精彩", systemImage: "star") }
+                    .fixedSize()
+                    .disabled(model.operation != nil || model.rangeStart != nil)
+                } else {
+                    Button { startClipping() } label: {
+                        Label("开始自动剪辑", systemImage: "waveform")
+                    }
+                    .disabled(model.operation != nil || model.rangeStart != nil)
+                    .help("分析当前选择的录像范围")
                 }
-                .disabled(model.operation != nil || model.rangeStart != nil)
-                .help(model.rangeStart == nil ? "分析当前选择的录像范围" : "请先设终点，或取消未完成的选段。")
                 Menu {
                     if let clip = model.selection, !clip.excludedAsDuplicate {
                         Button("仅导出当前回合…") { model.requestExport(.combined, ids: [clip.id]) }
@@ -1115,7 +1126,11 @@ private struct StudioView: View {
             case .scoreboard:
                 ScoreboardPane(model: model)
             case .analysis:
-                MatchAnalysisPane(board: model.scoreboard, rallies: model.rallies, games: model.selectedGames)
+                MatchAnalysisPane(board: model.scoreboard, rallies: model.rallies, games: model.selectedGames,
+                                  canPlay: model.playbackReady && model.operation == nil,
+                                  play: { model.previewReportRallies($0) },
+                                  compare: { openServeStudy(selected: $0) },
+                                  saveGroup: { model.saveServeReviewGroup($0, ids: $1) })
             }
         }
     }
@@ -1331,7 +1346,14 @@ private struct StudioView: View {
 
     private var sidebar: some View {
         let review = model.clipMode == .allRallies ? model.audit(for: model.reviewGame) : nil
-        let rows = Array(model.visibleRallies.enumerated()).filter { rallyFilter.includes($0.element, board: model.scoreboard) }
+        let ranked = model.clipMode == .highlights ? model.rankedHighlights : []
+        let shortlist = Array(ranked.prefix(10))
+        let ranks = Dictionary(uniqueKeysWithValues: ranked.enumerated().map { ($0.element.id, $0.offset + 1) })
+        let hasVisualCandidates = model.clipMode == .highlights && model.rallies.contains { $0.reviewSuggestion?.exchange != nil }
+        let filtered = Array(model.visibleRallies.enumerated()).filter { rallyFilter.includes($0.element, board: model.scoreboard) }
+        let rows = hasVisualCandidates && rallyFilter == .highlight(.suggested)
+            ? filtered.filter { ranks[$0.element.id] != nil }.sorted { ranks[$0.element.id, default: 0] < ranks[$1.element.id, default: 0] }
+            : filtered
         let rowIDs = rows.map { $0.element.id }
         let picked = selectedRallyIDs.intersection(rowIDs)
         let canInclude = rows.contains { picked.contains($0.element.id) && model.canExportRally($0.element) }
@@ -1384,6 +1406,32 @@ private struct StudioView: View {
                 }
             }
             .controlSize(.small).disabled(model.operation != nil).padding(9)
+            if hasVisualCandidates {
+                HStack {
+                    Picker("精彩类型", selection: $model.highlightFocus) {
+                        ForEach(HighlightFocus.allCases) { focus in
+                            Text(focus.rawValue).tag(focus)
+                        }
+                    }
+                    .labelsHidden().fixedSize()
+                    .onChange(of: model.highlightFocus) {
+                        selectedRallyFilter = .highlight(.suggested)
+                        model.pausePlayback()
+                    }
+                    .disabled(model.operation != nil)
+                    Spacer()
+                    Button {
+                        if model.isPreviewingRallies { model.pausePlayback() }
+                        else { model.previewTopHighlights() }
+                    } label: {
+                        Label(model.isPreviewingRallies ? "停止连播" : shortlist.isEmpty ? "暂无候选" : "连播前 \(shortlist.count) 段",
+                              systemImage: model.isPreviewingRallies ? "stop.fill" : "play.fill")
+                    }
+                    .help("按画面证据排序预览，跳过其余片段")
+                    .disabled(!model.playbackReady || model.operation != nil || (shortlist.isEmpty && !model.isPreviewingRallies))
+                }
+                .controlSize(.small).padding(.horizontal, 9).padding(.bottom, 7)
+            }
             if let review, !model.rallies.isEmpty {
                 let opening = model.openingCoverageGap(for: model.reviewGame)
                 if let gap = opening ?? review.gaps.first(where: { $0.duration >= 24 }) {
@@ -1458,7 +1506,8 @@ private struct StudioView: View {
                     Text(rallyFilter == .highlight(.all) ? "还没有回合" : "没有符合筛选条件的回合")
                         .font(.callout.weight(.medium))
                     if rallyFilter == .highlight(.suggested), !model.visibleRallies.isEmpty {
-                        Text("可切换到「全部回合」手动挑选，或开启画面识别后重新分析。")
+                        Text(hasVisualCandidates ? "可切换精彩类型，或在「全部回合」里手动挑选。" :
+                             "可切换到「全部回合」手动挑选，或开启画面识别后重新分析。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                     if rallyFilter == .highlight(.all), model.source != nil {
@@ -1482,7 +1531,7 @@ private struct StudioView: View {
                         .padding(.horizontal, 6).padding(.vertical, 3)
                 }
                 GeometryReader { geometry in
-                    let list = rallyRows(rows, ids: rowIDs, risky: risky, turns: turns)
+                    let list = rallyRows(rows, ids: rowIDs, risky: risky, turns: turns, ranks: ranks)
                     if let rally = model.selection, rowIDs.contains(rally.id) {
                         let rowHeight: CGFloat = model.clipMode == .highlights ? 43 : 30
                         let limits = WorkspaceSizing.listLimits(for: geometry.size.height, rowHeight: rowHeight,
@@ -1518,6 +1567,7 @@ private struct StudioView: View {
 
     private func reviewToolbar(hasGame: Bool, showsLegend: Bool) -> some View {
         HStack(spacing: 5) {
+            if hasGame { openingServerMenu(model.reviewGame) }
             Button("开始核对") {
                 if rallyFilter.requiresConfirmedScore { selectedRallyFilter = .highlight(.all) }
                 model.startRallyReview()
@@ -1527,10 +1577,9 @@ private struct StudioView: View {
                 if !model.scoreboard.inferredGameStarts(in: model.rallies).isEmpty {
                     Button("按比分分局") { model.splitGamesFromScores() }
                 }
-                Button("本局详情") { showingGameAudit.toggle() }.popover(isPresented: $showingGameAudit) {
+                Button("待核对清单") { showingGameAudit.toggle() }.popover(isPresented: $showingGameAudit) {
                     GameAuditPanel(model: model, game: model.reviewGame) { showingGameAudit = false }.id(model.reviewGame.id)
                 }
-                openingServerMenu(model.reviewGame)
             }
             Spacer(minLength: 0)
             if showsLegend {
@@ -1545,14 +1594,14 @@ private struct StudioView: View {
     }
 
     private func rallyRows(_ rows: [(offset: Int, element: Rally)], ids: [UUID], risky: Set<UUID>,
-                           turns: [UUID: Scoreboard.ServiceTurn]) -> some View {
+                           turns: [UUID: Scoreboard.ServiceTurn], ranks: [UUID: Int]) -> some View {
         ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(spacing: 2) {
                     ForEach(rows, id: \.element.id) { index, rally in
                         Group {
                             if model.clipMode == .highlights {
-                                highlightRow(rally, number: index + 1, rowIDs: ids)
+                                highlightRow(rally, number: index + 1, rank: ranks[rally.id], rowIDs: ids)
                             } else {
                                 row(rally, number: index + 1, needsReview: risky.contains(rally.id),
                                     turn: turns[rally.id], rowIDs: ids)
@@ -1694,7 +1743,7 @@ private struct StudioView: View {
         }.frame(width: 18, height: 18)
     }
 
-    private func highlightRow(_ rally: Rally, number: Int, rowIDs: [UUID]) -> some View {
+    private func highlightRow(_ rally: Rally, number: Int, rank: Int?, rowIDs: [UUID]) -> some View {
         let confirmed = rally.highlightReview == true
         let selected = selectedRallyIDs.contains(rally.id) || model.selectedID == rally.id
         let kind = HighlightFilter.kind(of: rally, board: model.scoreboard)
@@ -1704,6 +1753,10 @@ private struct StudioView: View {
                     HStack(spacing: 5) {
                         Text("第 \(number) 段").font(.callout.weight(.semibold))
                         RallyMarkBadge(rally: rally)
+                        if let rank {
+                            Text("候选 \(rank)").font(.caption2.weight(.medium)).foregroundStyle(accent)
+                                .padding(.horizontal, 4).background(gold.opacity(0.45), in: Capsule())
+                        }
                     }
                     Text(formatTime(model.navigationOffset(at: rally.start)) + " – " +
                          formatTime(model.navigationOffset(at: rally.end)))
@@ -1747,14 +1800,7 @@ private struct StudioView: View {
         let noServe = board.isNoServeSegment(rally)
         let server = noServe ? "无发球" : turn.map { name($0.player) } ?? "待识别"
         let serverInfo = noServe ? server : server + "（" + (turn?.source ?? "待识别") + "）"
-        let suggestion: MatchSide?
-        if model.hasConflictingWinnerSuggestion(for: rally) {
-            suggestion = nil
-        } else if let review = rally.reviewSuggestion {
-            suggestion = model.visualWinnerSuggestion(for: rally) ?? review.sourceWinner
-        } else {
-            suggestion = award?.automatic == true ? award?.winner : nil
-        }
+        let suggestion = model.suggestedRallyWinner(rally)
         let winner = board.isNonPoint(rally) ? "不计分" : (award?.automatic == false ? award.map { name($0.winner) } :
             suggestion.map { name($0) + "（建议）" }) ?? "待判分"
         let selected = model.selectedID == rally.id
@@ -2007,17 +2053,21 @@ private struct StudioView: View {
                 .buttonStyle(RallyReviewButtonStyle())
                 if model.clipMode == .allRallies, !rally.excludedAsDuplicate {
                     if step == .boundaries {
-                        Text("从发球看到结束，再点本球旁的「待确认」")
-                            .font(.caption2.weight(.medium)).foregroundStyle(stepInk).frame(maxWidth: .infinity, alignment: .leading)
-                    } else if step == .winner {
-                        Text("在本球那一行，点得分选手下方的「+1」")
-                            .font(.caption2.weight(.medium)).foregroundStyle(stepInk).frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 5) {
+                            Text("从发球看到回合结束").font(.caption2).foregroundStyle(steel)
+                            Spacer(minLength: 3)
+                            Button { model.confirmBoundaries(for: rally) } label: {
+                                Label("确认完整", systemImage: "1.circle.fill")
+                            }
+                            .buttonStyle(RallyReviewButtonStyle(guidance: true))
+                            .fixedSize()
+                        }
                     }
                 }
             }.controlSize(.small)
             if model.clipMode == .allRallies {
                 Divider()
-                if let suggestion = rally.reviewSuggestion, !model.scoreboard.isNonPoint(rally) {
+                if let suggestion = rally.reviewSuggestion, step == .winner {
                     reviewSuggestionControls(suggestion, for: rally)
                 }
                 reviewActions(rally, step: step)
@@ -2107,12 +2157,31 @@ private struct StudioView: View {
                 .frame(minHeight: 21)
             }
             switch step {
-            case .boundaries, .winner:
-                if step == .winner, model.scoreboard.sourceRegion != nil,
-                   model.scoreboard.sourceUnclear?.contains(rally.id) == true {
-                    Label("原片比分待核对", systemImage: "exclamationmark.circle.fill")
-                        .foregroundStyle(amberInk)
-                        .help("原片比分不清或跳分，请核对后选择得分方")
+            case .boundaries: EmptyView()
+            case .winner:
+                HStack(spacing: 5) {
+                    RallyReviewCue(.winner)
+                    if model.scoreboard.sourceUnclear?.contains(rally.id) == true {
+                        Text("原片比分待核对").foregroundStyle(amberInk)
+                    }
+                }
+                HStack(spacing: 4) {
+                    let suggested = model.suggestedRallyWinner(rally)
+                    ForEach([MatchSide.left, .right], id: \.self) { side in
+                        let name = side == .left ? model.scoreboard.leftName : model.scoreboard.rightName
+                        Button {
+                            model.markWinner(side, for: rally)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(name).lineLimit(1)
+                                if suggested == side { Image(systemName: "sparkle").accessibilityHidden(true) }
+                                Spacer(minLength: 2)
+                                pointBadge("+1")
+                            }
+                        }
+                        .buttonStyle(RallyReviewButtonStyle(guidance: suggested == side))
+                        .help(suggested == side ? "建议判给" + name + "，点选确认" : name + "得分")
+                    }
                 }
             case .nonPoint:
                 HStack {
@@ -2131,12 +2200,13 @@ private struct StudioView: View {
                 }
             }
             if step == .complete || step == .nonPoint, let next = model.nextRallyToReview {
+                let changingGame = model.scoreboard.gameID(at: next.pointTime) != model.scoreboard.gameID(at: rally.pointTime)
                 Button {
                     if rallyFilter.requiresConfirmedScore { selectedRallyFilter = .highlight(.all) }
                     model.select(next)
                 } label: {
                     HStack {
-                        Text("核对下一球")
+                        Text(changingGame ? "核对下一局" : "核对下一球")
                         Spacer()
                         Image(systemName: "arrow.right").accessibilityHidden(true)
                     }
@@ -2286,7 +2356,8 @@ private struct StudioView: View {
                     }
                 }
                 .buttonStyle(RallyReviewButtonStyle())
-                if !won, let suggested = rally.suggestedLossStage {
+                if !won, let suggested = rally.suggestedLossStage ?? rally.reviewSuggestion?.lastCrossing,
+                   ReviewStroke.stages(won: false).contains(.from(suggested)) {
                     Button("采用建议拍次 · " + suggested.rawValue) {
                         model.reviewStroke(.from(suggested), for: rally)
                     }.buttonStyle(.link)
@@ -3253,15 +3324,19 @@ private struct ServeReceiveForm: View {
 
 private struct ServeLibraryPane: View {
     let samples: [ServeLibrarySample]
+    let groups: [ServeReviewGroup]
     @Environment(\.dismiss) private var dismiss
     @State private var server: String?
     @State private var spin: ServeReceiveNote.Spin?
     @State private var popupOnly = false
     @State private var selected: UUID?
+    @State private var group: UUID?
 
     var body: some View {
+        let groupIDs = groups.first { $0.id == group }.map { Set($0.rallies) }
         let visible = samples.filter {
-            (server == nil || $0.server == server) && (spin == nil || $0.note?.spin == spin) &&
+            (groupIDs?.contains($0.id) ?? true) &&
+                (server == nil || $0.server == server) && (spin == nil || $0.note?.spin == spin) &&
                 (!popupOnly || $0.popupLoss)
         }
         VStack(alignment: .leading, spacing: 10) {
@@ -3271,6 +3346,14 @@ private struct ServeLibraryPane: View {
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             HStack(spacing: 10) {
+                if !groups.isEmpty {
+                    Picker("复盘组", selection: $group) {
+                        Text("全部").tag(nil as UUID?)
+                        ForEach(groups) { item in
+                            Text(item.title).tag(Optional(item.id))
+                        }
+                    }.frame(maxWidth: 240)
+                }
                 Picker("发球人", selection: $server) {
                     Text("全部").tag(nil as String?)
                     ForEach(Array(Set(samples.map(\.server))).sorted(), id: \.self) { name in
@@ -3731,14 +3814,30 @@ private struct GameAuditPanel: View {
     let dismiss: () -> Void
     @State private var left = ""
     @State private var right = ""
+    @State private var seen: Set<String> = []
 
     var body: some View {
         let game = model.scoreboard.games.first { $0.id == self.game.id } ?? self.game
         let audit = model.audit(for: game)
         let expected = game.expected
+        let findings = model.coverageFindings(for: game, audit: audit).filter { !seen.contains($0.id) }
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                Text("第 \(model.selectedGameNumber(at: game.start)) 局核对").font(.headline)
+                HStack {
+                    Text("第 \(model.selectedGameNumber(at: game.start)) 局待核对").font(.headline)
+                    Spacer()
+                    Button {
+                        seen = []
+                        if model.scoringTable == nil { dismiss() }
+                        model.scanCoverage(for: game)
+                    } label: {
+                        Label("按画面补查", systemImage: "viewfinder")
+                    }
+                    .disabled(model.operation != nil)
+                }
+                if model.operation == "按画面补查本局" {
+                    ProgressView(value: model.progress).accessibilityLabel("补查进度")
+                }
                 Text("已记分 \(audit.confirmed.left):\(audit.confirmed.right)")
                     .font(.callout.monospacedDigit())
                 let clips = model.rallies(in: game)
@@ -3785,22 +3884,13 @@ private struct GameAuditPanel: View {
                     Text("可填入现场的局末比分，对照两位选手已确认的得分。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if !audit.duplicates.isEmpty {
-                    Divider()
-                    Text("疑似重复的片段").font(.subheadline.weight(.semibold))
-                    ForEach(audit.duplicates) { rally in
-                        HStack {
-                            Button(formatTime(model.navigationOffset(at:rally.start)) + " – " + formatTime(model.navigationOffset(at:rally.end))) { model.select(rally); dismiss() }
-                            Spacer()
-                            Button("标为重复") { model.excludeDuplicate(rally) }
-                        }
-                    }
-                }
-                if !audit.crossingBoundary.isEmpty {
-                    Divider()
-                    Text("跨局的片段").font(.subheadline.weight(.semibold))
-                    ForEach(audit.crossingBoundary) { rally in
-                        Button(formatTime(model.navigationOffset(at:rally.start)) + " – " + formatTime(model.navigationOffset(at:rally.end))) { model.select(rally); dismiss() }
+                Divider()
+                if findings.isEmpty {
+                    Label("暂未发现剪点异常", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                } else {
+                    Text("剪点异常 · \(findings.count)").font(.subheadline.weight(.semibold))
+                    ForEach(findings) { finding in
+                        findingRow(finding, game: game)
                     }
                 }
                 if game.openingServer != nil {
@@ -3816,25 +3906,50 @@ private struct GameAuditPanel: View {
                         }
                     }
                 }
-                if !audit.gaps.isEmpty {
-                    Divider()
-                    Text("可能漏球的空档").font(.subheadline.weight(.semibold))
-                    ForEach(audit.gaps) { gap in
-                        Button(formatTime(gap.start) + " – " + formatTime(gap.end)) {
-                            model.playPreview(from: gap.start, to: gap.end)
-                            dismiss()
-                        }
-                        .disabled(!model.playbackReady)
-                    }
-                }
             }
             .padding(14)
         }
-        .frame(width: 360, height: 350)
+        .frame(width: 414, height: 440)
         .onAppear {
             left = game.expected.map { String($0.left) } ?? ""
             right = game.expected.map { String($0.right) } ?? ""
         }
+    }
+
+    private func findingRow(_ finding: CoverageFinding, game: GameMark) -> some View {
+        let clip = model.rallies.first { $0.id == finding.rally }
+        let label = switch finding.kind {
+        case .opening, .gap: "从播放点补球"
+        case .recovered: "补入候选"
+        case .preparation: clip.map(model.canRepairCoverage) == true ? "移除误剪" : nil
+        case .restart: clip.map(model.canRepairCoverage) == true ? "按建议点拆开" : nil
+        case .overlap: clip.map(model.canRepairCoverage) == true ? "标为重复" : nil
+        case .boundary: nil as String?
+        }
+        return HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(finding.kind.rawValue).font(.caption.weight(.semibold))
+                Text(formatTime(model.navigationOffset(at: finding.range.start)) + " – " +
+                     formatTime(model.navigationOffset(at: finding.range.end)))
+                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 2)
+            Button { model.previewCoverage(finding, in: game); dismiss() } label: {
+                Label("回看", systemImage: "play.fill")
+            }
+            .disabled(!model.playbackReady || model.operation != nil)
+            Menu {
+                if let label {
+                    Button(label) { model.repairCoverage(finding, in: game) }
+                }
+                Button("本次略过") { seen.insert(finding.id) }
+            } label: {
+                Image(systemName: "ellipsis.circle").accessibilityLabel("处理" + finding.kind.rawValue)
+            }
+            .menuStyle(.borderlessButton).fixedSize().disabled(model.operation != nil)
+        }
+        .controlSize(.small).padding(6)
+        .background(canvas, in: RoundedRectangle(cornerRadius: 5))
     }
 
     private func jumpToPending(_ label: String, clips: [Rally]) -> some View {
@@ -5351,6 +5466,7 @@ private struct TableCalibrationSheet: View {
         case .supplementOpening: "开始补查"
         case .scorePoints: "开始判分"
         case .reviewRallies: "生成复盘建议"
+        case .reviewCoverage: "开始补查本局"
         }
     }
 }

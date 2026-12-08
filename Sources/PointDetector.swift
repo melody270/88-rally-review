@@ -393,7 +393,7 @@ enum PointDetector {
         let audio: RallyDetector.AudioEvidence
         do {
             audio = try await RallyDetector.analyzeEvidence(url, duration: lastWindow.end,
-                                                            sensitivity: sensitivity, ranges: windows) {
+                                                            sensitivity: sensitivity, ranges: windows, capturesReactions: true) {
                 await progress(0.58 + 0.08 * $0)
             }
         } catch MediaError.noAudio {
@@ -409,15 +409,34 @@ enum PointDetector {
             await progress(0.66 + 0.34 * $0)
         }
         let candidates = seeds.compactMap { seed -> Rally? in
-            guard let found = detail[seed.id], let exchange = found.exchange else { return nil }
+            guard var found = detail[seed.id], let exchange = found.exchange else { return nil }
             let start = max(seed.start, exchange.start - 1.35)
-            let end = min(seed.end, exchange.end + 0.75)
-            return Rally(start: start, end: end, score: exchange.duration * 8,
+            let end = min(seed.end, exchange.end + 1.25)
+            found.reactionStrength = reactionBoost(audio.levels, at: exchange.end, in: AnalysisRange(start: seed.start, end: seed.end))
+            return Rally(start: start, end: end, score: HighlightFocus.exchange.score(found) ?? 0,
                          impulseCount: seed.detectedImpacts.count { start <= $0 && $0 < end },
                          reviewSuggestion: found, motionEnd: exchange.end)
         }
-        let shortlist = candidates.sorted { $0.score == $1.score ? $0.start < $1.start : $0.score > $1.score }.prefix(24)
-        return HighlightSearchResult(clips: shortlist.sorted { $0.start < $1.start }, inspectedDuration: inspected)
+        let ids = Set(HighlightFocus.allCases.flatMap { focus in
+            candidates.compactMap { clip -> (id: UUID, start: Double, score: Double)? in
+                guard let evidence = clip.reviewSuggestion, let score = focus.score(evidence) else { return nil }
+                return (clip.id, clip.start, score)
+            }.sorted { $0.score == $1.score ? $0.start < $1.start : $0.score > $1.score }.prefix(24).map(\.id)
+        })
+        return HighlightSearchResult(clips: candidates.filter { ids.contains($0.id) }.sorted { $0.start < $1.start },
+                                     inspectedDuration: inspected)
+    }
+
+    private static func reactionBoost(_ levels: [RallyDetector.AudioLevel], at finish: Double, in window: AnalysisRange) -> Double {
+        func average(from start: Double, to end: Double) -> Double? {
+            let index = levels.firstIndex(atOrAfter: max(window.start, start), by: \.time)
+            let bins = levels[index...].prefix { $0.time < min(window.end, end) }
+            guard bins.count >= 4 else { return nil }
+            return Double(bins.reduce(0) { $0 + $1.decibels }) / Double(bins.count)
+        }
+        guard let before = average(from: finish - 2, to: finish - 0.4),
+              let after = average(from: finish + 0.18, to: finish + 1.4) else { return 0 }
+        return min(1.5, max(0, (after - before - 3) / 6))
     }
 
     private static func highlightWindows(in movement: [PlayerMotion], within scope: AnalysisRange,
@@ -477,12 +496,45 @@ enum PointDetector {
                 }
             }
             let exchange = reviewExchange(in: rally, signals: signals, movement: video.exchangeMotion)
+            let passes = exchange.map { span in
+                signals.filter { $0.kind == .crossing && $0.fromSide != nil && span.start <= $0.time && $0.time <= span.end }
+            } ?? []
+            let fastPasses = zip(passes, passes.dropFirst()).count { first, second in
+                let gap = second.time - first.time
+                return (0.14...0.46).contains(gap) && first.fromSide != second.fromSide
+            }
+            let deepReturn = exchange.map { span in
+                video.traces.contains { trace in
+                    let returns = rallySignals(in: trace, table: layout).filter { $0.kind == .crossing }
+                    return trace.contains { sample in
+                        guard span.start <= sample.time, sample.time < span.end else { return false }
+                        let side = layout.side(at: sample.point)
+                        return layout.crossedEnd(sample.point, side: side) && returns.contains {
+                            $0.fromSide == side && (0.10...0.60).contains($0.time - sample.time)
+                        }
+                    }
+                }
+            }
+            let restart = suspectedRestart(in: rally, signals: signals, movement: video.exchangeMotion)
             results[rally.id] = RallyReviewSuggestion(exchange: exchange, finish: finish?.time,
-                                                       winnerEnd: finish?.winner, lastCrossing: stroke)
+                                                       winnerEnd: finish?.winner, lastCrossing: stroke,
+                                                       restart: restart, fastPasses: fastPasses, deepReturn: deepReturn)
             completed += rally.duration
             await progress(completed / total)
         }
         return results
+    }
+
+    private static func suspectedRestart(in rally: Rally, signals: [RallySignal], movement: [PlayerMotion]) -> Double? {
+        signals.first { serve in
+            let cut = serve.time - 0.8
+            guard serve.kind == .serve, cut >= rally.start + 1.3, serve.time < rally.end - 0.4,
+                  signals.contains(where: { $0.kind == .crossing && $0.time < serve.time - 0.95 }),
+                  signals.contains(where: { $0.kind == .crossing && (0.05...1.1).contains($0.time - serve.time) }),
+                  !signals.contains(where: { $0.kind == .crossing && (0.12...0.85).contains(serve.time - $0.time) }) else { return false }
+            let reset = movement.filter { (0.45...0.85).contains(serve.time - $0.time) }
+            return reset.count >= 3 && reset.allSatisfy { $0.near < 0.035 && $0.far < 0.045 }
+        }.map { $0.time - 0.8 }
     }
 
     private static func reviewExchange(in rally: Rally, signals: [RallySignal], movement: [PlayerMotion]) -> AnalysisRange? {

@@ -91,6 +91,35 @@ struct RallyReviewSuggestion: Equatable, Codable, Sendable {
     var winnerEnd: MatchSide?
     var lastCrossing: LossStage?
     var sourceWinner: MatchSide?
+    var restart: Double?
+    var fastPasses: Int?
+    var deepReturn: Bool?
+    var reactionStrength: Double?
+}
+
+enum HighlightFocus: String, CaseIterable, Identifiable, Sendable {
+    case exchange = "多拍相持"
+    case fast = "快速攻防"
+    case defense = "救球候选"
+
+    var id: Self { self }
+
+    func visualScore(_ suggestion: RallyReviewSuggestion) -> Double? {
+        guard let exchange = suggestion.exchange else { return nil }
+        switch self {
+        case .exchange: return exchange.duration * 8
+        case .fast:
+            guard let passes = suggestion.fastPasses, passes >= 3 else { return nil }
+            return Double(passes) * 7 + exchange.duration * 2
+        case .defense:
+            guard suggestion.deepReturn == true else { return nil }
+            return exchange.duration * 6 + Double(suggestion.fastPasses ?? 0)
+        }
+    }
+
+    func score(_ suggestion: RallyReviewSuggestion) -> Double? {
+        visualScore(suggestion).map { $0 + min(1.5, max(0, suggestion.reactionStrength ?? 0)) }
+    }
 }
 
 struct AnalysisRange: Identifiable, Equatable, Codable, Sendable {
@@ -412,6 +441,12 @@ enum RallyDetector {
     struct AudioEvidence: Sendable {
         var rallies: [Rally] = []
         var softImpacts: [Double] = []
+        var levels: [AudioLevel] = []
+    }
+
+    struct AudioLevel: Sendable {
+        let time: Double
+        let decibels: Float
     }
 
     static func analyze(
@@ -434,6 +469,7 @@ enum RallyDetector {
         ranges: [AnalysisRange] = [],
         rallyGap: Double = defaultRallyGap,
         gameStarts: [Double] = [],
+        capturesReactions: Bool = false,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> AudioEvidence {
         let asset = AVURLAsset(url: url)
@@ -448,11 +484,12 @@ enum RallyDetector {
             try Task.checkCancellation()
             let before = elapsed
             let local = try await scan(asset, track: track, scope: scope,
-                                       sensitivity: sensitivity, rallyGap: rallyGap) { fraction in
+                                       sensitivity: sensitivity, rallyGap: rallyGap, capturesReactions: capturesReactions) { fraction in
                 await progress((before + fraction * scope.duration) / total)
             }
             result.rallies += local.rallies
             result.softImpacts += local.softImpacts
+            result.levels += local.levels
             elapsed += scope.duration
             await progress(min(1, elapsed / total))
         }
@@ -466,6 +503,7 @@ enum RallyDetector {
         scope: AnalysisRange,
         sensitivity: Double,
         rallyGap: Double,
+        capturesReactions: Bool,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> AudioEvidence {
         let reader = try AVAssetReader(asset: asset)
@@ -553,7 +591,12 @@ enum RallyDetector {
             rally.detectedImpacts = rally.detectedImpacts.map { $0 + scope.start }
             return rally
         }
-        return AudioEvidence(rallies: rallies, softImpacts: evidence.softImpacts.map { $0 + scope.start })
+        let bin = 20
+        let levels: [AudioLevel] = capturesReactions ? stride(from: 0, to: max(0, envelope.count - bin + 1), by: bin).map { index in
+            let mean = envelope[index..<(index + bin)].reduce(0, +) / Float(bin)
+            return AudioLevel(time: scope.start + (Double(index) + Double(bin) / 2) * windowSeconds, decibels: mean)
+        } : []
+        return AudioEvidence(rallies: rallies, softImpacts: evidence.softImpacts.map { $0 + scope.start }, levels: levels)
     }
 
     static func candidates(_ envelope: [Float], duration: Double, sensitivity: Double,
