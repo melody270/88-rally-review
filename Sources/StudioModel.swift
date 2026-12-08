@@ -580,9 +580,14 @@ final class StudioModel: ObservableObject {
         guard scoreboard.enabled || scoreboard.sourceRegion != nil, let end = selection.map(\.end).max() else { return 0 }
         return rallies.count { $0.start < end && !scoreboard.isConfirmed($0) }
     }
+    var canMarkRangeStart: Bool {
+        guard operation == nil, position <= duration - AnalysisRange.minimumLength else { return false }
+        guard page == .selectRanges else { return true }
+        return !analysisRanges.contains { $0.end >= position && $0.start <= position + AnalysisRange.minimumLength }
+    }
     var canFinishRange: Bool {
-        guard let start = rangeStart else { return false }
-        return position - start >= AnalysisRange.minimumLength
+        guard let start = rangeStart, position - start >= AnalysisRange.minimumLength else { return false }
+        return page != .selectRanges || !analysisRanges.contains { $0.end >= start && $0.start <= position }
     }
     var focusedAnalysisRange: AnalysisRange? {
         analysisRanges.first { $0.id == focusedRangeStart } ?? analysisRanges.first
@@ -1558,7 +1563,7 @@ final class StudioModel: ObservableObject {
     }
 
     func markRangeStart() {
-        guard operation == nil, position <= duration - AnalysisRange.minimumLength else { return }
+        guard canMarkRangeStart else { return }
         pausePlayback()
         recordEdit { rangeStart = position }
     }
@@ -1611,6 +1616,20 @@ final class StudioModel: ObservableObject {
         pausePlayback()
         trimRange(next, replacing: focusedAnalysisRange)
         seek(to: start ? next.start : next.end)
+    }
+
+    func rangeAdjustedToPlayhead(start: Bool) -> AnalysisRange? {
+        guard let range = focusedAnalysisRange else { return nil }
+        let boundary = start ? range.start : range.end
+        guard let next = nudgedRange(start: start, by: position - boundary),
+              abs((start ? next.start : next.end) - position) < 0.000_001 else { return nil }
+        return next
+    }
+
+    func setAnalysisRangeBoundaryAtPlayhead(start: Bool) {
+        guard let next = rangeAdjustedToPlayhead(start: start) else { return }
+        pausePlayback()
+        trimRange(next, replacing: focusedAnalysisRange)
     }
 
     func addRangeNearPlayhead() {

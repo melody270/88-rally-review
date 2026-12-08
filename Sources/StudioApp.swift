@@ -143,6 +143,7 @@ private struct StudioView: View {
     @State private var showingMatchReview = false
     @State private var coverageReview: CoverageReviewSession?
     @State private var choosingSourceScore = false
+    @State private var choosingAdditionalRange = false
     @State private var showingSteps = false
     @State private var showingBoardSettings = false
     @State private var previousTool: EditorPane = .rallies
@@ -706,6 +707,7 @@ private struct StudioView: View {
                     .font(.headline).lineLimit(1).truncationMode(.middle)
                     .help(model.source?.lastPathComponent ?? "比赛录像")
                 Spacer()
+                if model.page == .selectRanges { selectionVideoTools }
                 if model.showingEditor {
                     if model.editorPane == .rallies || model.isPreviewingRallies {
                         Button { model.toggleRallyPreview() } label: {
@@ -953,39 +955,139 @@ private struct StudioView: View {
     }
 
     private var selectionSidebar: some View {
-        ScrollView {
-            VStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("画面方向")
-                        Spacer()
-                        Button { model.rotateVideo(-1) } label: { Label("左转",systemImage:"rotate.left") }
-                        Button { model.rotateVideo(1) } label: { Label("右转",systemImage:"rotate.right") }
-                    }
-                    sourceScoreControls
+        let selecting = choosingAdditionalRange || model.rangeStart != nil
+        let canContinue = model.canContinueToCrop && !selecting
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("选择比赛片段").font(.headline)
+                    Spacer(minLength: 4)
+                    Label(formatTime(model.position), systemImage: "clock")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(steel)
+                        .accessibilityLabel("播放位置 " + formatTime(model.position))
                 }
-                .padding(10).modifier(PanelStyle())
-                rangePane
-                VStack(alignment: .leading, spacing: 6) {
-                    if model.rangeStart != nil {
-                        Text("先设终点并加入，或取消这次选段。").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Button {
-                        model.openCrop()
-                    } label: {
-                        HStack {
-                            Text(model.analysisRanges.isEmpty ? "使用全片，去裁剪视野" : "确认片段，去裁剪视野")
-                            Spacer(minLength: 8)
-                            Image(systemName: "arrow.right").accessibilityHidden(true)
+                selectionBoundaryActions
+                if !model.analysisRanges.isEmpty {
+                    Divider().overlay(line)
+                    HStack(spacing: 6) {
+                        Text("已选 \(model.analysisRanges.count) 段").font(.callout.weight(.semibold))
+                        Spacer(minLength: 4)
+                        Button("改用全片") { model.useFullVideo() }
+                        Button {
+                            model.pausePlayback()
+                            choosingAdditionalRange = true
+                        } label: {
+                            Label("新增片段", systemImage: "plus")
                         }
-                        .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(!model.canContinueToCrop)
+                    .controlSize(.small)
+                    .disabled(selecting || !model.playbackReady || model.operation != nil)
+                    Group {
+                        if model.analysisRanges.count > 4 {
+                            ScrollView { selectedRangeRows }.frame(height: 146)
+                        } else {
+                            selectedRangeRows
+                        }
+                    }
+                    .disabled(selecting || model.operation != nil)
+                }
+                Button { model.openCrop() } label: {
+                    HStack {
+                        Text(model.analysisRanges.isEmpty ? "使用全片，去裁剪视野" : "确认片段，去裁剪视野")
+                        Spacer(minLength: 8)
+                        Image(systemName: "arrow.right").accessibilityHidden(true)
+                    }
+                    .font(.callout.bold())
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .foregroundStyle(canContinue ? .white : steel)
+                    .background(canContinue ? accent : canvas, in: RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canContinue)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(PanelStyle())
+        }
+        .onDisappear { choosingAdditionalRange = false }
+        .onChange(of: model.source) { choosingAdditionalRange = false }
+    }
+
+    private var selectionBoundaryActions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let start = model.rangeStart {
+                HStack {
+                    Label("起点 " + formatTime(start), systemImage: "checkmark.circle.fill")
+                        .font(.callout.monospacedDigit()).foregroundStyle(accent)
+                    Spacer(minLength: 4)
+                    Button("取消选段") { model.cancelRange() }.controlSize(.small)
+                }
+                Text("拖播放线到结束处，再加入片段。")
+                    .font(.caption).foregroundStyle(steel)
+                selectionAction("2  设终点并加入", highlighted: true, enabled: model.canFinishRange) {
+                    model.finishRange()
+                }
+            } else if !choosingAdditionalRange, let range = model.focusedAnalysisRange {
+                Text("拖蓝色把手，或用当前播放位置调整起止。")
+                    .font(.caption).foregroundStyle(steel)
+                rangeNudgeRow("起点", time: range.start, start: true, showPlayheadButton: true)
+                rangeNudgeRow("终点", time: range.end, start: false, showPlayheadButton: true)
+            } else {
+                Text(choosingAdditionalRange
+                     ? "拖播放线到已选片段之外，设置新片段起点。"
+                     : "拖播放线到开头和结尾，依次设置。也可以直接拖蓝色把手。")
+                    .font(.caption).foregroundStyle(steel)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    selectionAction("1  设起点", highlighted: true, enabled: model.canMarkRangeStart) {
+                        model.markRangeStart()
+                        choosingAdditionalRange = false
+                    }
+                    selectionAction("2  设终点并加入", highlighted: false, enabled: false) {}
+                }
+                if choosingAdditionalRange {
+                    Button("取消新增") { choosingAdditionalRange = false }.controlSize(.small)
                 }
             }
         }
+        .disabled(!model.playbackReady || model.operation != nil)
+    }
+
+    private func selectionAction(_ title: String, highlighted: Bool, enabled: Bool,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.callout.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 34)
+                .foregroundStyle(highlighted && enabled ? stepInk : steel)
+                .background(highlighted && enabled ? stepFill : canvas, in: RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+
+    private var selectionVideoTools: some View {
+        HStack(spacing: 6) {
+            Button { model.rotateVideo(-1) } label: { Image(systemName: "rotate.left") }
+                .accessibilityLabel("画面左转").help("画面左转")
+            Button { model.rotateVideo(1) } label: { Image(systemName: "rotate.right") }
+                .accessibilityLabel("画面右转").help("画面右转")
+            Menu {
+                Button(model.scoreboard.sourceRegion == nil ? "框选原片比分…" : "重新框选原片比分…",
+                       action: openSourceScorePicker)
+                if model.scoreboard.sourceRegion != nil {
+                    Button("关闭原片比分") { model.configureSourceScore(nil) }
+                }
+            } label: {
+                Label(model.scoreboard.sourceRegion == nil ? "原片比分" : "原片比分已框选",
+                      systemImage: "rectangle.inset.filled")
+            }
+        }
+        .controlSize(.small)
+        .fixedSize()
+        .disabled(!model.playbackReady || model.operation != nil)
     }
 
     private var cropSidebar: some View {
@@ -1232,11 +1334,8 @@ private struct StudioView: View {
 
     private var sourceScoreControls: some View {
         VStack(alignment:.leading,spacing:5) {
-            Button(model.scoreboard.sourceRegion == nil ? "使用原片比分…" : "重新框选原片比分…") {
-                showingClipSettings = false
-                model.pausePlayback()
-                choosingSourceScore = true
-            }
+            Button(model.scoreboard.sourceRegion == nil ? "使用原片比分…" : "重新框选原片比分…",
+                   action: openSourceScorePicker)
             if model.scoreboard.sourceRegion != nil {
                 HStack {
                     if model.showingEditor { Button("读取原片比分") { model.readSourceScore() } }
@@ -1244,6 +1343,12 @@ private struct StudioView: View {
                 }.controlSize(.small)
             }
         }.disabled(model.operation != nil)
+    }
+
+    private func openSourceScorePicker() {
+        showingClipSettings = false
+        model.pausePlayback()
+        choosingSourceScore = true
     }
 
     private var clipSettings: some View {
@@ -1313,7 +1418,7 @@ private struct StudioView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Button(model.rangeStart == nil ? "设起点" : "重设起点") { model.markRangeStart() }
-                                .disabled(model.position > model.duration - AnalysisRange.minimumLength)
+                                .disabled(!model.canMarkRangeStart)
                             Button("设终点并加入") { model.finishRange() }
                                 .disabled(!model.canFinishRange)
                         }
@@ -1333,7 +1438,7 @@ private struct StudioView: View {
             Divider().overlay(line)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text(model.page == .selectRanges ? "已选片段" : "待分析范围")
+                    Text("待分析范围")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     if !model.analysisRanges.isEmpty {
@@ -1398,7 +1503,7 @@ private struct StudioView: View {
         }
     }
 
-    private func rangeNudgeRow(_ title: String, time: Double, start: Bool) -> some View {
+    private func rangeNudgeRow(_ title: String, time: Double, start: Bool, showPlayheadButton: Bool = false) -> some View {
         HStack(spacing: 6) {
             Text(title).fontWeight(.medium)
             Text(formatTime(time)).monospacedDigit()
@@ -1409,6 +1514,11 @@ private struct StudioView: View {
             Button("+0.1 秒") { model.nudgeAnalysisRange(start: start, by: 0.1) }
                 .disabled(model.nudgedRange(start: start, by: 0.1) == nil)
                 .accessibilityLabel(title + "延后 0.1 秒")
+            if showPlayheadButton {
+                Button("设为此处") { model.setAnalysisRangeBoundaryAtPlayhead(start: start) }
+                    .disabled(model.rangeAdjustedToPlayhead(start: start) == nil)
+                    .accessibilityLabel("将" + title + "设为播放位置")
+            }
         }
         .font(.caption).controlSize(.small)
     }
