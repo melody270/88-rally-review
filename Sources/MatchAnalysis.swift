@@ -21,7 +21,14 @@ struct MatchAnalysis {
         let games: [Game]
         let wins: GamePoints
         let winner: MatchSide?
-        var winsLabel: String { winner == nil ? "已确认局数" : "大比分" }
+        var totalPoints: GamePoints? {
+            let scores = games.compactMap(\.score)
+            guard !scores.isEmpty else { return nil }
+            return scores.reduce(into: GamePoints()) { total, score in
+                total.left += score.left
+                total.right += score.right
+            }
+        }
 
         func status(board: Scoreboard) -> String {
             if let winner { return (winner == .left ? board.leftName : board.rightName) + " 获胜" }
@@ -292,11 +299,19 @@ struct MatchAnalysis {
         var arrowLabel: String? { change.map { $0 > 0 ? "↑\($0)" : "↓\(-$0)" } }
     }
 
-    struct ServiceRow: Identifiable {
-        let id: Int
+    struct ServiceRates {
         let serve: ServiceResult
         let receive: ServiceResult
 
+        var hasChanges: Bool { serve.change != nil || receive.change != nil }
+    }
+
+    struct ServiceRow: Identifiable {
+        let id: Int
+        let left: ServiceRates
+        let right: ServiceRates
+
+        var hasChanges: Bool { left.hasChanges || right.hasChanges }
         static let changeLegend = "↑↓ 较上局变化（百分点）"
     }
     struct StageGame {
@@ -362,14 +377,18 @@ struct MatchAnalysis {
     }
     var gameRates: [Double: [MatchSide: GameRate]] = [:]
 
-    func serviceRows(side: MatchSide) -> [ServiceRow] {
-        var previous: GameRate?
+    var serviceRows: [ServiceRow] {
+        var previous: [MatchSide: GameRate] = [:]
         return games.enumerated().compactMap { index, game in
-            let current = gameRates[game.id]?[side]
+            let current = gameRates[game.id] ?? [:]
             defer { previous = current }
-            guard let current else { return nil }
-            return ServiceRow(id: index + 1, serve: ServiceResult(rate: current.serve, previous: previous?.serve),
-                              receive: ServiceResult(rate: current.receive, previous: previous?.receive))
+            guard sequences[game.id] != nil else { return nil }
+            func rates(_ side: MatchSide) -> ServiceRates {
+                let game = current[side] ?? GameRate()
+                return ServiceRates(serve: ServiceResult(rate: game.serve, previous: previous[side]?.serve),
+                                    receive: ServiceResult(rate: game.receive, previous: previous[side]?.receive))
+            }
+            return ServiceRow(id: index + 1, left: rates(.left), right: rates(.right))
         }
     }
     var sequences: [Double: [MatchSide]] = [:]
@@ -585,57 +604,66 @@ private struct AnalysisPlayers {
 }
 
 private struct ResultTable: View {
+    let result: MatchAnalysis.ResultSummary
     let games: [MatchAnalysis.ResultSummary.Game]
     let players: AnalysisPlayers
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Text("各局比分").fontWeight(.semibold).frame(maxWidth: .infinity, alignment: .leading)
-                players.tag(.left).frame(maxWidth: .infinity)
-                players.tag(.right).frame(maxWidth: .infinity)
-                Text("状态").foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+        VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                table(games)
+                VStack(alignment: .leading, spacing: 9) {
+                    ForEach(Array(stride(from: 0, to: games.count, by: 4)), id: \.self) { start in
+                        table(Array(games.dropFirst(start).prefix(4)))
+                    }
+                }
             }
+            let notes = games.filter { $0.status != "已结束" }.map { "第\($0.id)局\($0.status)" }
+            if !notes.isEmpty {
+                Text(notes.joined(separator: " · ")).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func table(_ columns: [MatchAnalysis.ResultSummary.Game]) -> some View {
+        Grid(horizontalSpacing: 7, verticalSpacing: 6) {
+            GridRow {
+                Text("选手").gridColumnAlignment(.leading)
+                ForEach(columns) { game in
+                    Text("第\(game.id)局").fixedSize()
+                }
+                Text("总得分").fixedSize()
+                if players.board.format.showsGames { Text("大比分").fixedSize() }
+            }.fontWeight(.semibold).foregroundStyle(.secondary)
             Divider()
-            ForEach(games) { game in
-                HStack(spacing: 6) {
-                    Text("第 \(game.id) 局").frame(maxWidth: .infinity, alignment: .leading)
-                    score(game.score?.left, side: .left).frame(maxWidth: .infinity)
-                    score(game.score?.right, side: .right).frame(maxWidth: .infinity)
-                    Text(game.status).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+            ForEach([MatchSide.left, .right], id: \.self) { side in
+                GridRow {
+                    players.tag(side).frame(maxWidth: 128, alignment: .leading)
+                    ForEach(columns) { game in
+                        score(points(for: side, from: game.score), side: side)
+                    }
+                    score(points(for: side, from: result.totalPoints), side: side)
+                    if players.board.format.showsGames {
+                        score(points(for: side, from: result.wins), side: side)
+                    }
                 }
             }
         }
-        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func points(for side: MatchSide, from scores: GamePoints?) -> Int? {
+        side == .left ? scores?.left : scores?.right
     }
 
     private func score(_ points: Int?, side: MatchSide) -> some View {
         let color = players.color(side)
-        return Text(points.map(String.init) ?? "-")
+        return Text(points.map(String.init) ?? "—")
             .fontWeight(.bold).monospacedDigit()
             .foregroundStyle(color.ink)
-            .frame(minWidth: 28)
-            .padding(.horizontal, 6).padding(.vertical, 2)
+            .frame(minWidth: 22)
+            .padding(.horizontal, 4).padding(.vertical, 2)
             .background(color.fill, in: RoundedRectangle(cornerRadius: 4))
-    }
-}
-
-private struct MatchResultHeader: View {
-    let result: MatchAnalysis.ResultSummary
-    let players: AnalysisPlayers
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(result.status(board: players.board)).fontWeight(.bold)
-                .fixedSize(horizontal: false, vertical: true)
-            if players.board.format.showsGames {
-                Spacer(minLength: 4)
-                players.score(result.wins.left, result.wins.right)
-                Text(result.winsLabel).foregroundStyle(.secondary).fixedSize()
-            }
-        }
     }
 }
 
@@ -763,30 +791,40 @@ private struct MatchFlowSection: View {
 
 private struct ServiceRateTable: View {
     let rows: [MatchAnalysis.ServiceRow]
+    let players: AnalysisPlayers
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 5) {
-                Grid(alignment: .leading, horizontalSpacing: 13, verticalSpacing: 7) {
+                Grid(alignment: .leading, horizontalSpacing: 7, verticalSpacing: 7) {
                     GridRow {
-                        Text("局数")
-                        Text("发球得分率")
-                        Text("接发得分率")
+                        Text("局数").fixedSize()
+                        players.tag(.left).gridCellColumns(2)
+                        players.tag(.right).gridCellColumns(2)
+                    }
+                    GridRow {
+                        Color.clear.frame(height: 0).gridCellUnsizedAxes([.horizontal, .vertical])
+                        Text("发球").accessibilityLabel("发球得分率")
+                        Text("接发").accessibilityLabel("接发得分率")
+                        Text("发球").accessibilityLabel("发球得分率")
+                        Text("接发").accessibilityLabel("接发得分率")
                     }.fontWeight(.semibold).foregroundStyle(.secondary)
                     Divider()
                     ForEach(rows) { row in
                         GridRow {
                             Text("第\(row.id)局").fontWeight(.semibold).fixedSize()
-                            result(row.serve)
-                            result(row.receive)
+                            result(row.left.serve)
+                            result(row.left.receive)
+                            result(row.right.serve)
+                            result(row.right.receive)
                         }
                     }
                 }
                 .monospacedDigit()
                 .padding(9)
                 .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6))
-                if rows.contains(where: { $0.serve.change != nil || $0.receive.change != nil }) {
+                if rows.contains(where: \.hasChanges) {
                     Text(MatchAnalysis.ServiceRow.changeLegend).foregroundStyle(.secondary)
                 }
             }
@@ -796,15 +834,13 @@ private struct ServiceRateTable: View {
     private func result(_ result: MatchAnalysis.ServiceResult) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             if let percent = result.rate.percentage {
-                HStack(spacing: 5) {
-                    Text("\(percent)%").bold()
-                    if let change = result.change, let arrow = result.arrowLabel {
-                        Text(arrow)
-                            .foregroundStyle(change > 0 ? increaseColor : decreaseColor)
-                            .accessibilityLabel("较上局\(change > 0 ? "增加" : "减少") \(abs(change)) 个百分点")
-                    }
-                }.fixedSize()
+                Text("\(percent)%").bold().fixedSize()
                 Text("\(result.rate.won)/\(result.rate.total)").foregroundStyle(.secondary)
+                if let change = result.change, let arrow = result.arrowLabel {
+                    Text(arrow)
+                        .foregroundStyle(change > 0 ? increaseColor : decreaseColor)
+                        .accessibilityLabel("较上局\(change > 0 ? "增加" : "减少") \(abs(change)) 个百分点")
+                }
             } else {
                 Text("—").foregroundStyle(.secondary)
             }
@@ -954,8 +990,8 @@ private struct MatchAnalysisContent: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 9) {
                 Text("比赛结果").font(.headline)
-                MatchResultHeader(result: report.result, players: players)
-                ResultTable(games: report.result.games, players: players).font(.caption)
+                Text(report.result.status(board: board)).fontWeight(.bold)
+                ResultTable(result: report.result, games: report.result.games, players: players).font(.caption)
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -976,9 +1012,12 @@ private struct MatchAnalysisContent: View {
                 ForEach(report.scoredGames, id: \.id) { game in
                     trend(game.sequence, title: "第 \(game.number) 局", game: game.id, scale: report.trendScale)
                 }
+                if !report.serviceRows.isEmpty {
+                    Text("逐局发接发得分率").font(.headline)
+                    ServiceRateTable(rows: report.serviceRows, players: players).font(.caption)
+                }
                 ForEach([MatchSide.left, .right], id: \.self) { side in
                     players.tag(side).font(.caption)
-                    ServiceRateTable(rows: report.serviceRows(side: side)).font(.caption)
                     stageComparison(side)
                 }
                 receivePopupAnalysis
@@ -1231,17 +1270,21 @@ extension MatchAnalysis {
         func score(_ rate: Rate) -> String {
             rate.total > 0 ? scorePair(rate.won, rate.total - rate.won) : "—"
         }
-        let results = result.games.map { game in
-            let cells = zip(sides, [game.score?.left, game.score?.right]).map { side, value in
-                "<td><span class='player-chip \(palette.color(side).rawValue)'>\(value.map(String.init) ?? "-")</span></td>"
-            }.joined()
-            return "<tr><th scope='row'>第 \(game.id) 局</th>\(cells)<td>\(game.status)</td></tr>"
+        let gameHeaders = result.games.map { "<th scope='col'>第\($0.id)局</th>" }.joined()
+        let results = sides.map { side in
+            func count(_ score: GamePoints?) -> String {
+                let count = side == .left ? score?.left : score?.right
+                return "<td><span class='player-chip \(palette.color(side).rawValue)'>\(count.map(String.init) ?? "—")</span></td>"
+            }
+            let cells = result.games.map { count($0.score) }.joined()
+            let wins = board.format.showsGames ? count(result.wins) : ""
+            return "<tr><th scope='row'>\(playerTag(side))</th>\(cells)\(count(result.totalPoints))\(wins)</tr>"
         }.joined()
-        let matchScore = board.format.showsGames
-            ? "<p>\(result.winsLabel)　\(playerTag(.left, points: result.wins.left)) \(playerTag(.right, points: result.wins.right))</p>" : ""
+        let winsHeader = board.format.showsGames ? "<th scope='col'>大比分</th>" : ""
+        let scoreNotes = result.games.filter { $0.status != "已结束" }.map { "第\($0.id)局\($0.status)" }.joined(separator: " · ")
         let resultHeader = """
-        <div class="hero"><div class="report-brand">\(ReportBrand.htmlLogo)<small>\(ReportBrand.title)　／　\(escape(scope))技术报告</small></div><h1>比赛结果</h1><b>\(escape(result.status(board: board)))</b>\(matchScore)</div>
-        <article class="results"><table><thead><tr><th scope='col'>各局比分</th><th scope='col'>\(playerTag(.left))</th><th scope='col'>\(playerTag(.right))</th><th scope='col'>状态</th></tr></thead><tbody>\(results)</tbody></table></article>
+        <div class="hero"><div class="report-brand">\(ReportBrand.htmlLogo)<small>\(ReportBrand.title)　／　\(escape(scope))技术报告</small></div><h1>比赛结果</h1><b>\(escape(result.status(board: board)))</b></div>
+        <article class="results"><div class="table-scroller"><table><thead><tr><th scope='col'>选手</th>\(gameHeaders)<th scope='col'>总得分</th>\(winsHeader)</tr></thead><tbody>\(results)</tbody></table></div><small>\(scoreNotes)</small></article>
         """
         if points == 0 {
             return reportPage(title: names.joined(separator: " 对 "), body: resultHeader, scope: escape(scope))
@@ -1286,9 +1329,14 @@ extension MatchAnalysis {
                 let arrow = result.arrowLabel.map { " <small>\($0)</small>" } ?? ""
                 return "<td><b>\(percent)%</b>\(arrow)<br><small>\(result.rate.won)/\(result.rate.total)</small></td>"
             }
-            let entries = rows.map { "<tr><th scope='row'>第\($0.id)局</th>\(cell($0.serve))\(cell($0.receive))</tr>" }.joined()
-            let legend = rows.contains { $0.serve.change != nil || $0.receive.change != nil } ? "<small>\(ServiceRow.changeLegend)</small>" : ""
-            return "<table style='width:100%;text-align:left;border-spacing:8px 4px'><thead><tr><th>局数</th><th>发球得分率</th><th>接发得分率</th></tr></thead><tbody>\(entries)</tbody></table>\(legend)"
+            let entries = rows.map { "<tr><th scope='row'>第\($0.id)局</th>\(cell($0.left.serve))\(cell($0.left.receive))\(cell($0.right.serve))\(cell($0.right.receive))</tr>" }.joined()
+            let legend = rows.contains(where: \.hasChanges) ? "<small>\(ServiceRow.changeLegend)</small>" : ""
+            return """
+            <article><h3>逐局发接发得分率</h3><div class="table-scroller"><table class="service-rates">
+            <thead><tr><th rowspan="2" scope="col">局数</th><th colspan="2" scope="colgroup">\(playerTag(.left))</th><th colspan="2" scope="colgroup">\(playerTag(.right))</th></tr>
+            <tr><th scope="col">发球</th><th scope="col">接发</th><th scope="col">发球</th><th scope="col">接发</th></tr></thead>
+            <tbody>\(entries)</tbody></table></div>\(legend)</article>
+            """
         }
         func stageChart(_ rounds: [StageGame]) -> String {
             guard rounds.contains(where: \.hasLabels) else { return "" }
@@ -1336,7 +1384,7 @@ extension MatchAnalysis {
             }.joined()
             let drill = p.ranked(p.losses).first.map { "\(escape($0.key.label)) · \($0.value) 分。\($0.key.drill)" } ?? "补充失分拍次后生成训练建议。"
             profiles += "<article><h3>\(playerTag(sides[i]))</h3><h4>发接发效率</h4>\(bars)<h4>得失分树</h4><ul class='technique-tree'>\(branches)</ul></article>"
-            breakdowns += "<article><h3>\(playerTag(sides[i]))</h3>\(rateTable(serviceRows(side: sides[i])))\(stageChart(stageGames(sides[i])))</article>"
+            breakdowns += "<article><h3>\(playerTag(sides[i]))</h3>\(stageChart(stageGames(sides[i])))</article>"
             training += "<article><h3>\(playerTag(sides[i]))</h3>\(drill)</article>"
         }
         let body = """
@@ -1346,7 +1394,7 @@ extension MatchAnalysis {
         <small>已确认 \(points) 分 · 待判 \(pending) 球</small><div class="grid">\(profiles)</div>
         <h2>分局拆解</h2>\(playerTag(.left)) \(playerTag(.right)) <small>\(GameFlow.keyDefinition)</small>
         <p><b>\(escape(openingShift(board: board) ?? ""))</b></p>\(flowTable)<h3>分局走势 · 已确认得分</h3>
-        <div class="grid">\(trends)</div><div class="grid">\(breakdowns)</div>
+        <div class="grid">\(trends)</div>\(rateTable(serviceRows))<div class="grid">\(breakdowns)</div>
         \(receiveStudy.isEmpty ? "" : "<h3>接发冒高被抢攻</h3>" + receiveStudy)
         <h2>针对本场对手的训练</h2><div class="grid">\(training)</div>
         """
@@ -1360,6 +1408,9 @@ extension MatchAnalysis {
         <style>
         .report-brand { display:flex; align-items:center; gap:8px; }
         .report-logo { display:block; flex:none; }
+        .table-scroller { overflow-x:auto; }
+        .service-rates { width:100%; text-align:center; border-spacing:8px 4px; }
+        .service-rates th, .service-rates td { white-space:nowrap; }
         .stage-chart { width:100%; font-size:12px; border-spacing:4px 5px; margin-bottom:12px; }
         .stage-chart th:first-child { text-align:left; }
         .stage-chart td { text-align:center; }
@@ -1618,14 +1669,14 @@ extension MatchAnalysis {
         let allGames = stageGames(side)
         let widestStageBar = Self.stageScale(allGames)
         let chartBlue = Color(red: 0.42, green: 0.69, blue: 0.96)
-        let service = serviceRows(side: side)
+        let service = serviceRows
         let pairs = allGames.count < 2 ? [allGames] : zip(allGames,allGames.dropFirst()).map { [$0,$1] }
         enum Page {
             case result([ResultSummary.Game])
             case overview
             case technique
             case stages([StageGame], [ReviewStroke])
-            case service([StageGame])
+            case service([ServiceRow])
             case flow([StageGame])
             case training
         }
@@ -1640,9 +1691,9 @@ extension MatchAnalysis {
             for start in stride(from:0,to:max(1,stages.count),by:5) {
                 pages.append(.stages(pair,Array(stages.dropFirst(start).prefix(5))))
             }
-            if allGames.count > 2, pair.contains(where: { gameRates[$0.id]?[side] != nil }) {
-                pages.append(.service(pair))
-            }
+        }
+        for start in stride(from: 0, to: service.count, by: 3) {
+            pages.append(.service(Array(service.dropFirst(start).prefix(3))))
         }
         for start in stride(from: 0, to: allGames.count, by: 2) {
             let rounds = Array(allGames.dropFirst(start).prefix(2))
@@ -1668,8 +1719,8 @@ extension MatchAnalysis {
                 switch page {
                 case .result(let games):
                     Text("比赛结果").font(.system(size:56,weight:.heavy))
-                    MatchResultHeader(result: result, players: palette).font(.system(size:32,weight:.bold))
-                    ResultTable(games: games, players: palette).font(.system(size:26,weight:.medium))
+                    Text(result.status(board: board)).font(.system(size:32,weight:.bold))
+                    ResultTable(result: result, games: games, players: palette).font(.system(size:26,weight:.medium))
                 case .overview:
                     Text(overviewTitle).font(.system(size:52,weight:.heavy))
                     HStack(alignment: .top, spacing: 24) {
@@ -1706,10 +1757,9 @@ extension MatchAnalysis {
                         Text("每组 10 球。分开记：第一板挡回几次，连续两板都挡回几次。").font(.system(size:35,weight:.medium))
                     } else if let tip = player.ranked(player.losses).first(where: { $0.key.stage == peak }) { Text(tip.key.drill) }
                     else { Text("补标失分拍次后再确定训练重点。") }
-                case .service(let rounds):
-                    Text("发接发变化").font(.system(size:56,weight:.heavy))
-                    let numbers = Set(rounds.map(\.number))
-                    ServiceRateTable(rows: service.filter { numbers.contains($0.id) }).font(.system(size:29,weight:.medium))
+                case .service(let rows):
+                    Text("逐局发接发得分率").font(.system(size:50,weight:.heavy))
+                    ServiceRateTable(rows: rows, players: palette).font(.system(size:24,weight:.medium))
                 case .flow(let rounds):
                     HStack {
                         Text("局势与关键分").font(.system(size:52,weight:.heavy)).fixedSize()
