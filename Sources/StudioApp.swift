@@ -1363,7 +1363,14 @@ private struct StudioView: View {
         let shortlist = Array(ranked.prefix(10))
         let ranks = Dictionary(uniqueKeysWithValues: ranked.enumerated().map { ($0.element.id, $0.offset + 1) })
         let hasVisualCandidates = model.clipMode == .highlights && model.rallies.contains { $0.reviewSuggestion?.exchange != nil }
-        let filtered = Array(model.visibleRallies.enumerated()).filter { rallyFilter.includes($0.element, board: model.scoreboard) }
+        let turns = model.scoreboard.games.reduce(into: [UUID: Scoreboard.ServiceTurn]()) { result, game in
+            if model.clipMode != .allRallies || game.id == model.reviewGame.id {
+                result.merge(model.scoreboard.serviceTurns(in: model.rallies(in: game))) { first, _ in first }
+            }
+        }
+        let filtered = Array(model.visibleRallies.enumerated()).filter {
+            rallyFilter.includes($0.element, board: model.scoreboard, server: turns[$0.element.id]?.player)
+        }
         let rows = hasVisualCandidates && rallyFilter == .highlight(.suggested)
             ? filtered.filter { ranks[$0.element.id] != nil }.sorted { ranks[$0.element.id, default: 0] < ranks[$1.element.id, default: 0] }
             : filtered
@@ -1523,6 +1530,10 @@ private struct StudioView: View {
                              "可切换到「全部回合」手动挑选，或开启画面识别后重新分析。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
+                    if rallyFilter.filtersByServer, !model.visibleRallies.isEmpty, turns.isEmpty {
+                        Text("可在本局选择谁先发，或逐球确认发球方。")
+                            .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    }
                     if rallyFilter == .highlight(.all), model.source != nil {
                         Text(model.clipMode == .highlights ? "点「快速找精彩」筛选当前录像。" :
                              "点「开始自动剪辑」分析录像，\n也可以从播放位置添加片段。")
@@ -1531,11 +1542,6 @@ private struct StudioView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                let turns = model.scoreboard.games.reduce(into: [UUID: Scoreboard.ServiceTurn]()) { result, game in
-                    if model.clipMode != .allRallies || game.id == model.reviewGame.id {
-                        result.merge(model.scoreboard.serviceTurns(in: model.rallies(in: game))) { first, _ in first }
-                    }
-                }
                 if model.clipMode == .allRallies {
                     rallyColumns("回合", note: (model.scoreboard.markedPlayer.map { $0 == .left ? model.scoreboard.leftName : model.scoreboard.rightName } ?? "选手") + "得失分点", symbol: nil) { side in
                         Text(side == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
@@ -1942,16 +1948,12 @@ private struct StudioView: View {
             Button("改判给" + otherName) {
                 editingRallyScore = nil
                 model.markWinner(other, for: rally)
-                if !rallyFilter.includes(rally, board: model.scoreboard) {
-                    selectedRallyFilter = .highlight(.all)
-                }
+                keepVisibleAfterScoreChange(rally)
             }
             Button("撤销这个得分") {
                 editingRallyScore = nil
                 model.removeAward(award)
-                if !rallyFilter.includes(rally, board: model.scoreboard) {
-                    selectedRallyFilter = .highlight(.all)
-                }
+                keepVisibleAfterScoreChange(rally)
             }
             Menu {
                 RallyNonPointOptions(mark: { noServe in
@@ -1964,6 +1966,12 @@ private struct StudioView: View {
         }
         .foregroundStyle(accent)
         .controlSize(.small).padding(9)
+    }
+
+    private func keepVisibleAfterScoreChange(_ rally: Rally) {
+        let board = model.scoreboard
+        let server = rallyFilter.filtersByServer ? board.serviceTurns(in: model.rallies(in: model.reviewGame))[rally.id]?.player : nil
+        if !rallyFilter.includes(rally, board: board, server: server) { selectedRallyFilter = .highlight(.all) }
     }
 
     @ViewBuilder
@@ -2577,11 +2585,20 @@ private enum RallyListFilter: Equatable {
     case highlight(HighlightFilter)
     case technique(RallyTechniqueFilter)
     case playerHighlight(MatchSide, HighlightFilter)
+    case opponentServing
+    case servedBy(MatchSide)
+
+    var filtersByServer: Bool {
+        switch self {
+        case .opponentServing, .servedBy: true
+        default: false
+        }
+    }
 
     var requiresConfirmedScore: Bool {
         switch self {
         case .technique, .playerHighlight: true
-        case .highlight: false
+        case .highlight, .opponentServing, .servedBy: false
         }
     }
 
@@ -2591,10 +2608,12 @@ private enum RallyListFilter: Equatable {
         case .technique(let filter): filter.title
         case .playerHighlight(let player, let filter):
             (player == .left ? board.leftName : board.rightName) + " · " + filter.rawValue
+        case .opponentServing: "只看对手发球"
+        case .servedBy(let player): (player == .left ? board.leftName : board.rightName) + "发球"
         }
     }
 
-    func includes(_ rally: Rally, board: Scoreboard) -> Bool {
+    func includes(_ rally: Rally, board: Scoreboard, server: MatchSide? = nil) -> Bool {
         switch self {
         case .highlight(let filter): filter.includes(rally, board: board)
         case .technique(let filter): filter.includes(rally, board: board)
@@ -2602,6 +2621,10 @@ private enum RallyListFilter: Equatable {
             rally.isBoundaryConfirmed && !rally.excludedAsDuplicate && !board.isNonPoint(rally) &&
                 board.award(for: rally).map { !$0.automatic && $0.winner == player } == true &&
                 filter.includes(rally, board: board)
+        case .opponentServing:
+            board.markedPlayer.map { server == $0.opposite } ?? false
+        case .servedBy(let player):
+            server == player
         }
     }
 }
@@ -2613,8 +2636,15 @@ private struct RallyFilterOptions: View {
     var body: some View {
         option(.highlight(.all), title: HighlightFilter.all.rawValue)
         if let player = board.markedPlayer {
+            option(.opponentServing, title: RallyListFilter.opponentServing.title(board: board))
             playerHighlights(player)
         } else {
+            Menu("只看对手发球") {
+                ForEach([MatchSide.left, .right], id: \.self) { side in
+                    let filter = RallyListFilter.servedBy(side)
+                    option(filter, title: filter.title(board: board))
+                }
+            }
             Menu("选手精彩得分") {
                 playerHighlights(.left)
                 playerHighlights(.right)
@@ -2679,22 +2709,17 @@ private struct ExportClipsPicker: View {
 
     @State private var anchor: UUID?
 
-    private var gameSections: [(game: GameMark, clips: [Rally])] {
-        model.selectedGames.map { game in
-            (game, model.rallies(in: game).filter { !$0.excludedAsDuplicate })
+    private var gameSections: [(game: GameMark, clips: [Rally], rows: [(offset: Int, element: Rally)])] {
+        let board = model.scoreboard
+        return model.selectedGames.map { game in
+            let clips = model.rallies(in: game).filter { !$0.excludedAsDuplicate }
+            let turns = filter.filtersByServer ? board.serviceTurns(in: clips) : [:]
+            let rows = clips.enumerated().filter { filter.includes($0.element, board: board, server: turns[$0.element.id]?.player) }
+            return (game, clips, rows)
         }
     }
 
-    private var visibleExportIDs: [UUID] {
-        gameSections.flatMap { section in
-            section.clips.filter {
-                model.canExportRally($0) && filter.includes($0, board: model.scoreboard)
-            }.map(\.id)
-        }
-    }
-
-    private func toggle(_ id: UUID) {
-        let ids = visibleExportIDs
+    private func toggle(_ id: UUID, visibleExportIDs ids: [UUID]) {
         if NSEvent.modifierFlags.contains(.shift), let anchor,
            let first = ids.firstIndex(of: anchor), let last = ids.firstIndex(of: id) {
             selection.formUnion(ids[min(first, last)...max(first, last)])
@@ -2707,6 +2732,7 @@ private struct ExportClipsPicker: View {
     var body: some View {
         let sections = gameSections
         let listedIDs = Set(sections.flatMap { $0.clips.map(\.id) })
+        let visibleExportIDs = sections.flatMap { $0.rows.map(\.element).filter(model.canExportRally).map(\.id) }
         return VStack(alignment: .leading, spacing: 12) {
             Text("挑选要导出的片段").font(.title3.weight(.semibold))
             HStack {
@@ -2714,7 +2740,10 @@ private struct ExportClipsPicker: View {
                 Spacer()
                 Button("全选当前列表") { selection.formUnion(visibleExportIDs) }
                     .keyboardShortcut("a", modifiers: .command).disabled(visibleExportIDs.isEmpty)
-                Button("沿用成片勾选") { selection = Set(model.exportClips(ids: nil).map(\.id)).intersection(listedIDs) }
+                Button("沿用成片勾选") {
+                    let available = filter.filtersByServer ? Set(visibleExportIDs) : listedIDs
+                    selection = Set(model.exportClips(ids: nil).map(\.id)).intersection(available)
+                }
                 Button("清空") { selection = []; anchor = nil }.disabled(selection.isEmpty)
             }
             Menu {
@@ -2727,14 +2756,13 @@ private struct ExportClipsPicker: View {
                 .font(.caption).foregroundStyle(.secondary)
             List {
                 ForEach(Array(sections.enumerated()), id: \.element.game.id) { index, section in
-                    let rows = Array(section.clips.enumerated()).filter { filter.includes($0.element, board: model.scoreboard) }
                     Section("第 \(index + 1) 局") {
-                        if rows.isEmpty {
+                        if section.rows.isEmpty {
                             Text(section.clips.isEmpty ? "本局还没有片段" : "本局没有符合筛选条件的片段")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                        ForEach(rows, id: \.element.id) { number, clip in
-                            Button { toggle(clip.id) } label: {
+                        ForEach(section.rows, id: \.element.id) { number, clip in
+                            Button { toggle(clip.id, visibleExportIDs: visibleExportIDs) } label: {
                                 HStack {
                                     Image(systemName: selection.contains(clip.id) ? "checkmark.square.fill" : "square")
                                     Text("第 \(number + 1) 段")
