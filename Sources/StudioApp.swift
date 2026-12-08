@@ -953,37 +953,38 @@ private struct StudioView: View {
     }
 
     private var selectionSidebar: some View {
-        VStack(spacing: 10) {
-            VStack(alignment:.leading,spacing:6) {
-                HStack {
-                    Text("画面方向"); Spacer()
-                    Button { model.rotateVideo(-1) } label: { Label("左转",systemImage:"rotate.left") }
-                    Button { model.rotateVideo(1) } label: { Label("右转",systemImage:"rotate.right") }
-                }
-                sourceScoreControls
-            }.padding(10).modifier(PanelStyle())
-            rangePane
-            VStack(alignment: .leading, spacing: 8) {
-                if model.rangeStart != nil {
-                    Text("请先设终点并加入，或取消这次选段。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Button {
-                    model.openCrop()
-                } label: {
+        ScrollView {
+            VStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text(model.analysisRanges.isEmpty ? "使用全片，去裁剪视野" : "确认片段，去裁剪视野")
-                        Spacer(minLength: 8)
-                        Image(systemName: "arrow.right").accessibilityHidden(true)
+                        Text("画面方向")
+                        Spacer()
+                        Button { model.rotateVideo(-1) } label: { Label("左转",systemImage:"rotate.left") }
+                        Button { model.rotateVideo(1) } label: { Label("右转",systemImage:"rotate.right") }
                     }
-                    .frame(maxWidth: .infinity)
+                    sourceScoreControls
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(!model.canContinueToCrop)
+                .padding(10).modifier(PanelStyle())
+                rangePane
+                VStack(alignment: .leading, spacing: 6) {
+                    if model.rangeStart != nil {
+                        Text("先设终点并加入，或取消这次选段。").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button {
+                        model.openCrop()
+                    } label: {
+                        HStack {
+                            Text(model.analysisRanges.isEmpty ? "使用全片，去裁剪视野" : "确认片段，去裁剪视野")
+                            Spacer(minLength: 8)
+                            Image(systemName: "arrow.right").accessibilityHidden(true)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(!model.canContinueToCrop)
+                }
             }
-            .padding(12)
-            .modifier(PanelStyle())
         }
     }
 
@@ -1301,13 +1302,9 @@ private struct StudioView: View {
 
     private var rangePane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 11) {
-                Text(model.page == .selectRanges ? "选段" : "只分析选中的录像").font(.headline)
-                Text("拖动时间轴两边的蓝色把手，调整片段起点和终点。")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("当前播放位置").foregroundStyle(.secondary)
+                    Text("播放位置").foregroundStyle(.secondary)
                     Spacer()
                     Text(formatTime(model.position)).monospacedDigit()
                 }
@@ -1348,54 +1345,72 @@ private struct StudioView: View {
                     }
                 }
                 if model.analysisRanges.isEmpty {
-                    Label(model.page == .selectRanges ? "还没有选段，可直接使用全片。" : "未选范围时分析全片",
+                    Label("拖动左侧蓝色把手选段，或使用全片。",
                           systemImage: "film")
                         .font(.callout).foregroundStyle(.secondary)
                 } else {
-                    ScrollView {
-                        VStack(spacing: 6) {
-                            ForEach(model.analysisRanges) { range in
-                                HStack {
-                                    Button {
-                                        model.focusRange(range)
-                                    } label: {
-                                        Text("\(formatTime(range.start)) – \(formatTime(range.end))")
-                                            .font(.system(.callout, design: .monospaced))
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("\(formatTime(range.start)) 至 \(formatTime(range.end))")
-                                    .accessibilityAddTraits(model.focusedAnalysisRange?.id == range.id ? .isSelected : [])
-                                    .help("选择此片段，用时间轴把手调整")
-                                    Button { model.previewRange(range) } label: {
-                                        Image(systemName: "play.circle")
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .disabled(!model.playbackReady)
-                                    .accessibilityLabel("预览此片段")
-                                    Button { model.removeRange(range) } label: {
-                                        Image(systemName: "xmark.circle")
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("移除此分析范围")
-                                }
-                                .padding(8)
-                                .background(model.focusedAnalysisRange?.id == range.id ? accent.opacity(0.13) : canvas,
-                                            in: RoundedRectangle(cornerRadius: 6))
-                            }
-                        }
+                    if model.analysisRanges.count > 4 {
+                        ScrollView { selectedRangeRows }.frame(height: 146)
+                    } else {
+                        selectedRangeRows
                     }
                     Text("共 \(model.analysisRanges.count) 段 · \(formatTime(model.analysisDuration))")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    if let range = model.focusedAnalysisRange, model.rangeStart == nil {
+                        Divider().overlay(line)
+                        Text("起止微调").font(.subheadline.weight(.semibold))
+                        rangeNudgeRow("起点", time: range.start, start: true)
+                        rangeNudgeRow("终点", time: range.end, start: false)
+                    }
                 }
             }
-            .padding(14)
-            Spacer(minLength: 0)
+            .padding(12)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .modifier(PanelStyle())
         .disabled(model.operation != nil)
+    }
+
+    private var selectedRangeRows: some View {
+        VStack(spacing: 6) {
+            ForEach(model.analysisRanges) { range in
+                HStack(spacing: 8) {
+                    Button { model.focusRange(range) } label: {
+                        Text("\(formatTime(range.start)) – \(formatTime(range.end))")
+                            .font(.system(.callout, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(formatTime(range.start)) 至 \(formatTime(range.end))")
+                    .accessibilityAddTraits(model.focusedAnalysisRange?.id == range.id ? .isSelected : [])
+                    .help("选择要调整的片段")
+                    Button { model.previewRange(range) } label: { Image(systemName: "play.circle") }
+                        .buttonStyle(.borderless).disabled(!model.playbackReady)
+                        .accessibilityLabel("预览此片段")
+                    Button { model.removeRange(range) } label: { Image(systemName: "xmark.circle") }
+                        .buttonStyle(.borderless).accessibilityLabel("移除此分析范围")
+                }
+                .padding(8)
+                .background(model.focusedAnalysisRange?.id == range.id ? accent.opacity(0.13) : canvas,
+                            in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+    }
+
+    private func rangeNudgeRow(_ title: String, time: Double, start: Bool) -> some View {
+        HStack(spacing: 6) {
+            Text(title).fontWeight(.medium)
+            Text(formatTime(time)).monospacedDigit()
+            Spacer(minLength: 4)
+            Button("−0.1 秒") { model.nudgeAnalysisRange(start: start, by: -0.1) }
+                .disabled(model.nudgedRange(start: start, by: -0.1) == nil)
+                .accessibilityLabel(title + "提前 0.1 秒")
+            Button("+0.1 秒") { model.nudgeAnalysisRange(start: start, by: 0.1) }
+                .disabled(model.nudgedRange(start: start, by: 0.1) == nil)
+                .accessibilityLabel(title + "延后 0.1 秒")
+        }
+        .font(.caption).controlSize(.small)
     }
 
     private var gameButtons: some View {
@@ -5402,7 +5417,15 @@ private struct RangeTrimTimeline: View {
                            in: 0...(model.duration - visible.duration)).accessibilityLabel("平移选段时间轴")
                 }.controlSize(.small)
             }
-        }.onChange(of: model.source) { window = nil }
+        }
+        .onChange(of: model.source) { window = nil }
+        .onChange(of: focused) { previous, current in
+            guard let previous, let current, let window else { return }
+            let endpoint = previous.start != current.start ? current.start : current.end
+            if !(window.start...window.end).contains(endpoint) {
+                show(span: window.duration, around: endpoint)
+            }
+        }
     }
 }
 

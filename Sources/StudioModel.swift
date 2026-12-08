@@ -1585,6 +1585,34 @@ final class StudioModel: ObservableObject {
         saveRange(range, replacing: previous)
     }
 
+    func nudgedRange(start: Bool, by delta: Double) -> AnalysisRange? {
+        guard canDragRange, delta.isFinite, let range = focusedAnalysisRange,
+              let index = analysisRanges.firstIndex(of: range) else { return nil }
+        // Keep a source time tick between adjacent selections so a nudge never merges them.
+        let tick = 1.0 / 60_000
+        let next: AnalysisRange
+        if start {
+            let lower = index > 0 ? analysisRanges[index - 1].end + tick : 0
+            let upper = range.end - AnalysisRange.minimumLength
+            guard lower <= upper else { return nil }
+            next = AnalysisRange(start: max(lower, min(upper, range.start + delta)), end: range.end)
+        } else {
+            let lower = range.start + AnalysisRange.minimumLength
+            let upper = index + 1 < analysisRanges.count ? analysisRanges[index + 1].start - tick : duration
+            guard lower <= upper else { return nil }
+            next = AnalysisRange(start: range.start, end: min(upper, max(lower, range.end + delta)))
+        }
+        let change = start ? next.start - range.start : next.end - range.end
+        return change * delta > 0 && abs(change) > 0.000_001 ? next : nil
+    }
+
+    func nudgeAnalysisRange(start: Bool, by delta: Double) {
+        guard let next = nudgedRange(start: start, by: delta) else { return }
+        pausePlayback()
+        trimRange(next, replacing: focusedAnalysisRange)
+        seek(to: start ? next.start : next.end)
+    }
+
     func addRangeNearPlayhead() {
         guard canDragRange, !analysisRanges.isEmpty else { return }
         let gapPadding = 0.05
