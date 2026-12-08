@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: mac-release
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   publish:

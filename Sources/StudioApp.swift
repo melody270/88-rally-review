@@ -1364,11 +1364,15 @@ private struct StudioView: View {
             case .scope:
                 rangePane
             case .rallies:
-                if let review = Binding($coverageReview) {
-                    CoverageReviewPane(model: model, session: review) {
+                if let review = coverageReview {
+                    CoverageReviewPane(model: model, session: Binding(
+                        get: { coverageReview?.id == review.id ? coverageReview ?? review : review },
+                        set: { if coverageReview?.id == review.id { coverageReview = $0 } }
+                    )) {
                         model.pausePlayback()
                         coverageReview = nil
                     }
+                    .id(review.id)
                 } else {
                     sidebar
                 }
@@ -4331,7 +4335,8 @@ private struct PointReasonsPanel: View {
     }
 }
 
-private struct CoverageReviewSession {
+private struct CoverageReviewSession: Identifiable {
+    let id = UUID()
     let game: GameMark
     let findings: [CoverageFinding]
     var index = 0
