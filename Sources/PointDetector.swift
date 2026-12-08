@@ -148,6 +148,14 @@ struct TableLayout: Sendable {
     // A wide region follows the closer player through a stroke. At the distant
     // end, sample the area around the receiver and the table rather than spectators.
     fileprivate var exchangeBounds: [CGRect] {
+        exchangeBounds(fartherFromNet: false)
+    }
+
+    fileprivate var fartherExchangeBounds: [CGRect] {
+        exchangeBounds(fartherFromNet: true)
+    }
+
+    private func exchangeBounds(fartherFromNet: Bool) -> [CGRect] {
         let left = Self.midpoint(points[leftEdge], points[(leftEdge + 1) % 4])
         let right = Self.midpoint(points[rightEdge], points[(rightEdge + 1) % 4])
         let xs = points.map(\.x)
@@ -161,11 +169,13 @@ struct TableLayout: Sendable {
         let near = nearOnLeft ? left : right
         let far = nearOnLeft ? right : left
         let height = span * frameAspect
+        let farOffset: CGFloat = fartherFromNet ? (nearOnLeft ? 0.015 : -0.415) : (nearOnLeft ? -0.165 : -0.145)
+        let farWidth: CGFloat = fartherFromNet ? 0.40 : 0.31
         return [
             CGRect(x: near.x - span * (nearOnLeft ? 0.51 : 0.20), y: near.y - height * 0.31,
                    width: span * 0.71, height: height * 0.60),
-            CGRect(x: far.x - span * (nearOnLeft ? 0.165 : 0.145), y: far.y - height * 0.305,
-                   width: span * 0.31, height: height * 0.40),
+            CGRect(x: far.x + span * farOffset, y: far.y - height * 0.305,
+                   width: span * farWidth, height: height * 0.40),
         ]
     }
 
@@ -803,11 +813,13 @@ enum PointDetector {
         var result: [Rally] = []
         let playerBounds = softImpacts.isEmpty && openingServes.isEmpty && !visualStarts && !checkingShortRallies ? [] : layout.playerBounds
         let exchangeBounds = layout.exchangeBounds
+        let fartherExchangeBounds = checkingShortRallies ? [] : layout.fartherExchangeBounds
         for scope in scopes {
             let opening = openingServes.first { scope.start <= $0 && $0 < scope.end }
             var signals: [RallySignal] = []
             var movement: [PlayerMotion] = []
             var exchangeMotion: [PlayerMotion] = []
+            var fartherExchangeMotion: [PlayerMotion] = []
             var start = scope.start
             while start < scope.end {
                 try Task.checkCancellation()
@@ -817,9 +829,11 @@ enum PointDetector {
                                           end: min(scope.end, end + 1.6), search: layout.searchBounds,
                                           transform: transform, players: playerBounds,
                                           exchangePlayers: exchangeBounds,
+                                          fartherExchangePlayers: fartherExchangeBounds,
                                           trackBall: !exchangeBounds.isEmpty || !visualStarts || opening.map { start < $0 + 30 } == true)
                 movement += batch.movement.filter { start <= $0.time && $0.time < end }
                 exchangeMotion += batch.exchangeMotion.filter { start <= $0.time && $0.time < end }
+                fartherExchangeMotion += batch.fartherExchangeMotion.filter { start <= $0.time && $0.time < end }
                 for trace in batch.traces {
                     let detected = rallySignals(in: trace, table: layout)
                     signals.append(contentsOf: detected.filter { start <= $0.time && $0.time < end })
@@ -872,8 +886,23 @@ enum PointDetector {
             } else {
                 candidates = detected
             }
-            let accepted = checkingShortRallies ? candidates : restoreServeStarts(
-                candidates, scope: scope, signals: signals, movement: movement, softImpacts: localImpacts)
+            let accepted: [Rally]
+            if checkingShortRallies {
+                accepted = candidates
+            } else {
+                let withServe = restoreServeStarts(candidates, scope: scope, signals: signals, movement: movement,
+                                                   softImpacts: localImpacts)
+                let split = splitExchangesAtReset(withServe, signals: signals, movement: fartherExchangeMotion)
+                let complete = joinInterruptedExchangeCuts(split, signals: signals, movement: movement)
+                let covered = recoverFartherExchanges(complete, scope: scope, movement: fartherExchangeMotion,
+                                                      players: movement, signals: signals, impacts: Array(localImpacts))
+                if let opening {
+                    accepted = keepMarkedOpening(covered, at: opening, scope: scope, signals: signals,
+                                                 players: movement, impacts: localImpacts)
+                } else {
+                    accepted = covered
+                }
+            }
             if checkingShortRallies {
                 var visible = accepted.filter {
                     $0.visualVerified || $0.reviewSuggestion?.shortRally == true ||
@@ -954,6 +983,153 @@ enum PointDetector {
 
     private static func localMovement(_ samples: [PlayerMotion], from start: Double, to end: Double) -> ArraySlice<PlayerMotion> {
         samples[samples.firstIndex(atOrAfter: start, by: \.time)...].prefix { $0.time <= end }
+    }
+
+    private static func recoverFartherExchanges(_ rallies: [Rally], scope: AnalysisRange,
+                                                movement: [PlayerMotion], players: [PlayerMotion], signals: [RallySignal],
+                                                impacts: [Double]) -> [Rally] {
+        guard let patches = recoverExchanges(in: scope, movement: movement, signals: signals,
+                                              impacts: impacts, detected: [], isolatedOnly: true) else { return rallies }
+        // A second region covers a far player who stands beyond the table edge.
+        // It supplements uncovered exchanges without replacing the main cuts.
+        var result = rallies
+        for patch in patches {
+            guard let finish = patch.motionEnd, patch.softAudioRecovery != true, patch.impulseCount > 0 else { continue }
+            let index = result.firstIndex { $0.start > finish } ?? result.count
+            let lower = index > 0 ? result[index - 1].end : scope.start
+            let upper = index < result.count ? result[index].start : scope.end
+            let start = max(lower, patch.start)
+            guard patch.start >= lower - 0.20, patch.end <= upper + 0.20,
+                  finish >= start + 1.35,
+                  localMovement(players, from: start, to: finish).count(where: {
+                      $0.near >= 0.045 && $0.far >= 0.07
+                  }) >= 6 else { continue }
+            var candidate = patch
+            candidate.start = start
+            candidate.end = min(upper, patch.end)
+            guard candidate.end >= finish else { continue }
+            candidate.softAudioRecovery = true
+            candidate.detectedImpacts = patch.detectedImpacts.filter { candidate.start <= $0 && $0 <= finish }
+            candidate.impulseCount = candidate.detectedImpacts.count
+            candidate.lastImpact = candidate.detectedImpacts.last
+            result.insert(candidate, at: index)
+        }
+        return result
+    }
+
+    static func keepMarkedOpening(_ rallies: [Rally], at opening: Double, scope: AnalysisRange,
+                                          signals: [RallySignal], players: [PlayerMotion],
+                                          impacts: ArraySlice<Double>) -> [Rally] {
+        let firstCut = rallies.first?.start ?? scope.end
+        guard firstCut >= opening + 4.2 else { return rallies }
+        let limit = min(firstCut - 0.25, opening + 8.5)
+        let crossings = signals.filter { $0.kind == .crossing }.sorted { $0.time < $1.time }
+        for pass in crossings where opening + 0.2 <= pass.time && pass.time <= min(limit, opening + 5.5) {
+            let around = localMovement(players, from: pass.time - 0.22, to: pass.time + 0.48)
+            guard around.count(where: { $0.near >= 0.025 && $0.far >= 0.055 }) >= 3,
+                  impacts.contains(where: { pass.time - 0.45 <= $0 && $0 <= pass.time + 1.5 }) else { continue }
+            let after = localMovement(players, from: pass.time + 0.5, to: limit)
+            guard let idle = after.first(where: { sample in
+                let quiet = localMovement(players, from: sample.time, to: min(limit, sample.time + 0.62))
+                return quiet.count >= 7 && quiet.allSatisfy { $0.near < 0.035 || $0.far < 0.055 }
+            }), !crossings.contains(where: { idle.time - 0.24 <= $0.time && $0.time <= idle.time + 0.42 }) else { continue }
+            let start = max(scope.start, opening - 0.25)
+            let end = min(limit, idle.time + 0.52)
+            let hits = impacts.filter { start <= $0 && $0 <= idle.time }
+            let recovered = Rally(start: start, end: end, score: 0, impulseCount: hits.count,
+                                  isHighlightCandidate: false, included: false, lastImpact: hits.last,
+                                  detectedImpacts: hits, softAudioRecovery: true, reactionStart: idle.time,
+                                  motionEnd: idle.time)
+            return [recovered] + rallies
+        }
+        return rallies
+    }
+
+    static func joinInterruptedExchangeCuts(_ rallies: [Rally], signals: [RallySignal],
+                                                     movement: [PlayerMotion]) -> [Rally] {
+        guard !movement.isEmpty else { return rallies }
+        let ordered = signals.sorted { $0.time < $1.time }
+        var result: [Rally] = []
+        for second in rallies {
+            guard var first = result.last, !first.visualVerified, !second.visualVerified,
+                  first.motionEnd == nil, second.motionEnd == nil,
+                  first.impulseCount >= 2, second.impulseCount >= 2,
+                  (0.32...2.2).contains(second.start - first.end) else {
+                result.append(second)
+                continue
+            }
+            let inFirst = ordered[ordered.firstIndex(atOrAfter: first.start, by: \.time)...]
+                .prefix { $0.time <= first.end }
+            let bridge = ordered[ordered.firstIndex(atOrAfter: first.end - 0.15, by: \.time)...]
+                .prefix { $0.time <= second.start + 0.45 }
+            let crossings = Array(bridge.filter { $0.kind == .crossing && $0.fromSide != nil })
+            let cleanPasses = crossings.filter { pass in
+                !crossings.contains { abs($0.time - pass.time) < 0.10 && $0.fromSide != pass.fromSide }
+            }
+            let chain = zip(zip(cleanPasses, cleanPasses.dropFirst()), cleanPasses.dropFirst(2))
+            let continuous = chain.contains { pair, c in
+                let (a, b) = pair
+                return a.fromSide != b.fromSide && b.fromSide != c.fromSide &&
+                    (0.20...0.95).contains(b.time - a.time) && (0.20...0.95).contains(c.time - b.time)
+            }
+            let active = localMovement(movement, from: first.end, to: second.start + 0.26)
+            guard inFirst.contains(where: { $0.kind == .serve }),
+                  bridge.allSatisfy({ $0.kind == .crossing }), continuous,
+                  active.count(where: { $0.near >= 0.036 && $0.far >= 0.083 }) >= 6 else {
+                result.append(second)
+                continue
+            }
+            first.end = second.end
+            first.lastImpact = second.lastImpact
+            first.detectedImpacts += second.detectedImpacts
+            first.impulseCount = first.detectedImpacts.count
+            first.softAudioRecovery = true
+            result[result.count - 1] = first
+        }
+        return result
+    }
+
+    static func splitExchangesAtReset(_ rallies: [Rally], signals: [RallySignal],
+                                              movement: [PlayerMotion]) -> [Rally] {
+        guard !movement.isEmpty else { return rallies }
+        let ordered = signals.sorted { $0.time < $1.time }
+        return rallies.flatMap { clip -> [Rally] in
+            guard !clip.visualVerified, clip.duration >= 8.5, clip.impulseCount >= 6 else { return [clip] }
+            let local = ordered[ordered.firstIndex(atOrAfter: clip.start, by: \.time)...]
+                .prefix { $0.time <= clip.end }
+            let passes = distinctTimes(Array(local), kind: .crossing, separation: 0.15)
+            for (earlier, later) in zip(passes, passes.dropFirst()) {
+                guard (2.55...4.6).contains(later - earlier), earlier >= clip.start + 2.6,
+                      later + 0.85 <= clip.end,
+                      local.contains(where: { $0.kind == .serve && $0.time <= earlier - 0.4 }),
+                      local.contains(where: { $0.kind == .finish && later < $0.time && $0.time <= later + 1.15 }) else { continue }
+                let pause = localMovement(movement, from: earlier + 0.66, to: later - 0.63)
+                guard pause.contains(where: { sample in
+                    let calm = localMovement(movement, from: sample.time, to: min(later - 0.5, sample.time + 0.42))
+                    return calm.count >= 5 && calm.allSatisfy { $0.near <= 0.078 }
+                }) else { continue }
+                let earlierEnd = earlier + 0.64
+                let laterStart = max(earlierEnd + 0.35, later - 1.8)
+                let firstHits = clip.detectedImpacts.filter { $0 <= earlierEnd }
+                let nextHits = clip.detectedImpacts.filter { $0 >= laterStart }
+                guard firstHits.count >= 3, nextHits.count >= 2 else { continue }
+                var first = clip
+                first.end = earlierEnd
+                first.motionEnd = earlier
+                first.reactionStart = earlier
+                first.detectedImpacts = firstHits
+                first.impulseCount = firstHits.count
+                first.lastImpact = firstHits.last
+                var next = clip
+                next.id = UUID()
+                next.start = laterStart
+                next.detectedImpacts = nextHits
+                next.impulseCount = nextHits.count
+                next.lastImpact = nextHits.last
+                return [first, next]
+            }
+            return [clip]
+        }
     }
 
     private static func recoverExchanges(in scope: AnalysisRange, movement: [PlayerMotion],
@@ -2026,9 +2202,10 @@ enum PointDetector {
     private static func readVideo(
         _ asset: AVURLAsset, track: AVAssetTrack, start: Double, end: Double,
         search: CGRect, transform: DisplayTransform, players: [CGRect] = [],
-        exchangePlayers: [CGRect] = [], trackBall: Bool = true,
+        exchangePlayers: [CGRect] = [], fartherExchangePlayers: [CGRect] = [], trackBall: Bool = true,
         motionInterval: Double = PlayerMotion.interval, sampleSize: Int = 680
-    ) throws -> (traces: [[BallSample]], movement: [PlayerMotion], exchangeMotion: [PlayerMotion]) {
+    ) throws -> (traces: [[BallSample]], movement: [PlayerMotion], exchangeMotion: [PlayerMotion],
+                 fartherExchangeMotion: [PlayerMotion]) {
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(
             start: CMTime(seconds: start, preferredTimescale: 60_000),
@@ -2056,12 +2233,14 @@ enum PointDetector {
         }
         let playerBounds = visibleBounds(for: players)
         let exchangeBounds = visibleBounds(for: exchangePlayers)
+        let fartherExchangeBounds = visibleBounds(for: fartherExchangePlayers)
         let nearIndex = players.count == 2 && players[0].height < players[1].height ? 1 : 0
         let background = transform.sourceBounds(for: CGRect(x: 0.08, y: 0.04, width: 0.84, height: 0.16))
         var motionFrame: GrayFrame?
         var motionTick = -1
         var movement: [PlayerMotion] = []
         var exchanges: [PlayerMotion] = []
+        var fartherExchanges: [PlayerMotion] = []
         while let frame = output.copyNextSampleBuffer() {
             try Task.checkCancellation()
             let time = frame.presentationTimeStamp.seconds
@@ -2074,7 +2253,7 @@ enum PointDetector {
                                            sourceBounds: sourceBounds)
                 tracks.add(spots, at: time)
             }
-            if (!playerBounds.isEmpty || !exchangeBounds.isEmpty) && tick != motionTick {
+            if (!playerBounds.isEmpty || !exchangeBounds.isEmpty || !fartherExchangeBounds.isEmpty) && tick != motionTick {
                 if let motionFrame, tick == motionTick + 1,
                    gray.width == motionFrame.width, gray.height == motionFrame.height {
                     let jitter = gray.changedFraction(from: motionFrame, in: background)
@@ -2084,10 +2263,16 @@ enum PointDetector {
                             let far = gray.changedFraction(from: motionFrame, in: playerBounds[1 - nearIndex])
                             movement.append(PlayerMotion(time: time, near: near, far: far))
                         }
-                        if !exchangeBounds.isEmpty {
-                            let near = gray.changedFraction(from: motionFrame, in: exchangeBounds[0])
-                            let far = gray.changedFraction(from: motionFrame, in: exchangeBounds[1])
-                            exchanges.append(PlayerMotion(time: time, near: near, far: far))
+                        if let nearBounds = exchangeBounds.first ?? fartherExchangeBounds.first {
+                            let near = gray.changedFraction(from: motionFrame, in: nearBounds)
+                            if !exchangeBounds.isEmpty {
+                                let far = gray.changedFraction(from: motionFrame, in: exchangeBounds[1])
+                                exchanges.append(PlayerMotion(time: time, near: near, far: far))
+                            }
+                            if !fartherExchangeBounds.isEmpty {
+                                let far = gray.changedFraction(from: motionFrame, in: fartherExchangeBounds[1])
+                                fartherExchanges.append(PlayerMotion(time: time, near: near, far: far))
+                            }
                         }
                     }
                 }
@@ -2099,7 +2284,7 @@ enum PointDetector {
         }
         try Task.checkCancellation()
         guard reader.status == .completed else { throw reader.error ?? MediaError.cannotTrackVideo }
-        return (tracks.finished + tracks.active.filter { $0.count >= 11 }, movement, exchanges)
+        return (tracks.finished + tracks.active.filter { $0.count >= 11 }, movement, exchanges, fartherExchanges)
     }
 }
 
