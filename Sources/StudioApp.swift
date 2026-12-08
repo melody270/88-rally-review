@@ -488,14 +488,14 @@ private struct StudioView: View {
                     HStack(spacing: 6) {
                         let canClip = model.operation == nil && model.rangeStart == nil
                         Button { startClipping() } label: {
-                            analysisToolbarLabel("自动剪辑", detail: "找回合、剪片段", symbol: "waveform", prominent: true)
+                            analysisToolbarLabel("自动剪辑", detail: "按回合切分录像", symbol: "waveform", prominent: true)
                         }
                         .buttonStyle(.plain)
                         .disabled(!canClip)
                         .opacity(canClip ? 1 : 0.5)
                         .help("按已选片段找出候选回合，生成可调整的剪点")
                         Button { model.requestMatchReview() } label: {
-                            analysisToolbarLabel("一键复盘", detail: "查漏球、建议判分", symbol: "viewfinder")
+                            analysisToolbarLabel(MatchVideoReview.title, detail: "查漏球、建议判分", symbol: "viewfinder")
                         }
                         .buttonStyle(.plain)
                         .disabled(!model.canRunMatchReview)
@@ -2578,7 +2578,7 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation.hasPrefix("一键复盘") || operation == "导出 GIF" || operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == "快速筛选精彩片段" || operation == "预扫整段录像"
+        operation.hasPrefix(MatchVideoReview.title) || operation == "导出 GIF" || operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == "快速筛选精彩片段" || operation == "预扫整段录像"
     }
 
     private var footer: some View {
@@ -4009,7 +4009,7 @@ private struct MatchReviewPanel: View {
                 Button("完成", action: close).keyboardShortcut(.cancelAction)
             }
             if reports.isEmpty {
-                ContentUnavailableView("暂无可用复盘结果", systemImage: "viewfinder", description: Text("选好比赛片段后，点「一键复盘」。"))
+                ContentUnavailableView("暂无可用复盘结果", systemImage: "viewfinder", description: Text("选好比赛片段后，点「\(MatchVideoReview.title)」。"))
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
@@ -5969,7 +5969,7 @@ private struct TableCalibrationSheet: View {
         case .reviewRallies: "生成复盘建议"
         case .reviewCoverage: "开始补查本局"
         case .indexHighlights: "预扫整段录像"
-        case .matchReview: "开始一键复盘"
+        case .matchReview: "开始\(MatchVideoReview.title)"
         }
     }
 }

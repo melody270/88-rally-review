@@ -1276,7 +1276,7 @@ final class StudioModel: ObservableObject {
         let plan = MatchVideoReview.Plan(source: source, duration: duration, table: table, ranges: ranges,
                                         board: scoreboard, rallies: rallies)
         pausePlayback()
-        operation = "一键复盘 · 核对剪点和判分"
+        operation = "\(MatchVideoReview.title) · 核对剪点和判分"
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
@@ -1292,7 +1292,7 @@ final class StudioModel: ObservableObject {
     }
 
     private func setMatchReviewProgress(phase: String, fraction: Double) {
-        let phaseTitle = "一键复盘 · " + phase
+        let phaseTitle = "\(MatchVideoReview.title) · " + phase
         if operation != phaseTitle { operation = phaseTitle }
         setProgress(max(progress, fraction))
     }
@@ -1318,7 +1318,7 @@ final class StudioModel: ObservableObject {
                                              ranges: ranges, checked: result.reviews.keys.sorted { $0.uuidString < $1.uuidString })
             editorPane = .rallies
         }
-        status = "一键复盘完成 · \(games.count) 局 · 已检查 \(result.reviews.count) 段"
+        status = "\(MatchVideoReview.title)完成 · \(games.count) 局 · 已检查 \(result.reviews.count) 段"
         endOperation()
         matchReviewFinished = UUID()
         scheduleRecovery()
@@ -1782,7 +1782,7 @@ final class StudioModel: ObservableObject {
         let turns = scoreboard.turns
         let visualStarts = !checkingOpenings && table != nil && useVisualServeDetection
         if reviewAfterCut != nil {
-            operation = "一键复盘 · 自动剪辑"
+            operation = "\(MatchVideoReview.title) · 查找回合"
         } else {
             operation = checkingOpenings ? "补查开局" : (table == nil ? "分析击球声" : "分析画面与声音")
         }

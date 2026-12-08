@@ -41,6 +41,8 @@ struct MatchReviewGame: Identifiable {
 }
 
 enum MatchVideoReview {
+    static let title = "自动剪辑+复盘"
+
     struct Plan: Sendable {
         let source: URL
         let duration: Double
