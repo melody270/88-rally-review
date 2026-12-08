@@ -2778,17 +2778,6 @@ final class StudioModel: ObservableObject {
         }.prefix(2).map(\.key)
     }
 
-    func pointStrokeChoices(for rally: Rally, award: PointAward) -> [ReviewStroke] {
-        let player = pointReasonPlayer(for: award)
-        let won = award.winner == player
-        let choices = ReviewStroke.stages(won: won)
-        let turn = rally.serverOverride ?? rally.serveReceiveNote?.server ??
-            scoreboard.serviceTurns(in: rallies(in: reviewGame))[rally.id]?.player
-        guard let turn else { return choices }
-        let preferred: [ReviewStroke] = turn == player ? [.serve, .third, .later] : [.receive, .fourth, .later, .opponentServe]
-        return preferred.filter(choices.contains) + choices.filter { !preferred.contains($0) }
-    }
-
     func commonPointReasonPairs(for rally: Rally, award: PointAward) -> [StrokeReview] {
         let player = pointReasonPlayer(for: award)
         let won = award.winner == player

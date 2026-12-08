@@ -2590,7 +2590,7 @@ private struct StudioView: View {
         let needsReason = isReviewing && entry?.complete(won: won) != true
         let suggestion = isReviewing ? model.pointReasonSuggestion(for: rally) : nil
         let common = stage.map { model.commonPointReasons(for: $0, won: won) } ?? []
-        let strokes = model.pointStrokeChoices(for: rally, award: award)
+        let strokes = ReviewStroke.stages(won: won)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 if isReviewing, stage == nil { RallyReviewCue(.stroke) }
