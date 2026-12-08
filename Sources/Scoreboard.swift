@@ -830,7 +830,7 @@ enum ScoreboardRendering {
         let badge = CALayer()
         badge.frame = frame
         badge.masksToBounds = true
-        if board.sourceRegion == nil { overlay.addSublayer(badge) }
+        if board.enabled || board.sourceRegion == nil { overlay.addSublayer(badge) }
         let pixelScale = min(4, max(2, ceil(frame.width / artboard(for: board.format).width)))
         for (index, cue) in cues.enumerated() {
             let score = CALayer()

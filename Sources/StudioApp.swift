@@ -777,7 +777,7 @@ private struct StudioView: View {
                     .padding(16)
                 } else {
                     PlayerSurface(player: model.player,
-                                  scoreboard: model.showingEditor && model.scoreboard.enabled && model.scoreboard.sourceRegion == nil ? model.scoreboard : nil,
+                                  scoreboard: model.showingEditor && model.scoreboard.enabled ? model.scoreboard : nil,
                                   score: model.liveScore, sourceTime: model.position, rallies: model.rallies,
                                   showControls: !model.usesSelectionClock && !model.isPreviewingRallies)
                 }
@@ -6198,12 +6198,23 @@ private struct ScoreboardPane: View {
                     Text("选手姓名").font(.callout.bold())
                     PlayerNamesEditor(model: model)
                 }
-                if model.scoreboard.sourceRegion != nil { Text("使用原片比分 · 导出保留原画面记分牌").font(.caption) }
-                Toggle("在预览和成片中显示记分牌", isOn: Binding(
+                let showOverlay = Binding(
                     get: { model.scoreboard.enabled }, set: { model.showScoreboard($0) }
-                ))
-                .disabled(model.scoreboard.sourceRegion != nil)
-                .font(.subheadline.weight(.semibold))
+                )
+                if model.scoreboard.sourceRegion != nil {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("记分牌显示", selection: showOverlay) {
+                            Text("原片画面").tag(false)
+                            Text("叠加复盘台").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        Text("仍可读取框选区域的原片比分。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Toggle("在预览和成片中显示记分牌", isOn: showOverlay)
+                        .font(.subheadline.weight(.semibold))
+                }
                 Picker("赛制", selection: Binding(
                     get: { model.scoreboard.format }, set: { model.setMatchFormat($0) }
                 )) {

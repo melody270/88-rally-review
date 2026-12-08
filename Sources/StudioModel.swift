@@ -715,10 +715,10 @@ final class StudioModel: ObservableObject {
     func configureSourceScore(_ region: SourceScoreRegion?) {
         guard operation == nil else { return }
         recordEdit {
+            if scoreboard.sourceRegion == nil && region != nil { scoreboard.enabled = false }
             scoreboard.sourceRegion = region
             supplementsScore = false
             for index in rallies.indices { rallies[index].reviewSuggestion?.sourceWinner = nil }
-            if region != nil { scoreboard.enabled = false }
         }
         updatePlaybackCrop()
         if region != nil && !rallies.isEmpty { readSourceScore() }
@@ -2704,7 +2704,7 @@ final class StudioModel: ObservableObject {
     }
 
     func showScoreboard(_ enabled: Bool) {
-        guard scoreboard.sourceRegion == nil else { return }
+        guard operation == nil, scoreboard.enabled != enabled else { return }
         recordEdit {
             scoreboard.enabled = enabled
             if !enabled { supplementsScore = false }
@@ -3256,7 +3256,7 @@ final class StudioModel: ObservableObject {
         let wasPending = needsReview(rally)
         recordEdit {
             restoreDuplicate(rally)
-            scoreboard.enabled = scoreboard.sourceRegion == nil
+            if scoreboard.sourceRegion == nil { scoreboard.enabled = true }
             scoreboard.setWinner(winner, for: rally, automatic: false)
         }
         if wasPending, clipMode == .highlights { advanceIfReviewed(rally) }
@@ -3275,7 +3275,7 @@ final class StudioModel: ObservableObject {
         }
         let wasPending = clip.map(needsReview) ?? false
         recordEdit {
-            scoreboard.enabled = scoreboard.sourceRegion == nil
+            if scoreboard.sourceRegion == nil { scoreboard.enabled = true }
             if let clip {
                 restoreDuplicate(clip)
                 scoreboard.setWinner(side, for: clip, automatic: false)
@@ -3364,7 +3364,7 @@ final class StudioModel: ObservableObject {
         recordEdit {
             scoreboard.applyInferred(points, to: candidates)
             if !points.isEmpty {
-                scoreboard.enabled = scoreboard.sourceRegion == nil
+                if scoreboard.sourceRegion == nil { scoreboard.enabled = true }
                 editorPane = .rallies
             }
         }
