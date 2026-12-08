@@ -852,8 +852,10 @@ enum PointDetector {
                 let complete = recoverAfterPreparation(recovered, signals: signals, movement: movement,
                                                        softImpacts: localImpacts, scope: scope)
                 let split = splitAtVisualResets(complete, signals: signals, movement: movement)
-                detected = checkUnverifiedCuts(split, scope: scope, signals: signals,
-                                               movement: movement, softImpacts: localImpacts)
+                let checked = checkUnverifiedCuts(split, scope: scope, signals: signals,
+                                                 movement: movement, softImpacts: localImpacts)
+                detected = repairAdjacentAudioCuts(checked, scope: scope, signals: signals,
+                                                    movement: movement, softImpacts: localImpacts)
             }
             let accepted: [Rally]
             var markedOpeningClips: [Rally] = []
@@ -1379,6 +1381,91 @@ enum PointDetector {
             }
             return clip
         }
+    }
+
+    // A spurious sound cut may touch the preceding rally and span the next serve.
+    // Move both boundaries only when the picture supports two separate exchanges.
+    private static func repairAdjacentAudioCuts(_ rallies: [Rally], scope: AnalysisRange,
+                                                signals: [RallySignal], movement: [PlayerMotion],
+                                                softImpacts: ArraySlice<Double>) -> [Rally] {
+        guard rallies.count >= 2, !movement.isEmpty else { return rallies }
+        let ordered = signals.sorted { $0.time < $1.time }
+        let crossings = ordered.filter { $0.kind == .crossing && $0.fromSide != nil }
+        func motion(_ start: Double, _ end: Double) -> ArraySlice<PlayerMotion> {
+            movement[movement.firstIndex(atOrAfter: start, by: \.time)...].prefix { $0.time <= end }
+        }
+        func passes(_ start: Double, _ end: Double) -> ArraySlice<RallySignal> {
+            crossings[crossings.firstIndex(atOrAfter: start, by: \.time)...].prefix { $0.time <= end }
+        }
+
+        var result = rallies
+        for i in 1..<result.count {
+            var earlier = result[i - 1]
+            var later = result[i]
+            guard !earlier.visualVerified, earlier.motionEnd == nil, earlier.impulseCount == 1,
+                  abs(earlier.end - later.start) <= 0.08,
+                  !later.visualVerified, later.motionEnd == nil, later.softAudioRecovery == true,
+                  (7...12).contains(later.duration), later.detectedImpacts.count == 2,
+                  let firstNoise = later.detectedImpacts.first, let lastNoise = later.detectedImpacts.last,
+                  lastNoise - firstNoise <= 0.85, (1.1...2.6).contains(firstNoise - later.start),
+                  !passes(earlier.end - 1.5, earlier.end).isEmpty else { continue }
+
+            // Keep the last movement of the preceding rally only if it carries
+            // through the old cut and is followed by a visible lull on one end.
+            let afterCut = motion(earlier.end, firstNoise - 0.4)
+            let settled = afterCut.first { sample in
+                guard sample.time >= earlier.end + 0.3, sample.near < 0.035 else { return false }
+                let lull = motion(sample.time, sample.time + 0.38)
+                return lull.count >= 4 && lull.allSatisfy { $0.near < 0.035 }
+            }
+            guard let settled, let finish = afterCut.last(where: {
+                $0.time < settled.time && $0.near >= 0.035 && $0.far >= 0.12
+            }), finish.time >= earlier.end + 0.30 else { continue }
+
+            // Ignore conflicting simultaneous tracks and look for a chain of
+            // returns after the isolated sounds, supported by both player regions.
+            let lead = passes(lastNoise + 1.2, min(lastNoise + 3.8, later.end - 1.5))
+            let next = i + 1 < result.count ? min(scope.end, result[i + 1].start) : scope.end
+            for opening in lead {
+                guard motion(opening.time - 0.16, opening.time + 0.24).contains(where: {
+                    $0.near >= 0.12 && $0.far >= 0.09
+                }) else { continue }
+                let follow = passes(opening.time + 0.14, min(later.end, opening.time + 3.6))
+                var last = opening
+                var count = 1
+                for pass in follow {
+                    let gap = pass.time - last.time
+                    if gap > 1.2 { break }
+                    guard gap >= 0.14, pass.fromSide != last.fromSide,
+                          !passes(pass.time - 0.09, pass.time + 0.09).contains(where: {
+                              $0.fromSide != pass.fromSide
+                          }) else { continue }
+                    last = pass
+                    count += 1
+                }
+                guard count >= 4, last.time - opening.time >= 1.05,
+                      ordered.contains(where: { $0.kind == .finish && last.time < $0.time && $0.time <= last.time + 0.9 }),
+                      let closing = motion(last.time, min(next - 0.25, later.end + 0.85)).last(where: {
+                          $0.near >= 0.09 && $0.far >= 0.15
+                      }) else { continue }
+                let start = opening.time - 0.45
+                guard start >= firstNoise + 0.5, closing.time > start + 1.5 else { continue }
+                earlier.end = min(start, finish.time + 0.75)
+                earlier.motionEnd = finish.time
+                earlier.reactionStart = finish.time
+                later.start = start
+                later.end = min(next, closing.time + 0.70)
+                later.motionEnd = closing.time
+                later.reactionStart = closing.time
+                later.detectedImpacts = softImpacts.filter { start <= $0 && $0 <= closing.time }
+                later.impulseCount = later.detectedImpacts.count
+                later.lastImpact = later.detectedImpacts.last
+                result[i - 1] = earlier
+                result[i] = later
+                break
+            }
+        }
+        return result
     }
 
     // A few sounds before a serve can form a short candidate. When the actual
