@@ -910,7 +910,9 @@ enum PointDetector {
                 } else {
                     covered
                 }
-                accepted = restoreMotionLeadIns(completed, scope: scope, signals: signals, movement: movement)
+                let withLeadIns = restoreMotionLeadIns(completed, scope: scope, signals: signals, movement: movement)
+                let preparation = softPreparationIDs(in: withLeadIns, signals: signals, movement: exchangeMotion)
+                accepted = withLeadIns.filter { !preparation.contains($0.id) }
             }
             if checkingShortRallies {
                 var visible = accepted.filter {
@@ -1097,6 +1099,44 @@ enum PointDetector {
             }
             return clip
         }
+    }
+
+    // Repeated sounds during a one-sided wait can resemble a short rally.
+    // Keep the next clearly tracked exchange and discard the preceding wait.
+    private static func softPreparationIDs(in rallies: [Rally], signals: [RallySignal],
+                                           movement: [PlayerMotion]) -> Set<UUID> {
+        let ordered = signals.sorted { $0.time < $1.time }
+        return Set(zip(rallies, rallies.dropFirst()).compactMap { clip, next -> UUID? in
+            guard clip.softAudioRecovery == true, !clip.visualVerified, clip.motionEnd == nil,
+                  (2...5).contains(clip.detectedImpacts.count), (1.4...6.5).contains(clip.duration),
+                  (0...2.25).contains(next.start - clip.end),
+                  hasTrackedServeAndReturn(next, signals: ordered) else { return nil }
+
+            let firstCue = ordered[ordered.firstIndex(atOrAfter: clip.start, by: \.time)...].first
+            if let firstCue, firstCue.time <= clip.end { return nil }
+            let contacts = clip.detectedImpacts.map { localMovement(movement, from: $0 - 0.18, to: $0 + 0.18) }
+            guard contacts.allSatisfy({ $0.count >= 3 }) else { return nil }
+            let farStill = contacts.allSatisfy { $0.allSatisfy { $0.far < 0.045 } }
+            let nearStill = contacts.allSatisfy { $0.allSatisfy { $0.near < 0.035 } }
+            let nearActive = contacts.contains { $0.contains { $0.near >= 0.055 } }
+            let farActive = contacts.contains { $0.contains { $0.far >= 0.065 } }
+            return (farStill && nearActive) || (nearStill && farActive) ? clip.id : nil
+        })
+    }
+
+    private static func hasTrackedServeAndReturn(_ rally: Rally, signals: [RallySignal]) -> Bool {
+        let local = signals[signals.firstIndex(atOrAfter: rally.start, by: \.time)...]
+            .prefix { $0.time <= rally.pointTime }
+        for serve in local where serve.kind == .serve {
+            guard let side = serve.fromSide,
+                  let flight = local.first(where: {
+                      $0.kind == .crossing && $0.fromSide == side && (0.08...1.1).contains($0.time - serve.time)
+                  }) else { continue }
+            if local.contains(where: {
+                $0.kind == .crossing && $0.fromSide == side.opposite && (0.19...1.6).contains($0.time - flight.time)
+            }) { return true }
+        }
+        return false
     }
 
     private static func recoverFartherExchanges(_ rallies: [Rally], scope: AnalysisRange,

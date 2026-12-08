@@ -3174,6 +3174,15 @@ final class StudioModel: ObservableObject {
             let difference = abs(point - clip.pointTime)
             if difference <= 0.45 && overlap >= (trimmedEnd - clip.start) * 0.70 { return true }
 
+            // Added lead-in must not revive a rejected sound-only cut. Match
+            // the old ending and its last contact, while allowing new visual evidence.
+            if clip.softAudioRecovery == true, !clip.visualVerified, clip.motionEnd == nil,
+               let last = clip.lastImpact, start <= last, last <= end,
+               difference <= 0.45, trimmedEnd <= end + 0.45,
+               overlap >= (end - start) * 0.85 {
+                return true
+            }
+
             // A motion-only recheck can grow a previously rejected pickup
             // around its old cut. An independent contact or trace stays eligible.
             return clip.motionEnd != nil && !clip.visualVerified && clip.detectedImpacts.isEmpty &&
