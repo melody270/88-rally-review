@@ -113,9 +113,9 @@ struct RallyStudioApp: App {
                 Button("项目另存为…") { model.chooseProjectDestination(saveAs: true) }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
                     .disabled(model.source == nil || model.operation != nil)
-                Button("裁剪并导出所选片段为 GIF…") { model.requestSelectedGIF() }
+                Button("裁剪并导出所选片段…") { model.cropSelectedClip() }
                     .keyboardShortcut("g", modifiers: [.option, .command])
-                    .disabled(!model.canExportSelectedGIF)
+                    .disabled(!model.canCropSelectedClip)
                 Button("返回导入页") { model.returnToImport() }
                     .disabled(model.page == .importVideo || model.operation != nil)
             }
@@ -158,7 +158,7 @@ private struct StudioView: View {
     @AppStorage("workspaceRallyListHeight") private var rallyListHeight = 0.0
     @State private var showingDetectionSettings = false
     @State private var showingExportPicker = false
-    @State private var queuedGIF: ClipCropDraft?
+    @State private var queuedClipExport: CroppedClipExportRequest?
     @State private var techniquePicker: TechniquePicker?
     @State private var editingRallyScore: UUID?
     @State private var showingProfiles = false
@@ -194,8 +194,11 @@ private struct StudioView: View {
 
     private struct ServeReviewRequest: Identifiable {
         let id: UUID
-        let marksPopupLoss: Bool
-        let position: ReviewStroke.CourtPosition?
+    }
+
+    private struct CroppedClipExportRequest {
+        let clip: ClipCropDraft
+        let format: CroppedClipFormat
     }
 
     var body: some View {
@@ -234,7 +237,7 @@ private struct StudioView: View {
         .background(canvas)
         .background(StudioKeyboard { key in
             guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingMatchReview, !showingClipSettings, !showingDetectionSettings, !importer,
-                  framingRally == nil, model.gifClip == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
+                  framingRally == nil, model.clipExportDraft == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
                   projectRename == nil, montageRequest == nil, !confirmReanalysis, model.errorMessage == nil,
                   model.pendingScoreExport == nil, model.operation == nil else { return false }
             if key == 49, model.playbackReady, model.page != .importVideo {
@@ -304,12 +307,14 @@ private struct StudioView: View {
             }
         }
         .sheet(isPresented: $choosingSourceScore) { SourceScorePicker(model:model) }
-        .sheet(item: $model.gifClip, onDismiss: {
-            guard let clip = queuedGIF else { return }
-            queuedGIF = nil
-            model.saveGIF(clip)
+        .sheet(item: $model.clipExportDraft, onDismiss: {
+            guard let request = queuedClipExport else { return }
+            queuedClipExport = nil
+            model.saveCroppedClip(request.clip, as: request.format)
         }) { clip in
-            ClipRangeCropSheet(clip: clip) { queuedGIF = $0 }
+            ClipRangeCropSheet(clip: clip, exportMP4: { queuedClipExport = CroppedClipExportRequest(clip: $0, format: .mp4) }) {
+                queuedClipExport = CroppedClipExportRequest(clip: $0, format: .gif)
+            }
         }
         .sheet(isPresented: $showingProfiles) { PlayerProfilesPanel(model: model) }
         .sheet(item: $projectRename) { request in
@@ -344,14 +349,8 @@ private struct StudioView: View {
         .sheet(item: $serveReviewRequest) { request in
             if let rally = model.rallies.first(where: { $0.id == request.id }),
                let sample = model.servePlaybackSample(for: rally) {
-                ServeReceiveForm(sample: sample, left: model.scoreboard.leftName, right: model.scoreboard.rightName,
-                                 marksPopupLoss: request.marksPopupLoss) { note in
-                    if request.marksPopupLoss {
-                        model.reviewStroke(.receive, scenario: ReviewStroke.receivePopup, position: request.position,
-                                           serveNote: note, for: rally)
-                    } else if let note {
-                        model.setServeReceiveNote(note, for: rally)
-                    }
+                ServeReceiveForm(sample: sample, left: model.scoreboard.leftName, right: model.scoreboard.rightName) { note in
+                    model.setServeReceiveNote(note, for: rally)
                 }
             }
         }
@@ -522,8 +521,8 @@ private struct StudioView: View {
                     if let clip = model.selection, !clip.excludedAsDuplicate {
                         Button("仅导出当前回合…") { model.requestExport(.combined, ids: [clip.id]) }
                     }
-                    Button("裁剪当前片段为 GIF…") { model.requestSelectedGIF() }
-                        .disabled(!model.canExportSelectedGIF)
+                    Button("裁剪当前片段…") { model.cropSelectedClip() }
+                        .disabled(!model.canCropSelectedClip)
                     Button("挑选要导出的片段…") { showingExportPicker = true }
                     Button("得失分剪辑…") { openMontage() }
                         .disabled(model.rallies.isEmpty)
@@ -2186,8 +2185,8 @@ private struct StudioView: View {
                 .disabled(!model.canExportRally(rally))
             Button("仅导出此回合…") { model.requestExport(.combined, ids: [rally.id]) }
                 .disabled(!model.canExportRally(rally) || model.operation != nil)
-            Button("裁剪为 GIF…") { model.draftGIF(from: rally) }
-                .disabled(!model.canDraftGIF(rally))
+            Button("裁剪并导出…") { model.cropClip(from: rally) }
+                .disabled(!model.canCropClip(rally))
         }
     }
 
@@ -2331,11 +2330,11 @@ private struct StudioView: View {
                     RallyStarRating(rating: rally.starRating) { model.setRallyRating($0, for: rally.id) }
                         .background(canvas, in: RoundedRectangle(cornerRadius: 5))
                     Spacer(minLength: 3)
-                    Button("GIF") { model.draftGIF(from: rally) }
+                    Button("GIF / MP4") { model.cropClip(from: rally) }
                         .fixedSize()
-                        .disabled(!model.canDraftGIF(rally))
-                        .help("裁剪本球并导出 GIF（⌥⌘G）")
-                        .accessibilityLabel("裁剪本球并导出 GIF")
+                        .disabled(!model.canCropClip(rally))
+                        .help("裁剪本球并导出 GIF 或 MP4（⌥⌘G）")
+                        .accessibilityLabel("裁剪本球并导出 GIF 或 MP4")
                     Menu {
                         rallyMarkActions(rally)
                         highlightReviewActions(rally)
@@ -2624,10 +2623,12 @@ private struct StudioView: View {
         let needsReason = isReviewing && entry?.complete(won: won) != true
         let suggestion = isReviewing ? model.pointReasonSuggestion(for: rally) : nil
         let common: [StrokeReview]
-        if let stage {
+        if !needsReason {
+            common = []
+        } else if let stage {
             common = model.commonPointReasons(for: stage, won: won).map { StrokeReview(stroke: stage, scenario: $0) }
         } else {
-            common = isReviewing ? model.commonPointReasonPairs(for: rally, award: award) : []
+            common = model.commonPointReasonPairs(for: rally, award: award)
         }
         let strokes = ReviewStroke.stages(won: won)
         return VStack(alignment: .leading, spacing: 6) {
@@ -2645,7 +2646,7 @@ private struct StudioView: View {
                 }
             }
             if let stage {
-                let scenarios = stage.scenarios(won: won)
+                let scenarios = stage.selectableScenarios(won: won)
                 HStack(spacing: 5) {
                     Button {
                         techniquePicker = .stroke(rally.id)
@@ -2679,9 +2680,7 @@ private struct StudioView: View {
                         .popover(isPresented: isTechniquePickerOpen(.reason(rally.id))) {
                             reasonOptions(scenarios, entry: entry) { scene, position in
                                 techniquePicker = nil
-                                if scene == ReviewStroke.receivePopup, entry?.mainScenario != ReviewStroke.receivePopup {
-                                    openServeReview(for: rally, marksPopupLoss: true, position: position)
-                                } else if entry?.mainScenario != scene || entry?.recordedPosition != position {
+                                if entry?.mainScenario != scene || entry?.recordedPosition != position {
                                     model.reviewStroke(stage, scenario: scene, position: position, for: rally)
                                 }
                             }
@@ -2729,7 +2728,7 @@ private struct StudioView: View {
                 .font(.caption)
                 .controlSize(.mini)
             }
-            if needsReason, !common.isEmpty {
+            if !common.isEmpty {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 4) { commonReasonButtons(common, showsStroke: stage == nil, rally: rally) }
                         .fixedSize(horizontal: true, vertical: false)
@@ -2758,9 +2757,9 @@ private struct StudioView: View {
         }
     }
 
-    private func openServeReview(for rally: Rally, marksPopupLoss: Bool = false, position: ReviewStroke.CourtPosition? = nil) {
+    private func openServeReview(for rally: Rally) {
         model.pausePlayback()
-        serveReviewRequest = ServeReviewRequest(id: rally.id, marksPopupLoss: marksPopupLoss, position: position)
+        serveReviewRequest = ServeReviewRequest(id: rally.id)
     }
 
     private func openServeStudy(selected: Set<UUID>? = nil) {
@@ -3674,14 +3673,13 @@ private struct ServeReceiveForm: View {
     let sample: ServeLibrarySample
     let left: String
     let right: String
-    let marksPopupLoss: Bool
-    let save: (ServeReceiveNote?) -> Void
+    let save: (ServeReceiveNote) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var note = ServeReceiveNote()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(marksPopupLoss ? "接发冒高复盘" : "发接发记录").font(.title3.weight(.semibold))
+            Text("发接发记录").font(.title3.weight(.semibold))
             HStack(alignment: .top, spacing: 14) {
                 ServeReceivePlayback(sample: sample)
                     .frame(width: 444, height: 288)
@@ -3707,9 +3705,6 @@ private struct ServeReceiveForm: View {
             HStack {
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                if marksPopupLoss {
-                    Button("只记失分原因") { finish(nil) }
-                }
                 Button("保存记录") { finish(note) }
                     .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
             }
@@ -3728,7 +3723,7 @@ private struct ServeReceiveForm: View {
         }
     }
 
-    private func finish(_ value: ServeReceiveNote?) {
+    private func finish(_ value: ServeReceiveNote) {
         dismiss()
         save(value)
     }
@@ -4806,11 +4801,11 @@ private struct RallyFramingSheet: View {
 
 private struct ClipRangeCropSheet: View {
     enum Purpose: Equatable {
-        case gif, serveStudy, montage
+        case exportClip, serveStudy, montage
 
         var title: String {
             switch self {
-            case .gif: "裁剪 GIF"
+            case .exportClip: "裁剪片段"
             case .serveStudy: "调整对比范围"
             case .montage: "调整成片剪点"
             }
@@ -4818,7 +4813,7 @@ private struct ClipRangeCropSheet: View {
 
         var confirmTitle: String {
             switch self {
-            case .gif: "导出 GIF…"
+            case .exportClip: "导出 GIF…"
             case .serveStudy: "应用范围"
             case .montage: "应用剪点"
             }
@@ -4828,6 +4823,7 @@ private struct ClipRangeCropSheet: View {
     let clip: ClipCropDraft
     let limits: AnalysisRange
     let purpose: Purpose
+    let exportMP4: ((ClipCropDraft) -> Void)?
     let confirm: (ClipCropDraft) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var range: AnalysisRange
@@ -4838,9 +4834,11 @@ private struct ClipRangeCropSheet: View {
     @State private var previewing = false
     @State private var player = AVPlayer()
 
-    init(clip: ClipCropDraft, limits: AnalysisRange? = nil, purpose: Purpose = .gif,
+    init(clip: ClipCropDraft, limits: AnalysisRange? = nil, purpose: Purpose = .exportClip,
+         exportMP4: ((ClipCropDraft) -> Void)? = nil,
          confirm: @escaping (ClipCropDraft) -> Void) {
         self.clip = clip
+        self.exportMP4 = exportMP4
         self.confirm = confirm
         let limits = limits ?? clip.range
         self.limits = limits
@@ -4848,7 +4846,7 @@ private struct ClipRangeCropSheet: View {
         let start = clip.range.start - limits.start
         _range = State(initialValue: AnalysisRange(start: start, end: clip.range.end - limits.start))
         _cursor = State(initialValue: start)
-        _crop = State(initialValue: FrameCrop(rect: clip.crop.rect, aspect: .free))
+        _crop = State(initialValue: purpose == .exportClip ? clip.crop : FrameCrop(rect: clip.crop.rect, aspect: .free))
     }
 
     private var span: AnalysisRange { AnalysisRange(start: 0, end: limits.duration) }
@@ -4880,9 +4878,24 @@ private struct ClipRangeCropSheet: View {
                         Spacer()
                         Button("完整画面") {
                             stopPreview()
-                            crop = FrameCrop(rect: FrameCrop.fullRect, aspect: .free)
+                            crop = purpose == .exportClip ? .full : FrameCrop(rect: FrameCrop.fullRect, aspect: .free)
                         }
-                        .disabled(crop.isFullFrame || frame == nil)
+                        .disabled(frame == nil || (crop.isFullFrame && (purpose != .exportClip || crop.aspect == .original)))
+                    }
+                    if purpose == .exportClip {
+                        HStack {
+                            Text("比例预设")
+                            Spacer()
+                            Text(gifSizeLabel).monospacedDigit()
+                        }
+                        .font(.caption).foregroundStyle(steel)
+                        Picker("画面比例", selection: Binding(get: { crop.aspect }, set: { setCropAspect($0) })) {
+                            ForEach(CropAspect.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .accessibilityLabel("画面比例")
+                        .disabled(frame == nil)
                     }
                 }
                 ZStack {
@@ -4916,18 +4929,16 @@ private struct ClipRangeCropSheet: View {
                     if previewing { stopPreview() }
                     else { previewing = true }
                 } label: {
-                    Label(previewing ? "返回裁剪" : "预览片段", systemImage: previewing ? "crop" : "play.fill")
+                    Label(previewing ? "返回裁剪" : "播放预览", systemImage: previewing ? "crop" : "play.fill")
                 }
                 .disabled(frame == nil)
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(purpose.confirmTitle) {
-                    var edited = clip
-                    edited.range = sourceRange
-                    edited.crop = crop
-                    confirm(edited)
-                    dismiss()
+                if let exportMP4 {
+                    Button("导出 MP4…") { submit(exportMP4) }
+                        .disabled(frame == nil)
                 }
+                Button(purpose.confirmTitle) { submit(confirm) }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(frame == nil)
@@ -4938,6 +4949,26 @@ private struct ClipRangeCropSheet: View {
         .task(id: frameTime) { await loadFrame(at: frameTime) }
         .task(id: previewing) { if previewing { await playPreview() } }
         .onDisappear { stopPreview() }
+    }
+
+    private var gifSizeLabel: String {
+        let limit = ClipExporter.gifSizeLimit(for: crop.aspect)
+        if crop.aspect == .original || crop.aspect == .free { return "GIF 长边最多 \(Int(limit.width)) 像素" }
+        return "GIF 最大 \(Int(limit.width)) × \(Int(limit.height))"
+    }
+
+    private func setCropAspect(_ aspect: CropAspect) {
+        guard let frame else { return }
+        stopPreview()
+        crop = crop.changingAspect(to: aspect, in: CGSize(width: frame.width, height: frame.height))
+    }
+
+    private func submit(_ action: (ClipCropDraft) -> Void) {
+        var edited = clip
+        edited.range = sourceRange
+        edited.crop = crop
+        action(edited)
+        dismiss()
     }
 
     private func step(_ number: Int, _ title: String, hint: String) -> some View {
@@ -5102,7 +5133,16 @@ private struct CropGuide: View {
         let width = min(size.width, max(start.x, end.x)) / size.width - x
         let height = min(size.height, max(start.y, end.y)) / size.height - y
         guard width >= 0.03, height >= 0.03 else { return nil }
-        return FrameCrop(rect: CGRect(x: x, y: y, width: width, height: height), aspect: .free)
+        guard let ratio = lockedRatio ?? crop.aspect.ratio(in: size) else {
+            return FrameCrop(rect: CGRect(x: x, y: y, width: width, height: height), aspect: .free)
+        }
+        let normalizedRatio = ratio * size.height / size.width
+        let fittedWidth = min(width, height * normalizedRatio)
+        let fittedHeight = fittedWidth / normalizedRatio
+        guard fittedWidth >= 0.03, fittedHeight >= 0.03 else { return nil }
+        let originX = start.x <= end.x ? x : x + width - fittedWidth
+        let originY = start.y <= end.y ? y : y + height - fittedHeight
+        return FrameCrop(rect: CGRect(x: originX, y: originY, width: fittedWidth, height: fittedHeight), aspect: crop.aspect)
     }
 
     private func drag(in size: CGSize, corner: Corner?) -> some Gesture {

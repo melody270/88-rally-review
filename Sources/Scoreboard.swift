@@ -142,6 +142,10 @@ enum ReviewStroke: String, Codable, CaseIterable {
         scene != "只记拍次" && scene != "发球违例"
     }
 
+    func selectableScenarios(won: Bool) -> [String] {
+        scenarios(won: won).filter { $0 != Self.receivePopup && $0 != Self.receiveLong }
+    }
+
     func scenarios(won: Bool) -> [String] {
         let choices: [String]
         switch self {

@@ -780,6 +780,27 @@ enum RallyDetector {
 }
 
 enum ClipExporter {
+    static func gifSizeLimit(for aspect: CropAspect) -> CGSize {
+        let maximum: CGFloat = 540
+        guard let ratio = aspect.fixedSize else { return CGSize(width: maximum, height: maximum) }
+        let multiplier = floor(maximum / max(ratio.width, ratio.height))
+        return CGSize(width: ratio.width * multiplier, height: ratio.height * multiplier)
+    }
+
+    static func exportCroppedMP4(
+        _ clip: AnalysisRange, source: URL, to destination: URL, crop: FrameCrop, turns: Int,
+        leveling: VideoLeveling = VideoLeveling(),
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws {
+        var board = Scoreboard()
+        board.sourceRegion = leveling.sourceScore
+        board.rotationQuarterTurns = turns
+        board.levelingDegrees = leveling.degrees
+        let rally = Rally(start: clip.start, end: clip.end, score: 0, impulseCount: 0)
+        try await export([rally], source: source, to: destination, scoreboard: board, crop: crop,
+                         preserveSourceScore: false, progress: progress)
+    }
+
     static func exportGIF(
         _ clip: AnalysisRange, source: URL, to destination: URL, crop: FrameCrop, turns: Int,
         leveling: VideoLeveling = VideoLeveling(),
@@ -801,7 +822,7 @@ enum ClipExporter {
             generator.videoComposition = info.geometry.rotated(turns).leveled(leveling).geometry
                 .composition(trackID: info.trackID, crop: crop, duration: info.duration)
         }
-        generator.maximumSize = CGSize(width: 540, height: 540)
+        generator.maximumSize = gifSizeLimit(for: crop.aspect)
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
 
@@ -941,6 +962,7 @@ enum ClipExporter {
         highQualityBoard: Bool = false,
         analysisCards: [CGImage] = [],
         preserveOrder: Bool = false,
+        preserveSourceScore: Bool = true,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -991,7 +1013,8 @@ enum ClipExporter {
             }
             if !framedRallies.isEmpty {
                 let framing = preserveOrder ? [orderedCuts[index].clip] : framedRallies
-                let spans = framingSpans(framing, within: range, crop: crop, sourceScore: presentation.sourceScore)
+                let sourceScore = preserveSourceScore ? presentation.sourceScore : nil
+                let spans = framingSpans(framing, within: range, crop: crop, sourceScore: sourceScore)
                 exportFraming.append(contentsOf: spans.map { span in
                     let target = CMTimeRange(start: cursor + (span.range.start - range.start), duration: span.range.duration)
                     return FramingSpan(range: target, crop: span.crop)
@@ -1022,7 +1045,7 @@ enum ClipExporter {
                                                scoreboard.leveling.degrees != 0 || !exportFraming.isEmpty)) {
             guard naturalSize.width > 0, naturalSize.height > 0 else { throw MediaError.cannotExport }
             let geometry = presentation.geometry
-            let projectCrop = crop.preservingScore(presentation.sourceScore)
+            let projectCrop = crop.preservingScore(preserveSourceScore ? presentation.sourceScore : nil)
             let rendered: AVMutableVideoComposition
             if exportFraming.isEmpty {
                 rendered = geometry.composition(trackID: videoTrack.trackID, crop: projectCrop, duration: cursor)

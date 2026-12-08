@@ -26,6 +26,11 @@ struct ClipCropDraft: Identifiable, Equatable {
     var leveling = VideoLeveling()
 }
 
+enum CroppedClipFormat: String, Sendable {
+    case gif = "GIF"
+    case mp4 = "MP4"
+}
+
 struct ScoreExportReview {
     let mode: ExportMode
     let clips: [Rally]
@@ -200,7 +205,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var calibrationRequest: UUID?
     private(set) var calibrationAction: CalibrationAction = .scorePoints
     @Published private(set) var pendingExportReview: ScoreExportReview?
-    @Published var gifClip: ClipCropDraft?
+    @Published var clipExportDraft: ClipCropDraft?
     @Published private(set) var scoringTable: TableCorners?
     @Published private(set) var matchReview: MatchReviewReceipt?
     @Published private(set) var matchReviewFinished: UUID?
@@ -258,6 +263,7 @@ final class StudioModel: ObservableObject {
     private var sourceBookmark: Data?
     private var autosaveTask: Task<Void, Never>?
     private var lastSavedProject: Data?
+    private var reasonShortcuts: [ReasonShortcutContext: [StrokeReview]] = [:]
     private var attemptedRecovery = false
     private var savedSeek: Double?
     struct RecentProject: Identifiable {
@@ -1636,6 +1642,7 @@ final class StudioModel: ObservableObject {
                 crop = .full
                 rallies = []
                 rejectedRallies = []
+                reasonShortcuts.removeAll()
                 lastAnalysisUsedVideo = nil
                 checkedOpeningRanges = []
                 analysisRanges = []
@@ -2852,7 +2859,7 @@ final class StudioModel: ObservableObject {
         func proposal(_ entry: StrokeReview, evidence: String, time: Double? = nil) -> PointReasonSuggestion? {
             guard existing.map({ $0.stroke == entry.stroke }) ?? true,
                   ReviewStroke.stages(won: won).contains(entry.stroke),
-                  entry.scenario.map(entry.stroke.scenarios(won: won).contains) ?? true else { return nil }
+                  entry.scenario.map(entry.stroke.selectableScenarios(won: won).contains) ?? true else { return nil }
             if let server {
                 let needsServe: Bool?
                 switch entry.stroke {
@@ -2978,18 +2985,37 @@ final class StudioModel: ObservableObject {
         status = "已采用 \(checked.count) 条建议，可一次撤回。"
     }
 
+    private enum ReasonShortcutContext: Hashable {
+        case stage(ReviewStroke, won: Bool, markedPlayer: MatchSide?)
+        case rally(game: Double, player: MatchSide, won: Bool, serving: Bool?)
+    }
+
+    private func fixedReasonShortcuts(for context: ReasonShortcutContext, ranked: () -> [StrokeReview]) -> [StrokeReview] {
+        var shortcuts = reasonShortcuts[context, default: []]
+        guard shortcuts.count < 2 else { return shortcuts }
+        // Fill any empty slot while leaving shortcuts the user has seen in place.
+        for reason in ranked() where !shortcuts.contains(reason) {
+            shortcuts.append(reason)
+            if shortcuts.count == 2 { break }
+        }
+        reasonShortcuts[context] = shortcuts
+        return shortcuts
+    }
+
     func commonPointReasons(for stroke: ReviewStroke, won: Bool) -> [String] {
-        let choices = stroke.scenarios(won: won)
-        let grouped = Dictionary(grouping: scoreboard.awards.compactMap { award -> String? in
-            let player = pointReasonPlayer(for: award)
-            guard !award.automatic, (award.winner == player) == won, let entry = award.strokeReviews?[player.rawValue],
-                  entry.stroke == stroke, let scene = entry.mainScenario, scene != "只记拍次",
-                  choices.contains(scene) else { return nil }
-            return scene
-        }, by: { $0 })
-        return grouped.sorted { a, b in
-            a.value.count == b.value.count ? a.key < b.key : a.value.count > b.value.count
-        }.prefix(2).map(\.key)
+        fixedReasonShortcuts(for: .stage(stroke, won: won, markedPlayer: scoreboard.markedPlayer)) {
+            let choices = stroke.selectableScenarios(won: won)
+            let grouped = Dictionary(grouping: scoreboard.awards.compactMap { award -> String? in
+                let player = pointReasonPlayer(for: award)
+                guard !award.automatic, (award.winner == player) == won, let entry = award.strokeReviews?[player.rawValue],
+                      entry.stroke == stroke, let scene = entry.mainScenario, scene != "只记拍次",
+                      choices.contains(scene) else { return nil }
+                return scene
+            }, by: { $0 })
+            return grouped.sorted { a, b in
+                a.value.count == b.value.count ? a.key < b.key : a.value.count > b.value.count
+            }.prefix(2).map { StrokeReview(stroke: stroke, scenario: $0.key) }
+        }.compactMap(\.scenario)
     }
 
     func commonPointReasonPairs(for rally: Rally, award: PointAward) -> [StrokeReview] {
@@ -3004,7 +3030,8 @@ final class StudioModel: ObservableObject {
             return clips.compactMap { clip in
                 guard clip.id != rally.id, let prior = board.award(for: clip), !prior.automatic,
                       (prior.winner == player) == won, let reason = prior.strokeReviews?[player.rawValue],
-                      reason.complete(won: won), reason.stroke != .unclear, reason.mainScenario != "只记拍次" else { return nil }
+                      reason.complete(won: won), reason.stroke != .unclear, reason.mainScenario != "只记拍次",
+                      reason.mainScenario.map(reason.stroke.selectableScenarios(won: won).contains) ?? true else { return nil }
                 if let serving {
                     let server = clip.serverOverride ?? clip.serveReceiveNote?.server ?? turns[clip.id]?.player
                     guard server.map({ $0 == player }) == serving else { return nil }
@@ -3019,11 +3046,13 @@ final class StudioModel: ObservableObject {
                     a.value.count == b.value.count ? a.key.lexicographicallyPrecedes(b.key) : a.value.count > b.value.count
                 }.prefix(2).compactMap { $0.value.first }
         }
-        let currentRecords = records(in: current)
-        let local = frequent(currentRecords)
-        if !local.isEmpty { return local }
-        let otherRecords = selectedGames.filter { $0.id != reviewGame.id }.flatMap { records(in: rallies(in: $0)) }
-        return frequent(currentRecords + otherRecords)
+        return fixedReasonShortcuts(for: .rally(game: reviewGame.id, player: player, won: won, serving: serving)) {
+            let currentRecords = records(in: current)
+            let local = frequent(currentRecords)
+            if !local.isEmpty { return local }
+            let otherRecords = selectedGames.filter { $0.id != reviewGame.id }.flatMap { records(in: rallies(in: $0)) }
+            return frequent(currentRecords + otherRecords)
+        }
     }
 
     private func reviewConfirmedRallies(table: TableCorners) {
@@ -3134,7 +3163,7 @@ final class StudioModel: ObservableObject {
     }
 
     func reviewStroke(_ stroke: ReviewStroke, scenario: String? = nil, position: ReviewStroke.CourtPosition? = nil,
-                      serveNote: ServeReceiveNote? = nil, for rally: Rally) {
+                      for rally: Rally) {
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }) else { return }
         let rally = rallies[index]
         guard rally.isBoundaryConfirmed, let award = scoreboard.award(for: rally), !award.automatic else { return }
@@ -3148,7 +3177,6 @@ final class StudioModel: ObservableObject {
         let entry = StrokeReview(stroke: stroke, scenario: scenario, position: position)
         recordEdit {
             scoreboard.setStrokeReview(entry, for: rally.id, player: player)
-            if let serveNote { rallies[index].serveReceiveNote = serveNote.hasDetails || serveNote.server != nil ? serveNote : nil }
         }
         if wasPending, entry.complete(won: won) { advanceIfReviewed(rally) }
     }
@@ -3743,39 +3771,43 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    var canExportSelectedGIF: Bool {
-        selection.map(canDraftGIF) == true
+    var canCropSelectedClip: Bool {
+        selection.map(canCropClip) == true
     }
 
-    func requestSelectedGIF() {
-        if let selection { draftGIF(from: selection) }
+    func cropSelectedClip() {
+        if let selection { cropClip(from: selection) }
     }
 
-    func canDraftGIF(_ rally: Rally) -> Bool {
-        showingEditor && playbackReady && operation == nil && gifClip == nil &&
+    func canCropClip(_ rally: Rally) -> Bool {
+        showingEditor && playbackReady && operation == nil && clipExportDraft == nil &&
             !rally.excludedAsDuplicate && rally.end > rally.start
     }
 
-    func draftGIF(from rally: Rally) {
-        guard canDraftGIF(rally), let source else { return }
+    func cropClip(from rally: Rally) {
+        guard canCropClip(rally), let source else { return }
         pausePlayback()
         let framing = crop.framed(rally.framing, preserving: leveledSourceScore)
-        gifClip = ClipCropDraft(id: rally.id, source: source, turns: scoreboard.turns,
-                          range: AnalysisRange(start: rally.start, end: rally.end), crop: framing,
-                          leveling: scoreboard.leveling)
+        clipExportDraft = ClipCropDraft(id: rally.id, source: source, turns: scoreboard.turns,
+                                       range: AnalysisRange(start: rally.start, end: rally.end), crop: framing,
+                                       leveling: scoreboard.leveling)
     }
 
-    func saveGIF(_ clip: ClipCropDraft) {
+    func saveCroppedClip(_ clip: ClipCropDraft, as format: CroppedClipFormat) {
         guard source == clip.source, operation == nil, clip.range.duration > 0,
               FrameCrop.valid(clip.crop.rect) else { return }
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.gif]
-        panel.nameFieldStringValue = clip.source.deletingPathExtension().lastPathComponent + "-片段.gif"
-        panel.prompt = "保存 GIF"
+        panel.allowedContentTypes = [format == .gif ? .gif : .mpeg4Movie]
+        panel.nameFieldStringValue = clip.source.deletingPathExtension().lastPathComponent + "-片段." + format.rawValue.lowercased()
+        panel.prompt = "保存 " + format.rawValue
+        let projectID = currentProjectHistoryID
         panel.canCreateDirectories = true
         panel.begin { [weak self] response in
             guard response == .OK, let destination = panel.url else { return }
-            Task { @MainActor in self?.exportGIF(clip, to: destination) }
+            Task { @MainActor in
+                guard let self, self.currentProjectHistoryID == projectID else { return }
+                self.exportCroppedClip(clip, as: format, to: destination)
+            }
         }
     }
 
@@ -3834,7 +3866,7 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private func exportGIF(_ clip: ClipCropDraft, to destination: URL) {
+    private func exportCroppedClip(_ clip: ClipCropDraft, as format: CroppedClipFormat, to destination: URL) {
         guard let source, source == clip.source, operation == nil else { return }
         guard destination.standardizedFileURL.resolvingSymlinksInPath() !=
                 source.standardizedFileURL.resolvingSymlinksInPath() else {
@@ -3842,15 +3874,22 @@ final class StudioModel: ObservableObject {
             return
         }
         pausePlayback()
-        operation = "导出 GIF"
+        operation = "导出 " + format.rawValue
         progress = 0
         status = ""
         exportedFile = nil
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                try await ClipExporter.exportGIF(clip.range, source: source, to: destination, crop: clip.crop,
-                                                 turns: clip.turns, leveling: clip.leveling) { [weak self] fraction in
+                let progress: @Sendable (Double) async -> Void = { [weak self] fraction in
                     await self?.setProgress(fraction)
+                }
+                switch format {
+                case .gif:
+                    try await ClipExporter.exportGIF(clip.range, source: source, to: destination, crop: clip.crop,
+                                                     turns: clip.turns, leveling: clip.leveling, progress: progress)
+                case .mp4:
+                    try await ClipExporter.exportCroppedMP4(clip.range, source: source, to: destination, crop: clip.crop,
+                                                            turns: clip.turns, leveling: clip.leveling, progress: progress)
                 }
                 await self?.finishExport(destination)
             } catch { await self?.endOperation(error) }
@@ -3950,7 +3989,8 @@ final class StudioModel: ObservableObject {
         guard source != nil, seconds.isFinite else { return }
         if finishPreviewIfReached(clock) { return }
         position = boundedSourceTime(seconds)
-        if isPlaying && (previewEnd == nil || continuingThroughRanges) && showingEditor && editorPane != .scope,
+        if player.rate > 0, previewRequest == nil, (previewEnd == nil || continuingThroughRanges),
+           showingEditor, editorPane != .scope,
            let clip = rally(at: position), clip.id != selectedID {
             selectedID = clip.id
             reviewGameStart = scoreboard.gameID(at: clip.pointTime)
