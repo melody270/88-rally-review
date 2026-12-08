@@ -1203,7 +1203,11 @@ private struct StudioView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("标记分局").font(.title3.weight(.semibold))
             let games = Array(model.selectedGames.enumerated())
-            gameStep(1,"选赛制")
+            gameStep(1,"填选手姓名")
+            PlayerNamesEditor(model: model)
+                .disabled(model.operation != nil)
+            Divider()
+            gameStep(2,"选赛制")
             Picker("赛制", selection: Binding(
                 get: { model.scoreboard.format }, set: { model.setMatchFormat($0) }
             )) {
@@ -1212,13 +1216,13 @@ private struct StudioView: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             Divider()
-            gameStep(2,"划分比赛局次")
+            gameStep(3,"划分比赛局次")
             Text(model.scoreboard.format == .singleGame
-                 ? "单局比赛可以直接进入第 3 步。"
+                 ? "单局比赛直接确认首发。"
                  : "第 1 局从所选片段开头开始。后面的局用左侧时间轴来分。")
                 .font(.caption).foregroundStyle(.secondary)
             Divider()
-            gameStep(3,"确认每局首发")
+            gameStep(4,"确认每局首发")
             ScrollView {
                 VStack(spacing: 7) {
                     ForEach(games, id: \.element.id) { index, game in
@@ -1226,7 +1230,6 @@ private struct StudioView: View {
                     }
                 }
             }
-            gameStep(4,"确认分局并继续")
             Button { model.enterEditor() } label: {
                 Label("确认 \(games.count) 局，进入剪辑",systemImage:"arrow.right")
                     .font(.callout.bold()).padding(8).frame(maxWidth:.infinity)
@@ -5790,10 +5793,41 @@ private struct TrimTimeline: View {
     }
 }
 
-private struct ScoreboardPane: View {
+private struct PlayerNamesEditor: View {
     @ObservedObject var model: StudioModel
     @State private var leftName = ""
     @State private var rightName = ""
+
+    var body: some View {
+        HStack(spacing: 6) {
+            TextField("选手 A", text: $leftName)
+                .accessibilityLabel("选手 A 姓名")
+            TextField("选手 B", text: $rightName)
+                .accessibilityLabel("选手 B 姓名")
+            Button("保存姓名", action: saveNames)
+                .fixedSize()
+                .disabled(leftName == model.scoreboard.leftName && rightName == model.scoreboard.rightName)
+        }
+        .controlSize(.small)
+        .onSubmit(saveNames)
+        .onAppear(perform: syncNames)
+        .onChange(of: model.scoreboard.leftName) { _, _ in syncNames() }
+        .onChange(of: model.scoreboard.rightName) { _, _ in syncNames() }
+    }
+
+    private func syncNames() {
+        leftName = model.scoreboard.leftName
+        rightName = model.scoreboard.rightName
+    }
+
+    private func saveNames() {
+        model.setScoreboardNames(left: leftName, right: rightName)
+        syncNames()
+    }
+}
+
+private struct ScoreboardPane: View {
+    @ObservedObject var model: StudioModel
     @State private var openingLeft = 0
     @State private var openingRight = 0
     @State private var openingLeftGames = 0
@@ -5809,15 +5843,17 @@ private struct ScoreboardPane: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .modifier(PanelStyle())
         .disabled(model.operation != nil)
-        .onAppear { syncNames(); syncOpeningScore() }
-        .onChange(of: model.scoreboard.leftName) { _, _ in syncNames() }
-        .onChange(of: model.scoreboard.rightName) { _, _ in syncNames() }
+        .onAppear(perform: syncOpeningScore)
         .onChange(of: model.scoreboard.openingScore) { _, _ in syncOpeningScore() }
     }
 
     private func scorePanel(score: MatchScore, format: MatchFormat, manualScores: [ScoreCue]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 11) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("选手姓名").font(.callout.bold())
+                    PlayerNamesEditor(model: model)
+                }
                 if model.scoreboard.sourceRegion != nil { Text("使用原片比分 · 导出保留原画面记分牌").font(.caption) }
                 Toggle("在预览和成片中显示记分牌", isOn: Binding(
                     get: { model.scoreboard.enabled }, set: { model.showScoreboard($0) }
@@ -5876,16 +5912,6 @@ private struct ScoreboardPane: View {
                 }
                 .disabled(model.rallies.isEmpty)
                 .help("适合固定机位，整张球台和白球清晰可见。")
-                HStack {
-                    TextField("左方选手", text: $leftName)
-                        .accessibilityLabel("左方选手姓名")
-                    TextField("右方选手", text: $rightName)
-                        .accessibilityLabel("右方选手姓名")
-                }
-                .onSubmit(applyNames)
-                Button("应用姓名", action: applyNames)
-                    .controlSize(.small)
-                    .disabled(leftName == model.scoreboard.leftName && rightName == model.scoreboard.rightName)
                 DisclosureGroup("起始比分") {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("如果从比赛中途开始剪，把这段开打前的比分填在这里。")
@@ -6026,16 +6052,6 @@ private struct ScoreboardPane: View {
                 .disabled(score.matchWinner(in: format) != nil || points == 999)
                 .accessibilityLabel("\(name)加一分")
         }
-    }
-
-    private func syncNames() {
-        leftName = model.scoreboard.leftName
-        rightName = model.scoreboard.rightName
-    }
-
-    private func applyNames() {
-        model.setScoreboardNames(left: leftName, right: rightName)
-        syncNames()
     }
 
     private func syncOpeningScore() {
