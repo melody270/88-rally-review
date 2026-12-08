@@ -272,17 +272,23 @@ enum CropAspect: String, CaseIterable, Codable, Sendable {
     case original = "原比例"
     case free = "自由"
     case landscape = "16:9"
+    case fourThree = "4:3"
     case portrait = "9:16"
     case square = "1:1"
 
-    func ratio(in source: CGSize) -> CGFloat? {
+    fileprivate var fixedSize: CGSize? {
         switch self {
-        case .original: source.width / source.height
-        case .free: nil
-        case .landscape: 16.0 / 9.0
-        case .portrait: 9.0 / 16.0
-        case .square: 1
+        case .original, .free: nil
+        case .landscape: CGSize(width: 16, height: 9)
+        case .fourThree: CGSize(width: 4, height: 3)
+        case .portrait: CGSize(width: 9, height: 16)
+        case .square: CGSize(width: 1, height: 1)
         }
+    }
+
+    func ratio(in source: CGSize) -> CGFloat? {
+        if self == .original { return source.width / source.height }
+        return fixedSize.map { $0.width / $0.height }
     }
 }
 
@@ -314,10 +320,6 @@ struct FrameCrop: Equatable, Codable, Sendable {
                          y: min(1 - height, max(0, framing.midY - height / 2)), width: width, height: height)
         if let region, !box.contains(region.rect) { return base }
         return Self(rect: box, aspect: base.aspect)
-    }
-
-    var widestForAspect: Self {
-        framed(Self.fullRect, preserving: nil)
     }
 
     func changingAspect(to aspect: CropAspect, in source: CGSize) -> Self {
@@ -403,11 +405,19 @@ struct VideoGeometry: Sendable {
 
     func renderSize(for crop: FrameCrop) -> CGSize {
         let size = uprightBounds.size
+        let width = size.width * crop.rect.width
+        let height = size.height * crop.rect.height
+        if let ratio = crop.aspect.fixedSize {
+            // Each dimension must be even for the video encoder. Use the same
+            // integer multiplier for both so locked proportions stay exact.
+            let steps = floor(min(width / ratio.width, height / ratio.height) / 2 + 0.000001)
+            if steps >= 1 { return CGSize(width: ratio.width * 2 * steps, height: ratio.height * 2 * steps) }
+        }
         if crop.isFullFrame {
             return CGSize(width: ceil(size.width / 2) * 2, height: ceil(size.height / 2) * 2)
         }
-        return CGSize(width: max(2, floor(size.width * crop.rect.width / 2 + 0.000001) * 2),
-                      height: max(2, floor(size.height * crop.rect.height / 2 + 0.000001) * 2))
+        return CGSize(width: max(2, floor(width / 2 + 0.000001) * 2),
+                      height: max(2, floor(height / 2 + 0.000001) * 2))
     }
 
     func composition(trackID: CMPersistentTrackID, crop: FrameCrop, duration: CMTime) -> AVMutableVideoComposition {
@@ -991,9 +1001,9 @@ enum ClipExporter {
             let projectCrop = crop.preservingScore(presentation.sourceScore)
             let rendered: AVMutableVideoComposition
             if exportFraming.isEmpty {
-                rendered = geometry.composition(trackID: videoTrack.trackID, crop: highQualityBoard ? .full : projectCrop, duration: cursor)
+                rendered = geometry.composition(trackID: videoTrack.trackID, crop: projectCrop, duration: cursor)
             } else {
-                let output = geometry.renderSize(for: highQualityBoard ? projectCrop.widestForAspect : projectCrop)
+                let output = geometry.renderSize(for: projectCrop)
                 rendered = geometry.composition(trackID: videoTrack.trackID, renderSize: output, spans: exportFraming)
             }
             if scoreboard.enabled || highQualityBoard {

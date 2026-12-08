@@ -854,7 +854,7 @@ enum ScoreboardRendering {
         for (index, analysisCard) in analysisCards.enumerated() {
             let card = CALayer()
             card.frame = overlay.bounds
-            card.backgroundColor = CGColor(gray: 1, alpha: 1)
+            card.backgroundColor = CGColor(red: 0.06, green: 0.15, blue: 0.25, alpha: 1)
             card.contents = analysisCard
             card.contentsGravity = .resizeAspect
             card.opacity = 0

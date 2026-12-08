@@ -255,6 +255,17 @@ struct MediaSmoke {
         let croppedAudio = try await trackCount(cropped, type: .audio)
         try check(abs(croppedDuration - 7) < 0.1 && croppedAudio == 1, "crop keeps the cut duration and audio")
 
+        let shareCrop = FrameCrop.full.changingAspect(to: .fourThree,
+            in: CGSize(width: sourceFrame.width, height: sourceFrame.height))
+        let shareOutput = directory.appendingPathComponent("four-three-match-report.mp4")
+        try await ClipExporter.export([cuts[0]], source: source, to: shareOutput, scoreboard: board,
+                                      crop: shareCrop, highQualityBoard: true, analysisCards: [sourceFrame]) { _ in }
+        let shareAsset = AVURLAsset(url: shareOutput)
+        let sharePlay = try await frame(shareAsset, at: 0.5)
+        let shareReport = try await frame(shareAsset, at: cuts[0].duration + 1)
+        try check(sharePlay.width * 3 == sharePlay.height * 4 && shareReport.width == sharePlay.width &&
+                  shareReport.height == sharePlay.height, "HEVC footage and analysis cards keep the selected 4:3 crop")
+
         let rotatedSource = try await frame(AVURLAsset(url: portrait), at: 1)
         let rotatedRegion = CGRect(x: 32, y: 48, width: 144, height: 144)
         let portraitCrop = FrameCrop(rect: CGRect(
