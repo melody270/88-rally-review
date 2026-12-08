@@ -140,6 +140,7 @@ private struct StudioView: View {
     @State private var showingCalibration = false
     @State private var showingGameAudit = false
     @State private var showingPointReasons = false
+    @State private var showingMatchReview = false
     @State private var coverageReview: CoverageReviewSession?
     @State private var choosingSourceScore = false
     @State private var showingSteps = false
@@ -229,7 +230,7 @@ private struct StudioView: View {
         }
         .background(canvas)
         .background(StudioKeyboard { key in
-            guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingClipSettings, !showingDetectionSettings, !importer,
+            guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingMatchReview, !showingClipSettings, !showingDetectionSettings, !importer,
                   framingRally == nil, model.gifClip == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
                   projectRename == nil, montageRequest == nil, !confirmReanalysis, model.errorMessage == nil,
                   model.pendingScoreExport == nil, model.operation == nil else { return false }
@@ -245,6 +246,29 @@ private struct StudioView: View {
         })
         .contentShape(Rectangle())
         .tint(accent)
+        .onChange(of: model.matchReviewFinished) { _, value in
+            if value != nil { showingMatchReview = true }
+        }
+        .sheet(isPresented: $showingMatchReview) {
+            MatchReviewPanel(model: model, reviewCuts: { report in
+                showingMatchReview = false
+                selectedRallyFilter = .highlight(.all)
+                model.editorPane = .rallies
+                model.showReviewGame(report.game.id)
+                if !report.findings.isEmpty {
+                    coverageReview = CoverageReviewSession(game: report.game, findings: report.findings)
+                } else if let first = report.pendingCuts.first {
+                    model.select(first)
+                }
+            }, reviewPoints: { report in
+                guard let clip = report.pendingPoints.first else { return }
+                showingMatchReview = false
+                selectedRallyFilter = .highlight(.all)
+                coverageReview = nil
+                model.editorPane = .rallies
+                model.select(clip)
+            }, close: { showingMatchReview = false })
+        }
         .onChange(of: model.currentProjectHistoryID) { coverageReview = nil }
         .onChange(of: model.page) { if !model.showingEditor { coverageReview = nil } }
         .fileImporter(isPresented: $importer, allowedContentTypes: [.movie]) { result in
@@ -461,11 +485,26 @@ private struct StudioView: View {
                     .fixedSize()
                     .disabled(model.operation != nil || model.rangeStart != nil)
                 } else {
-                    Button { startClipping() } label: {
-                        Label("开始自动剪辑", systemImage: "waveform")
+                    HStack(spacing: 4) {
+                        Button { model.requestMatchReview() } label: {
+                            Label("一键复盘", systemImage: "viewfinder")
+                        }
+                        .disabled(!model.canRunMatchReview)
+                        .help("按已选范围和分局，查回合、核对比分")
+                        Menu {
+                            Button("开始自动剪辑…") { startClipping() }
+                                .disabled(model.rangeStart != nil)
+                            if model.matchReview != nil {
+                                Button("查看复盘结果") { showingMatchReview = true }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle").accessibilityLabel("复盘操作")
+                        }
+                        .menuIndicator(.hidden)
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .disabled(model.operation != nil)
                     }
-                    .disabled(model.operation != nil || model.rangeStart != nil)
-                    .help("分析当前选择的录像范围")
                 }
                 Menu {
                     if let clip = model.selection, !clip.excludedAsDuplicate {
@@ -2498,7 +2537,7 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation == "导出 GIF" || operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == "快速筛选精彩片段" || operation == "预扫整段录像"
+        operation.hasPrefix("一键复盘") || operation == "导出 GIF" || operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == "快速筛选精彩片段" || operation == "预扫整段录像"
     }
 
     private var footer: some View {
@@ -3910,6 +3949,87 @@ private struct RallyNonPointOptions: View {
             Divider()
             Button("恢复计分", action: restore)
         }
+    }
+}
+
+private struct MatchReviewPanel: View {
+    @ObservedObject var model: StudioModel
+    let reviewCuts: (MatchReviewGame) -> Void
+    let reviewPoints: (MatchReviewGame) -> Void
+    let close: () -> Void
+
+    var body: some View {
+        let reports = model.matchReviewGames()
+        let agreed = reports.flatMap(\.agreed)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("复盘结果").font(.title3.weight(.semibold))
+                Spacer()
+                Button("完成", action: close).keyboardShortcut(.cancelAction)
+            }
+            if reports.isEmpty {
+                ContentUnavailableView("暂无可用复盘结果", systemImage: "viewfinder", description: Text("选好比赛片段后，点「一键复盘」。"))
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(reports) { report in gameCard(report) }
+                    }
+                }
+                .frame(maxHeight: 390)
+                if model.matchReview?.sourceScoreFailed == true {
+                    Label("原片比分读取失败，已保留画面建议。", systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(amberInk)
+                } else if model.matchReview?.usedSourceScore == false {
+                    Text("本次按画面核对，得分建议可在回合里确认。").font(.caption).foregroundStyle(steel)
+                }
+                if !agreed.isEmpty {
+                    HStack {
+                        Text("已确认剪点，且画面与原片比分一致").font(.caption).foregroundStyle(steel)
+                        Spacer(minLength: 4)
+                        Button("采用 \(agreed.count) 条一致判分") { model.confirmMatchReviewScores(agreed) }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 500)
+    }
+
+    private func gameCard(_ report: MatchReviewGame) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("第 \(model.selectedGameNumber(at: report.game.start)) 局").font(.subheadline.weight(.semibold)).foregroundStyle(accent)
+                Text("\(report.candidates) 个回合候选").font(.caption).foregroundStyle(steel)
+                Spacer(minLength: 4)
+                Text("已确认比分 \(report.checkedScore.left):\(report.checkedScore.right)").font(.caption.monospacedDigit())
+            }
+            if let expected = report.game.expected, expected != report.checkedScore {
+                let label = "现场局末 \(expected.left):\(expected.right) · 与已确认比分有差异"
+                Label(label, systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(amberInk)
+            }
+            if !report.conflicts.isEmpty || report.serviceConflicts > 0 {
+                HStack(spacing: 8) {
+                    if !report.conflicts.isEmpty { Text("画面与比分冲突 \(report.conflicts.count)") }
+                    if report.serviceConflicts > 0 { Text("发球轮次异常 \(report.serviceConflicts)") }
+                }.font(.caption).foregroundStyle(amberInk)
+            }
+            HStack(spacing: 6) {
+                if report.unconfirmedCuts > 0 || !report.findings.isEmpty {
+                    let label = report.findings.isEmpty
+                        ? "看待确认剪点 \(report.unconfirmedCuts)" : "看剪点疑点 \(report.findings.count)"
+                    Button { reviewCuts(report) } label: { Label(label, systemImage: "scissors") }
+                }
+                if !report.pendingPoints.isEmpty {
+                    Button { reviewPoints(report) } label: {
+                        Label("核对判分 \(report.pendingPoints.count)", systemImage: "checkmark.circle")
+                    }
+                }
+                if report.candidates == 0 { Text("待回看所选录像").font(.caption).foregroundStyle(steel) }
+            }.controlSize(.small)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(canvas, in: RoundedRectangle(cornerRadius: 6))
     }
 }
 
@@ -5797,6 +5917,7 @@ private struct TableCalibrationSheet: View {
         case .reviewRallies: "生成复盘建议"
         case .reviewCoverage: "开始补查本局"
         case .indexHighlights: "预扫整段录像"
+        case .matchReview: "开始一键复盘"
         }
     }
 }

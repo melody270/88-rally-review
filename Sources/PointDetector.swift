@@ -611,6 +611,7 @@ enum PointDetector {
                 }
             }
             let restart = suspectedRestart(in: rally, signals: signals, movement: video.exchangeMotion)
+            let serves = Set(signals.filter { $0.kind == .serve && $0.time <= rally.start + 3.3 }.compactMap(\.fromSide))
             var ending = restart == nil ? rallyEnding(in: video.traces, table: layout, rally: rally, signals: signals) : nil
             if refinePointReasons, restart == nil, ending?.strokes == nil, max(size.width, size.height) > 840 {
                 let start = max(rally.start, rally.pointTime - 2.65)
@@ -637,7 +638,7 @@ enum PointDetector {
             results[rally.id] = RallyReviewSuggestion(exchange: exchange, finish: finish?.time,
                                                        winnerEnd: finish?.winner, lastCrossing: stroke,
                                                        restart: restart, fastPasses: fastPasses, deepReturn: deepReturn,
-                                                       ending: ending)
+                                                       ending: ending, observedServer: serves.count == 1 ? serves.first : nil)
             completed += rally.duration
             await progress(completed / total)
         }
@@ -778,6 +779,7 @@ enum PointDetector {
         rallyGap: Double = RallyDetector.defaultRallyGap,
         visualStarts: Bool = false,
         checkingShortRallies: Bool = false,
+        addIsolatedExchanges: Bool = false,
         turns: Int = 0,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
@@ -879,7 +881,18 @@ enum PointDetector {
                 }
                 let short = shortRallyCandidates(in: scope, opening: opening, signals: signals, movement: movement,
                                                  impacts: Array(localImpacts), existing: visible)
-                result += visible + short
+                visible += short
+                if addIsolatedExchanges,
+                   let isolated = recoverExchanges(in: scope, movement: exchangeMotion, signals: signals,
+                                                   impacts: Array(localImpacts), detected: [],
+                                                   keepShortEvidence: true, isolatedOnly: true) {
+                    for clip in isolated where !visible.contains(where: {
+                        min($0.end, clip.end) - max($0.start, clip.start) > 0.18
+                    }) {
+                        visible.append(clip)
+                    }
+                }
+                result += visible
             } else {
                 result += accepted
             }
@@ -941,8 +954,8 @@ enum PointDetector {
 
     private static func recoverExchanges(in scope: AnalysisRange, movement: [PlayerMotion],
                                          signals: [RallySignal], impacts: [Double], detected: [Rally],
-                                         keepShortEvidence: Bool = false) -> [Rally]? {
-        guard scope.duration >= 24, movement.count > Int(scope.duration * 8) else { return nil }
+                                         keepShortEvidence: Bool = false, isolatedOnly: Bool = false) -> [Rally]? {
+        guard scope.duration >= (isolatedOnly ? 3 : 24), movement.count > Int(scope.duration * 8) else { return nil }
         let directional = signals.filter { $0.kind == .crossing }.sorted { $0.time < $1.time }
         let crossings = distinctTimes(directional, kind: .crossing, separation: 0.16)
         let windows = exchangeWindows(movement: movement, near: 0.080, far: 0.072, minimum: 1.7)
@@ -1006,7 +1019,7 @@ enum PointDetector {
         supported.sort { $0.start < $1.start }
         // Keep the existing trajectory path when the camera does not show a
         // recurring two-player exchange pattern in this portion of the video.
-        guard supported.count >= max(4, detected.count / 2) else { return nil }
+        guard supported.count >= (isolatedOnly ? 1 : max(4, detected.count / 2)) else { return nil }
         let precise = detected.filter(\.visualVerified)
         let starts = supported.enumerated().map { i, window in
             let previousEnd = i > 0 ? supported[i - 1].end + 0.15 : scope.start
@@ -1037,6 +1050,13 @@ enum PointDetector {
             }
             let hits = impacts[impacts.firstIndex(atOrAfter: start, by: \.self)...].prefix { $0 <= finish }
             let passCount = evidence.passes.count
+            if isolatedOnly {
+                let directions = Set(directional.compactMap { crossing in
+                    window.start - 0.14 <= crossing.time && crossing.time <= finish + 0.14 ? crossing.fromSide : nil
+                })
+                guard directions.count == 2,
+                      passCount >= 3 || (passCount >= 2 && evidence.hits.count >= 2) else { continue }
+            }
             let longExchange = finish - window.start >= 4.5 && passCount >= 3
             let shortTwoWay = keepShortEvidence && passCount >= 2 && finish - window.start <= 3.5 &&
                 Set(directional.compactMap { crossing in

@@ -446,7 +446,8 @@ struct Scoreboard: Equatable, Codable, Sendable {
             let total = score.left + score.right
             let reversed = (score.left >= 10 && score.right >= 10 ? total - 20 : total / 2) % 2 == 1
             let swapped = swapsEnds(at: rally.start, score: score)
-            let direct = rally.serverOverride ?? rally.observedServeSide.map { swapped ? $0.opposite : $0 }
+            let observed = rally.observedServeSide ?? rally.reviewSuggestion?.observedServer
+            let direct = rally.serverOverride ?? observed.map { swapped ? $0.opposite : $0 }
             if let opener = markedOpener, reliableCount {
                 let expected = reversed ? opener.opposite : opener
                 turns[rally.id] = ServiceTurn(player: rally.serverOverride ?? expected,

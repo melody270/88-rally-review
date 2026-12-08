@@ -109,7 +109,7 @@ struct TechniqueMontageCandidate: Identifiable {
 }
 
 enum CalibrationAction {
-    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies, reviewCoverage, indexHighlights
+    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies, reviewCoverage, indexHighlights, matchReview
 }
 
 enum StudioPage: Int, CaseIterable, Codable {
@@ -198,6 +198,8 @@ final class StudioModel: ObservableObject {
     @Published private(set) var pendingExportReview: ScoreExportReview?
     @Published var gifClip: ClipCropDraft?
     @Published private(set) var scoringTable: TableCorners?
+    @Published private(set) var matchReview: MatchReviewReceipt?
+    @Published private(set) var matchReviewFinished: UUID?
     @Published var selectedID: UUID?
     @Published private(set) var reviewGameStart: Double = 0
     @Published var timelineWindow: AnalysisRange?
@@ -1227,6 +1229,147 @@ final class StudioModel: ObservableObject {
         endOperation()
     }
 
+    var canRunMatchReview: Bool {
+        showingEditor && clipMode == .allRallies && playbackReady && operation == nil && rangeStart == nil
+    }
+
+    func requestMatchReview() {
+        guard canRunMatchReview, let source, source.isFileURL else { return }
+        if let scoringTable {
+            runMatchReview(table: scoringTable)
+        } else if let table = matchingOpeningCalibration() {
+            scoringTable = table
+            runMatchReview(table: table)
+        } else {
+            pausePlayback()
+            if let first = detectionRanges().first,
+               !detectionRanges().contains(where: { $0.start <= position && position < $0.end }) {
+                seek(to: min(first.start + 2, first.end - 0.05))
+            }
+            calibrationAction = .matchReview
+            calibrationRequest = UUID()
+        }
+    }
+
+    private func runMatchReview(table: TableCorners) {
+        guard canRunMatchReview, let source, table.layout != nil else { return }
+        let ranges = detectionRanges(leadIn: 0.85)
+        guard !ranges.isEmpty else { return }
+        let games = selectedGames
+        let excluded = rejectedRallies.map { old in
+            MatchVideoReview.RejectedRally(range: AnalysisRange(start: old.start, end: old.end), point: old.point)
+        }
+        let plan = MatchVideoReview.Plan(source: source, duration: duration, table: table, ranges: ranges,
+                                        gaps: games.flatMap(coverageScanRanges), board: scoreboard, existing: rallies,
+                                        sensitivity: sensitivity, rallyGap: rallyGap, rejected: excluded)
+        pausePlayback()
+        operation = "一键复盘 · 检查回合和开局"
+        progress = 0
+        status = ""
+        job = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let result = try await MatchVideoReview.run(plan) { [weak self] phase, fraction in
+                    await self?.setMatchReviewProgress(phase: phase, fraction: fraction)
+                }
+                try Task.checkCancellation()
+                await self?.finishMatchReview(result, games: games.map(\.id), ranges: plan.ranges,
+                                              usedSourceScore: plan.board.sourceRegion != nil)
+            } catch { await self?.endOperation(error) }
+        }
+    }
+
+    private func setMatchReviewProgress(phase: String, fraction: Double) {
+        let phaseTitle = "一键复盘 · " + phase
+        if operation != phaseTitle { operation = phaseTitle }
+        setProgress(max(progress, fraction))
+    }
+
+    private func finishMatchReview(_ result: MatchVideoReview.Result, games: [Double], ranges: [AnalysisRange], usedSourceScore: Bool) {
+        recordEdit {
+            var clips = (rallies + result.candidates).sorted { $0.start < $1.start }
+            for index in clips.indices {
+                let clip = clips[index]
+                guard var review = result.reviews[clip.id] else { continue }
+                if let ending = review.ending {
+                    if let visual = review.winnerEnd, visual != ending.winner { review.winnerEnd = nil }
+                    else { review.winnerEnd = ending.winner }
+                }
+                let previous = clip.reviewSuggestion
+                review.shortRally = previous?.shortRally
+                review.reactionStrength = previous?.reactionStrength
+                clips[index].reviewSuggestion = review
+            }
+            rallies = clips
+            if selection == nil { selectedID = rallies.first?.id }
+            matchReview = MatchReviewReceipt(games: games, added: result.candidates.map(\.id),
+                                             usedSourceScore: usedSourceScore, sourceScoreFailed: result.sourceScoreFailed,
+                                             ranges: ranges, checked: result.reviews.keys.sorted { $0.uuidString < $1.uuidString })
+            editorPane = .rallies
+        }
+        status = "一键复盘完成 · \(games.count) 局 · 新发现 \(result.candidates.count) 段候选"
+        endOperation()
+        matchReviewFinished = UUID()
+        scheduleRecovery()
+    }
+
+    func matchPointEvidence(for rally: Rally) -> MatchPointEvidence {
+        let source = scoreboard.sourceRegion == nil ? nil : rally.reviewSuggestion?.sourceWinner
+        return MatchPointEvidence(visual: visualWinnerSuggestion(for: rally), source: source)
+    }
+
+    func matchReviewGames() -> [MatchReviewGame] {
+        guard let receipt = matchReview else { return [] }
+        let checked = receipt.checked.map(Set.init)
+        return selectedGames.filter { receipt.games.contains($0.id) }.map { game in
+            let selected = selectedSpans(for: game)
+            let recorded = receipt.ranges ?? selected
+            let clips = rallies(in: game).filter { clip in
+                !clip.excludedAsDuplicate && !scoreboard.isNonPoint(clip) &&
+                    selected.contains { $0.start <= clip.pointTime && clip.pointTime < $0.end } &&
+                    recorded.contains { $0.start <= clip.pointTime && clip.pointTime < $0.end }
+            }
+            let clipIDs = Set(clips.map(\.id))
+            let audit = audit(for: game)
+            let findings = coverageFindings(for: game, audit: audit).filter { finding in
+                if let id = finding.rally { return clipIDs.contains(id) }
+                return selected.contains { $0.start <= finding.range.start && finding.range.end <= $0.end } &&
+                    recorded.contains { $0.start <= finding.range.start && finding.range.end <= $0.end }
+            }
+            let turns = scoreboard.serviceTurns(in: rallies(in: game))
+            let exclusions = Set(audit.duplicates.map(\.id) + audit.crossingBoundary.map(\.id))
+            let pending = clips.filter { scoreboard.award(for: $0)?.automatic != false }
+            let agreed = pending.filter {
+                guard $0.isBoundaryConfirmed, !exclusions.contains($0.id),
+                      checked?.contains($0.id) != false,
+                      turns[$0.id]?.conflictsWithOpeningOrder != true,
+                      case .agreed = matchPointEvidence(for: $0) else { return false }
+                return true
+            }
+            let conflicts = pending.filter { matchPointEvidence(for: $0) == .conflict }
+            let prioritized = conflicts + pending.filter { matchPointEvidence(for: $0) != .conflict }
+            let pendingCuts = clips.filter { !$0.isBoundaryConfirmed }
+            return MatchReviewGame(game: game, candidates: clips.count, pendingCuts: pendingCuts,
+                                   findings: findings, pendingPoints: prioritized, agreed: agreed, conflicts: conflicts,
+                                   checkedScore: audit.confirmed, serviceConflicts: clips.count { turns[$0.id]?.conflictsWithOpeningOrder == true })
+        }
+    }
+
+    func confirmMatchReviewScores(_ clips: [Rally]) {
+        guard operation == nil, !clips.isEmpty else { return }
+        let requested = Set(clips.map(\.id))
+        let eligible = matchReviewGames().flatMap(\.agreed).filter { requested.contains($0.id) }
+        var applied = 0
+        recordEdit {
+            for clip in eligible {
+                guard scoreboard.award(for: clip)?.automatic != false,
+                      case .agreed(let winner) = matchPointEvidence(for: clip) else { continue }
+                scoreboard.setWinner(winner, for: clip, automatic: false)
+                applied += 1
+            }
+        }
+        status = applied == 0 ? "暂时没有可采用的双证据判分。" : "已采用 \(applied) 条一致判分，可一次撤回。"
+    }
+
     @Published var importMode: ClipMode?
     @Published var videoAwaitingMode: URL?
 
@@ -1283,6 +1426,8 @@ final class StudioModel: ObservableObject {
                 calibrationRequest = nil
                 pendingExportReview = nil
                 scoringTable = nil
+                matchReview = nil
+                matchReviewFinished = nil
                 reactionSeconds = Rally.defaultReactionSeconds
                 useVideoForRallies = true
                 useVisualServeDetection = false
@@ -2279,6 +2424,9 @@ final class StudioModel: ObservableObject {
         case .indexHighlights:
             scoringTable = table
             prepareHighlightIndex(table: table)
+        case .matchReview:
+            scoringTable = table
+            runMatchReview(table: table)
         }
     }
 
@@ -2885,6 +3033,7 @@ final class StudioModel: ObservableObject {
         let pane: EditorPane
         let mode: ClipMode
         let supplementsScore: Bool
+        let matchReview: MatchReviewReceipt?
     }
 
     private struct RallyExclusion: Equatable, Codable {
@@ -3142,7 +3291,7 @@ final class StudioModel: ObservableObject {
                      selectedID: selectedID, ranges: analysisRanges,
                      rangeStart: rangeStart, focusedRangeStart: focusedRangeStart, crop: crop,
                      scoreboard: scoreboard, pane: editorPane, mode: clipMode,
-                     supplementsScore: supplementsScore)
+                     supplementsScore: supplementsScore, matchReview: matchReview)
     }
 
     private func recordEdit(_ edit: () -> Void) {
@@ -3154,7 +3303,8 @@ final class StudioModel: ObservableObject {
                 before.checkedOpeningRanges != after.checkedOpeningRanges ||
                 before.rangeStart != after.rangeStart || before.crop != after.crop ||
                 before.scoreboard != after.scoreboard ||
-                before.mode != after.mode || before.supplementsScore != after.supplementsScore else { return }
+                before.mode != after.mode || before.supplementsScore != after.supplementsScore ||
+                before.matchReview != after.matchReview else { return }
         undoStack.append(before)
         if undoStack.count > 60 { undoStack.removeFirst() }
         redoStack.removeAll()
@@ -3170,6 +3320,7 @@ final class StudioModel: ObservableObject {
         rallies = edit.rallies
         rejectedRallies = edit.rejectedRallies ?? []
         lastAnalysisUsedVideo = edit.lastAnalysisUsedVideo
+        matchReview = edit.matchReview
         checkedOpeningRanges = edit.checkedOpeningRanges ?? []
         selectedID = edit.selectedID
         analysisRanges = edit.ranges

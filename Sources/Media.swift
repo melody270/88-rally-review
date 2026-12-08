@@ -97,6 +97,7 @@ struct RallyReviewSuggestion: Equatable, Codable, Sendable {
     var reactionStrength: Double?
     var shortRally: Bool?
     var ending: RallyEndingEvidence?
+    var observedServer: MatchSide?
 }
 
 struct RallyEndingEvidence: Equatable, Codable, Sendable {

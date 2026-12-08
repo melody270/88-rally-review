@@ -5,7 +5,10 @@ import Foundation
 @main @MainActor
 struct ReviewRegression {
     private struct Reference: Decodable {
-        struct Edit: Decodable { let rallies: [Rally] }
+        struct Edit: Decodable {
+            let rallies: [Rally]
+            let scoreboard: Scoreboard
+        }
         let source: URL
         let edit: Edit
     }
@@ -49,12 +52,14 @@ struct ReviewRegression {
     }
 
     static func main() async throws {
-        guard CommandLine.arguments.count == 3 else {
-            print("Usage: review-regression earlier.rallyproject reviewed.rallyproject")
+        let oneClick = CommandLine.arguments.contains("--one-click")
+        let paths = CommandLine.arguments.dropFirst().filter { $0 != "--one-click" }
+        guard paths.count == 2 else {
+            print("Usage: review-regression [--one-click] earlier.rallyproject reviewed.rallyproject")
             return
         }
-        let input = URL(fileURLWithPath: CommandLine.arguments[1])
-        let reviewed = URL(fileURLWithPath: CommandLine.arguments[2])
+        let input = URL(fileURLWithPath: paths[0])
+        let reviewed = URL(fileURLWithPath: paths[1])
         let decoder = JSONDecoder()
         let original = try decoder.decode(Reference.self, from: Data(contentsOf: input))
         let reference = try decoder.decode(Reference.self, from: Data(contentsOf: reviewed))
@@ -72,25 +77,36 @@ struct ReviewRegression {
         guard model.scoringTable != nil else { throw Failure("The scan project needs a saved table calibration.") }
 
         let scoreboard = model.scoreboard
-        let protected = model.rallies.filter { !model.canRepairCoverage($0) }
+        let originalRallies = model.rallies
+        let protected = originalRallies.filter { !model.canRepairCoverage($0) }
+        if oneClick {
+            model.requestMatchReview()
+            try await wait(model, for: .seconds(600)) { model.operation == nil }
+            guard model.matchReview != nil else { throw Failure("One-click review did not publish a result.") }
+        }
         for game in model.selectedGames {
             let scopes = model.selectedSpans(for: game)
             let expected = reference.edit.rallies.filter { rally in
                 rally.isBoundaryConfirmed && !rally.excludedAsDuplicate &&
                     scopes.contains { $0.start <= rally.pointTime && rally.pointTime < $0.end }
             }
-            let originalCuts = model.rallies(in: game).filter { !$0.excludedAsDuplicate && !scoreboard.isNonPoint($0) }
+            let originalCuts = originalRallies.filter {
+                scoreboard.gameID(at: $0.pointTime) == game.id && !$0.excludedAsDuplicate && !scoreboard.isNonPoint($0)
+            }
                 .map { AnalysisRange(start: $0.start, end: $0.end) }
-            model.scanCoverage(for: game)
-            try await wait(model, for: .seconds(600)) { model.operation == nil }
+            if !oneClick {
+                model.scanCoverage(for: game)
+                try await wait(model, for: .seconds(600)) { model.operation == nil }
+            }
             let findings = model.coverageFindings(for: game, audit: model.audit(for: game))
             let recovered = findings.filter { $0.kind == .recovered }.map(\.range)
             let restarts = findings.count { $0.kind == .restart }
             let preparation = findings.count { $0.kind == .preparation }
-            let shorts = findings.count { $0.shortRally }
+            let proposed = model.rallies(in: game).filter { model.matchReview?.added.contains($0.id) == true }
+            let shorts = oneClick ? proposed.count { $0.reviewSuggestion?.shortRally == true } : findings.count { $0.shortRally }
             let firstTwo = Array(expected.sorted { $0.start < $1.start }.prefix(2))
             let shortReferences = expected.filter { $0.endWithoutReaction - $0.start <= 3.5 }
-            let withCandidates = originalCuts + recovered
+            let withCandidates = originalCuts + (oneClick ? proposed.map { AnalysisRange(start: $0.start, end: $0.end) } : recovered)
             print("Game \(model.selectedGameNumber(at: game.start)) · \(expected.count) reviewed cuts")
             print("  Before  \(Metrics(originalCuts, reference: expected).summary)")
             print("  With candidates  \(Metrics(withCandidates, reference: expected).summary)")
@@ -98,11 +114,37 @@ struct ReviewRegression {
             print("  Short reviewed cuts missed  \(Metrics(originalCuts, reference: shortReferences).missed) → \(Metrics(withCandidates, reference: shortReferences).missed) of \(shortReferences.count)")
             print("  Added short candidates  \(shorts)")
             print("  Flagged for review  \(restarts) possible combined, \(preparation) possible preparation")
+            if oneClick { reportPoints(in: game, model: model, expected: expected, board: reference.edit.scoreboard) }
         }
-        guard scoreboard == model.scoreboard, protected.allSatisfy({ model.rallies.contains($0) }) else {
+        let unchanged = protected.allSatisfy { previous in
+            guard var current = model.rallies.first(where: { $0.id == previous.id }) else { return false }
+            if oneClick { current.reviewSuggestion = previous.reviewSuggestion }
+            return current == previous
+        }
+        guard scoreboard == model.scoreboard, unchanged else {
             throw Failure("A protected score or cut changed during coverage review.")
         }
         print("Preserved \(scoreboard.awards.count) score entries and \(protected.count) protected cuts.")
+    }
+
+    private static func reportPoints(in game: GameMark, model: StudioModel, expected: [Rally], board: Scoreboard) {
+        var graded: Set<UUID> = []
+        var wrong = 0
+        var right = 0
+        var noSuggestion = 0
+        for clip in model.rallies(in: game) where model.scoreboard.award(for: clip)?.automatic != false {
+            let overlap: (Rally) -> Double = { min(clip.end, $0.end) - max(clip.start, $0.start) }
+            guard let truth = expected.filter({ overlap($0) >= $0.duration * 0.55 && !graded.contains($0.id) })
+                .max(by: { overlap($0) < overlap($1) }), let award = board.award(for: truth), !award.automatic else { continue }
+            graded.insert(truth.id)
+            if let proposal = model.suggestedRallyWinner(clip) {
+                if proposal == award.winner { right += 1 } else { wrong += 1 }
+            } else { noSuggestion += 1 }
+        }
+        print("  On matched cuts with reference scores  \(right) correct suggestions, \(wrong) wrong, \(noSuggestion) without suggestion")
+        if let review = model.matchReviewGames().first(where: { $0.id == game.id }) {
+            print("  Review  \(review.unconfirmedCuts) pending cuts, \(review.pendingPoints.count) pending scores, \(review.conflicts.count) conflicts, \(review.agreed.count) dual-source")
+        }
     }
 
     private static func wait(_ model: StudioModel, for timeout: Duration, until done: () -> Bool) async throws {
