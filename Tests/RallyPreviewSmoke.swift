@@ -1,0 +1,107 @@
+import AVFoundation
+import Foundation
+
+@main @MainActor
+struct RallyPreviewSmoke {
+    static func main() async throws {
+        let source = URL(fileURLWithPath: CommandLine.arguments[1])
+        let directory = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+        try await checkRallyPreview(source, in: directory)
+        print("PASS: rally preview, context playback, timeline playback, and selected-rally sequence")
+    }
+
+    private static func checkRallyPreview(_ source: URL, in directory: URL) async throws {
+        for scoped in [false, true] {
+            let recovery = directory.appendingPathComponent("preview-\(scoped).rallyproject")
+            let model = StudioModel(recoveryURL: recovery)
+            model.importMode = .allRallies
+            model.requestImport(source)
+            try await waitForIdle(model)
+            if scoped {
+                model.trimRange(AnalysisRange(start: 1, end: 6), replacing: nil)
+            }
+            model.openCrop()
+            model.openGameSetup()
+            model.enterEditor()
+            try await waitForPlayback("editor ready, scoped: \(scoped)") { model.showingEditor && model.playbackReady }
+            model.seek(to: 2)
+            model.addManual()
+            model.setBoundary(start: false, to: 3)
+            model.seek(to: 3)
+            model.addManual()
+            model.setBoundary(start: false, to: 4)
+            guard model.rallies.count == 2 else { throw StateError("expected two adjacent rallies") }
+            let first = model.rallies[0]
+            let next = model.rallies[1]
+            guard first.end == next.start, model.usesSelectionClock == scoped else {
+                throw StateError("preview fixture should place two rallies at the same cut")
+            }
+
+            model.setPlaybackRate(2)
+            model.preview(first)
+            try await verifyBoundedPreview(model, first: first, next: next)
+
+            let finding = CoverageFinding(kind: .preparation, range: AnalysisRange(start: first.start, end: first.end),
+                                          rally: first.id)
+            model.previewCoverage(finding, in: model.reviewGame, focused: true, rate: 2)
+            try await verifyBoundedPreview(model, first: first, next: next)
+            model.previewCoverage(finding, in: model.reviewGame, context: true)
+            try await waitForPlayback("coverage context crosses the cut") { model.player.currentTime().seconds > next.start + 0.15 }
+            model.pausePlayback()
+
+            model.scrubTimeline(to: first.end - 0.15)
+            model.togglePlayback()
+            try await waitForPlayback("timeline playback crosses the cut") { model.player.currentTime().seconds > next.start + 0.15 }
+            model.pausePlayback()
+
+            model.trimRally(next.id, to: AnalysisRange(start: 3.5, end: next.end))
+            model.toggleRallyPreview(ids: [first.id, next.id])
+            try await waitForPlayback("selected-rally sequence finishes") { !model.isPreviewingRallies }
+            guard model.selectedID == next.id, model.position > 3.9, model.position < next.end else {
+                throw StateError("sequence should continue to the next clip and stop within its out point")
+            }
+        }
+    }
+
+    private static func verifyBoundedPreview(_ model: StudioModel, first: Rally, next: Rally) async throws {
+        try await waitForPlayback("start rally preview") { model.player.rate > 0 }
+        guard let limit = model.player.currentItem?.forwardPlaybackEndTime, limit.isNumeric,
+              limit.seconds < next.start, next.start - limit.seconds < 0.001 else {
+            throw StateError("rally playback must stop inside its own out point")
+        }
+        do {
+            try await waitForPlayback("reach the rally out point") {
+                model.player.rate == 0 && model.player.currentItem?.forwardPlaybackEndTime.isValid == false
+            }
+        } catch {
+            throw StateError("stopped at \(model.player.currentTime().seconds), expected \(limit.seconds), rate \(model.player.rate)")
+        }
+        guard model.player.currentTime().seconds < next.start, model.selectedID == first.id else {
+            throw StateError("preview stopped on the next rally")
+        }
+    }
+
+    private static func waitForPlayback(_ phase: String, _ condition: () -> Bool) async throws {
+        for _ in 0..<200 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw StateError("preview playback timed out: \(phase)")
+    }
+
+    private static func waitForIdle(_ model: StudioModel) async throws {
+        for _ in 0..<200 {
+            if model.operation == nil {
+                if let error = model.errorMessage { throw StateError(error) }
+                return
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        throw StateError("editor timed out")
+    }
+}
+
+private struct StateError: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
+}

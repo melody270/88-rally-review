@@ -2369,6 +2369,7 @@ private struct StudioView: View {
                     }
                     .buttonStyle(RallyReviewButtonStyle(emphasized: true))
                     .disabled(!model.playbackReady)
+                    .help("只播放本球入点到出点，看到出点就停。")
                     Button { if let next { model.select(next) } } label: {
                         Label("下一球", systemImage: "forward.end.fill")
                     }
