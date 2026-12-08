@@ -735,14 +735,14 @@ private struct StudioView: View {
                 if model.showingEditor {
                     if model.editorPane == .rallies || model.isPreviewingRallies {
                         Button { model.toggleRallyPreview() } label: {
-                            Label(model.isPreviewingRallies ? "停止连播" : "连播勾选",
-                                  systemImage: model.isPreviewingRallies ? "stop.fill" : "play.rectangle.on.rectangle")
+                            Label(model.isRallyPreviewPaused ? "继续连播" : model.isPreviewingRallies ? "暂停连播" : "连播勾选",
+                                  systemImage: model.isRallyPreviewPaused ? "play.fill" : model.isPreviewingRallies ? "pause.fill" : "play.rectangle.on.rectangle")
                         }
                         .controlSize(.small)
                         .fixedSize()
                         .disabled(!model.playbackReady || model.operation != nil ||
                                   (model.includedCount == 0 && !model.isPreviewingRallies))
-                        .help("按原片顺序播放勾选成片的回合，跳过其余片段与空档")
+                        .help("按原片顺序连播勾选回合，暂停后从原位置继续")
                     }
                     Button {
                         guard let rally = model.selection else { return }
@@ -1725,11 +1725,11 @@ private struct StudioView: View {
                     .disabled(model.operation != nil)
                     Spacer()
                     Button {
-                        if model.isPreviewingRallies { model.pausePlayback() }
+                        if model.isPreviewingRallies { model.togglePlayback() }
                         else { model.previewTopHighlights() }
                     } label: {
-                        Label(model.isPreviewingRallies ? "停止连播" : shortlist.isEmpty ? "暂无候选" : "连播前 \(shortlist.count) 段",
-                              systemImage: model.isPreviewingRallies ? "stop.fill" : "play.fill")
+                        Label(model.isRallyPreviewPaused ? "继续连播" : model.isPreviewingRallies ? "暂停连播" : shortlist.isEmpty ? "暂无候选" : "连播前 \(shortlist.count) 段",
+                              systemImage: model.isPreviewingRallies && !model.isRallyPreviewPaused ? "pause.fill" : "play.fill")
                     }
                     .help("按画面证据排序预览，跳过其余片段")
                     .disabled(!model.playbackReady || model.operation != nil || (shortlist.isEmpty && !model.isPreviewingRallies))

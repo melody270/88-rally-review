@@ -7,7 +7,7 @@ struct RallyPreviewSmoke {
         let source = URL(fileURLWithPath: CommandLine.arguments[1])
         let directory = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
         try await checkRallyPreview(source, in: directory)
-        print("PASS: rally preview, context playback, timeline playback, and selected-rally sequence")
+        print("PASS: rally preview, context playback, timeline playback, and pause/resume of selected rallies")
     }
 
     private static func checkRallyPreview(_ source: URL, in directory: URL) async throws {
@@ -55,7 +55,39 @@ struct RallyPreviewSmoke {
             model.pausePlayback()
 
             model.trimRally(next.id, to: AnalysisRange(start: 3.5, end: next.end))
+            model.setPlaybackRate(0.5)
             model.toggleRallyPreview(ids: [first.id, next.id])
+            model.toggleRallyPreview()
+            try await Task.sleep(for: .milliseconds(120))
+            guard model.isRallyPreviewPaused, model.player.rate == 0 else {
+                throw StateError("pausing while the first clip is loading must hold playback")
+            }
+            model.togglePlayback()
+            try await waitForPlayback("play first selected rally") {
+                let seconds = model.player.currentTime().seconds
+                return model.player.rate > 0 && seconds >= 2.25 && seconds < first.end
+            }
+            model.toggleRallyPreview()
+            let pausedAt = model.player.currentTime().seconds
+            try await Task.sleep(for: .milliseconds(200))
+            guard model.isPreviewingRallies, model.isRallyPreviewPaused, model.selectedID == first.id,
+                  pausedAt < first.end, abs(model.player.currentTime().seconds - pausedAt) < 0.04 else {
+                throw StateError("pause must keep the current rally and position")
+            }
+            model.togglePlayback()
+            try await waitForPlayback("resume inside the first rally") {
+                model.player.currentTime().seconds >= pausedAt + 0.08 && model.selectedID == first.id
+            }
+            try await waitForPlayback("play second selected rally") {
+                model.player.currentTime().seconds >= 3.6 && model.selectedID == next.id
+            }
+            model.togglePlayback()
+            let secondPause = model.player.currentTime().seconds
+            guard model.isRallyPreviewPaused else { throw StateError("space must also pause the sequence") }
+            model.toggleRallyPreview()
+            guard model.selectedID == next.id, model.player.currentTime().seconds >= secondPause - 0.04 else {
+                throw StateError("toolbar must continue from the second rally")
+            }
             try await waitForPlayback("selected-rally sequence finishes") { !model.isPreviewingRallies }
             guard model.selectedID == next.id, model.position > 3.9, model.position < next.end else {
                 throw StateError("sequence should continue to the next clip and stop within its out point")

@@ -239,6 +239,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var playbackFailure: String?
     @Published private(set) var isPlaying = false
     @Published private(set) var isPreviewingRallies = false
+    @Published private(set) var isRallyPreviewPaused = false
     @Published private(set) var playbackRate: Float = 1
     @Published var errorMessage: String?
     @Published private var undoStack: [EditSnapshot] = []
@@ -1759,7 +1760,9 @@ final class StudioModel: ObservableObject {
 
     func togglePlayback() {
         guard playbackReady, operation == nil else { return }
-        if isPlaying || previewRequest != nil || previewEnd != nil {
+        if isPreviewingRallies {
+            toggleRallySequencePlayback()
+        } else if isPlaying || previewRequest != nil || previewEnd != nil {
             pausePlayback()
         } else if usesSelectionClock, let first = analysisRanges.first {
             let range = analysisRanges.first { position < $0.end - 0.015 } ?? first
@@ -2422,12 +2425,21 @@ final class StudioModel: ObservableObject {
     }
 
     func toggleRallyPreview(ids: Set<UUID>? = nil) {
+        guard showingEditor, playbackReady, operation == nil, editorPane != .scope else { return }
         if isPreviewingRallies, ids == nil {
-            pausePlayback()
+            toggleRallySequencePlayback()
             return
         }
-        guard showingEditor, playbackReady, operation == nil, editorPane != .scope else { return }
         playRallySequence(exportClips(ids: ids))
+    }
+
+    private func toggleRallySequencePlayback() {
+        isRallyPreviewPaused.toggle()
+        if isRallyPreviewPaused {
+            player.pause()
+        } else if previewRequest == nil, !finishPreviewIfReached(player.currentTime()) {
+            player.play()
+        }
     }
 
     var rankedHighlights: [Rally] { rankedHighlights(from: rallies) }
@@ -2489,6 +2501,7 @@ final class StudioModel: ObservableObject {
                 guard success else { self.pausePlayback(); return }
                 self.previewEnd = end
                 self.player.currentItem?.forwardPlaybackEndTime = end
+                guard !self.isRallyPreviewPaused else { return }
                 if let rate { self.player.rate = rate } else { self.player.play() }
             }
         }
@@ -3962,12 +3975,13 @@ final class StudioModel: ObservableObject {
         previewEnd = nil
         previewRequest = nil
         remainingPreviewRallies = []
+        if isRallyPreviewPaused { isRallyPreviewPaused = false }
         if isPreviewingRallies { isPreviewingRallies = false }
     }
 
     @discardableResult
     private func finishPreviewIfReached(_ clock: CMTime) -> Bool {
-        guard let end = previewEnd, clock.isNumeric, clock >= end else { return false }
+        guard !isRallyPreviewPaused, let end = previewEnd, clock.isNumeric, clock >= end else { return false }
         if let next = remainingPreviewRallies.popFirst() {
             player.pause()
             previewEnd = nil
