@@ -12,6 +12,8 @@ swiftc -swift-version 6 -target arm64-apple-macosx15.0 -whole-module-optimizatio
     "$project_dir/Sources/SourceScore.swift" "$project_dir/Sources/FileDrop.swift" "$project_dir/Sources/Media.swift" \
     "$project_dir/Sources/Scoreboard.swift" "$project_dir/Sources/PointDetector.swift" \
     "$project_dir/Sources/ServeActivityDetector.swift" \
+    "$project_dir/Sources/RallyReconstruction.swift" \
+    "$project_dir/Sources/RallySequenceView.swift" \
     "$project_dir/Sources/MatchAnalysis.swift" "$project_dir/Sources/MatchReview.swift" \
     "$project_dir/Sources/StudioModel.swift" "$project_dir/Sources/StudioApp.swift" \
     -o "$build_dir/RallyStudio"

@@ -32,6 +32,7 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var softAudioRecovery: Bool?
     var reactionStart: Double?
     var motionEnd: Double?
+    var reconstruction: RallyExplanation?
 
     static let minimumLength = 0.15
     static let defaultReactionSeconds = 1.2
@@ -532,6 +533,7 @@ enum RallyDetector {
 
     struct AudioEvidence: Sendable {
         var rallies: [Rally] = []
+        var impacts: [Double] = []
         var softImpacts: [Double] = []
         var levels: [AudioLevel] = []
     }
@@ -580,6 +582,7 @@ enum RallyDetector {
                 await progress((before + fraction * scope.duration) / total)
             }
             result.rallies += local.rallies
+            result.impacts += local.impacts
             result.softImpacts += local.softImpacts
             result.levels += local.levels
             elapsed += scope.duration
@@ -688,7 +691,8 @@ enum RallyDetector {
             let mean = envelope[index..<(index + bin)].reduce(0, +) / Float(bin)
             return AudioLevel(time: scope.start + (Double(index) + Double(bin) / 2) * windowSeconds, decibels: mean)
         } : []
-        return AudioEvidence(rallies: rallies, softImpacts: evidence.softImpacts.map { $0 + scope.start }, levels: levels)
+        return AudioEvidence(rallies: rallies, impacts: evidence.impacts.map { $0 + scope.start },
+                             softImpacts: evidence.softImpacts.map { $0 + scope.start }, levels: levels)
     }
 
     static func candidates(_ envelope: [Float], duration: Double, sensitivity: Double,
@@ -771,7 +775,7 @@ enum RallyDetector {
                          isHighlightCandidate: exchange.count >= minimumImpulses && span >= 0.35,
                          lastImpact: last, detectedImpacts: exchange.map(\.time))
         }
-        return AudioEvidence(rallies: rallies, softImpacts: soft.map(\.time))
+        return AudioEvidence(rallies: rallies, impacts: impulses.map(\.time), softImpacts: soft.map(\.time))
     }
 }
 

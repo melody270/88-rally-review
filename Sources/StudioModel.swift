@@ -112,7 +112,7 @@ struct TechniqueMontageCandidate: Identifiable {
 }
 
 enum CalibrationAction {
-    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies, reviewCoverage, indexHighlights, matchReview
+    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies, reviewCoverage, indexHighlights, matchReview, timelineEvents
 }
 
 enum StudioPage: Int, CaseIterable, Codable {
@@ -166,6 +166,23 @@ struct PointReasonProposal: Identifiable {
 
 @MainActor
 final class StudioModel: ObservableObject {
+    static let timelineEventOperation = "扫描关键事件"
+
+    private struct TimelineEventScan: Codable, Sendable {
+        // Missing in older projects. Keep their timeline inspectable until the next analysis.
+        static let currentVersion = 3
+        var detectorVersion: Int? = Self.currentVersion
+        let table: TableCorners
+        let ranges: [AnalysisRange]
+        let gameStarts: [Double]
+        let turns: Int
+        let sensitivity: Double
+        let events: [TimelineEvent]
+        var endingFlights: [EndingFlight]?
+        var isolatedImpacts: Set<TimelineEvent.Key>?
+        var decisions: [TimelineEvent.Key: RallyReconstruction.Decision] = [:]
+    }
+
     @Published private(set) var source: URL?
     @Published private(set) var page: StudioPage = .importVideo
     private(set) var resumePage: StudioPage = .selectRanges
@@ -190,6 +207,8 @@ final class StudioModel: ObservableObject {
     @Published var selectedID: UUID?
     @Published private(set) var reviewGameStart: Double = 0
     @Published var timelineWindow: AnalysisRange?
+    @Published private var timelineEventScan: TimelineEventScan?
+    @Published private(set) var reconstruction = RallyReconstruction()
     @Published var autoAdvanceReview = true
     @Published private(set) var projectURL: URL?
     @Published private var projectTitleOverride: String?
@@ -198,8 +217,12 @@ final class StudioModel: ObservableObject {
     @Published private(set) var techniqueMontage: [TechniqueMontageItem] = []
     @Published var highlightFocus = HighlightFocus.exchange
     @Published private var coverageCandidates: [Double: [Rally]] = [:]
-    @Published var sensitivity = 0.50
-    @Published var rallyGap = RallyDetector.defaultRallyGap
+    @Published var sensitivity = 0.50 {
+        didSet { if oldValue != sensitivity { rebuildEvents() } }
+    }
+    @Published var rallyGap = RallyDetector.defaultRallyGap {
+        didSet { if oldValue != rallyGap { rebuildEvents() } }
+    }
     @Published var reactionSeconds = Rally.defaultReactionSeconds
     @Published var useVideoForRallies = true
     @Published var useVisualServeDetection = false
@@ -792,6 +815,117 @@ final class StudioModel: ObservableObject {
                 return start < span.end ? AnalysisRange(start: start, end: span.end) : nil
             }
         }
+    }
+
+    private var currentScan: TimelineEventScan? {
+        guard let scan = timelineEventScan, scan.ranges == analysisRanges, scan.gameStarts == scoreboard.gameStarts,
+              scan.turns == scoreboard.turns, scan.sensitivity == sensitivity,
+              scoringTable.map({ $0 == scan.table }) ?? true else { return nil }
+        return scan
+    }
+
+    var timelineEvents: [TimelineEvent]? { currentScan == nil ? nil : reconstruction.events }
+
+    private var protectedRallies: [Rally] {
+        rallies.filter {
+            $0.keepsTimingOnAnalysis || $0.highlightReview != nil || $0.starRating != nil || $0.labelColor != nil || $0.framing != nil ||
+                scoreboard.isConfirmed($0) || scoreboard.isNonPoint($0)
+        }
+    }
+
+    private func rebuildEvents() {
+        guard let scan = currentScan else { reconstruction = RallyReconstruction(); return }
+        let scopes = analysisScopes(duration: duration, ranges: analysisRanges, gameStarts: scoreboard.gameStarts)
+        let lets = rallies.filter(scoreboard.isServiceLet).map { AnalysisRange(start: $0.start, end: $0.end) }
+        reconstruction = RallyReconstruction.evaluate(scan.events, scopes: scopes, gap: rallyGap,
+                                                       decisions: scan.decisions, lets: lets)
+        if let ignored = scan.isolatedImpacts {
+            for index in reconstruction.events.indices where ignored.contains(reconstruction.events[index].id) {
+                let reason = reconstruction.events[index].observationReason
+                reconstruction.events[index].reason = reason + " 上次自动剪辑只有这一处声响可用，缺少可信的球路或第二处声响，因此未生成回合。"
+            }
+        }
+    }
+
+    func reviewEvent(_ event: TimelineEvent, decision: RallyReconstruction.Decision?) {
+        guard operation == nil, currentScan?.events.contains(where: { $0.id == event.id }) == true else { return }
+        timelineEventScan?.decisions[event.id] = decision
+        rebuildEvents()
+        scheduleRecovery()
+        status = "事件和推断已更新。点「自动剪辑」可按新证据更新回合。"
+    }
+
+    func matchingSequences(for clip: Rally) -> [RallyExplanation] {
+        guard currentScan != nil else { return [] }
+        return reconstruction.proposals.compactMap(\.reconstruction).filter {
+            $0.first < clip.end && $0.last >= clip.start
+        }.sorted { abs($0.last - clip.pointTime) < abs($1.last - clip.pointTime) }
+    }
+
+    func rejectedSequences(for clip: Rally) -> [RallyExplanation] {
+        guard currentScan != nil else { return [] }
+        return reconstruction.rejectedSequences.filter { $0.first < clip.end && $0.last >= clip.start }
+    }
+
+    func canReviewEvent(_ event: TimelineEvent) -> Bool {
+        currentScan?.events.contains { $0.id == event.id } == true
+    }
+
+    func requestTimelineEvents() {
+        guard showingEditor, source != nil, operation == nil, rangeStart == nil else { return }
+        if let table = scoringTable ?? timelineEventScan?.table {
+            scanTimelineEvents(table: table)
+        } else {
+            pausePlayback()
+            calibrationAction = .timelineEvents
+            calibrationRequest = UUID()
+        }
+    }
+
+    private func scanTimelineEvents(table: TableCorners) {
+        guard let source, operation == nil, let layout = table.rotated(scoreboard.turns).layout else { return }
+        pausePlayback()
+        let ranges = analysisRanges
+        let gameStarts = scoreboard.gameStarts
+        let turns = scoreboard.turns
+        let duration = duration
+        let sensitivity = sensitivity
+        operation = Self.timelineEventOperation
+        progress = 0
+        status = ""
+        job = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let audio: RallyDetector.AudioEvidence
+                do {
+                    audio = try await RallyDetector.analyzeEvidence(source, duration: duration, sensitivity: sensitivity,
+                                                                    ranges: ranges, gameStarts: gameStarts) {
+                        [weak self] fraction in await self?.setProgress(fraction * 0.20)
+                    }
+                } catch MediaError.noAudio {
+                    audio = .init()
+                }
+                let video = try await PointDetector.scanTimelineEvents(source, duration: duration, ranges: ranges,
+                                                                       gameStarts: gameStarts, table: layout, turns: turns) {
+                    [weak self] fraction in await self?.setProgress(0.20 + fraction * 0.80)
+                }
+                try Task.checkCancellation()
+                let events = (video.events + TimelineEvent.audioMarkers(audio)).sorted { $0.time < $1.time }
+                await self?.finishTimelineEventScan(TimelineEventScan(table: table, ranges: ranges, gameStarts: gameStarts,
+                                                                      turns: turns, sensitivity: sensitivity, events: events,
+                                                                      endingFlights: video.flights))
+            } catch { await self?.endOperation(error) }
+        }
+    }
+
+    private func finishTimelineEventScan(_ scan: TimelineEventScan) {
+        var scan = scan
+        if let old = currentScan, old.table == scan.table { scan.decisions = old.decisions }
+        timelineEventScan = scan
+        rebuildEvents()
+        scheduleRecovery()
+        let events = reconstruction.events
+        status = "检测 \(events.count { $0.status == .observed }) · 推断 \(events.count { $0.status == .inferred }) · 存疑 \(events.count { $0.status == .uncertain }) · 排除 \(events.count { $0.status == .excluded })"
+        endOperation()
     }
 
     func addGameMark() {
@@ -1502,6 +1636,8 @@ final class StudioModel: ObservableObject {
                 focusedRangeStart = nil
                 scoreboard = Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true)
                 timelineWindow = nil
+                timelineEventScan = nil
+                reconstruction = RallyReconstruction()
                 reviewGameStart = 0
                 supplementsScore = false
                 calibrationRequest = nil
@@ -1538,6 +1674,8 @@ final class StudioModel: ObservableObject {
                     scoringTable = project.table
                     sensitivity = project.sensitivity
                     rallyGap = project.rallyGap
+                    timelineEventScan = project.timelineEventScan
+                    rebuildEvents()
                     reactionSeconds = project.reactionSeconds.map {
                         min(Rally.reactionOptions.upperBound, max(Rally.reactionOptions.lowerBound, $0))
                     } ?? Rally.defaultReactionSeconds
@@ -1761,6 +1899,7 @@ final class StudioModel: ObservableObject {
             }
             return
         }
+        if useVideoForRallies && scoringTable == nil, let table = currentScan?.table { scoringTable = table }
         if useVideoForRallies && scoringTable == nil {
             requestCutCalibration()
             return
@@ -1895,6 +2034,9 @@ final class StudioModel: ObservableObject {
         let openingServes = scoreboard.games.compactMap(\.openingServeTime)
         let turns = scoreboard.turns
         let visualStarts = !checkingOpenings && table != nil && useVisualServeDetection
+        let useRules = !checkingOpenings && !visualStarts && clipMode == .allRallies && table != nil
+        let selectedRanges = analysisRanges
+        let cachedScan = currentScan
         if reviewAfterCut != nil {
             operation = "\(MatchVideoReview.title) · 查找回合"
         } else {
@@ -1913,13 +2055,36 @@ final class StudioModel: ObservableObject {
                     audio = RallyDetector.AudioEvidence()
                 }
                 var candidates: [Rally]
+                var scan: TimelineEventScan?
                 if let table {
                     candidates = try await PointDetector.findRallies(
                         source, duration: length, ranges: visualRanges, audio: audio.rallies,
                         softImpacts: audio.softImpacts, table: table,
                         gameStarts: gameStarts, openingServes: openingServes,
                         rallyGap: gap, visualStarts: visualStarts, turns: turns
-                    ) { [weak self] fraction in await self?.setProgress(0.25 + fraction * 0.60) }
+                    ) { [weak self] fraction in await self?.setProgress(0.25 + fraction * (useRules ? 0.40 : 0.60)) }
+                    if useRules, let layout = table.rotated(turns).layout {
+                        if let cachedScan, cachedScan.table == table, cachedScan.detectorVersion == TimelineEventScan.currentVersion {
+                            scan = cachedScan
+                        } else {
+                            let video = try await PointDetector.scanTimelineEvents(source, duration: length, ranges: selectedRanges,
+                                gameStarts: gameStarts, table: layout, turns: turns) { [weak self] fraction in
+                                await self?.setProgress(0.65 + fraction * 0.20)
+                            }
+                            let fullAudio: RallyDetector.AudioEvidence
+                            if openingServes.isEmpty { fullAudio = audio }
+                            else {
+                                do {
+                                    fullAudio = try await RallyDetector.analyzeEvidence(source, duration: length, sensitivity: setting,
+                                        ranges: selectedRanges, gameStarts: gameStarts) { _ in }
+                                } catch MediaError.noAudio { fullAudio = .init() }
+                            }
+                            scan = TimelineEventScan(table: table, ranges: selectedRanges, gameStarts: gameStarts, turns: turns,
+                                sensitivity: setting, events: (video.events + TimelineEvent.audioMarkers(fullAudio)).sorted { $0.time < $1.time },
+                                endingFlights: video.flights)
+                            if let cachedScan, cachedScan.table == table { scan?.decisions = cachedScan.decisions }
+                        }
+                    }
                     let servers = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, serving: true, turns: turns) {
                         [weak self] fraction in await self?.setProgress(0.85 + fraction * 0.15)
                     }
@@ -1932,7 +2097,7 @@ final class StudioModel: ObservableObject {
                     await self?.applyOpeningCheck(candidates, ranges: visualRanges, table: table)
                 } else {
                     await self?.applyAnalysis(candidates, checkedVideo: table != nil, visualStarts: visualStarts,
-                                              reviewAfterCut: reviewAfterCut)
+                                              reviewAfterCut: reviewAfterCut, scan: scan)
                 }
             } catch {
                 await self?.endOperation(error)
@@ -1988,16 +2153,26 @@ final class StudioModel: ObservableObject {
     }
 
     private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool, visualStarts: Bool, quick: Bool = false,
-                               reviewAfterCut: TableCorners? = nil) {
+                               reviewAfterCut: TableCorners? = nil, scan: TimelineEventScan? = nil) {
         if quick && candidates.isEmpty {
             status = "没有找到画面证据足够的精彩候选。"
             endOperation()
             return
         }
         let previousIDs = Set(rallies.map(\.id))
-        let kept = rallies.filter {
-            $0.keepsTimingOnAnalysis || $0.highlightReview != nil || $0.starRating != nil || $0.labelColor != nil || $0.framing != nil ||
-                scoreboard.isConfirmed($0) || scoreboard.isNonPoint($0)
+        let kept = protectedRallies
+        var candidates = candidates
+        if var scan {
+            scan.isolatedImpacts = nil
+            timelineEventScan = scan
+            rebuildEvents()
+            var ignored: Set<TimelineEvent.Key> = []
+            candidates = reconstruction.reconcile(candidates, scopes: detectionRanges(leadIn: 0.65), protected: kept,
+                                                  flights: scan.endingFlights ?? []) { ignored.insert($0) }
+            if !ignored.isEmpty {
+                timelineEventScan?.isolatedImpacts = ignored
+                rebuildEvents()
+            }
         }
         let keptIDs = Set(kept.map(\.id))
         var unmatched = rallies.filter { !keptIDs.contains($0.id) }
@@ -2019,9 +2194,15 @@ final class StudioModel: ObservableObject {
             } && !rejectedRallies.contains { $0.matches(candidate) }
         }.map { candidate in
             var candidate = candidate
-            let nearby = unmatched.indices.filter {
-                abs(unmatched[$0].pointTime - candidate.pointTime) < 0.28 &&
-                    unmatched[$0].start < candidate.end && candidate.start < unmatched[$0].end
+            let nearby = unmatched.indices.filter { index in
+                let old = unmatched[index]
+                guard old.start < candidate.end && candidate.start < old.end else { return false }
+                if abs(old.pointTime - candidate.pointTime) < 0.28 { return true }
+                // Revising an audio ending can move the point by seconds. Keep
+                // the original identity and reviews when the audio clip is unchanged.
+                return (old.reconstruction?.originalAudioPoint != nil || candidate.reconstruction?.originalAudioPoint != nil)
+                    && old.lastImpact != nil && old.lastImpact == candidate.lastImpact
+                    && abs(old.start - candidate.start) < 0.28
             }
             if nearby.count == 1, let index = nearby.first {
                 let old = unmatched.remove(at: index)
@@ -2045,8 +2226,15 @@ final class StudioModel: ObservableObject {
             guard !keptIDs.contains(item.id) else { return item }
             let next = index + 1 < ordered.count ? ordered[index + 1].start : duration
             var rally = item
-            let limit = reactionLimit(for: rally, nextStart: next, scopes: scopedEnds)
+            let nextBoundary = min(next, rally.reconstruction?.nextService ?? next)
+            let limit = reactionLimit(for: rally, nextStart: nextBoundary, scopes: scopedEnds)
             rally.extendForReaction(to: min(limit, rally.pointTime + reactionSeconds))
+            if var explanation = rally.reconstruction {
+                let note = "自动剪点 " + sequenceTime(rally.start) + " – " + sequenceTime(rally.end) +
+                    String(format: "，回合后保留设置 %.2f 秒", reactionSeconds)
+                explanation.cutNotes = (explanation.cutNotes ?? []) + [note]
+                rally.reconstruction = explanation
+            }
             return rally
         }
         recordEdit {
@@ -2065,6 +2253,11 @@ final class StudioModel: ObservableObject {
                 if let first = rallies.first(where: { picked.contains($0.id) }) { selectedID = first.id }
             } else {
                 applyModeSelection()
+                if scan != nil {
+                    for index in rallies.indices where keptIDs.contains(rallies[index].id) {
+                        if let saved = kept.first(where: { $0.id == rallies[index].id }) { rallies[index].included = saved.included }
+                    }
+                }
             }
             editorPane = .rallies
         }
@@ -2076,6 +2269,8 @@ final class StudioModel: ObservableObject {
         } else if visualStarts {
             status = fresh.isEmpty ? "没有找到满足动作条件的回合。请检查选段和球台标记。" :
                 "根据画面和击球声找到 \(fresh.count) 段回合候选。"
+        } else if scan != nil {
+            status = "事件复盘完成 · 新分析 \(fresh.count) 段 · 保留 \(kept.count) 段 · 选中回合后点「查看事件顺序图」。"
         } else if checkedVideo {
             if candidates.isEmpty {
                 status = "未检出完整轨迹或清晰击球声。可查看球台标记，或手动添加片段。"
@@ -2565,6 +2760,8 @@ final class StudioModel: ObservableObject {
         case .matchReview:
             scoringTable = table
             runMatchReview(table: table)
+        case .timelineEvents:
+            scanTimelineEvents(table: table)
         }
     }
 
@@ -2589,8 +2786,16 @@ final class StudioModel: ObservableObject {
         }
     }
 
+    private func hasUnresolvedReturn(_ rally: Rally) -> Bool {
+        let last = timelineEvents?.last {
+            rally.start <= $0.time && $0.time <= rally.end && $0.status == .observed &&
+                [.tableExit, .net, .long].contains($0.kind)
+        }
+        return last?.followedByReturn == true
+    }
+
     func visualWinnerSuggestion(for rally: Rally) -> MatchSide? {
-        guard let side = rally.reviewSuggestion?.winnerEnd else { return nil }
+        guard !hasUnresolvedReturn(rally), let side = rally.reviewSuggestion?.winnerEnd else { return nil }
         return scoreboard.swapsEnds(at: rally.start, score: scoreboard.score(at: rally.start)) ? side.opposite : side
     }
 
@@ -2882,6 +3087,11 @@ final class StudioModel: ObservableObject {
         if ignored && !wasNonPoint { advanceIfReviewed(rally) }
     }
 
+    func markServiceLet(_ rally: Rally) {
+        guard operation == nil, rallies.contains(where: { $0.id == rally.id }) else { return }
+        recordEdit { scoreboard.markServiceLet(rally) }
+    }
+
     func excludeDuplicate(_ rally: Rally) {
         guard let index = rallies.firstIndex(where: { $0.id == rally.id }) else { return }
         recordEdit {
@@ -3112,6 +3322,8 @@ final class StudioModel: ObservableObject {
     }
 
     private func applyDetectedWinners(_ points: [UUID: MatchSide], candidates: [Rally]) {
+        let blocked = Set(candidates.filter(hasUnresolvedReturn).map(\.id))
+        let points = points.filter { !blocked.contains($0.key) }
         recordEdit {
             scoreboard.applyInferred(points, to: candidates)
             if !points.isEmpty {
@@ -3173,6 +3385,12 @@ final class StudioModel: ObservableObject {
             let overlap = min(end, trimmedEnd) - max(start, clip.start)
             let difference = abs(point - clip.pointTime)
             if difference <= 0.45 && overlap >= (trimmedEnd - clip.start) * 0.70 { return true }
+            if let originalPoint = clip.reconstruction?.originalAudioPoint,
+               let originalEnd = clip.reconstruction?.originalAudioEnd,
+               abs(point - originalPoint) <= 0.45,
+               min(end, originalEnd) - max(start, clip.start) >= (originalEnd - clip.start) * 0.70 {
+                return true
+            }
 
             // Added lead-in must not revive a rejected sound-only cut. Match
             // the old ending and its last contact, while allowing new visual evidence.
@@ -3228,6 +3446,7 @@ final class StudioModel: ObservableObject {
         let techniqueMontage: [TechniqueMontageItem]?
         let serveReviewGroups: [ServeReviewGroup]?
         let highlightFocus: String?
+        var timelineEventScan: TimelineEventScan?
 
         var displayTitle: String { title ?? (savedFile ?? source).deletingPathExtension().lastPathComponent }
 
@@ -3271,7 +3490,7 @@ final class StudioModel: ObservableObject {
                        serveStudy: serveStudy == ServeStudySettings() ? nil : serveStudy,
                        techniqueMontage: techniqueMontage.isEmpty ? nil : techniqueMontage,
                        serveReviewGroups: serveReviewGroups.isEmpty ? nil : serveReviewGroups,
-                       highlightFocus: highlightFocus.rawValue)
+                       highlightFocus: highlightFocus.rawValue, timelineEventScan: timelineEventScan)
     }
 
     func renameProject(_ name: String, historyID: URL) throws {
@@ -3449,6 +3668,10 @@ final class StudioModel: ObservableObject {
                 before.mode != after.mode || before.supplementsScore != after.supplementsScore ||
                 before.matchReview != after.matchReview else { return }
         undoStack.append(before)
+        if before.scoreboard != after.scoreboard || before.ranges != after.ranges ||
+            (before.rallies != after.rallies && rallies.contains(where: scoreboard.isServiceLet)) {
+            rebuildEvents()
+        }
         if undoStack.count > 60 { undoStack.removeFirst() }
         redoStack.removeAll()
         if showingEditor, before.rallies.filter({ $0.framing != nil }) != after.rallies.filter({ $0.framing != nil }) {
@@ -3481,12 +3704,13 @@ final class StudioModel: ObservableObject {
         editorPane = edit.pane == .scoreboard ? .rallies : edit.pane
         clipMode = edit.mode
         supplementsScore = edit.supplementsScore
+        rebuildEvents()
     }
 
     func needsRallyConfirmation(_ clip: Rally) -> Bool {
         (useVideoForRallies || clip.motionEnd != nil) &&
             !scoreboard.isNoServeSegment(clip) && clip.isAutomatic && !clip.isBoundaryConfirmed && !clip.visualVerified &&
-            (clip.softAudioRecovery == true || (clip.motionEnd == nil && clip.impulseCount <= 2))
+            (clip.reconstruction?.requiresReview == true || clip.softAudioRecovery == true || (clip.motionEnd == nil && clip.impulseCount <= 2))
     }
 
     func canExportRally(_ clip: Rally) -> Bool { !clip.excludedAsDuplicate && !needsRallyConfirmation(clip) }

@@ -139,6 +139,7 @@ private struct StudioView: View {
     @State private var dropTargeted = false
     @State private var showingCalibration = false
     @State private var showingGameAudit = false
+    @State private var showingSequence = false
     @State private var showingPointReasons = false
     @State private var showingMatchReview = false
     @State private var coverageReview: CoverageReviewSession?
@@ -240,7 +241,7 @@ private struct StudioView: View {
                 model.togglePlayback()
                 return true
             }
-            if (key == 51 || key == 117), coverageReview == nil, model.showingEditor, model.editorPane != .scope, model.selection != nil {
+            if (key == 51 || key == 117), !showingSequence, coverageReview == nil, model.showingEditor, model.editorPane != .scope, model.selection != nil {
                 model.deleteSelection()
                 return true
             }
@@ -248,6 +249,10 @@ private struct StudioView: View {
         })
         .contentShape(Rectangle())
         .tint(accent)
+        .onChange(of: model.source) { _, _ in showingSequence = false }
+        .onChange(of: model.selectedID) { _, id in
+            if id == nil { showingSequence = false }
+        }
         .onChange(of: model.matchReviewFinished) { _, value in
             if value != nil { showingMatchReview = true }
         }
@@ -683,7 +688,8 @@ private struct StudioView: View {
             } else {
                 let limits = WorkspaceSizing.sidebarLimits(for: available.width)
                 let defaultWidth = model.showingEditor && model.editorPane == .rallies ? 300.0 : 330.0
-                let width = WorkspaceSizing.clamp(sidebarWidth > 0 ? sidebarWidth : defaultWidth, to: limits)
+                let preferredWidth = sidebarWidth > 0 ? sidebarWidth : defaultWidth
+                let width = WorkspaceSizing.clamp(showingSequence ? max(preferredWidth, 400) : preferredWidth, to: limits)
                 HStack(spacing: 0) {
                     previewPane(availableHeight: available.height)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -694,7 +700,13 @@ private struct StudioView: View {
                         switch model.page {
                         case .selectRanges: selectionSidebar
                         case .markGames: gameMarkerSidebar
-                        case .editor, .importVideo: editorSidebar
+                        case .editor, .importVideo:
+                            if showingSequence, let rally = model.selection {
+                                RallySequenceView(model: model, rally: rally) { showingSequence = false }
+                                    .id(rally.id)
+                            } else {
+                                editorSidebar
+                            }
                         case .cropFrame: EmptyView()
                         }
                     }
@@ -2157,6 +2169,10 @@ private struct StudioView: View {
             }
         }
         .contextMenu {
+            Button("查看事件顺序图") {
+                model.select(rally)
+                showingSequence = true
+            }
             Button("预览回合") { model.preview(rally) }
             rallyMarkActions(rally)
             highlightReviewActions(rally)
@@ -2337,6 +2353,12 @@ private struct StudioView: View {
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 }
+                Button { showingSequence = true } label: {
+                    Label("查看事件顺序图", systemImage: "arrow.left.arrow.right")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.link)
+                .help("查看这一球的检测、推断和剪点依据")
                 HStack(spacing: 4) {
                     Button { if let previous { model.select(previous) } } label: {
                         Label("上一球", systemImage: "backward.end.fill")
@@ -2524,8 +2546,11 @@ private struct StudioView: View {
     }
 
     private func nonPointOptions(_ rally: Rally, allowRestore: Bool = false) -> some View {
-        RallyNonPointOptions(mark: { model.setNonPoint(rally, ignored: true, noServe: $0) },
-                            restore: allowRestore ? { model.setNonPoint(rally, ignored: false) } : nil)
+        Group {
+            Button("发球擦网重发") { model.markServiceLet(rally) }
+            RallyNonPointOptions(mark: { model.setNonPoint(rally, ignored: true, noServe: $0) },
+                                restore: allowRestore ? { model.setNonPoint(rally, ignored: false) } : nil)
+        }
     }
 
     private func chosenStroke(for rally: Rally, award: PointAward, player: MatchSide) -> ReviewStroke? {
@@ -2774,7 +2799,7 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation.hasPrefix(MatchVideoReview.title) || operation == "导出 GIF" || operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == "快速筛选精彩片段" || operation == "预扫整段录像"
+        operation.hasPrefix(MatchVideoReview.title) || operation == StudioModel.timelineEventOperation || operation == "导出 GIF" || operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == "快速筛选精彩片段" || operation == "预扫整段录像"
     }
 
     private var footer: some View {
@@ -5121,6 +5146,27 @@ private struct RallyEditTimeline: View {
     @State private var pinchStart: Double?
     @State private var activeScore: ScoreMarker.ID?
     @State private var drag: EditDrag?
+    @State private var showsEventTrack = true
+    @State private var eventFilter: TimelineEvent.Kind?
+    @State private var statusFilter: TimelineEvent.Status?
+    @State private var showingEvidence = false
+    @State private var activeEvent: TimelineEvent?
+    @State private var openEventGroup: EventGroup?
+
+    private struct EventGroup: Identifiable {
+        struct ID: Hashable {
+            let lane: Int
+            let column: Int
+        }
+        let id: ID
+        let firstX: CGFloat
+        let columnX: CGFloat
+        var events: [TimelineEvent]
+
+        var x: CGFloat { events.count == 1 ? firstX : columnX }
+    }
+
+    private let eventTrackHeight: CGFloat = 48
 
     private struct ScoreMarker: Identifiable {
         enum ID: Hashable { case rally(UUID), manual(Double) }
@@ -5143,13 +5189,16 @@ private struct RallyEditTimeline: View {
         let visible: (Double) -> Bool
         let width: CGFloat
         let height: CGFloat
+        let eventHeight: CGFloat
         let margin: CGFloat = 12
         let rulerHeight: CGFloat = 20
         var usable: CGFloat { max(1, width - 2 * margin) }
-        var laneHeight: CGFloat { (height - rulerHeight) / 2 }
+        var laneHeight: CGFloat { (height - rulerHeight - eventHeight) / 2 }
         var laneDivider: CGFloat { rulerHeight + laneHeight }
         var rallyY: CGFloat { rulerHeight + laneHeight / 2 }
         var scoreY: CGFloat { laneDivider + laneHeight / 2 }
+        var eventY: CGFloat { height - eventHeight / 2 }
+        var lineY: CGFloat { (height + rulerHeight) / 2 }
 
         func contains(_ time: Double) -> Bool { visible(time) && range.start <= sourceOffset(time) && sourceOffset(time) <= range.end }
         func x(_ time: Double) -> CGFloat {
@@ -5182,8 +5231,20 @@ private struct RallyEditTimeline: View {
         }
     }
 
+    private var hasEventTrack: Bool { showsEventTrack && model.timelineEvents != nil }
+
+    private var filteredEvents: [TimelineEvent] {
+        guard hasEventTrack, let events = model.timelineEvents else { return [] }
+        return events.filter { event in
+            let visible = statusFilter.map { event.status == $0 } ?? (event.status == .observed || event.status == .inferred)
+            return visible && (eventFilter == nil || event.kind == eventFilter)
+        }
+    }
+
     var body: some View {
         let markers = markers
+        let events = filteredEvents
+        let eventHeight = hasEventTrack ? eventTrackHeight : 0
         let focusedID = activeScore ?? model.selectedID.map { ScoreMarker.ID.rally($0) }
         let focusedMarker = markers.first { $0.id == focusedID }
         VStack(spacing: 5) {
@@ -5199,6 +5260,8 @@ private struct RallyEditTimeline: View {
                     .help("滑动缩放，也可以在时间轴上捏合")
                 Image(systemName: "plus.magnifyingglass").accessibilityHidden(true)
                 gameControl
+                eventMenu
+                TimelineEventLegendButton()
                 Button("定位回合") {
                     guard let clip = model.selection else { return }
                     setWindow(span: clip.duration + 1.6, around: model.navigationOffset(at:(clip.start + clip.end) / 2))
@@ -5210,12 +5273,18 @@ private struct RallyEditTimeline: View {
                 VStack(spacing: 0) {
                     Text("回合").frame(height: (trackHeight - 20) / 2)
                     Text("比分").frame(height: (trackHeight - 20) / 2)
+                    if hasEventTrack {
+                        Text("画面").frame(height: 16)
+                        Text("推断").frame(height: 16)
+                        Text("声音").frame(height: 16)
+                    }
                 }
                 .font(.caption).foregroundStyle(.secondary)
                 .padding(.top, 20)
                 GeometryReader { geometry in
-                    let rail = Rail(range:window, sourceOffset:model.navigationOffset, sourceAt:{ model.sourceTime(atOffset:$0) }, visible:{ t in !model.usesSelectionClock || model.analysisRanges.contains { $0.start <= t && t <= $0.end } }, width:geometry.size.width, height:geometry.size.height)
-                    track(rail, markers: markers, focusedID: focusedID)
+                    let rail = Rail(range:window, sourceOffset:model.navigationOffset, sourceAt:{ model.sourceTime(atOffset:$0) }, visible:{ t in !model.usesSelectionClock || model.analysisRanges.contains { $0.start <= t && t <= $0.end } }, width:geometry.size.width, height:geometry.size.height, eventHeight:eventHeight)
+                    track(rail, markers: markers, focusedID: focusedID, events: events)
+                        .popover(item: $openEventGroup) { eventGroupPanel($0) }
                         .background(TimelineScrollMonitor { delta in
                             guard model.operation == nil, drag == nil else { return }
                             pan(by: rail.offset(delta))
@@ -5227,7 +5296,7 @@ private struct RallyEditTimeline: View {
                             setWindow(span: span, around: zoomAnchor)
                         }.onEnded { _ in pinchStart = nil })
                 }
-                .frame(height: trackHeight)
+                .frame(height: trackHeight + eventHeight)
             }
             HStack(spacing: 6) {
                 Text("平移").foregroundStyle(.secondary)
@@ -5245,7 +5314,9 @@ private struct RallyEditTimeline: View {
                 .help("在竖线所在时间记分")
             }
             HStack(spacing: 6) {
-                if let marker = focusedMarker {
+                if hasEventTrack, activeEvent != nil || focusedMarker == nil {
+                    eventNavigation(events)
+                } else if let marker = focusedMarker {
                     Text(marker.label + " · " + preciseTime(model.navigationOffset(at:displayTime(marker))))
                         .monospacedDigit().lineLimit(1)
                     Spacer(minLength: 0)
@@ -5272,7 +5343,121 @@ private struct RallyEditTimeline: View {
         }
         .onChange(of: model.selectedID) { _, id in
             if let activeScore, activeScore != id.map({ .rally($0) }) { self.activeScore = nil }
+            activeEvent = nil
         }
+        .onChange(of: eventFilter) { _, _ in
+            activeEvent = nil
+            openEventGroup = nil
+        }
+        .onChange(of: statusFilter) { _, _ in
+            activeEvent = nil
+            openEventGroup = nil
+        }
+        .onChange(of: window) { _, _ in openEventGroup = nil }
+        .onChange(of: hasEventTrack) { _, visible in
+            if !visible { openEventGroup = nil }
+        }
+        .onChange(of: model.timelineEvents) { _, events in
+            openEventGroup = nil
+            if let activeEvent {
+                self.activeEvent = events?.first { $0.id == activeEvent.id && filteredEvents.contains($0) }
+            }
+        }
+    }
+
+    private var eventMenu: some View {
+        Menu("关键事件") {
+            Button(model.timelineEvents == nil ? "标记关键事件" : "重新扫描关键事件") {
+                activeEvent = nil
+                showsEventTrack = true
+                model.requestTimelineEvents()
+            }
+            .disabled(model.rangeStart != nil)
+            if model.timelineEvents != nil {
+                Toggle("显示事件轨", isOn: $showsEventTrack)
+                Picker("事件状态", selection: $statusFilter) {
+                    Text("检测与推断").tag(nil as TimelineEvent.Status?)
+                    ForEach(TimelineEvent.Status.allCases, id: \.self) { status in
+                        Text(status.rawValue).tag(Optional(status))
+                    }
+                }
+                Picker("显示类型", selection: $eventFilter) {
+                    Text("全部事件").tag(nil as TimelineEvent.Kind?)
+                    ForEach(TimelineEvent.Kind.allCases, id: \.self) { kind in
+                        Text(kind.rawValue).tag(Optional(kind))
+                    }
+                }
+            }
+        }
+        .menuStyle(.borderedButton)
+        .fixedSize()
+        .help("扫描分析范围，在时间轴上查看画面候选和声音峰值")
+    }
+
+    private func eventNavigation(_ events: [TimelineEvent]) -> some View {
+        let game = model.gameRange(model.reviewGame)
+        let local = events.filter { game.start <= $0.time && $0.time < game.end }
+        let index = activeEvent.flatMap { local.firstIndex(of: $0) }
+        let previous = index.flatMap { $0 > 0 ? local[$0 - 1] : nil }
+            ?? (index == nil ? local.last { $0.time < model.position } : nil)
+        let next = index.flatMap { $0 + 1 < local.count ? local[$0 + 1] : nil }
+            ?? (index == nil ? local.first { $0.time >= model.position } : nil)
+        return Group {
+            Text(activeEvent.map(eventDescription) ?? (local.isEmpty ? "本局没有此类候选事件" : "点击事件标记跳到对应画面"))
+                .foregroundStyle(activeEvent == nil ? .secondary : .primary).monospacedDigit().lineLimit(1)
+            if let activeEvent {
+                Button("判断依据") { showingEvidence = true }
+                    .popover(isPresented: $showingEvidence) { evidencePanel(activeEvent) }
+            }
+            Spacer(minLength: 0)
+            Button { if let previous { focus(previous) } } label: { Image(systemName: "chevron.left") }
+                .accessibilityLabel("上个事件").help("上个事件").disabled(previous == nil)
+            Button { if let next { focus(next) } } label: { Image(systemName: "chevron.right") }
+                .accessibilityLabel("下个事件").help("下个事件").disabled(next == nil)
+        }
+    }
+
+    private func evidencePanel(_ event: TimelineEvent) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(eventDescription(event)).font(.headline)
+            if let range = event.interval {
+                Text("原片范围  " + preciseTime(range.lowerBound) + " – " + preciseTime(range.upperBound))
+                    .monospacedDigit()
+            }
+            Text(event.observationReason).fixedSize(horizontal: false, vertical: true)
+            ForEach(event.sources, id: \.self) { key in
+                Button {
+                    showingEvidence = false
+                    model.seek(to: key.time)
+                } label: {
+                    let source = TimelineEvent(time: key.time, kind: key.kind, side: key.side)
+                    Text(eventDescription(source))
+                }.buttonStyle(.link)
+            }
+            if event.status != .inferred && event.kind != .serviceLet {
+                Divider()
+                HStack {
+                    Button("保留") { decide(event, .retain) }
+                    Button("排除") { decide(event, .exclude) }
+                    Button("恢复自动判断") { decide(event, nil) }
+                }
+            }
+        }.padding(16).frame(width: 340, alignment: .leading)
+    }
+
+    private func decide(_ event: TimelineEvent, _ decision: RallyReconstruction.Decision?) {
+        showingEvidence = false
+        model.reviewEvent(event, decision: decision)
+    }
+
+    private func focus(_ event: TimelineEvent) {
+        activeScore = nil
+        activeEvent = event
+        model.seek(to: event.time)
+    }
+
+    private func eventDescription(_ event: TimelineEvent) -> String {
+        event.title + event.sideLabel + " · " + preciseTime(model.navigationOffset(at: event.time), digits: 2)
     }
 
     private var gameControl: some View {
@@ -5336,7 +5521,7 @@ private struct RallyEditTimeline: View {
         if model.timelineWindow != range { model.timelineWindow = range }
     }
 
-    private func track(_ rail: Rail, markers: [ScoreMarker], focusedID: ScoreMarker.ID?) -> some View {
+    private func track(_ rail: Rail, markers: [ScoreMarker], focusedID: ScoreMarker.ID?, events: [TimelineEvent]) -> some View {
         let numbers = Dictionary(uniqueKeysWithValues: model.visibleRallies.enumerated().map { ($0.element.id, $0.offset + 1) })
         return ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: 6).fill(canvas)
@@ -5344,6 +5529,7 @@ private struct RallyEditTimeline: View {
                 .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("rallyTimeline"))
                     .onChanged { value in
                         drag = .playhead
+                        activeEvent = nil
                         model.scrubTimeline(to: rail.time(at: value.location.x))
                     }
                     .onEnded { value in
@@ -5355,7 +5541,7 @@ private struct RallyEditTimeline: View {
             ForEach(model.scoreboard.gameStarts.filter(rail.contains), id: \.self) { time in
                 Rectangle().fill(accent.opacity(0.30))
                     .frame(width: 1, height: rail.height - rail.rulerHeight)
-                    .position(x: rail.x(time), y: rail.laneDivider)
+                    .position(x: rail.x(time), y: rail.lineY)
                     .allowsHitTesting(false)
             }
             ForEach(model.rallies.filter { rail.sourceOffset($0.start) < rail.range.end && rail.sourceOffset($0.end) > rail.range.start && rail.sourceOffset($0.end) > rail.sourceOffset($0.start) }) { clip in
@@ -5365,10 +5551,21 @@ private struct RallyEditTimeline: View {
                 scoreMarker(marker, rail: rail, focused: marker.id == focusedID)
                     .zIndex(marker.id == focusedID ? 4 : 3)
             }
+            if rail.eventHeight > 0, let interval = activeEvent?.interval {
+                let left = rail.x(interval.lowerBound), right = rail.x(interval.upperBound)
+                Capsule().fill(accent.opacity(0.15))
+                    .frame(width: max(1, right - left), height: rail.eventHeight - 2)
+                    .position(x: (left + right) / 2, y: rail.eventY)
+                    .allowsHitTesting(false)
+            }
+            ForEach(eventGroups(events, rail: rail)) { group in
+                eventMarker(group, rail: rail)
+                    .zIndex(group.events.contains(where: { $0.id == activeEvent?.id }) ? 4 : 3)
+            }
             if rail.contains(model.position) {
                 Rectangle().fill(Color.primary.opacity(0.85))
                     .frame(width: 1.5, height: rail.height - rail.rulerHeight)
-                    .position(x: rail.x(model.position), y: rail.laneDivider)
+                    .position(x: rail.x(model.position), y: rail.lineY)
                     .allowsHitTesting(false).accessibilityHidden(true).zIndex(5)
             }
         }
@@ -5382,14 +5579,106 @@ private struct RallyEditTimeline: View {
                 let seconds = rail.range.start + rail.range.duration * Double(index) / Double(divisions)
                 let x = rail.xOffset(seconds)
                 Rectangle().fill(line).frame(width: 1, height: rail.height - rail.rulerHeight)
-                    .position(x: x, y: rail.laneDivider)
+                    .position(x: x, y: rail.lineY)
                 Text(preciseTime(seconds, digits: rail.range.duration < 5 ? 2 : 0))
                     .monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
                     .position(x: max(28, min(rail.width - 28, x)), y: 10)
             }
             Rectangle().fill(line).frame(height: 1).position(x: rail.width / 2, y: rail.laneDivider)
+            if rail.eventHeight > 0 {
+                Rectangle().fill(line).frame(height: 1).position(x: rail.width / 2, y: rail.height - rail.eventHeight)
+            }
         }
         .allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    private func eventGroups(_ events: [TimelineEvent], rail: Rail) -> [EventGroup] {
+        // A 16-point marker has room for only one click target per column.
+        // Keep every event in the group so zooming and browsing never lose data.
+        let columns = max(1, Int(rail.usable / 16))
+        let width = rail.usable / CGFloat(columns)
+        var groups: [EventGroup] = []
+        var indices: [EventGroup.ID: Int] = [:]
+        let start = rail.sourceAt(rail.range.start)
+        let first = events.firstIndex(atOrAfter: start, by: \.time)
+        for event in events[first...] {
+            let offset = rail.sourceOffset(event.time)
+            if offset > rail.range.end { break }
+            guard offset >= rail.range.start, rail.visible(event.time) else { continue }
+            let x = rail.xOffset(offset)
+            let column = min(columns - 1, max(0, Int((x - rail.margin) / width)))
+            let sound = event.kind == .impact || event.kind == .softImpact
+            let lane = sound ? 2 : event.status == .inferred ? 1 : 0
+            let key = EventGroup.ID(lane: lane, column: column)
+            if let index = indices[key] {
+                groups[index].events.append(event)
+            } else {
+                indices[key] = groups.count
+                let columnX = rail.margin + (CGFloat(column) + 0.5) * width
+                groups.append(EventGroup(id: key, firstX: x, columnX: columnX, events: [event]))
+            }
+        }
+        return groups
+    }
+
+    private func eventMarker(_ group: EventGroup, rail: Rail) -> some View {
+        let event = group.events[0]
+        let isGroup = group.events.count > 1
+        let containsActiveEvent = group.events.contains { $0.id == activeEvent?.id }
+        let mark = TimelineEventMark(kind: event.kind, status: event.status, side: event.side)
+        let color = isGroup ? steel : mark.tint
+        let title = isGroup ? "\(group.events.count) 个重叠事件" : eventDescription(event)
+        return Button {
+            if isGroup { openEventGroup = group } else { focus(event) }
+        } label: {
+            Group {
+                if isGroup {
+                    Text(group.events.count, format: .number)
+                        .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(color).lineLimit(1).minimumScaleFactor(0.65)
+                        .padding(.horizontal, 1)
+                        .frame(width: 15, height: 12)
+                        .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 3))
+                } else {
+                    mark
+                }
+            }
+            .frame(width: 16, height: 16)
+            .background {
+                if containsActiveEvent { Circle().strokeBorder(color, lineWidth: 1.4) }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .position(x: group.x, y: rail.eventY + CGFloat(group.id.lane - 1) * 16)
+        .help(isGroup ? title + "，点击逐个查看" : title + "\n" + event.observationReason)
+        .accessibilityLabel(title)
+    }
+
+    private func eventGroupPanel(_ group: EventGroup) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("\(group.events.count) 个重叠事件").font(.headline)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(group.events) { event in
+                        Button {
+                            openEventGroup = nil
+                            focus(event)
+                        } label: {
+                            HStack {
+                                TimelineEventMark(kind: event.kind, status: event.status, side: event.side)
+                                    .frame(width: 16)
+                                Text(eventDescription(event)).monospacedDigit().lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(height: min(240, CGFloat(group.events.count) * 24))
+        }
+        .padding(12)
+        .frame(width: 255, alignment: .leading)
     }
 
     private func clipBand(_ clip: Rally, number: Int?, rail: Rail) -> some View {
@@ -5526,6 +5815,7 @@ private struct RallyEditTimeline: View {
     }
 
     private func focus(_ marker: ScoreMarker, at time: Double) {
+        activeEvent = nil
         if case let .rally(id) = marker.id, let clip = model.rallies.first(where: { $0.id == id }) {
             model.select(clip, at: time)
         } else {
@@ -6227,6 +6517,7 @@ private struct TableCalibrationSheet: View {
         case .reviewCoverage: "开始补查本局"
         case .indexHighlights: "预扫整段录像"
         case .matchReview: "开始\(MatchVideoReview.title)"
+        case .timelineEvents: "标记关键事件"
         }
     }
 }
