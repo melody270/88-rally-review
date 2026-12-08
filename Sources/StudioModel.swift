@@ -2004,6 +2004,7 @@ final class StudioModel: ObservableObject {
         let fresh = candidates.filter { candidate in
             !kept.contains { existing in
                 if existing.start <= candidate.pointTime && candidate.pointTime <= existing.end { return true }
+                if candidate.repeatsReviewedExchange(existing) { return true }
                 // A recovered clip can trail a reviewed point with unrelated sound.
                 // Keep the reviewed cut when the candidate covers nearly all of it.
                 guard candidate.softAudioRecovery == true, existing.isBoundaryConfirmed else { return false }
@@ -3180,8 +3181,15 @@ final class StudioModel: ObservableObject {
 
         func matches(_ clip: Rally) -> Bool {
             let trimmedEnd = clip.endWithoutReaction
-            return abs(point - clip.pointTime) <= 0.45 &&
-                min(end, trimmedEnd) - max(start, clip.start) >= (trimmedEnd - clip.start) * 0.70
+            let overlap = min(end, trimmedEnd) - max(start, clip.start)
+            let difference = abs(point - clip.pointTime)
+            if difference <= 0.45 && overlap >= (trimmedEnd - clip.start) * 0.70 { return true }
+
+            // A motion-only recheck can grow a previously rejected pickup
+            // around its old cut. An independent contact or trace stays eligible.
+            return clip.motionEnd != nil && !clip.visualVerified && clip.detectedImpacts.isEmpty &&
+                difference <= 1.5 && overlap >= (end - start) * 0.85 &&
+                clip.start >= start - 1.6 && trimmedEnd <= end + 1.6
         }
     }
 

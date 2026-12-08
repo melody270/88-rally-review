@@ -893,9 +893,16 @@ enum PointDetector {
                 let withServe = restoreServeStarts(candidates, scope: scope, signals: signals, movement: movement,
                                                    softImpacts: localImpacts)
                 let split = splitExchangesAtReset(withServe, signals: signals, movement: fartherExchangeMotion)
-                let complete = joinInterruptedExchangeCuts(split, signals: signals, movement: movement)
-                let covered = recoverFartherExchanges(complete, scope: scope, movement: fartherExchangeMotion,
-                                                      players: movement, signals: signals, impacts: Array(localImpacts))
+                let joined = joinInterruptedExchangeCuts(split, signals: signals, movement: movement)
+                let complete = recoverExchangeTails(joined, scope: scope, signals: signals, movement: movement)
+                let withoutRetrieval = discardRetrieval(complete, signals: signals, players: movement)
+                let checked = discardPreparationOnly(withoutRetrieval, signals: signals, players: movement)
+                let wider = recoverFartherExchanges(checked, scope: scope, movement: fartherExchangeMotion,
+                                                    players: movement, signals: signals, impacts: Array(localImpacts))
+                let combined = preserveSupportedExchanges(detected, alongside: wider, scope: scope,
+                                                          signals: signals, motion: fartherExchangeMotion,
+                                                          impacts: localImpacts)
+                let covered = discardRetrieval(combined, signals: signals, players: movement)
                 if let opening {
                     accepted = keepMarkedOpening(covered, at: opening, scope: scope, signals: signals,
                                                  players: movement, impacts: localImpacts)
@@ -931,6 +938,52 @@ enum PointDetector {
             }
         }
         return result.sorted { $0.start < $1.start }
+    }
+
+    // An isolated foreground movement can generate both a sound and false
+    // net crossings. Keep the candidate when subsequent play is corroborated.
+    private static func discardRetrieval(_ rallies: [Rally], signals: [RallySignal],
+                                         players: [PlayerMotion]) -> [Rally] {
+        rallies.filter { clip in
+            guard clip.softAudioRecovery == true, !clip.visualVerified,
+                  (2...4).contains(clip.impulseCount), let first = clip.detectedImpacts.first,
+                  !signals.contains(where: { clip.start <= $0.time && $0.time <= clip.end && $0.kind != .crossing }),
+                  localMovement(players, from: first - 0.24, to: first + 0.19).contains(where: {
+                      $0.near >= 0.26 && $0.far <= 0.018
+                  }) else { return true }
+            return clip.detectedImpacts.dropFirst().contains { hit in
+                localMovement(players, from: hit - 0.22, to: hit + 0.22).contains {
+                    $0.near >= 0.050 && $0.far >= 0.10
+                }
+            } || localMovement(players, from: first + 0.28, to: clip.end).contains {
+                $0.near >= 0.14 && $0.far >= 0.12
+            }
+        }
+    }
+
+    static func discardPreparationOnly(_ rallies: [Rally], signals: [RallySignal],
+                                       players: [PlayerMotion]) -> [Rally] {
+        rallies.enumerated().compactMap { index, clip in
+            guard clip.softAudioRecovery == true, clip.motionEnd == nil, !clip.visualVerified,
+                  (2...3).contains(clip.impulseCount), let first = clip.detectedImpacts.first,
+                  let last = clip.detectedImpacts.last, last - first <= 0.36, first - clip.start >= 2.4,
+                  rallies.indices.contains(index + 1) else { return clip }
+            let next = rallies[index + 1]
+            guard abs(next.start - clip.end) <= 0.11, next.impulseCount >= 3,
+                  !signals.contains(where: { cue in
+                      first - 0.50 <= cue.time && cue.time <= clip.end && cue.kind != .serve
+                  }) else { return clip }
+            let preparation = localMovement(players, from: first - 0.18, to: last + 0.22)
+            guard preparation.count >= 5, preparation.allSatisfy({ $0.near < 0.076 }),
+                  let nextContact = next.detectedImpacts.first,
+                  (0.9...2.5).contains(nextContact - next.start),
+                  signals.contains(where: { cue in
+                      cue.kind == .crossing && nextContact <= cue.time && cue.time <= min(next.end, nextContact + 1.7)
+                  }),
+                  localMovement(players, from: nextContact, to: nextContact + 1.2)
+                    .count(where: { $0.near >= 0.036 && $0.far >= 0.09 }) >= 6 else { return clip }
+            return nil
+        }
     }
 
     private static func shortRallyCandidates(in scope: AnalysisRange, opening: Double?, signals: [RallySignal],
@@ -1014,6 +1067,79 @@ enum PointDetector {
             candidate.lastImpact = candidate.detectedImpacts.last
             result.insert(candidate, at: index)
         }
+        return recoverExchangesWithAlignedContacts(result, scope: scope, movement: movement, players: players,
+                                                    signals: signals, impacts: impacts)
+    }
+
+    private static func recoverExchangesWithAlignedContacts(_ rallies: [Rally], scope: AnalysisRange,
+                                                             movement: [PlayerMotion], players: [PlayerMotion],
+                                                             signals: [RallySignal], impacts: [Double]) -> [Rally] {
+        guard let patches = recoverExchanges(in: scope, movement: movement, signals: signals,
+                                              impacts: impacts, detected: rallies) else { return rallies }
+        var result = rallies
+        for patch in patches {
+            guard let finish = patch.motionEnd, patch.softAudioRecovery == true,
+                  (3.5...7.25).contains(patch.duration) else { continue }
+            let index = result.firstIndex { $0.start > finish } ?? result.count
+            let lower = index > 0 ? result[index - 1].end : scope.start
+            let upper = index < result.count ? result[index].start : scope.end
+            guard lower - 0.20 <= patch.start, patch.end <= upper + 0.20,
+                  hasAlignedContacts(patch.detectedImpacts, movement: movement, players: players) else { continue }
+            var candidate = patch
+            candidate.start = max(lower, patch.start)
+            candidate.end = min(upper, patch.end)
+            guard candidate.start < finish, finish < candidate.end else { continue }
+            candidate.included = false
+            result.insert(candidate, at: index)
+        }
+        return result
+    }
+
+    static func hasAlignedContacts(_ hits: [Double], movement: [PlayerMotion], players: [PlayerMotion]) -> Bool {
+        let aligned = hits.filter { time in
+            let tableEnds = localMovement(movement, from: time - 0.18, to: time + 0.18)
+            let playerEnds = localMovement(players, from: time - 0.18, to: time + 0.18)
+            return tableEnds.contains { $0.near >= 0.075 } && tableEnds.contains { $0.far >= 0.075 } &&
+                playerEnds.contains { $0.near >= 0.036 } && playerEnds.contains { $0.far >= 0.075 }
+        }
+        return zip(aligned, aligned.dropFirst()).contains { (0.36...1.90).contains($1 - $0) }
+    }
+
+    private static func preserveSupportedExchanges(_ detected: [Rally], alongside rallies: [Rally],
+                                                    scope: AnalysisRange, signals: [RallySignal],
+                                                    motion: [PlayerMotion], impacts: ArraySlice<Double>) -> [Rally] {
+        var result = rallies
+        for clip in detected {
+            guard let finish = clip.motionEnd, clip.softAudioRecovery == true,
+                  (2.0...7.5).contains(clip.duration) else { continue }
+            let index = result.firstIndex { $0.start > finish } ?? result.endIndex
+            let prior = index > 0 ? result[index - 1].end : scope.start
+            let next = index < result.count ? result[index].start : scope.end
+            guard clip.start >= prior - 0.12, clip.end <= next + 0.12,
+                  max(prior, clip.start) < finish, finish < min(next, clip.end) else { continue }
+            let local = localMovement(motion, from: clip.start, to: finish)
+            guard local.count(where: { $0.near >= 0.065 && $0.far >= 0.075 }) >= 8 else { continue }
+            let aligned = impacts.filter { time in
+                clip.start <= time && time <= finish + 0.1 &&
+                    localMovement(motion, from: time - 0.18, to: time + 0.18).contains {
+                        $0.near >= 0.075 && $0.far >= 0.075
+                    }
+            }
+            let contactPair = zip(aligned, aligned.dropFirst()).contains { (0.4...2.3).contains($1 - $0) }
+            let trackedServe = signals.contains { cue in
+                cue.kind == .serve && clip.start <= cue.time && cue.time < finish &&
+                    signals.contains { flight in
+                        flight.kind == .crossing && flight.fromSide == cue.fromSide &&
+                            (0.22...1.15).contains(flight.time - cue.time) && flight.time <= finish
+                    }
+            }
+            guard contactPair || trackedServe else { continue }
+            var candidate = clip
+            candidate.start = max(prior, clip.start)
+            candidate.end = min(next, clip.end)
+            candidate.included = false
+            result.insert(candidate, at: index)
+        }
         return result
     }
 
@@ -1045,6 +1171,47 @@ enum PointDetector {
         return rallies
     }
 
+    static func recoverExchangeTails(_ rallies: [Rally], scope: AnalysisRange, signals: [RallySignal],
+                                     movement: [PlayerMotion]) -> [Rally] {
+        let ordered = signals.sorted { $0.time < $1.time }
+        return rallies.enumerated().map { index, rally in
+            let next = index + 1 < rallies.count ? rallies[index + 1].start : scope.end
+            let limit = min(next, rally.end + 2.7)
+            guard !rally.visualVerified, rally.motionEnd == nil,
+                  (2...3).contains(rally.impulseCount), limit - rally.end >= 1.4,
+                  ordered.contains(where: { rally.start <= $0.time && $0.time <= rally.end && $0.kind == .serve }) else { return rally }
+            let bridge = ordered[ordered.firstIndex(atOrAfter: rally.end - 0.70, by: \.time)...]
+                .prefix { $0.time < limit && $0.kind == .crossing }
+            let passes = bridge.filter { pass in
+                pass.fromSide != nil && !bridge.contains {
+                    abs($0.time - pass.time) < 0.10 && $0.fromSide != pass.fromSide
+                }
+            }
+            var latest: Double?
+            for middle in passes {
+                guard let before = passes.last(where: {
+                          (0.20...0.95).contains(middle.time - $0.time) && $0.fromSide != middle.fromSide
+                      }), before.time <= rally.end + 0.55,
+                      let after = passes.first(where: {
+                          (0.20...0.95).contains($0.time - middle.time) && $0.fromSide != middle.fromSide
+                      }), rally.end + 0.27 <= after.time,
+                      localMovement(movement, from: before.time - 0.10, to: after.time + 0.35)
+                          .count(where: { $0.near >= 0.041 && $0.far >= 0.078 }) >= 8 else { continue }
+                latest = max(latest ?? after.time, after.time)
+            }
+            guard let latest else { return rally }
+            let tail = passes.last { latest < $0.time && $0.time <= latest + 0.55 }?.time ?? latest
+            let finish = min(limit - 0.25, tail + 0.42)
+            guard finish > rally.end + 0.4 else { return rally }
+            var extended = rally
+            extended.end = min(limit, finish + 0.6)
+            extended.motionEnd = finish
+            extended.reactionStart = finish
+            extended.softAudioRecovery = true
+            return extended
+        }
+    }
+
     static func joinInterruptedExchangeCuts(_ rallies: [Rally], signals: [RallySignal],
                                                      movement: [PlayerMotion]) -> [Rally] {
         guard !movement.isEmpty else { return rallies }
@@ -1061,21 +1228,21 @@ enum PointDetector {
             let inFirst = ordered[ordered.firstIndex(atOrAfter: first.start, by: \.time)...]
                 .prefix { $0.time <= first.end }
             let bridge = ordered[ordered.firstIndex(atOrAfter: first.end - 0.15, by: \.time)...]
-                .prefix { $0.time <= second.start + 0.45 }
+                .prefix { $0.time <= min(second.pointTime - 0.15, second.start + 1.2) }
             let crossings = Array(bridge.filter { $0.kind == .crossing && $0.fromSide != nil })
             let cleanPasses = crossings.filter { pass in
                 !crossings.contains { abs($0.time - pass.time) < 0.10 && $0.fromSide != pass.fromSide }
             }
             let chain = zip(zip(cleanPasses, cleanPasses.dropFirst()), cleanPasses.dropFirst(2))
-            let continuous = chain.contains { pair, c in
+            let continuous = chain.first { pair, c in
                 let (a, b) = pair
                 return a.fromSide != b.fromSide && b.fromSide != c.fromSide &&
                     (0.20...0.95).contains(b.time - a.time) && (0.20...0.95).contains(c.time - b.time)
             }
-            let active = localMovement(movement, from: first.end, to: second.start + 0.26)
-            guard inFirst.contains(where: { $0.kind == .serve }),
-                  bridge.allSatisfy({ $0.kind == .crossing }), continuous,
-                  active.count(where: { $0.near >= 0.036 && $0.far >= 0.083 }) >= 6 else {
+            guard let continuous, inFirst.contains(where: { $0.kind == .serve }),
+                  bridge.allSatisfy({ $0.kind == .crossing }),
+                  localMovement(movement, from: first.end, to: continuous.1.time + 0.26)
+                      .count(where: { $0.near >= 0.036 && $0.far >= 0.083 }) >= 6 else {
                 result.append(second)
                 continue
             }
@@ -1684,6 +1851,33 @@ enum PointDetector {
             let before = passes[passes.firstIndex(atOrAfter: max(floor + 0.5, clip.start - 2.0), by: \.time)...]
                 .prefix { $0.time <= clip.start - 0.35 }
 
+            if clip.impulseCount == 1, let noise = clip.lastImpact,
+               motion(noise - 0.22, noise + 0.24).count(where: { $0.near > 0.11 && $0.far <= 0.06 }) >= 3,
+               let serve = ordered.last(where: { $0.kind == .serve && max(floor + 0.55, clip.start - 4.2) <= $0.time &&
+                   $0.time <= clip.start - 1.6 }),
+               before.contains(where: { serve.time <= $0.time && $0.time <= serve.time + 0.85 && $0.fromSide == serve.fromSide }) {
+                let hits = sounds.filter { serve.time + 0.3 <= $0 && $0 <= clip.start - 0.35 }
+                let supported = hits.filter { hit in
+                    motion(hit - 0.18, hit + 0.19).count { $0.near >= 0.075 && $0.far >= 0.11 } >= 3
+                }
+                if let first = supported.first, let last = supported.last, (0.32...1.55).contains(last - first),
+                   let reset = motion(last + 0.30, clip.start).first(where: { sample in
+                       let lull = motion(sample.time, sample.time + 0.26)
+                       return lull.count >= 4 && lull.allSatisfy { $0.near <= 0.025 }
+                   }), !ordered.contains(where: { $0.kind == .serve && serve.time < $0.time && $0.time <= clip.end }) {
+                    let start = stanceBefore(serve.time, floor: floor, window: 1.7, quietDuration: 0.30)
+                        ?? max(floor, serve.time - 1.65)
+                    result[i].start = start
+                    result[i].end = reset.time + 0.62
+                    result[i].motionEnd = reset.time
+                    result[i].reactionStart = reset.time
+                    result[i].softAudioRecovery = true
+                    result[i].lastImpact = last
+                    result[i].detectedImpacts = hits
+                    result[i].impulseCount = hits.count
+                    continue
+                }
+            }
             for crossing in before.reversed() {
                 guard motion(crossing.time - 0.25, crossing.time + 0.25).contains(where: {
                     $0.near >= 0.035 && $0.far >= 0.12
@@ -1699,6 +1893,23 @@ enum PointDetector {
                        $0.near >= 0.035 && $0.far >= 0.12
                    }) >= 3,
                    let start = stanceBefore(contact, floor: floor, window: 1.55, quietDuration: 0.32),
+                   clip.start - start >= 0.8 {
+                    result[i].start = start
+                    break
+                }
+
+                // A visible flight through the cut can supply the cue when the
+                // corresponding hit is below the audio threshold.
+                if clip.impulseCount >= 2, hits.last.map({ crossing.time - $0 > 0.55 }) ?? true,
+                   (0.45...1.30).contains(clip.start - crossing.time),
+                   !ordered[ordered.firstIndex(atOrAfter: crossing.time, by: \.time)...]
+                       .prefix(while: { $0.time <= clip.start }).contains(where: { $0.kind != .crossing }),
+                   motion(crossing.time - 0.10, clip.start + 0.45).count(where: {
+                       $0.near >= 0.035 && $0.far >= 0.12
+                   }) >= 10,
+                   passes.contains(where: { clip.start <= $0.time && $0.time <= clip.end &&
+                       motion($0.time - 0.18, $0.time + 0.18).contains { $0.near >= 0.045 && $0.far >= 0.12 } }),
+                   let start = stanceBefore(crossing.time, floor: floor, window: 1.85, quietDuration: 0.32),
                    clip.start - start >= 0.8 {
                     result[i].start = start
                     break

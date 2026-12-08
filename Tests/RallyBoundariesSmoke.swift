@@ -5,8 +5,12 @@ struct RallyBoundariesSmoke {
     static func main() {
         checkMarkedOpening()
         checkInterruptedExchange()
+        checkSilentContinuation()
         checkSeparateServes()
-        print("PASS: marked opening, continuous play, and separate serves")
+        checkPreparation()
+        checkAlignedContacts()
+        checkReviewedExchange()
+        print("PASS: marked openings, continuous play, separate serves, preparation, aligned contacts, and reviewed exchanges")
     }
 
     private static func checkMarkedOpening() {
@@ -54,6 +58,62 @@ struct RallyBoundariesSmoke {
         precondition(split[0].impulseCount == 4 && split[1].impulseCount == 3)
         let continuous = samples(upTo: 12) { _ in (0.12, 0.10) }
         precondition(PointDetector.splitExchangesAtReset([clip], signals: signals, movement: continuous) == [clip])
+    }
+
+    private static func checkSilentContinuation() {
+        let clip = rally(1.2, 5.0, hits: [2.0, 3.9])
+        let scope = AnalysisRange(start: 0, end: 12)
+        let motion = samples(upTo: 8) { _ in (0.08, 0.12) }
+        let passes = [signal(2.1, .serve, .left), signal(4.6, .crossing, .left),
+                      signal(4.95, .crossing, .right), signal(5.35, .crossing, .left),
+                      signal(5.7, .crossing, .left)]
+        let recovered = PointDetector.recoverExchangeTails([clip], scope: scope, signals: passes, movement: motion)
+        precondition(recovered.count == 1 && recovered[0].start == clip.start && recovered[0].end > 6.6)
+        precondition(recovered[0].detectedImpacts == clip.detectedImpacts)
+        let restarted = passes + [signal(5.1, .serve, .left)]
+        precondition(PointDetector.recoverExchangeTails([clip], scope: scope, signals: restarted, movement: motion) == [clip])
+    }
+
+    private static func checkAlignedContacts() {
+        let impacts = [2.0, 2.16, 3.5]
+        let exchange = samples(upTo: 5) { time in
+            (1.8...2.3).contains(time) || (3.3...3.7).contains(time) ? (0.13, 0.13) : (0.01, 0.02)
+        }
+        let retrieval = samples(upTo: 5) { time in
+            (1.8...2.3).contains(time) ? (0.13, 0.13) : (0.02, 0.13)
+        }
+        precondition(PointDetector.hasAlignedContacts(impacts, movement: exchange, players: exchange))
+        precondition(!PointDetector.hasAlignedContacts(impacts, movement: exchange, players: retrieval))
+        precondition(!PointDetector.hasAlignedContacts([2.0, 2.16], movement: exchange, players: exchange))
+    }
+
+    private static func checkPreparation() {
+        var waiting = rally(1, 6, hits: [4.7, 4.9])
+        waiting.softAudioRecovery = true
+        let exchange = rally(6, 11, hits: [7.3, 7.8, 8.2])
+        let motion = samples(upTo: 11) { time in time < 6 ? (0.04, 0.09) : (0.09, 0.13) }
+        let passes = [signal(3.8, .crossing, .left), signal(7.9, .crossing, .right)]
+        precondition(PointDetector.discardPreparationOnly([waiting, exchange], signals: passes, players: motion) == [exchange])
+        let earlierPlay = passes + [signal(4.8, .crossing, .left)]
+        precondition(PointDetector.discardPreparationOnly([waiting, exchange], signals: earlierPlay,
+                                                          players: motion) == [waiting, exchange])
+    }
+
+    private static func checkReviewedExchange() {
+        var reviewed = rally(11.0, 16.2, hits: [11.7, 12.5, 13.5, 14.5])
+        reviewed.boundariesConfirmed = true
+        var repeated = rally(8.3, 18.0, hits: [8.9, 9.5, 11.72, 12.46, 13.5, 14.5, 16.7])
+        repeated.motionEnd = 17.3
+        precondition(repeated.repeatsReviewedExchange(reviewed))
+        var shifted = rally(11.8, 17.6, hits: [12.0, 13.0, 16.3])
+        shifted.motionEnd = 16.9
+        precondition(shifted.repeatsReviewedExchange(reviewed))
+        repeated.motionEnd = 18.0
+        precondition(repeated.repeatsReviewedExchange(reviewed))
+        let newServe = rally(15.8, 21.0, hits: [17.3, 18.1, 19.4])
+        precondition(!newServe.repeatsReviewedExchange(reviewed))
+        reviewed.boundariesConfirmed = false
+        precondition(!repeated.repeatsReviewedExchange(reviewed))
     }
 
     private static func samples(upTo end: Double, levels: (Double) -> (Double, Double)) -> [PlayerMotion] {
