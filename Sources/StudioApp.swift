@@ -144,6 +144,7 @@ private struct StudioView: View {
     @State private var coverageReview: CoverageReviewSession?
     @State private var choosingSourceScore = false
     @State private var choosingAdditionalRange = false
+    @State private var levelingDraft: Double?
     @State private var showingSteps = false
     @State private var showingBoardSettings = false
     @State private var previousTool: EditorPane = .rallies
@@ -669,25 +670,29 @@ private struct StudioView: View {
     private var workspace: some View {
         GeometryReader { geometry in
             let available = geometry.size
-            let limits = WorkspaceSizing.sidebarLimits(for: available.width)
-            let defaultWidth = model.showingEditor && model.editorPane == .rallies ? 300.0 : 330.0
-            let width = WorkspaceSizing.clamp(sidebarWidth > 0 ? sidebarWidth : defaultWidth, to: limits)
-            HStack(spacing: 0) {
+            if model.page == .cropFrame {
                 previewPane(availableHeight: available.height)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                WorkspaceDivider(axis: .horizontal, label: "右侧面板宽度", size: width,
-                                 limits: limits, reversed: true,
-                                 change: { sidebarWidth = $0 }, reset: { sidebarWidth = 0 })
-                Group {
-                    switch model.page {
-                    case .selectRanges: selectionSidebar
-                    case .cropFrame: cropSidebar
-                    case .markGames: gameMarkerSidebar
-                    case .editor, .importVideo: editorSidebar
+            } else {
+                let limits = WorkspaceSizing.sidebarLimits(for: available.width)
+                let defaultWidth = model.showingEditor && model.editorPane == .rallies ? 300.0 : 330.0
+                let width = WorkspaceSizing.clamp(sidebarWidth > 0 ? sidebarWidth : defaultWidth, to: limits)
+                HStack(spacing: 0) {
+                    previewPane(availableHeight: available.height)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    WorkspaceDivider(axis: .horizontal, label: "右侧面板宽度", size: width,
+                                     limits: limits, reversed: true,
+                                     change: { sidebarWidth = $0 }, reset: { sidebarWidth = 0 })
+                    Group {
+                        switch model.page {
+                        case .selectRanges: selectionSidebar
+                        case .markGames: gameMarkerSidebar
+                        case .editor, .importVideo: editorSidebar
+                        case .cropFrame: EmptyView()
+                        }
                     }
+                    .frame(width: width)
+                    .frame(maxHeight: .infinity, alignment: .top)
                 }
-                .frame(width: width)
-                .frame(maxHeight: .infinity, alignment: .top)
             }
         }
     }
@@ -737,7 +742,7 @@ private struct StudioView: View {
                             ScoreboardPane(model: model).frame(width: 330, height: 470)
                         }
                 }
-                if model.source != nil {
+                if model.source != nil, model.page != .cropFrame {
                     Text((model.usesSelectionClock ? "选段 " : "") + formatTime(model.navigationDuration)).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
@@ -747,7 +752,7 @@ private struct StudioView: View {
                     ZStack {
                         PlayerSurface(player: model.player, scoreboard: nil, score: model.liveScore, showControls: false)
                         if model.playbackReady {
-                            CropGuide(source: model.sourceSize, crop: model.crop, commit: model.setCrop)
+                            CropGuide(source: model.sourceSize, crop: model.crop, showsLevelGuide: true, commit: model.setCrop)
                         }
                     }
                     .padding(16)
@@ -836,6 +841,7 @@ private struct StudioView: View {
                     }
                 }
             }
+            if model.page == .cropFrame { cropControls }
         }
         .padding(14)
         .modifier(PanelStyle())
@@ -1090,52 +1096,98 @@ private struct StudioView: View {
         .disabled(!model.playbackReady || model.operation != nil)
     }
 
-    private var cropSidebar: some View {
-        VStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("裁剪视野").font(.title3.weight(.semibold))
-                Text("拖动四角调整大小，拖动框内移动位置。框内是成片保留的画面。")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Picker("画面比例", selection: Binding(
-                    get: { model.crop.aspect },
-                    set: { model.setCrop(model.crop.changingAspect(to: $0, in: model.sourceSize)) }
-                )) {
-                    ForEach(CropAspect.allCases, id: \.self) { aspect in
-                        Text(aspect.rawValue).tag(aspect)
-                    }
-                }
-                .pickerStyle(.segmented)
-                HStack {
-                    Text(model.crop.isFullFrame
-                         ? "原画面 · \(Int(model.sourceSize.width.rounded())) × \(Int(model.sourceSize.height.rounded()))"
-                         : "成片 · \(Int(model.cropSize.width)) × \(Int(model.cropSize.height))")
-                        .font(.callout.monospacedDigit())
-                    Spacer()
-                    Button("恢复原画面") { model.setCrop(.full) }
-                        .disabled(model.crop == .full)
-                }
-            }
-            .padding(14)
-            .modifier(PanelStyle())
-            Spacer()
-            VStack(alignment: .leading, spacing: 9) {
-                Text(model.rangeStart != nil ? "请返回选段，设好终点或取消这次选段。"
-                     : model.analysisRanges.isEmpty ? "应用到整段录像" : "应用到已选的 \(model.analysisRanges.count) 个片段")
-                    .font(.caption).foregroundStyle(.secondary)
-                Button { if model.clipMode == .highlights { model.enterEditor() } else { model.openGameSetup() } } label: {
+    private var cropControls: some View {
+        let excludesScore = model.leveledSourceScore.map { !model.crop.rect.contains($0.rect) } ?? false
+        return VStack(alignment: .leading, spacing: 10) {
+            Divider().overlay(line)
+            HStack(alignment: .top, spacing: 18) {
+                levelingControls.frame(maxWidth: 460)
+                Divider().overlay(line)
+                VStack(alignment: .leading, spacing: 7) {
                     HStack {
-                        Text(model.clipMode == .highlights ? "确认画面，去剪精彩球" : "确认画面，去标记分局")
-                        Spacer(minLength: 8)
-                        Image(systemName: "arrow.right").accessibilityHidden(true)
+                        Label("裁剪比例", systemImage: "crop").font(.callout.bold())
+                        Spacer()
+                        Button("恢复全幅") { model.setCrop(.full) }.disabled(model.crop == .full)
                     }
+                    Picker("裁剪比例", selection: Binding(
+                        get: { model.crop.aspect },
+                        set: { model.setCrop(model.crop.changingAspect(to: $0, in: model.sourceSize)) }
+                    )) {
+                        ForEach(CropAspect.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                }
+                .frame(maxWidth: 460)
+                Spacer(minLength: 0)
+            }
+            .controlSize(.small)
+            .fixedSize(horizontal: false, vertical: true)
+            .disabled(!model.playbackReady || model.operation != nil)
+            Divider().overlay(line)
+            HStack(spacing: 10) {
+                Text("成片 \(Int(model.cropSize.width)) × \(Int(model.cropSize.height))")
+                    .font(.callout.weight(.semibold).monospacedDigit())
+                Text(excludesScore ? "原片比分在框外，成片将保留全幅" : "拖框移动，拖四角缩放")
+                    .font(.caption).foregroundStyle(excludesScore ? amberInk : steel)
+                Spacer()
+                Button {
+                    if model.clipMode == .highlights { model.enterEditor() } else { model.openGameSetup() }
+                } label: {
+                    Label(model.clipMode == .highlights ? "确认画面，去剪精彩球" : "确认画面，去标记分局",
+                          systemImage: "arrow.right")
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .controlSize(.regular)
                 .disabled(!model.canOpenGames)
             }
-            .padding(12)
-            .modifier(PanelStyle())
+        }
+        .foregroundStyle(accent)
+        .onDisappear { levelingDraft = nil }
+    }
+
+    private var levelingControls: some View {
+        let angle = levelingDraft ?? model.scoreboard.leveling.degrees
+        let limit = VideoLeveling.limit
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Label("调平画面", systemImage: "level").font(.callout.bold())
+                Text("沿网格对齐桌沿").font(.caption).foregroundStyle(steel)
+                Spacer()
+                Button { model.rotateVideo(-1) } label: { Label("左转 90°", systemImage: "rotate.left") }
+                Button { model.rotateVideo(1) } label: { Label("右转 90°", systemImage: "rotate.right") }
+            }
+            HStack(spacing: 6) {
+                Button("−0.5°") { model.setVideoLeveling(((angle - 0.5) * 10).rounded() / 10) }
+                    .accessibilityLabel("逆时针微调 0.5 度")
+                    .disabled(angle <= -limit)
+                Slider(value: Binding(get: { angle }, set: { next in
+                    let value = (next * 10).rounded() / 10
+                    if levelingDraft != nil {
+                        levelingDraft = value
+                        model.previewVideoLeveling(value)
+                    } else { model.setVideoLeveling(value) }
+                }), in: -limit...limit) {
+                    Text("调平角度")
+                } onEditingChanged: { editing in
+                    if editing {
+                        model.pausePlayback()
+                        levelingDraft = model.scoreboard.leveling.degrees
+                    } else if let value = levelingDraft {
+                        levelingDraft = nil
+                        model.setVideoLeveling(value)
+                    }
+                }
+                .labelsHidden()
+                .accessibilityValue(String(format: "%.1f 度", angle))
+                Button("+0.5°") { model.setVideoLeveling(((angle + 0.5) * 10).rounded() / 10) }
+                    .accessibilityLabel("顺时针微调 0.5 度")
+                    .disabled(angle >= limit)
+                Text(String(format: "%+.1f°", angle)).font(.callout.monospacedDigit())
+                    .frame(width: 45, alignment: .trailing)
+                    .accessibilityLabel(String(format: "当前角度 %.1f 度", angle))
+                Button("归零") { model.setVideoLeveling(0) }.disabled(angle == 0)
+            }
         }
     }
 
@@ -3541,8 +3593,8 @@ private struct ServeReceivePlayback: View {
                 let info = try await VideoInfo.load(sample.source)
                 try Task.checkCancellation()
                 let item = AVPlayerItem(url: sample.source)
-                if sample.turns != 0 {
-                    item.videoComposition = info.geometry.rotated(sample.turns)
+                if sample.turns != 0 || sample.leveling.degrees != 0 {
+                    item.videoComposition = info.geometry.rotated(sample.turns).leveled(sample.leveling).geometry
                         .composition(trackID: info.trackID, crop: .full, duration: info.duration)
                 }
                 player.replaceCurrentItem(with: item)
@@ -4610,12 +4662,12 @@ private struct RallyFramingSheet: View {
         self.rally = rally
         self.source = source
         _time = State(initialValue: min(max(rally.start, model.position), max(rally.start, rally.end - 0.04)))
-        _draft = State(initialValue: model.crop.framed(rally.framing, preserving: model.scoreboard.sourceRegion))
+        _draft = State(initialValue: model.crop.framed(rally.framing, preserving: model.leveledSourceScore))
     }
 
-    private var base: FrameCrop { model.crop.preservingScore(model.scoreboard.sourceRegion) }
+    private var base: FrameCrop { model.crop.preservingScore(model.leveledSourceScore) }
     private var keepsScore: Bool {
-        model.scoreboard.sourceRegion.map { draft.rect.contains($0.rect) } ?? true
+        model.leveledSourceScore.map { draft.rect.contains($0.rect) } ?? true
     }
 
     var body: some View {
@@ -4661,7 +4713,8 @@ private struct RallyFramingSheet: View {
         .task(id: time) {
             do {
                 if frame != nil { try await Task.sleep(for: .milliseconds(120)) }
-                let preview = try await SourceScoreReader.preview(source, turns: model.scoreboard.turns, at: time)
+                let preview = try await SourceScoreReader.preview(source, turns: model.scoreboard.turns, at: time,
+                                                                  leveling: model.scoreboard.leveling)
                 try Task.checkCancellation()
                 frame = preview
                 failed = false
@@ -4832,7 +4885,8 @@ private struct ClipRangeCropSheet: View {
         do {
             if frame != nil { try await Task.sleep(for: .milliseconds(70)) }
             let image = try await SourceScoreReader.preview(clip.source, turns: clip.turns, at: seconds,
-                                                            maximumSize: CGSize(width: 960, height: 960))
+                                                            maximumSize: CGSize(width: 960, height: 960),
+                                                            leveling: clip.leveling)
             try Task.checkCancellation()
             frame = image
             error = nil
@@ -4846,8 +4900,8 @@ private struct ClipRangeCropSheet: View {
             let info = try await VideoInfo.load(clip.source)
             try Task.checkCancellation()
             let item = AVPlayerItem(url: clip.source)
-            if clip.turns != 0 || !crop.isFullFrame {
-                item.videoComposition = info.geometry.rotated(clip.turns)
+            if clip.turns != 0 || !crop.isFullFrame || clip.leveling.degrees != 0 {
+                item.videoComposition = info.geometry.rotated(clip.turns).leveled(clip.leveling).geometry
                     .composition(trackID: info.trackID, crop: crop, duration: info.duration)
             }
             let start = CMTime(seconds: sourceRange.start, preferredTimescale: 60_000)
@@ -4871,6 +4925,7 @@ private struct CropGuide: View {
     let crop: FrameCrop
     var lockedRatio: CGFloat? = nil
     var drawsNewFrame = false
+    var showsLevelGuide = false
     let commit: (FrameCrop) -> Void
 
     @State private var draft: FrameCrop?
@@ -4915,6 +4970,15 @@ private struct CropGuide: View {
                     }
                     .stroke(Color.white.opacity(0.45), lineWidth: 1)
                     .allowsHitTesting(false)
+
+                    if showsLevelGuide {
+                        Path { path in
+                            path.move(to: CGPoint(x: box.minX, y: box.midY))
+                            path.addLine(to: CGPoint(x: box.maxX, y: box.midY))
+                        }
+                        .stroke(gold.opacity(0.9), style: StrokeStyle(lineWidth: 1, dash: [7, 5]))
+                        .allowsHitTesting(false)
+                    }
 
                     Rectangle()
                         .strokeBorder(.white, lineWidth: 2)

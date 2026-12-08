@@ -185,8 +185,8 @@ final class ServeStudyPlayback: ObservableObject {
             for clip in selection {
                 try Task.checkCancellation()
                 let item = AVPlayerItem(asset: asset)
-                if clip.turns != 0 || !clip.crop.isFullFrame {
-                    item.videoComposition = info.geometry.rotated(clip.turns)
+                if clip.turns != 0 || !clip.crop.isFullFrame || clip.leveling.degrees != 0 {
+                    item.videoComposition = info.geometry.rotated(clip.turns).leveled(clip.leveling).geometry
                         .composition(trackID: info.trackID, crop: clip.crop, duration: info.duration)
                 }
                 item.forwardPlaybackEndTime = time(clip.range.end)
@@ -336,10 +336,21 @@ struct FramingSpan {
     let crop: FrameCrop
 }
 
+struct VideoLeveling: Equatable, Sendable {
+    static let limit = 15.0
+    var degrees = 0.0
+    var sourceScore: SourceScoreRegion?
+
+    static func bounded(_ angle: Double) -> Double {
+        angle.isFinite ? min(limit, max(-limit, angle)) : 0
+    }
+}
+
 struct VideoGeometry: Sendable {
     let naturalSize: CGSize
     let orientation: CGAffineTransform
     let frameRate: Float
+    var canvasSize: CGSize? = nil
 
     func rotated(_ turns: Int) -> Self {
         guard turns != 0 else { return self }
@@ -352,7 +363,42 @@ struct VideoGeometry: Sendable {
     }
 
     var uprightBounds: CGRect {
-        CGRect(origin: .zero, size: naturalSize).applying(orientation).standardized
+        if let canvasSize { return CGRect(origin: .zero, size: canvasSize) }
+        return CGRect(origin: .zero, size: naturalSize).applying(orientation).standardized
+    }
+
+    func leveled(_ leveling: VideoLeveling) -> (geometry: Self, sourceScore: SourceScoreRegion?) {
+        let degrees = VideoLeveling.bounded(leveling.degrees)
+        let bounds = uprightBounds
+        guard degrees != 0, bounds.width > 0, bounds.height > 0 else { return (self, leveling.sourceScore) }
+        let width = bounds.width, height = bounds.height
+        let radians = degrees * .pi / 180
+        let rotation = CGAffineTransform(rotationAngle: radians)
+        let c = abs(cos(radians)), s = abs(sin(radians))
+        // Enlarge around the frame center just enough to cover the corners.
+        var scale = max(c + s * height / width, c + s * width / height)
+        let centered = CGAffineTransform(translationX: -width / 2, y: -height / 2).concatenating(rotation)
+        var region = leveling.sourceScore
+        let scoreBounds = region?.rect
+            .applying(CGAffineTransform(scaleX: width, y: height))
+            .applying(centered)
+        if let scoreBounds {
+            // A score near an edge takes precedence over filling the corners.
+            let x = max(abs(scoreBounds.minX), abs(scoreBounds.maxX))
+            let y = max(abs(scoreBounds.minY), abs(scoreBounds.maxY))
+            scale = min(scale, width / 2 / x, height / 2 / y)
+            let translated = scoreBounds.applying(CGAffineTransform(scaleX: scale, y: scale))
+                .offsetBy(dx: width / 2, dy: height / 2)
+            region?.rect = translated.applying(CGAffineTransform(scaleX: 1 / width, y: 1 / height))
+                .intersection(FrameCrop.fullRect)
+        }
+        let transform = orientation
+            .concatenating(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+            .concatenating(centered)
+            .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+            .concatenating(CGAffineTransform(translationX: width / 2, y: height / 2))
+        return (Self(naturalSize: naturalSize, orientation: transform, frameRate: frameRate,
+                     canvasSize: bounds.size), region)
     }
 
     func renderSize(for crop: FrameCrop) -> CGSize {
@@ -702,6 +748,7 @@ enum RallyDetector {
 enum ClipExporter {
     static func exportGIF(
         _ clip: AnalysisRange, source: URL, to destination: URL, crop: FrameCrop, turns: Int,
+        leveling: VideoLeveling = VideoLeveling(),
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -714,10 +761,10 @@ enum ClipExporter {
         let seconds = range.duration.seconds
         guard range.isValid, seconds.isFinite, seconds > 0 else { throw MediaError.noSelection }
         let generator = AVAssetImageGenerator(asset: asset)
-        if crop.isFullFrame && turns == 0 {
+        if crop.isFullFrame && turns == 0 && leveling.degrees == 0 {
             generator.appliesPreferredTrackTransform = true
         } else {
-            generator.videoComposition = info.geometry.rotated(turns)
+            generator.videoComposition = info.geometry.rotated(turns).leveled(leveling).geometry
                 .composition(trackID: info.trackID, crop: crop, duration: info.duration)
         }
         generator.maximumSize = CGSize(width: 540, height: 540)
@@ -884,7 +931,10 @@ enum ClipExporter {
         ) else { throw MediaError.cannotExport }
         let orientation = try await video.load(.preferredTransform)
         let naturalSize = try await video.load(.naturalSize)
-        videoTrack.preferredTransform = VideoGeometry(naturalSize:naturalSize,orientation:orientation,frameRate:0).rotated(scoreboard.turns).orientation
+        let rate = try await video.load(.nominalFrameRate)
+        let upright = VideoGeometry(naturalSize: naturalSize, orientation: orientation, frameRate: rate).rotated(scoreboard.turns)
+        let presentation = upright.leveled(scoreboard.leveling)
+        videoTrack.preferredTransform = upright.orientation
         let audioTrack = audio.flatMap { _ in
             composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
         }
@@ -907,7 +957,7 @@ enum ClipExporter {
             }
             if !framedRallies.isEmpty {
                 let framing = preserveOrder ? [orderedCuts[index].clip] : framedRallies
-                let spans = framingSpans(framing, within: range, crop: crop, sourceScore: scoreboard.sourceRegion)
+                let spans = framingSpans(framing, within: range, crop: crop, sourceScore: presentation.sourceScore)
                 exportFraming.append(contentsOf: spans.map { span in
                     let target = CMTimeRange(start: cursor + (span.range.start - range.start), duration: span.range.duration)
                     return FramingSpan(range: target, crop: span.crop)
@@ -934,11 +984,11 @@ enum ClipExporter {
               session.supportedFileTypes.contains(fileType) else { throw MediaError.cannotExport }
         if !analysisCards.isEmpty { session.fileLengthLimit = Int64(cursor.seconds * 600_000) }
         session.shouldOptimizeForNetworkUse = true
-        if highQualityBoard || (!original && (scoreboard.enabled || !crop.isFullFrame || scoreboard.turns != 0 || !exportFraming.isEmpty)) {
-            let (size, rate) = try await video.load(.naturalSize, .nominalFrameRate)
-            guard size.width > 0, size.height > 0 else { throw MediaError.cannotExport }
-            let geometry = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: rate).rotated(scoreboard.turns)
-            let projectCrop = crop.preservingScore(scoreboard.sourceRegion)
+        if highQualityBoard || (!original && (scoreboard.enabled || !crop.isFullFrame || scoreboard.turns != 0 ||
+                                               scoreboard.leveling.degrees != 0 || !exportFraming.isEmpty)) {
+            guard naturalSize.width > 0, naturalSize.height > 0 else { throw MediaError.cannotExport }
+            let geometry = presentation.geometry
+            let projectCrop = crop.preservingScore(presentation.sourceScore)
             let rendered: AVMutableVideoComposition
             if exportFraming.isEmpty {
                 rendered = geometry.composition(trackID: videoTrack.trackID, crop: highQualityBoard ? .full : projectCrop, duration: cursor)

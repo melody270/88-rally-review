@@ -7,7 +7,7 @@ app="$project_dir/../outputs/88复盘台.app"
 archive="$project_dir/../outputs/88复盘台-Mac.zip"
 
 mkdir -p "$build_dir/module-cache" "$app/Contents/MacOS"
-swiftc -swift-version 6 -target arm64-apple-macosx15.0 -O -parse-as-library \
+swiftc -swift-version 6 -target arm64-apple-macosx15.0 -whole-module-optimization -O -parse-as-library \
     -module-cache-path "$build_dir/module-cache" \
     "$project_dir/Sources/SourceScore.swift" "$project_dir/Sources/FileDrop.swift" "$project_dir/Sources/Media.swift" \
     "$project_dir/Sources/Scoreboard.swift" "$project_dir/Sources/PointDetector.swift" \
@@ -17,6 +17,8 @@ swiftc -swift-version 6 -target arm64-apple-macosx15.0 -O -parse-as-library \
     -o "$build_dir/RallyStudio"
 mv -f "$build_dir/RallyStudio" "$app/Contents/MacOS/RallyStudio"
 cp "$project_dir/Info.plist" "$app/Contents/Info.plist"
+mkdir -p "$app/Contents/Resources"
+cp "$project_dir/LICENSE" "$app/Contents/Resources/LICENSE"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 ditto -c -k --keepParent "$app" "$archive"

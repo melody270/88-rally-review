@@ -23,6 +23,7 @@ struct ClipCropDraft: Identifiable, Equatable {
     let turns: Int
     var range: AnalysisRange
     var crop: FrameCrop
+    var leveling = VideoLeveling()
 }
 
 struct ScoreExportReview {
@@ -44,6 +45,7 @@ struct ServeLibrarySample: Identifiable {
     let popupLoss: Bool
     let serverSource: String
     var serverSide: MatchSide? = nil
+    var leveling = VideoLeveling()
 }
 
 struct ServeStudyWindow: Codable, Equatable {
@@ -79,7 +81,8 @@ struct ServeStudyClip: Identifiable {
         let range = saved.map { AnalysisRange(start: max(span.start, $0.range.start), end: min(span.end, $0.range.end)) }
         let bounded = range.flatMap { $0.duration >= min(AnalysisRange.minimumLength, span.duration) ? $0 : nil }
         let crop = saved.map(\.crop).flatMap { FrameCrop.valid($0.rect) ? $0 : nil } ?? self.crop
-        return ClipCropDraft(id: id, source: sample.source, turns: sample.turns, range: bounded ?? fallback, crop: crop)
+        return ClipCropDraft(id: id, source: sample.source, turns: sample.turns, range: bounded ?? fallback,
+                             crop: crop, leveling: sample.leveling)
     }
 }
 
@@ -365,6 +368,7 @@ final class StudioModel: ObservableObject {
 
     func montageCandidates() -> [TechniqueMontageCandidate] {
         guard let source else { return [] }
+        let sourceScore = leveledSourceScore
         var board = scoreboard
         let perspective = board.markedPlayer ?? .left
         board.featuredPlayer = perspective
@@ -375,7 +379,8 @@ final class StudioModel: ObservableObject {
                 guard let technique = board.recordedTechnique(for: rally, won: won) else { return nil }
                 let draft = ClipCropDraft(id: rally.id, source: source, turns: board.turns,
                                           range: AnalysisRange(start: rally.start, end: rally.end),
-                                          crop: crop.framed(rally.framing, preserving: board.sourceRegion))
+                                          crop: crop.framed(rally.framing, preserving: sourceScore),
+                                          leveling: board.leveling)
                 return TechniqueMontageCandidate(draft: draft, game: game + 1, number: number + 1,
                                                  won: won, technique: technique)
             }
@@ -434,7 +439,7 @@ final class StudioModel: ObservableObject {
             return ServeLibrarySample(id: rally.id, server: server.map(name) ?? "发球方待定", receiver: server.map { name($0.opposite) } ?? "接发方待定",
                                       project: project, source: source, start: rally.start, end: rally.end,
                                       turns: board.turns, note: rally.serveReceiveNote, popupLoss: popup,
-                                      serverSource: origin, serverSide: server)
+                                      serverSource: origin, serverSide: server, leveling: board.leveling)
         }
     }
 
@@ -456,7 +461,7 @@ final class StudioModel: ObservableObject {
         guard let source else { return nil }
         return ServeLibrarySample(id: rally.id, server: "", receiver: "", project: "", source: source,
                                   start: rally.start, end: rally.end, turns: scoreboard.turns,
-                                  note: rally.serveReceiveNote, popupLoss: false, serverSource: "")
+                                  note: rally.serveReceiveNote, popupLoss: false, serverSource: "", leveling: scoreboard.leveling)
     }
 
     private let recoveryURL: URL
@@ -486,7 +491,9 @@ final class StudioModel: ObservableObject {
     var canOpenGames: Bool { page == .cropFrame && videoInfo != nil && operation == nil }
     var canEnterEditor: Bool { (page == .markGames || (page == .cropFrame && clipMode == .highlights)) && videoInfo != nil && operation == nil && rangeStart == nil }
     var scopedGameSetup: Bool { page == .markGames && !analysisRanges.isEmpty }
-    var usesSelectionClock: Bool { !analysisRanges.isEmpty && (page == .markGames || (showingEditor && editorPane != .scope)) }
+    var usesSelectionClock: Bool {
+        !analysisRanges.isEmpty && (page == .cropFrame || page == .markGames || (showingEditor && editorPane != .scope))
+    }
     var navigationDuration: Double { usesSelectionClock ? analysisDuration : duration }
 
     func navigationOffset(at sourceTime: Double) -> Double {
@@ -534,7 +541,12 @@ final class StudioModel: ObservableObject {
     }
     var visibleRallies: [Rally] { clipMode == .allRallies ? rallies(in: reviewGame) : rallies }
     var sourceSize: CGSize { videoInfo?.geometry.rotated(scoreboard.turns).uprightBounds.size ?? .zero }
-    var cropSize: CGSize { videoInfo?.geometry.rotated(scoreboard.turns).renderSize(for: crop) ?? .zero }
+    var leveledSourceScore: SourceScoreRegion? {
+        videoInfo?.geometry.rotated(scoreboard.turns).leveled(scoreboard.leveling).sourceScore
+    }
+    var cropSize: CGSize {
+        videoInfo?.geometry.rotated(scoreboard.turns).renderSize(for: crop.preservingScore(leveledSourceScore)) ?? .zero
+    }
     var canUndo: Bool { page != .importVideo && operation == nil && !undoStack.isEmpty }
     var canRedo: Bool { page != .importVideo && operation == nil && !redoStack.isEmpty }
     var liveScore: MatchScore { scoreboard.score(at: position) }
@@ -668,7 +680,7 @@ final class StudioModel: ObservableObject {
     }
 
     func rotateVideo(_ step: Int) {
-        guard page == .selectRanges, operation == nil else { return }
+        guard (page == .selectRanges || page == .cropFrame), operation == nil, abs(step) == 1 else { return }
         func rotatedRect(_ r: CGRect) -> CGRect {
             CGRect(x:step > 0 ? 1-r.maxY : r.minY,y:step > 0 ? r.minX : 1-r.maxX,width:r.height,height:r.width)
         }
@@ -726,11 +738,25 @@ final class StudioModel: ObservableObject {
         recordEdit { crop = next }
     }
 
+    func previewVideoLeveling(_ angle: Double) {
+        guard page == .cropFrame, operation == nil else { return }
+        updatePlaybackCrop(previewAngle: angle)
+    }
+
+    func setVideoLeveling(_ angle: Double) {
+        guard page == .cropFrame, operation == nil else { return }
+        let angle = VideoLeveling.bounded(angle)
+        pausePlayback()
+        recordEdit { scoreboard.levelingDegrees = angle == 0 ? nil : angle }
+        updatePlaybackCrop()
+    }
+
     func setRallyFraming(_ framing: CGRect?, for id: UUID) {
         guard showingEditor, operation == nil, framing.map(FrameCrop.valid) ?? true,
               let index = rallies.firstIndex(where: { $0.id == id }), !rallies[index].excludedAsDuplicate else { return }
-        let base = crop.preservingScore(scoreboard.sourceRegion)
-        let adjusted = crop.framed(framing, preserving: scoreboard.sourceRegion)
+        let sourceScore = leveledSourceScore
+        let base = crop.preservingScore(sourceScore)
+        let adjusted = crop.framed(framing, preserving: sourceScore)
         pausePlayback()
         recordEdit { rallies[index].framing = adjusted.rect == base.rect ? nil : adjusted.rect }
         status = rallies[index].framing == nil ? "本球已恢复整场视野。" : "已保存本球视野。"
@@ -1517,16 +1543,19 @@ final class StudioModel: ObservableObject {
         player.replaceCurrentItem(with: item)
     }
 
-    private func updatePlaybackCrop() {
+    private func updatePlaybackCrop(previewAngle: Double? = nil) {
         guard let item = player.currentItem, let videoInfo else { return }
-        let visibleCrop = (showingEditor || page == .markGames) ? crop.preservingScore(scoreboard.sourceRegion) : .full
-        let geometry = videoInfo.geometry.rotated(scoreboard.turns)
+        var leveling = scoreboard.leveling
+        if let previewAngle { leveling.degrees = previewAngle }
+        let presentation = videoInfo.geometry.rotated(scoreboard.turns).leveled(leveling)
+        let geometry = presentation.geometry
+        let visibleCrop = (showingEditor || page == .markGames) ? crop.preservingScore(presentation.sourceScore) : .full
         let framed = showingEditor ? rallies.filter { $0.framing != nil && !$0.excludedAsDuplicate } : []
         if !framed.isEmpty {
             let range = CMTimeRange(start: .zero, duration: videoInfo.duration)
-            let spans = ClipExporter.framingSpans(framed, within: range, crop: visibleCrop, sourceScore: scoreboard.sourceRegion)
+            let spans = ClipExporter.framingSpans(framed, within: range, crop: visibleCrop, sourceScore: presentation.sourceScore)
             item.videoComposition = geometry.composition(trackID: videoInfo.trackID, renderSize: geometry.renderSize(for: visibleCrop), spans: spans)
-        } else if !visibleCrop.isFullFrame || scoreboard.turns != 0 {
+        } else if !visibleCrop.isFullFrame || scoreboard.turns != 0 || leveling.degrees != 0 {
             item.videoComposition = geometry.composition(
                 trackID: videoInfo.trackID, crop: visibleCrop, duration: videoInfo.duration
             )
@@ -3385,7 +3414,7 @@ final class StudioModel: ObservableObject {
 
     private func restore(_ edit: EditSnapshot) {
         pausePlayback()
-        let refresh = crop != edit.crop || scoreboard.turns != edit.scoreboard.turns || scoreboard.sourceRegion != edit.scoreboard.sourceRegion ||
+        let refresh = crop != edit.crop || scoreboard.turns != edit.scoreboard.turns || scoreboard.leveling != edit.scoreboard.leveling ||
             rallies.filter { $0.framing != nil } != edit.rallies.filter { $0.framing != nil }
         rallies = edit.rallies
         rejectedRallies = edit.rejectedRallies ?? []
@@ -3453,9 +3482,10 @@ final class StudioModel: ObservableObject {
     func draftGIF(from rally: Rally) {
         guard canDraftGIF(rally), let source else { return }
         pausePlayback()
-        let framing = crop.framed(rally.framing, preserving: scoreboard.sourceRegion)
+        let framing = crop.framed(rally.framing, preserving: leveledSourceScore)
         gifClip = ClipCropDraft(id: rally.id, source: source, turns: scoreboard.turns,
-                          range: AnalysisRange(start: rally.start, end: rally.end), crop: framing)
+                          range: AnalysisRange(start: rally.start, end: rally.end), crop: framing,
+                          leveling: scoreboard.leveling)
     }
 
     func saveGIF(_ clip: ClipCropDraft) {
@@ -3542,7 +3572,7 @@ final class StudioModel: ObservableObject {
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 try await ClipExporter.exportGIF(clip.range, source: source, to: destination, crop: clip.crop,
-                                                 turns: clip.turns) { [weak self] fraction in
+                                                 turns: clip.turns, leveling: clip.leveling) { [weak self] fraction in
                     await self?.setProgress(fraction)
                 }
                 await self?.finishExport(destination)

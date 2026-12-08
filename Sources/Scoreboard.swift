@@ -356,6 +356,10 @@ struct Scoreboard: Equatable, Codable, Sendable {
     var sourceRegion: SourceScoreRegion?
     var rotationQuarterTurns: Int?
     var turns: Int { ((rotationQuarterTurns ?? 0) % 4 + 4) % 4 }
+    var levelingDegrees: Double?
+    var leveling: VideoLeveling {
+        VideoLeveling(degrees: VideoLeveling.bounded(levelingDegrees ?? 0), sourceScore: sourceRegion)
+    }
     var enabled = false
     var leftName = "选手 A"
     var rightName = "选手 B"

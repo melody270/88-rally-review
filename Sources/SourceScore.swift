@@ -11,21 +11,23 @@ struct SourceScoreRegion: Codable, Equatable, Sendable {
 
 enum SourceScoreReader {
     struct Pair: Equatable { var first: Int; var second: Int }
-    static func generator(_ url: URL, turns: Int) async throws -> AVAssetImageGenerator {
+    static func generator(_ url: URL, turns: Int, leveling: VideoLeveling = VideoLeveling()) async throws -> AVAssetImageGenerator {
         let asset = AVURLAsset(url: url)
         let generator = AVAssetImageGenerator(asset: asset)
-        if turns == 0 { generator.appliesPreferredTrackTransform = true }
+        if turns == 0 && leveling.degrees == 0 { generator.appliesPreferredTrackTransform = true }
         else {
             let info = try await VideoInfo.load(url)
-            generator.videoComposition = info.geometry.rotated(turns).composition(trackID:info.trackID,crop:.full,duration:info.duration)
+            generator.videoComposition = info.geometry.rotated(turns).leveled(leveling).geometry
+                .composition(trackID: info.trackID, crop: .full, duration: info.duration)
         }
         generator.requestedTimeToleranceBefore = CMTime(value:1,timescale:30)
         generator.requestedTimeToleranceAfter = CMTime(value:1,timescale:30)
         return generator
     }
 
-    static func preview(_ url: URL, turns: Int, at time: Double, maximumSize: CGSize = .zero) async throws -> CGImage {
-        let g = try await generator(url,turns:turns)
+    static func preview(_ url: URL, turns: Int, at time: Double, maximumSize: CGSize = .zero,
+                        leveling: VideoLeveling = VideoLeveling()) async throws -> CGImage {
+        let g = try await generator(url, turns: turns, leveling: leveling)
         g.maximumSize = maximumSize
         return try await g.image(at:CMTime(seconds:time,preferredTimescale:600)).image
     }
