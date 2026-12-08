@@ -165,6 +165,18 @@ enum RallyReviewStep: String {
     case nonPoint = "不计分"
 }
 
+struct PointReasonSuggestion: Equatable {
+    let entry: StrokeReview
+    let evidence: String
+    var time: Double?
+}
+
+struct PointReasonProposal: Identifiable {
+    let rally: Rally
+    let suggestion: PointReasonSuggestion
+    var id: UUID { rally.id }
+}
+
 @MainActor
 final class StudioModel: ObservableObject {
     @Published private(set) var source: URL?
@@ -2311,6 +2323,220 @@ final class StudioModel: ObservableObject {
         return award?.automatic == true ? award?.winner : nil
     }
 
+    func pointReasonSuggestion(for reference: Rally) -> PointReasonSuggestion? {
+        guard let rally = rallies.first(where: { $0.id == reference.id }),
+              let game = scoreboard.games.last(where: { $0.start <= rally.pointTime }) else { return nil }
+        let clips = rallies(in: game)
+        return pointReasonSuggestion(for: rally, server: scoreboard.serviceTurns(in: clips)[rally.id]?.player)
+    }
+
+    func pointReasonProposals() -> [PointReasonProposal] {
+        let clips = rallies(in: reviewGame)
+        let turns = scoreboard.serviceTurns(in: clips)
+        return clips.compactMap { rally in
+            guard let suggestion = pointReasonSuggestion(for: rally, server: turns[rally.id]?.player),
+                  let award = scoreboard.award(for: rally),
+                  suggestion.entry.complete(won: award.winner == pointReasonPlayer(for: award)) else { return nil }
+            return PointReasonProposal(rally: rally, suggestion: suggestion)
+        }
+    }
+
+    private func pointReasonSuggestion(for rally: Rally, server: MatchSide?) -> PointReasonSuggestion? {
+        guard rally.isBoundaryConfirmed, !rally.excludedAsDuplicate, !scoreboard.isNonPoint(rally),
+              let award = scoreboard.award(for: rally), !award.automatic else { return nil }
+        let player = pointReasonPlayer(for: award)
+        let won = award.winner == player
+        let server = rally.serverOverride ?? rally.serveReceiveNote?.server ?? server
+        let existing = award.strokeReviews?[player.rawValue]
+        if existing?.complete(won: won) == true { return nil }
+        func proposal(_ entry: StrokeReview, evidence: String, time: Double? = nil) -> PointReasonSuggestion? {
+            guard existing.map({ $0.stroke == entry.stroke }) ?? true,
+                  ReviewStroke.stages(won: won).contains(entry.stroke),
+                  entry.scenario.map(entry.stroke.scenarios(won: won).contains) ?? true else { return nil }
+            if let server {
+                let needsServe: Bool?
+                switch entry.stroke {
+                case .serve, .third: needsServe = true
+                case .receive, .fourth, .opponentServe: needsServe = false
+                default: needsServe = nil
+                }
+                if let needsServe, needsServe != (server == player) { return nil }
+            }
+            return PointReasonSuggestion(entry: entry, evidence: evidence, time: time)
+        }
+        if let other = award.strokeReviews?[player.opposite.rawValue], other.complete(won: !won),
+           let reflected = reflectedPointReason(other, won: won),
+           let suggestion = proposal(reflected, evidence: "根据本球另一位选手已确认的记录") { return suggestion }
+        if let ending = rally.reviewSuggestion?.ending {
+            let swapped = scoreboard.swapsEnds(at: rally.start, score: scoreboard.score(at: rally.start))
+            let videoWinner = swapped ? ending.winner.opposite : ending.winner
+            let videoServer = ending.server.map { swapped ? $0.opposite : $0 }
+            guard videoWinner == award.winner, videoServer == nil || server == nil || videoServer == server else { return nil }
+            let hit = ending.strokes
+            let strokeNumber = hit.map { ending.kind == .unreturned ? (won ? $0 : $0 + 1) : (won ? $0 - 1 : $0) }
+            if strokeNumber == 0 {
+                return proposal(StrokeReview(stroke: .opponentServe), evidence: "根据本球发球和末尾球路", time: ending.time)
+            }
+            let trackedStroke = strokeNumber.flatMap(ReviewStroke.at)
+            if let stroke = trackedStroke ?? existing?.stroke,
+               let reason = trackedReason(ending.kind, at: stroke, won: won,
+                                          exactStroke: trackedStroke != nil, receive: rally.serveReceiveNote?.response) {
+                return proposal(StrokeReview(stroke: stroke, scenario: reason),
+                                evidence: "根据回合末尾可见的球路", time: ending.time)
+            }
+            if let trackedStroke {
+                return proposal(StrokeReview(stroke: trackedStroke), evidence: "根据本球可辨认的发球和过网顺序", time: ending.time)
+            }
+        }
+        if won, let play = award.winningPlay {
+            let stroke: ReviewStroke?
+            switch play {
+            case .serve: stroke = .serve
+            case .receive: stroke = .receive
+            case .thirdBall: stroke = .third
+            case .rally, .error: stroke = nil
+            }
+            if let stroke { return proposal(StrokeReview(stroke: stroke), evidence: "根据本球已记录的得分类型") }
+        }
+        return nil
+    }
+
+    private func reflectedPointReason(_ other: StrokeReview, won: Bool) -> StrokeReview? {
+        if !won, var result = MatchAnalysis.opponentLoss(from: other) {
+            if let scene = result.scenario, !result.stroke.scenarios(won: false).contains(scene) { result.scenario = nil }
+            return result
+        }
+        guard won else { return nil }
+        switch (other.stroke, other.mainScenario) {
+        case (.serve, "发球下网"), (.serve, "发球出台"), (.serve, "发球违例"):
+            return StrokeReview(stroke: .opponentServe)
+        case (.receive, "接发下网"): return StrokeReview(stroke: .serve, scenario: "对方接发下网")
+        case (.receive, "接发出界"): return StrokeReview(stroke: .serve, scenario: "对方接发出界")
+        case (.receive, "漏接发球"): return StrokeReview(stroke: .serve, scenario: "对方漏接发球")
+        case (.fourth, "拉球失误"): return StrokeReview(stroke: .third, scenario: "对方第四板拉球失误")
+        case (.third, ReviewStroke.returnNet): return StrokeReview(stroke: .receive, scenario: ReviewStroke.opponentReturnNet)
+        case (.third, ReviewStroke.returnLong): return StrokeReview(stroke: .receive, scenario: ReviewStroke.opponentReturnLong)
+        case (.fourth, ReviewStroke.returnNet): return StrokeReview(stroke: .third, scenario: ReviewStroke.opponentReturnNet)
+        case (.fourth, ReviewStroke.returnLong): return StrokeReview(stroke: .third, scenario: ReviewStroke.opponentReturnLong)
+        default: return nil
+        }
+    }
+
+    private func trackedReason(_ kind: RallyEndingEvidence.Kind, at stroke: ReviewStroke, won: Bool,
+                               exactStroke: Bool, receive: ServeReceiveNote.Return?) -> String? {
+        switch kind {
+        case .net:
+            switch stroke {
+            case .serve: return won ? "对方接发下网" : "发球下网"
+            case .receive: return won ? ReviewStroke.opponentReturnNet : "接发下网"
+            case .third, .fourth, .later: return won ? ReviewStroke.opponentReturnNet : ReviewStroke.returnNet
+            default: return nil
+            }
+        case .long:
+            switch stroke {
+            case .serve: return won ? "对方接发出界" : exactStroke ? "发球出台" : nil
+            case .receive: return won ? ReviewStroke.opponentReturnLong : "接发出界"
+            case .third, .fourth, .later: return won ? ReviewStroke.opponentReturnLong : ReviewStroke.returnLong
+            default: return nil
+            }
+        case .unreturned:
+            guard exactStroke else { return nil }
+            switch stroke {
+            case .serve: return won ? "对方漏接发球" : nil
+            case .receive:
+                if !won { return "漏接发球" }
+                switch receive {
+                case .shortPush: return "摆短得分"
+                case .flick: return "挑打得分"
+                case .banana: return "拧拉得分"
+                case .loop: return "接发抢拉得分"
+                default: return ReviewStroke.receiveWinner
+                }
+            case .third, .fourth, .later: return won ? ReviewStroke.unansweredWinner : ReviewStroke.unansweredLoss
+            default: return nil
+            }
+        }
+    }
+
+    func acceptPointReason(_ suggestion: PointReasonSuggestion, for rally: Rally) {
+        guard let clip = rallies.first(where: { $0.id == rally.id }),
+              pointReasonSuggestion(for: clip) == suggestion else { return }
+        reviewStroke(suggestion.entry.stroke, scenario: suggestion.entry.scenario, position: suggestion.entry.position, for: clip)
+    }
+
+    func applyPointReasons(_ proposals: [PointReasonProposal]) {
+        guard operation == nil, !proposals.isEmpty else { return }
+        let offered = Dictionary(uniqueKeysWithValues: pointReasonProposals().map { ($0.id, $0.suggestion) })
+        let checked = proposals.filter { offered[$0.id] == $0.suggestion }
+        guard !checked.isEmpty else { return }
+        recordEdit {
+            for proposal in checked {
+                guard let award = scoreboard.award(for: proposal.rally) else { continue }
+                scoreboard.setStrokeReview(proposal.suggestion.entry, for: proposal.id, player: pointReasonPlayer(for: award))
+            }
+        }
+        status = "已采用 \(checked.count) 条建议，可一次撤回。"
+    }
+
+    func commonPointReasons(for stroke: ReviewStroke, won: Bool) -> [String] {
+        let choices = stroke.scenarios(won: won)
+        let grouped = Dictionary(grouping: scoreboard.awards.compactMap { award -> String? in
+            let player = pointReasonPlayer(for: award)
+            guard !award.automatic, (award.winner == player) == won, let entry = award.strokeReviews?[player.rawValue],
+                  entry.stroke == stroke, let scene = entry.mainScenario, scene != "只记拍次",
+                  choices.contains(scene) else { return nil }
+            return scene
+        }, by: { $0 })
+        return grouped.sorted { a, b in
+            a.value.count == b.value.count ? a.key < b.key : a.value.count > b.value.count
+        }.prefix(2).map(\.key)
+    }
+
+    func pointStrokeChoices(for rally: Rally, award: PointAward) -> [ReviewStroke] {
+        let player = pointReasonPlayer(for: award)
+        let won = award.winner == player
+        let choices = ReviewStroke.stages(won: won)
+        let turn = rally.serverOverride ?? rally.serveReceiveNote?.server ??
+            scoreboard.serviceTurns(in: rallies(in: reviewGame))[rally.id]?.player
+        guard let turn else { return choices }
+        let preferred: [ReviewStroke] = turn == player ? [.serve, .third, .later] : [.receive, .fourth, .later, .opponentServe]
+        return preferred.filter(choices.contains) + choices.filter { !preferred.contains($0) }
+    }
+
+    func commonPointReasonPairs(for rally: Rally, award: PointAward) -> [StrokeReview] {
+        let player = pointReasonPlayer(for: award)
+        let won = award.winner == player
+        let board = scoreboard
+        let current = rallies(in: reviewGame)
+        let serving = (rally.serverOverride ?? rally.serveReceiveNote?.server ??
+            board.serviceTurns(in: current)[rally.id]?.player).map { $0 == player }
+        func records(in clips: [Rally]) -> [StrokeReview] {
+            let turns = board.serviceTurns(in: clips)
+            return clips.compactMap { clip in
+                guard clip.id != rally.id, let prior = board.award(for: clip), !prior.automatic,
+                      (prior.winner == player) == won, let reason = prior.strokeReviews?[player.rawValue],
+                      reason.complete(won: won), reason.stroke != .unclear, reason.mainScenario != "只记拍次" else { return nil }
+                if let serving {
+                    let server = clip.serverOverride ?? clip.serveReceiveNote?.server ?? turns[clip.id]?.player
+                    guard server.map({ $0 == player }) == serving else { return nil }
+                }
+                return StrokeReview(stroke: reason.stroke, scenario: reason.mainScenario)
+            }
+        }
+        func frequent(_ entries: [StrokeReview]) -> [StrokeReview] {
+            Dictionary(grouping: entries) { [$0.stroke.rawValue, $0.scenario ?? ""] }
+                .filter { $0.value.count >= 2 }
+                .sorted { a, b in
+                    a.value.count == b.value.count ? a.key.lexicographicallyPrecedes(b.key) : a.value.count > b.value.count
+                }.prefix(2).compactMap { $0.value.first }
+        }
+        let currentRecords = records(in: current)
+        let local = frequent(currentRecords)
+        if !local.isEmpty { return local }
+        let otherRecords = selectedGames.filter { $0.id != reviewGame.id }.flatMap { records(in: rallies(in: $0)) }
+        return frequent(currentRecords + otherRecords)
+    }
+
     private func reviewConfirmedRallies(table: TableCorners) {
         guard canReviewConfirmedRallies, let source else { return }
         let candidates = confirmedRalliesForReview
@@ -2326,7 +2552,8 @@ final class StudioModel: ObservableObject {
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                var results = try await PointDetector.reviewConfirmedRallies(source, rallies: candidates, table: table, turns: board.turns) {
+                var results = try await PointDetector.reviewConfirmedRallies(source, rallies: candidates, table: table,
+                                                                             turns: board.turns, refinePointReasons: true) {
                     [weak self] fraction in await self?.setProgress(fraction * (readScores ? 0.80 : 1))
                 }
                 if readScores {
@@ -2344,7 +2571,13 @@ final class StudioModel: ObservableObject {
     private func applyRallySuggestions(_ results: [UUID: RallyReviewSuggestion]) {
         recordEdit {
             for index in rallies.indices {
-                if let result = results[rallies[index].id] { rallies[index].reviewSuggestion = result }
+                if var result = results[rallies[index].id] {
+                    let previous = rallies[index].reviewSuggestion
+                    result.sourceWinner = result.sourceWinner ?? previous?.sourceWinner
+                    result.shortRally = previous?.shortRally
+                    result.reactionStrength = previous?.reactionStrength
+                    rallies[index].reviewSuggestion = result
+                }
             }
         }
         let exchanges = results.values.count { $0.exchange != nil }
@@ -2352,7 +2585,7 @@ final class StudioModel: ObservableObject {
             results[$0.id] != nil && !hasConflictingWinnerSuggestion(for: $0) &&
                 ($0.reviewSuggestion?.sourceWinner != nil || $0.reviewSuggestion?.winnerEnd != nil)
         }
-        status = "已分析 \(results.count) 球 · 多拍候选 \(exchanges) · 判分建议 \(proposed)"
+        status = "已分析 \(results.count) 球 · 得失分建议 \(pointReasonProposals().count) · 判分建议 \(proposed) · 多拍 \(exchanges)"
         endOperation()
     }
 

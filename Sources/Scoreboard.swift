@@ -101,6 +101,13 @@ enum ReviewStroke: String, Codable, CaseIterable {
     static let receiveLong = "接发偏长，被第三板抢攻"
     static let receiveAttacked = "接发过长或冒高，被抢攻"
     static let lineChange = "被对方变线"
+    static let returnNet = "回球下网"
+    static let returnLong = "回球出界"
+    static let opponentReturnNet = "对方回球下网"
+    static let opponentReturnLong = "对方回球出界"
+    static let receiveWinner = "接发直接得分"
+    static let unansweredWinner = "对方未接到球"
+    static let unansweredLoss = "未接到球"
 
     enum CourtPosition: String, CaseIterable, Codable, Sendable {
         case forehand = "正手位", backhand = "反手位"
@@ -141,11 +148,14 @@ enum ReviewStroke: String, Codable, CaseIterable {
         case .serve:
             choices = won ? ["对方接发下网", "对方接发出界", "对方漏接发球"] : ["发球下网", "发球出台", "发球违例", "发球被抢攻得分"]
         case .receive:
-            choices = won ? ["摆短得分", "劈长得分", "挑打得分", "拧拉得分", "接发抢拉得分", "对方第三板抢攻失误"] :
+            choices = won ? ["摆短得分", "劈长得分", "挑打得分", "拧拉得分", "接发抢拉得分", "对方第三板抢攻失误",
+                             Self.receiveWinner, Self.opponentReturnNet, Self.opponentReturnLong] :
                 ["接发下网", "接发出界", "漏接发球", Self.receivePopup, Self.receiveLong, Self.receiveAttacked]
         case .third, .fourth, .later:
-            choices = won ? ["拉球得分", "攻球得分", "搓球得分", "防守得分"] + (self == .third ? ["对方第四板拉球失误"] : []) :
-                ["拉球失误", "攻球失误", "搓球失误", "防守失误", Self.lineChange, "被对方直接打穿"]
+            choices = won ? ["拉球得分", "攻球得分", "搓球得分", "防守得分"] + (self == .third ? ["对方第四板拉球失误"] : []) +
+                [Self.opponentReturnNet, Self.opponentReturnLong, Self.unansweredWinner] :
+                ["拉球失误", "攻球失误", "搓球失误", "防守失误", Self.lineChange, "被对方直接打穿",
+                 Self.returnNet, Self.returnLong, Self.unansweredLoss]
         case .opponentServe, .opponentError, .unclear: return []
         }
         return choices + ["只记拍次"]
@@ -159,6 +169,17 @@ enum ReviewStroke: String, Codable, CaseIterable {
         case .fourth: .fourth
         case .fifthOrLater: .later
         case .unclear: .unclear
+        }
+    }
+
+    static func at(_ number: Int) -> Self? {
+        switch number {
+        case 1: .serve
+        case 2: .receive
+        case 3: .third
+        case 4: .fourth
+        case 5...: .later
+        default: nil
         }
     }
 }

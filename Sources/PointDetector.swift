@@ -119,6 +119,15 @@ struct TableLayout: Sendable {
         axis.cross(scaled(end - start)) >= max(0.008, length * 0.018) / frameAspect
     }
 
+    func netDistance(_ point: CGPoint) -> CGFloat {
+        let line = scaled(net.1 - net.0)
+        return abs(line.cross(scaled(point - net.0))) / hypot(line.x, line.y)
+    }
+
+    func tableVerticalChange(from start: CGPoint, to end: CGPoint) -> CGFloat {
+        axis.cross(scaled(end - start))
+    }
+
     fileprivate var playerBounds: [CGRect] {
         let left = Self.midpoint(points[leftEdge], points[(leftEdge + 1) % 4])
         let right = Self.midpoint(points[rightEdge], points[(rightEdge + 1) % 4])
@@ -547,6 +556,7 @@ enum PointDetector {
 
     static func reviewConfirmedRallies(
         _ url: URL, rallies: [Rally], table: TableCorners, turns: Int,
+        refinePointReasons: Bool = false,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [UUID: RallyReviewSuggestion] {
         guard let layout = table.rotated(turns).layout, !rallies.isEmpty else { return [:] }
@@ -601,13 +611,112 @@ enum PointDetector {
                 }
             }
             let restart = suspectedRestart(in: rally, signals: signals, movement: video.exchangeMotion)
+            var ending = restart == nil ? rallyEnding(in: video.traces, table: layout, rally: rally, signals: signals) : nil
+            if refinePointReasons, restart == nil, ending?.strokes == nil, max(size.width, size.height) > 840 {
+                let start = max(rally.start, rally.pointTime - 2.65)
+                let end = min(rally.end, rally.endWithoutReaction + 0.42)
+                if end - start >= 0.5,
+                   let fine = try? readVideo(asset, track: track, start: start, end: end, search: layout.searchBounds,
+                                             transform: transform, sampleSize: 1100) {
+                    // Read only the finish at higher resolution. Combine the earlier
+                    // serve with the sharper terminal trace without counting passes twice.
+                    let fineSignals = fine.traces.flatMap { rallySignals(in: $0, table: layout) }
+                    let boundary = start + 0.30
+                    let merged = (signals.filter { $0.time < boundary } + fineSignals.filter { $0.time >= boundary })
+                        .sorted { $0.time < $1.time }
+                    if let sharper = rallyEnding(in: fine.traces, table: layout, rally: rally, signals: merged) {
+                        if let coarse = ending, coarse.kind != sharper.kind || coarse.hitter != sharper.hitter {
+                            ending = nil
+                        } else {
+                            ending = sharper
+                        }
+                    }
+                }
+            }
+            try Task.checkCancellation()
             results[rally.id] = RallyReviewSuggestion(exchange: exchange, finish: finish?.time,
                                                        winnerEnd: finish?.winner, lastCrossing: stroke,
-                                                       restart: restart, fastPasses: fastPasses, deepReturn: deepReturn)
+                                                       restart: restart, fastPasses: fastPasses, deepReturn: deepReturn,
+                                                       ending: ending)
             completed += rally.duration
             await progress(completed / total)
         }
         return results
+    }
+
+    private static func rallyEnding(in traces: [[BallSample]], table: TableLayout, rally: Rally,
+                                    signals: [RallySignal]) -> RallyEndingEvidence? {
+        let limit = min(rally.end, rally.endWithoutReaction + 0.40)
+        let near = rally.pointTime
+        let earliest = max(rally.start, near - (rally.isAutomatic ? 1.15 : 1.65))
+        let endings = traces.compactMap { trace -> RallyEndingEvidence? in
+            terminalEvidence(in: trace, table: table, from: earliest, through: limit)
+        }
+        guard let endpoint = endings.min(by: { abs($0.time - near) < abs($1.time - near) }),
+              endings.allSatisfy({ $0.kind == endpoint.kind && $0.hitter == endpoint.hitter }),
+              !signals.contains(where: { $0.kind == .crossing && $0.time > endpoint.time + 0.17 && $0.time <= limit }) else { return nil }
+        var result = endpoint
+        if let serve = signals.first(where: { $0.kind == .serve && $0.time < endpoint.time }), let side = serve.fromSide,
+           serve.time - rally.start <= 3.8,
+           !signals.contains(where: { $0.kind == .serve && $0.time > serve.time + 0.28 && $0.time < endpoint.time }),
+           let crossings = rallyCrossings(in: signals, from: serve.time, to: endpoint.time),
+           let first = crossings.first, let last = crossings.last, first.side == side,
+           first.time - serve.time <= 1.05, endpoint.time - last.time <= 1.18 {
+            let matches = endpoint.kind == .net ? last.side.opposite == endpoint.hitter : last.side == endpoint.hitter
+            if matches {
+                result.strokes = crossings.count + (endpoint.kind == .net ? 1 : 0)
+                result.server = side
+            }
+        }
+        return result
+    }
+
+    static func terminalEvidence(in samples: [BallSample], table: TableLayout, from start: Double,
+                                 through end: Double) -> RallyEndingEvidence? {
+        guard samples.count >= 11, let last = samples.last else { return nil }
+        let length = table.length
+        if let finish = visibleFinish(in: samples, table: table, near: nil), (start...end).contains(finish.time) {
+            return RallyEndingEvidence(kind: .unreturned, time: finish.time, hitter: finish.winner)
+        }
+        for index in stride(from: samples.count - 5, through: 4, by: -1) {
+            let impact = samples[index]
+            guard (start...end).contains(impact.time), table.contains(impact.point),
+                  table.netDistance(impact.point) <= length * 0.045 else { continue }
+            let before = samples[index - 4], after = samples[index + 4]
+            let side = table.side(at: impact.point)
+            let towardNet: CGFloat = side == .left ? 1 : -1
+            let around = samples[(index - 4)...(index + 4)]
+            guard around.allSatisfy({ table.side(at: $0.point) == side }),
+                  continuousTrack(around, gap: 0.075),
+                  impact.time - before.time <= 0.26, after.time - impact.time <= 0.26,
+                  towardNet * table.travel(from: before.point, to: impact.point) >= length * 0.11,
+                  towardNet * table.travel(from: impact.point, to: after.point) <= -length * 0.065,
+                  table.drops(from: impact.point, to: after.point),
+                  last.time - impact.time <= 0.7 || table.side(at: last.point) == side else { continue }
+            return RallyEndingEvidence(kind: .net, time: impact.time, hitter: side)
+        }
+        guard let crossing = samples.indices.dropFirst(4).dropLast(6).last(where: {
+            table.side(at: samples[$0 - 1].point) != table.side(at: samples[$0].point)
+        }) else { return nil }
+        let receiver = table.side(at: samples[crossing].point)
+        let direction: CGFloat = receiver == .right ? 1 : -1
+        let origin = samples[crossing]
+        guard let exit = samples[(crossing + 5)...].firstIndex(where: { table.crossedEnd($0.point, side: receiver) }),
+              (start...end).contains(samples[exit].time),
+              (0.16...0.55).contains(samples[exit].time - origin.time) else { return nil }
+        let flight = samples[crossing...exit]
+        guard continuousTrack(flight, gap: 0.055), flight.count(where: { table.contains($0.point) }) >= 4,
+              direction * table.travel(from: origin.point, to: samples[exit].point) >= length * 0.40,
+              table.drops(from: origin.point, to: samples[exit].point),
+              zip(flight, flight.dropFirst()).allSatisfy({ first, second in
+                  direction * table.travel(from: first.point, to: second.point) > 0 &&
+                      table.tableVerticalChange(from: first.point, to: second.point) >= -length * 0.006
+              }) else { return nil }
+        return RallyEndingEvidence(kind: .long, time: samples[exit].time, hitter: receiver.opposite)
+    }
+
+    private static func continuousTrack(_ samples: ArraySlice<BallSample>, gap: Double) -> Bool {
+        zip(samples, samples.dropFirst()).allSatisfy { $1.time - $0.time <= gap }
     }
 
     private static func suspectedRestart(in rally: Rally, signals: [RallySignal], movement: [PlayerMotion]) -> Double? {
@@ -1610,6 +1719,14 @@ enum PointDetector {
     }
 
     private static func lossStage(in signals: [RallySignal], from serve: Double, to finish: Double) -> LossStage? {
+        guard let crossings = rallyCrossings(in: signals, from: serve, to: finish),
+              let first = crossings.first, let last = crossings.last,
+              first.time - serve <= 1.05, finish - last.time <= 1.05 else { return nil }
+        return LossStage.allCases[min(crossings.count, 5) - 1]
+    }
+
+    private static func rallyCrossings(in signals: [RallySignal], from serve: Double,
+                                      to finish: Double) -> [(time: Double, side: MatchSide)]? {
         var crossings: [(time: Double, side: MatchSide)] = []
         for signal in signals where signal.kind == .crossing && serve < signal.time && signal.time < finish {
             guard let side = signal.fromSide else { return nil }
@@ -1623,9 +1740,7 @@ enum PointDetector {
             }
             crossings.append((signal.time, side))
         }
-        guard let first = crossings.first, let last = crossings.last,
-              first.time - serve <= 1.05, finish - last.time <= 1.05 else { return nil }
-        return LossStage.allCases[min(crossings.count, 5) - 1]
+        return crossings
     }
 
     private static func distinctTimes(_ signals: [RallySignal], kind: RallySignal.Kind, separation: Double) -> [Double] {

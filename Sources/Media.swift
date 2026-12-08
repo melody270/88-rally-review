@@ -96,6 +96,20 @@ struct RallyReviewSuggestion: Equatable, Codable, Sendable {
     var deepReturn: Bool?
     var reactionStrength: Double?
     var shortRally: Bool?
+    var ending: RallyEndingEvidence?
+}
+
+struct RallyEndingEvidence: Equatable, Codable, Sendable {
+    enum Kind: String, Codable, Sendable {
+        case net, long, unreturned
+    }
+    let kind: Kind
+    let time: Double
+    let hitter: MatchSide
+    var strokes: Int?
+    var server: MatchSide?
+
+    var winner: MatchSide { kind == .unreturned ? hitter : hitter.opposite }
 }
 
 enum HighlightFocus: String, CaseIterable, Identifiable, Sendable {

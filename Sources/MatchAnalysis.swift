@@ -81,6 +81,17 @@ struct MatchAnalysis {
         case "对方漏接发球": return StrokeReview(stroke: .receive, scenario: "漏接发球")
         case "对方第三板抢攻失误": return StrokeReview(stroke: .third, scenario: "抢攻失误")
         case "对方第四板拉球失误": return StrokeReview(stroke: .fourth, scenario: "拉球失误")
+        case ReviewStroke.opponentReturnNet, ReviewStroke.opponentReturnLong, ReviewStroke.unansweredWinner:
+            let stage: ReviewStroke
+            switch review.stroke {
+            case .receive: stage = .third
+            case .third: stage = .fourth
+            case .fourth, .later: stage = .later
+            default: return nil
+            }
+            let outcome = review.scenario == ReviewStroke.opponentReturnNet ? ReviewStroke.returnNet :
+                review.scenario == ReviewStroke.opponentReturnLong ? ReviewStroke.returnLong : ReviewStroke.unansweredLoss
+            return StrokeReview(stroke: stage, scenario: outcome)
         default: return review.stroke == .opponentServe ? StrokeReview(stroke: .serve, scenario: "发球失误") : nil
         }
     }

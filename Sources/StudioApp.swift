@@ -139,6 +139,7 @@ private struct StudioView: View {
     @State private var dropTargeted = false
     @State private var showingCalibration = false
     @State private var showingGameAudit = false
+    @State private var showingPointReasons = false
     @State private var coverageReview: CoverageReviewSession?
     @State private var choosingSourceScore = false
     @State private var showingSteps = false
@@ -1489,10 +1490,13 @@ private struct StudioView: View {
                     .help("播放在这个列表中多选的片段")
                 }
                 if model.clipMode == .allRallies, picked.count <= 1 {
-                    Button("复盘建议") { model.requestRallySuggestions() }
+                    Button("得失分建议") { showingPointReasons.toggle() }
                         .disabled(!model.canReviewConfirmedRallies)
                         .fixedSize()
-                        .help("分析本局已确认的回合，找多拍片段和得分轨迹")
+                        .help("分析本局画面，核对并采用得失分建议")
+                        .popover(isPresented: $showingPointReasons) {
+                            PointReasonsPanel(model: model) { showingPointReasons = false }.id(model.reviewGame.id)
+                        }
                 }
                 Menu {
                     RallyFilterOptions(selection: Binding(get: { rallyFilter }, set: { selectedRallyFilter = $0 }),
@@ -2316,11 +2320,45 @@ private struct StudioView: View {
         let stage = chosenStroke(for: rally, award: award, player: player)
         let reason = entry?.reasonLabel
         let needsReason = isReviewing && entry?.complete(won: won) != true
+        let suggestion = isReviewing ? model.pointReasonSuggestion(for: rally) : nil
+        let common = stage.map { model.commonPointReasons(for: $0, won: won) } ?? []
+        let strokes = model.pointStrokeChoices(for: rally, award: award)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 if isReviewing, stage == nil { RallyReviewCue(.stroke) }
                 Text(name + (won ? "得分点" : "失分点"))
                     .font(.subheadline.weight(.semibold)).foregroundStyle(accent)
+                if needsReason, suggestion?.time == nil {
+                    Spacer(minLength: 3)
+                    Button {
+                        model.playPreview(from: max(rally.start, rally.pointTime - 1.8), to: min(rally.end, rally.pointTime + 0.55))
+                    } label: { Label("看末段", systemImage: "play.circle") }
+                    .buttonStyle(.borderless)
+                    .disabled(!model.playbackReady)
+                }
+            }
+            if let suggestion, suggestion.entry.complete(won: won) || stage == nil {
+                HStack(spacing: 4) {
+                    let text = suggestion.entry.reasonLabel ?? suggestion.entry.stroke.pickerTitle
+                    Button {
+                        model.acceptPointReason(suggestion, for: rally)
+                    } label: {
+                        Label("采用建议 · " + text, systemImage: "sparkle")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(RallyReviewButtonStyle(maximumLines: 2, guidance: true))
+                    .help(suggestion.evidence)
+                    if let time = suggestion.time {
+                        Button {
+                            model.playPreview(from: max(rally.start, time - 1.45), to: min(rally.end, time + 0.55))
+                        } label: {
+                            Image(systemName: "play.circle").accessibilityLabel("回看判断依据")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("回看结束前后的球路")
+                        .disabled(!model.playbackReady)
+                    }
+                }
             }
             if let stage {
                 let scenarios = stage.scenarios(won: won)
@@ -2335,7 +2373,7 @@ private struct StudioView: View {
                     .help("更改拍次")
                     .popover(isPresented: isTechniquePickerOpen(.stroke(rally.id))) {
                         VStack(alignment: .leading, spacing: 4) {
-                            ForEach(ReviewStroke.stages(won: won), id: \.self) { choice in
+                            ForEach(strokes, id: \.self) { choice in
                                 Button {
                                     techniquePicker = nil
                                     model.reviewStroke(choice, for: rally)
@@ -2371,21 +2409,44 @@ private struct StudioView: View {
                         .buttonStyle(RallyReviewButtonStyle(guidance: true))
                     }
                 }
+                if needsReason, !common.isEmpty {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 4) { commonReasonButtons(common, stage: stage, rally: rally) }
+                        VStack(alignment: .leading, spacing: 3) { commonReasonButtons(common, stage: stage, rally: rally) }
+                    }
+                }
             } else {
+                if isReviewing {
+                    let pairs = model.commonPointReasonPairs(for: rally, award: award)
+                    ForEach(Array(pairs.enumerated()), id: \.offset) { _, choice in
+                        Button {
+                            model.reviewStroke(choice.stroke, scenario: choice.scenario, for: rally)
+                        } label: {
+                            Text(["常用", choice.stroke.pickerTitle, choice.reasonLabel].compactMap { $0 }.joined(separator: " · "))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(RallyReviewButtonStyle(maximumLines: 2))
+                        .help("本项目相同发接发轮次和得失分结果里，已用过的标注")
+                    }
+                }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
-                    ForEach(ReviewStroke.stages(won: won), id: \.self) { choice in
+                    ForEach(strokes, id: \.self) { choice in
                         Button(choice.pickerTitle) {
                             model.reviewStroke(choice, for: rally)
                         }
                     }
                 }
                 .buttonStyle(RallyReviewButtonStyle())
-                if !won, let suggested = rally.suggestedLossStage ?? rally.reviewSuggestion?.lastCrossing,
-                   ReviewStroke.stages(won: false).contains(.from(suggested)) {
-                    Button("采用建议拍次 · " + suggested.rawValue) {
-                        model.reviewStroke(.from(suggested), for: rally)
-                    }.buttonStyle(.link)
-                }
+            }
+        }
+    }
+
+    private func commonReasonButtons(_ common: [String], stage: ReviewStroke, rally: Rally) -> some View {
+        Group {
+            Text("常用").font(.caption2.weight(.semibold)).foregroundStyle(steel)
+            ForEach(common, id: \.self) { scene in
+                Button(scene) { model.reviewStroke(stage, scenario: scene, for: rally) }
+                    .buttonStyle(.bordered).fixedSize()
             }
         }
     }
@@ -3849,6 +3910,71 @@ private struct RallyNonPointOptions: View {
             Divider()
             Button("恢复计分", action: restore)
         }
+    }
+}
+
+private struct PointReasonsPanel: View {
+    @ObservedObject var model: StudioModel
+    let close: () -> Void
+    @State private var skipped: Set<UUID> = []
+
+    var body: some View {
+        let proposals = model.pointReasonProposals()
+        let checked = proposals.filter { !skipped.contains($0.id) }
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("本局得失分建议").font(.headline)
+                Spacer(minLength: 4)
+                Button {
+                    close()
+                    model.requestRallySuggestions()
+                } label: {
+                    Label("按画面分析本局", systemImage: "viewfinder")
+                }
+                .disabled(!model.canReviewConfirmedRallies)
+            }
+            if proposals.isEmpty {
+                Text("确认完整和得分方后，可分析本局。建议会自动出现在回合旁。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 7) {
+                        ForEach(proposals) { proposal in
+                            let rally = proposal.rally
+                            let number = model.visibleRallies.firstIndex(where: { $0.id == rally.id }).map { $0 + 1 }
+                            let label = proposal.suggestion.entry
+                            HStack(spacing: 6) {
+                                Toggle(isOn: Binding(get: { !skipped.contains(rally.id) }, set: {
+                                    if $0 { skipped.remove(rally.id) } else { skipped.insert(rally.id) }
+                                })) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text([number.map { "第 \($0) 球" }, label.stroke.pickerTitle, label.reasonLabel]
+                                            .compactMap { $0 }.joined(separator: " · "))
+                                            .font(.caption.weight(.semibold))
+                                        Text(proposal.suggestion.evidence).font(.caption2).foregroundStyle(steel)
+                                    }
+                                }.toggleStyle(.checkbox)
+                                Spacer(minLength: 2)
+                                Button {
+                                    close()
+                                    let time = proposal.suggestion.time ?? rally.pointTime
+                                    model.playPreview(from: max(rally.start, time - 1.5), to: min(rally.end, time + 0.55))
+                                } label: { Image(systemName: "play.circle").accessibilityLabel("回看这一球") }
+                                .buttonStyle(.borderless).disabled(!model.playbackReady)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 176)
+                Button("采用 \(checked.count) 条建议") {
+                    model.applyPointReasons(checked)
+                    close()
+                }.buttonStyle(.borderedProminent).disabled(checked.isEmpty || model.operation != nil)
+            }
+        }
+        .controlSize(.small)
+        .padding(12).frame(width: 350)
     }
 }
 
