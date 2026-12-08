@@ -8,6 +8,7 @@ struct ReviewRegression {
         struct Edit: Decodable {
             let rallies: [Rally]
             let scoreboard: Scoreboard
+            let lastAnalysisUsedVideo: Bool?
         }
         let source: URL
         let edit: Edit
@@ -106,10 +107,17 @@ struct ReviewRegression {
             let shorts = oneClick ? proposed.count { $0.reviewSuggestion?.shortRally == true } : findings.count { $0.shortRally }
             let firstTwo = Array(expected.sorted { $0.start < $1.start }.prefix(2))
             let shortReferences = expected.filter { $0.endWithoutReaction - $0.start <= 3.5 }
-            let withCandidates = originalCuts + (oneClick ? proposed.map { AnalysisRange(start: $0.start, end: $0.end) } : recovered)
-            print("Game \(model.selectedGameNumber(at: game.start)) · \(expected.count) reviewed cuts")
+            let withCandidates = oneClick ? model.rallies(in: game).filter {
+                !$0.excludedAsDuplicate && !scoreboard.isNonPoint($0)
+            }.map { AnalysisRange(start: $0.start, end: $0.end) } : originalCuts + recovered
+            let gameNumber = model.selectedGameNumber(at: game.start)
+            let coverage = Metrics(withCandidates, reference: expected)
+            if oneClick, expected.count >= 11, originalCuts.count < 11, expected.count - coverage.missed < 11 {
+                throw Failure("Game \(gameNumber): one-click review recovered fewer than 11 reviewed points in a full game's worth of footage.")
+            }
+            print("Game \(gameNumber) · \(expected.count) reviewed cuts")
             print("  Before  \(Metrics(originalCuts, reference: expected).summary)")
-            print("  With candidates  \(Metrics(withCandidates, reference: expected).summary)")
+            print("  With candidates  \(coverage.summary)")
             print("  Opening two missed  \(Metrics(originalCuts, reference: firstTwo).missed) → \(Metrics(withCandidates, reference: firstTwo).missed)")
             print("  Short reviewed cuts missed  \(Metrics(originalCuts, reference: shortReferences).missed) → \(Metrics(withCandidates, reference: shortReferences).missed) of \(shortReferences.count)")
             print("  Added short candidates  \(shorts)")
@@ -123,6 +131,13 @@ struct ReviewRegression {
         }
         guard scoreboard == model.scoreboard, unchanged else {
             throw Failure("A protected score or cut changed during coverage review.")
+        }
+        if oneClick, original.edit.lastAnalysisUsedVideo != nil, !originalRallies.isEmpty {
+            let previous = originalRallies.map { AnalysisRange(start: $0.start, end: $0.end) }
+            let current = model.rallies.map { AnalysisRange(start: $0.start, end: $0.end) }
+            guard originalRallies.map(\.id) == model.rallies.map(\.id), previous == current else {
+                throw Failure("One-click review changed the automatic cut list instead of reusing it.")
+            }
         }
         print("Preserved \(scoreboard.awards.count) score entries and \(protected.count) protected cuts.")
     }

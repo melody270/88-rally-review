@@ -485,25 +485,30 @@ private struct StudioView: View {
                     .fixedSize()
                     .disabled(model.operation != nil || model.rangeStart != nil)
                 } else {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 6) {
+                        let canClip = model.operation == nil && model.rangeStart == nil
+                        Button { startClipping() } label: {
+                            analysisToolbarLabel("自动剪辑", detail: "找回合、剪片段", symbol: "waveform", prominent: true)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canClip)
+                        .opacity(canClip ? 1 : 0.5)
+                        .help("按已选片段找出候选回合，生成可调整的剪点")
                         Button { model.requestMatchReview() } label: {
-                            Label("一键复盘", systemImage: "viewfinder")
+                            analysisToolbarLabel("一键复盘", detail: "查漏球、建议判分", symbol: "viewfinder")
                         }
+                        .buttonStyle(.plain)
                         .disabled(!model.canRunMatchReview)
-                        .help("按已选范围和分局，查回合、核对比分")
-                        Menu {
-                            Button("开始自动剪辑…") { startClipping() }
-                                .disabled(model.rangeStart != nil)
-                            if model.matchReview != nil {
-                                Button("查看复盘结果") { showingMatchReview = true }
+                        .opacity(model.canRunMatchReview ? 1 : 0.5)
+                        .help("补查漏球、检查剪点并生成判分建议")
+                        if model.matchReview != nil {
+                            Button { showingMatchReview = true } label: {
+                                Label("查看复盘结果", systemImage: "list.bullet.rectangle")
                             }
-                        } label: {
-                            Image(systemName: "ellipsis.circle").accessibilityLabel("复盘操作")
+                            .labelStyle(.iconOnly)
+                            .help("查看复盘结果")
+                            .disabled(model.operation != nil)
                         }
-                        .menuIndicator(.hidden)
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .disabled(model.operation != nil)
                     }
                 }
                 Menu {
@@ -546,6 +551,22 @@ private struct StudioView: View {
         .controlSize(.regular)
         .padding(.horizontal, 16)
         .frame(height: 44)
+    }
+
+    private func analysisToolbarLabel(_ title: String, detail: String, symbol: String, prominent: Bool = false) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol).font(.callout).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.callout.weight(.semibold))
+                Text(detail).font(.caption2).foregroundStyle(prominent ? Color.white.opacity(0.85) : steel)
+            }
+        }
+        .fixedSize()
+        .foregroundStyle(prominent ? Color.white : accent)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(prominent ? accent : canvas, in: RoundedRectangle(cornerRadius: 6))
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 
     private var backTitle: String {
@@ -851,14 +872,15 @@ private struct StudioView: View {
     private func timeline(trackHeight: CGFloat) -> some View {
         let length = max(0.001, model.navigationDuration)
         let next = model.selectedGameNumber(at:model.position) + 1
+        let singleGame = model.scoreboard.format == .singleGame
         let marked = model.scoreboard.games.first { game in
             guard let start = model.selectedSpans(for:game).first?.start else { return false }
             return abs(start - model.position) < 0.5
         }
+        let markedNumber = marked.map { model.selectedGameNumber(at: $0.start) }
         return VStack(alignment:.leading,spacing:6) {
             HStack {
-                Label("左右拖黄线，找到下一局第一次发球前", systemImage:"arrow.left.and.right")
-                    .font(.callout.weight(.semibold))
+                Text("分局时间轴").font(.callout.weight(.semibold))
                 Spacer()
                 Text("原片 " + formatTime(model.position)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
@@ -892,21 +914,40 @@ private struct StudioView: View {
                     let delta: Double = direction == .increment ? 0.5 : -0.5
                     model.seek(to:model.sourceTime(atOffset:model.navigationOffset(at:model.position)+delta))
                 }
-            HStack {
-                if let marked {
-                    Label("第 \(model.selectedGameNumber(at:marked.start)) 局起点已标好",systemImage:"checkmark.circle.fill")
-                } else if !model.canMarkGame {
-                    Text("把黄线拖到片段中间")
+            HStack(spacing: 10) {
+                if singleGame {
+                    Label("单局直接在右侧选择谁先发", systemImage: "person.fill")
+                } else if let markedNumber, markedNumber > 1, !model.canMarkGame {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("第 \(markedNumber) 局起点已标记", systemImage: "checkmark.circle.fill")
+                            .fontWeight(.semibold).foregroundStyle(accent)
+                        Text("在右侧选谁先发，或拖黄线继续分下一局。")
+                            .foregroundStyle(.secondary)
+                    }
                 } else {
-                    Label("对准后点右侧按钮",systemImage:"arrow.right")
+                    Label {
+                        Text("拖黄线到第 \(next) 局第一球抛球前")
+                            .fontWeight(.semibold)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "arrow.left.and.right")
+                            .font(.caption.bold())
+                            .foregroundStyle(stepInk)
+                            .frame(width: 22, height: 20)
+                            .background(stepFill, in: RoundedRectangle(cornerRadius: 4))
+                    }
                 }
-                Spacer()
-                Button { model.addGameMark() } label: {
-                    Label("标为第 \(next) 局起点",systemImage:"flag.fill")
-                    .font(.callout.bold()).padding(.horizontal,10).padding(.vertical,5)
-                        .foregroundStyle(model.canMarkGame ? .white : .secondary)
-                        .background(model.canMarkGame ? accent : canvas,in:RoundedRectangle(cornerRadius:6))
-                }.buttonStyle(.plain).disabled(!model.canMarkGame)
+                if !singleGame {
+                    Spacer(minLength: 2)
+                    Button { model.addGameMark() } label: {
+                        Label("从这里开始第 \(next) 局", systemImage: "flag.fill")
+                            .font(.callout.bold()).padding(.horizontal, 10).padding(.vertical, 5)
+                            .foregroundStyle(model.canMarkGame ? .white : .secondary)
+                            .background(model.canMarkGame ? accent : canvas, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain).fixedSize().disabled(!model.canMarkGame)
+                    .accessibilityHint("以黄线所在位置作为这一局的起点")
+                }
             }.font(.caption)
         }
     }
@@ -1019,7 +1060,7 @@ private struct StudioView: View {
             gameStep(2,"划分比赛局次")
             Text(model.scoreboard.format == .singleGame
                  ? "单局比赛可以直接进入第 3 步。"
-                 : "从第 2 局开始，把黄线拖到每局开场，再点时间轴下方的「标为第 N 局起点」。")
+                 : "第 1 局从所选片段开头开始。后面的局用左侧时间轴来分。")
                 .font(.caption).foregroundStyle(.secondary)
             Divider()
             gameStep(3,"确认每局首发")
@@ -1579,7 +1620,7 @@ private struct StudioView: View {
                     }
                     if rallyFilter == .highlight(.all), model.source != nil {
                         Text(model.clipMode == .highlights ? "点「快速找精彩」筛选当前录像。" :
-                             "点「开始自动剪辑」分析录像，\n也可以从播放位置添加片段。")
+                             "点「自动剪辑」找出回合，\n也可以从播放位置添加片段。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                 }
@@ -1701,7 +1742,7 @@ private struct StudioView: View {
                         .accessibilityLabel("回合间隔")
                     Text(String(format: "%.1f 秒", model.rallyGap)).monospacedDigit().fixedSize()
                 }
-                .help("同一回合被切碎时调长，两球被连在一起时调短，再点「开始自动剪辑」。")
+                .help("同一回合被切碎时调长，两球被连在一起时调短，再点「自动剪辑」。")
             }
             HStack(spacing: 10) {
                 Text("回合后保留")
@@ -1876,7 +1917,7 @@ private struct StudioView: View {
         let symbol = noServe ? "film" : needsReview || unclear ? "exclamationmark.triangle" : (model.needsReview(rally) ? nil : "checkmark")
         let note: String
         if board.isNonPoint(rally) { note = noServe ? "无发球" : "不计分" }
-        else if unclear { note = "原片比分不清 · 待核对" }
+        else if unclear { note = "比分变化未匹配 · 待核对" }
         else if let award, !award.automatic {
             let player = model.pointReasonPlayer(for: award)
             let prefix = award.winner == player ? "得 · " : "失 · "
@@ -4007,6 +4048,17 @@ private struct MatchReviewPanel: View {
                 let label = "现场局末 \(expected.left):\(expected.right) · 与已确认比分有差异"
                 Label(label, systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(amberInk)
             }
+            if let expected = report.game.expected {
+                let opening = report.game.id == 0 ? model.scoreboard.openingScore : MatchScore()
+                let shortfall = expected.left + expected.right - opening.left - opening.right - report.candidates
+                if shortfall > 0 {
+                    Label("按现场比分，至少还有 \(shortfall) 球待补查", systemImage: "magnifyingglass")
+                        .font(.caption.weight(.semibold)).foregroundStyle(amberInk)
+                }
+            } else if report.candidates < 11 {
+                Label("若这是完整一局，当前回合偏少，请先查漏球。", systemImage: "magnifyingglass")
+                    .font(.caption.weight(.semibold)).foregroundStyle(amberInk)
+            }
             if !report.conflicts.isEmpty || report.serviceConflicts > 0 {
                 HStack(spacing: 8) {
                     if !report.conflicts.isEmpty { Text("画面与比分冲突 \(report.conflicts.count)") }
@@ -5652,7 +5704,7 @@ private struct ScoreboardPane: View {
                     }
                 }
                 if model.rallies.isEmpty && manualScores.isEmpty && model.scoreboard.awards.isEmpty {
-                    Text("先用「开始自动剪辑」找出回合。").font(.callout).foregroundStyle(.secondary)
+                    Text("先用「自动剪辑」找出回合。").font(.callout).foregroundStyle(.secondary)
                 } else {
                     LazyVStack(spacing: 6) {
                         ForEach(model.rallies) { rally in

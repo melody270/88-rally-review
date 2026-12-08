@@ -134,27 +134,54 @@ struct SourceScorePicker: View {
     @State private var followsEnds = false
     @State private var time = 0.0
     @State private var error = ""
+    @State private var zoom = 1.0
+    @State private var center = CGPoint(x: 0.5, y: 0.5)
+    @State private var moving = false
+    @State private var panOrigin: CGPoint?
+
+    private var viewport: CGRect {
+        let side = 1 / zoom
+        let x = min(1 - side, max(0, center.x - side / 2))
+        let y = min(1 - side, max(0, center.y - side / 2))
+        return CGRect(x: x, y: y, width: side, height: side)
+    }
+
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
             Text("框选原片比分").font(.title2.bold())
-            Text("拖框只圈住双方的本局分数，按从左到右或从上到下的顺序读取。").foregroundStyle(.secondary)
+            Text("只圈住双方的本局分数。数字太小时，可先放大画面。").foregroundStyle(.secondary)
             GeometryReader { proxy in
                 if let frame {
                     let scale = min(proxy.size.width/CGFloat(frame.width),proxy.size.height/CGFloat(frame.height))
-                    let w = CGFloat(frame.width)*scale, h = CGFloat(frame.height)*scale
-                    ZStack(alignment:.topLeading) {
-                        Image(decorative:frame,scale:1).resizable()
-                        Rectangle().strokeBorder(.yellow,lineWidth:3).background(.yellow.opacity(0.12))
-                            .frame(width:rect.width*w,height:rect.height*h).offset(x:rect.minX*w,y:rect.minY*h)
-                    }.frame(width:w,height:h).contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance:1).onChanged { drag in
-                            func point(_ p:CGPoint)->CGPoint { CGPoint(x:min(1,max(0,p.x/w)),y:min(1,max(0,p.y/h))) }
-                            let a=point(drag.startLocation),b=point(drag.location)
-                            rect=CGRect(x:min(a.x,b.x),y:min(a.y,b.y),width:abs(a.x-b.x),height:abs(a.y-b.y))
-                        }).frame(maxWidth:.infinity,maxHeight:.infinity)
+                    scoreFrame(frame, width: CGFloat(frame.width) * scale, height: CGFloat(frame.height) * scale)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else if error.isEmpty { ProgressView() } else { Text(error) }
             }
+            HStack(spacing: 8) {
+                Label("放大画面", systemImage: "magnifyingglass")
+                Slider(value: Binding(get: { zoom }, set: { value in
+                    if zoom == 1 && value > 1 && !rect.isEmpty {
+                        center = CGPoint(x: rect.midX, y: rect.midY)
+                    }
+                    zoom = value
+                    if zoom == 1 { moving = false }
+                }), in: 1...5, step: 0.25)
+                .accessibilityLabel("画面放大倍数")
+                .frame(width: 136)
+                Text("\(Int(zoom * 100))%").monospacedDigit()
+                Spacer(minLength: 6)
+                if zoom > 1 {
+                    Picker("拖动时", selection: $moving) {
+                        Text("框比分").tag(false)
+                        Text("移动画面").tag(true)
+                    }
+                    .labelsHidden().pickerStyle(.segmented)
+                    .fixedSize()
+                }
+            }
+            .controlSize(.small)
             Slider(value:$time,in:0...max(0.01,model.duration-0.05))
+                .accessibilityLabel("选择显示比分的画面")
             Picker(followsEnds ? "第一局开局左侧或上方数字属于" : "左侧或上方数字属于",selection:$first) {
                 Text(model.scoreboard.leftName).tag(MatchSide.left)
                 Text(model.scoreboard.rightName).tag(MatchSide.right)
@@ -172,5 +199,40 @@ struct SourceScorePicker: View {
                 try Task.checkCancellation();frame=result;error=""
             } catch { if !Task.isCancelled {frame=nil;self.error="这一帧无法显示，请拖动时间轴。"} }
         }
+    }
+
+    private func scoreFrame(_ frame: CGImage, width: CGFloat, height: CGFloat) -> some View {
+        let scaledWidth = max(1, width * zoom)
+        let scaledHeight = max(1, height * zoom)
+        let origin = viewport.origin
+        return ZStack(alignment: .topLeading) {
+            Image(decorative: frame, scale: 1).resizable()
+                .frame(width: scaledWidth, height: scaledHeight)
+            Rectangle().strokeBorder(.yellow, lineWidth: 3).background(.yellow.opacity(0.12))
+                .frame(width: rect.width * scaledWidth, height: rect.height * scaledHeight)
+                .offset(x: rect.minX * scaledWidth, y: rect.minY * scaledHeight)
+        }
+        .offset(x: -origin.x * scaledWidth, y: -origin.y * scaledHeight)
+        .frame(width: width, height: height, alignment: .topLeading)
+        .clipped()
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 1).onChanged { drag in
+            if moving {
+                let start = panOrigin ?? CGPoint(x: viewport.midX, y: viewport.midY)
+                panOrigin = start
+                let half = 0.5 / zoom
+                center = CGPoint(
+                    x: min(1 - half, max(half, start.x - drag.translation.width / scaledWidth)),
+                    y: min(1 - half, max(half, start.y - drag.translation.height / scaledHeight))
+                )
+            } else {
+                func normalized(_ point: CGPoint) -> CGPoint {
+                    CGPoint(x: min(1, max(0, origin.x + point.x / scaledWidth)),
+                            y: min(1, max(0, origin.y + point.y / scaledHeight)))
+                }
+                let a = normalized(drag.startLocation), b = normalized(drag.location)
+                rect = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+            }
+        }.onEnded { _ in panOrigin = nil })
     }
 }

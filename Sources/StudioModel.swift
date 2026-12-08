@@ -122,6 +122,8 @@ extension UTType {
 }
 
 struct GameAudit {
+    static let longGapSeconds = 8.0
+
     let confirmed: GamePoints
     let pending: [Rally]
     let pendingLoss: [Rally]
@@ -709,7 +711,8 @@ final class StudioModel: ObservableObject {
 
     private func finishSourceScore(_ readings: [UUID:MatchSide], clips: [Rally]) {
         recordEdit { scoreboard.applySourceReadings(readings,candidates:clips) }
-        status = "原片比分识别完成 · 读到 " + String(readings.count) + " 球，待核对 " + String(clips.filter { scoreboard.sourceUnclear?.contains($0.id) == true && !scoreboard.isConfirmed($0) }.count) + " 球。"
+        status = readings.isEmpty ? "没匹配到比分变化。请检查框选区域是否一直包含双方分数。" :
+            "原片比分识别完成 · 匹配 " + String(readings.count) + " 球，待核对 " + String(clips.filter { scoreboard.sourceUnclear?.contains($0.id) == true && !scoreboard.isConfirmed($0) }.count) + " 球。"
         endOperation()
     }
 
@@ -737,7 +740,7 @@ final class StudioModel: ObservableObject {
         if usesSelectionClock { seek(to:position); reviewGameStart = scoreboard.gameID(at:position) }
         if rallies.isEmpty {
             status = clipMode == .highlights ? "点「快速找精彩」筛选多拍相持片段。" : analysisRanges.isEmpty
-                ? "使用全片。点「开始自动剪辑」。"
+                ? "使用全片。点「自动剪辑」找出回合。"
                 : "已确认 \(analysisRanges.count) 段。自动剪辑会分析这些片段。"
         } else {
             status = "已应用画面设置。"
@@ -973,10 +976,12 @@ final class StudioModel: ObservableObject {
             var result: [AnalysisRange] = []
             var cursor = scope.start
             for clip in active where clip.start < scope.end && clip.end > scope.start {
-                if clip.start - cursor >= (cursor == scope.start ? 4 : 8) { result.append(AnalysisRange(start: cursor, end: clip.start)) }
+                if clip.start - cursor >= (cursor == scope.start ? 4 : GameAudit.longGapSeconds) {
+                    result.append(AnalysisRange(start: cursor, end: clip.start))
+                }
                 cursor = max(cursor, min(scope.end, clip.end))
             }
-            if scope.end - cursor >= 8 { result.append(AnalysisRange(start: cursor, end: scope.end)) }
+            if scope.end - cursor >= GameAudit.longGapSeconds { result.append(AnalysisRange(start: cursor, end: scope.end)) }
             return result
         }
         return GameAudit(confirmed: confirmed, pending: pending, pendingLoss: pendingLoss, pendingBoundaries: pendingBoundaries,
@@ -1252,18 +1257,26 @@ final class StudioModel: ObservableObject {
     }
 
     private func runMatchReview(table: TableCorners) {
-        guard canRunMatchReview, let source, table.layout != nil else { return }
+        guard canRunMatchReview, table.layout != nil else { return }
+        if rallies.isEmpty || (lastAnalysisUsedVideo == nil && matchReview != nil) {
+            let ranges = detectionRanges()
+            guard !ranges.isEmpty else { return }
+            runAnalysis(ranges: ranges, visualRanges: detectionRanges(leadIn: 0.65),
+                        table: useVideoForRallies ? table : nil, reviewAfterCut: table)
+        } else {
+            reviewExistingCuts(table: table)
+        }
+    }
+
+    private func reviewExistingCuts(table: TableCorners, added: [UUID] = []) {
+        guard canRunMatchReview, let source else { return }
         let ranges = detectionRanges(leadIn: 0.85)
         guard !ranges.isEmpty else { return }
         let games = selectedGames
-        let excluded = rejectedRallies.map { old in
-            MatchVideoReview.RejectedRally(range: AnalysisRange(start: old.start, end: old.end), point: old.point)
-        }
         let plan = MatchVideoReview.Plan(source: source, duration: duration, table: table, ranges: ranges,
-                                        gaps: games.flatMap(coverageScanRanges), board: scoreboard, existing: rallies,
-                                        sensitivity: sensitivity, rallyGap: rallyGap, rejected: excluded)
+                                        board: scoreboard, rallies: rallies)
         pausePlayback()
-        operation = "一键复盘 · 检查回合和开局"
+        operation = "一键复盘 · 核对剪点和判分"
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
@@ -1273,7 +1286,7 @@ final class StudioModel: ObservableObject {
                 }
                 try Task.checkCancellation()
                 await self?.finishMatchReview(result, games: games.map(\.id), ranges: plan.ranges,
-                                              usedSourceScore: plan.board.sourceRegion != nil)
+                                              usedSourceScore: plan.board.sourceRegion != nil, added: added)
             } catch { await self?.endOperation(error) }
         }
     }
@@ -1284,11 +1297,11 @@ final class StudioModel: ObservableObject {
         setProgress(max(progress, fraction))
     }
 
-    private func finishMatchReview(_ result: MatchVideoReview.Result, games: [Double], ranges: [AnalysisRange], usedSourceScore: Bool) {
+    private func finishMatchReview(_ result: MatchVideoReview.Result, games: [Double], ranges: [AnalysisRange],
+                                   usedSourceScore: Bool, added: [UUID]) {
         recordEdit {
-            var clips = (rallies + result.candidates).sorted { $0.start < $1.start }
-            for index in clips.indices {
-                let clip = clips[index]
+            for index in rallies.indices {
+                let clip = rallies[index]
                 guard var review = result.reviews[clip.id] else { continue }
                 if let ending = review.ending {
                     if let visual = review.winnerEnd, visual != ending.winner { review.winnerEnd = nil }
@@ -1297,16 +1310,15 @@ final class StudioModel: ObservableObject {
                 let previous = clip.reviewSuggestion
                 review.shortRally = previous?.shortRally
                 review.reactionStrength = previous?.reactionStrength
-                clips[index].reviewSuggestion = review
+                rallies[index].reviewSuggestion = review
             }
-            rallies = clips
             if selection == nil { selectedID = rallies.first?.id }
-            matchReview = MatchReviewReceipt(games: games, added: result.candidates.map(\.id),
+            matchReview = MatchReviewReceipt(games: games, added: added,
                                              usedSourceScore: usedSourceScore, sourceScoreFailed: result.sourceScoreFailed,
                                              ranges: ranges, checked: result.reviews.keys.sorted { $0.uuidString < $1.uuidString })
             editorPane = .rallies
         }
-        status = "一键复盘完成 · \(games.count) 局 · 新发现 \(result.candidates.count) 段候选"
+        status = "一键复盘完成 · \(games.count) 局 · 已检查 \(result.reviews.count) 段"
         endOperation()
         matchReviewFinished = UUID()
         scheduleRecovery()
@@ -1759,7 +1771,7 @@ final class StudioModel: ObservableObject {
     }
 
     private func runAnalysis(ranges: [AnalysisRange], visualRanges: [AnalysisRange], table: TableCorners?,
-                             checkingOpenings: Bool = false) {
+                             checkingOpenings: Bool = false, reviewAfterCut: TableCorners? = nil) {
         guard let source else { return }
         pausePlayback()
         let length = duration
@@ -1769,7 +1781,11 @@ final class StudioModel: ObservableObject {
         let openingServes = scoreboard.games.compactMap(\.openingServeTime)
         let turns = scoreboard.turns
         let visualStarts = !checkingOpenings && table != nil && useVisualServeDetection
-        operation = checkingOpenings ? "补查开局" : (table == nil ? "分析击球声" : "分析画面与声音")
+        if reviewAfterCut != nil {
+            operation = "一键复盘 · 自动剪辑"
+        } else {
+            operation = checkingOpenings ? "补查开局" : (table == nil ? "分析击球声" : "分析画面与声音")
+        }
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
@@ -1801,7 +1817,8 @@ final class StudioModel: ObservableObject {
                 if checkingOpenings, let table {
                     await self?.applyOpeningCheck(candidates, ranges: visualRanges, table: table)
                 } else {
-                    await self?.applyAnalysis(candidates, checkedVideo: table != nil, visualStarts: visualStarts)
+                    await self?.applyAnalysis(candidates, checkedVideo: table != nil, visualStarts: visualStarts,
+                                              reviewAfterCut: reviewAfterCut)
                 }
             } catch {
                 await self?.endOperation(error)
@@ -1856,12 +1873,14 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool, visualStarts: Bool, quick: Bool = false) {
+    private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool, visualStarts: Bool, quick: Bool = false,
+                               reviewAfterCut: TableCorners? = nil) {
         if quick && candidates.isEmpty {
             status = "没有找到画面证据足够的精彩候选。"
             endOperation()
             return
         }
+        let previousIDs = Set(rallies.map(\.id))
         let kept = rallies.filter {
             $0.keepsTimingOnAnalysis || $0.highlightReview != nil || $0.starRating != nil || $0.labelColor != nil || $0.framing != nil ||
                 scoreboard.isConfirmed($0) || scoreboard.isNonPoint($0)
@@ -1958,6 +1977,10 @@ final class StudioModel: ObservableObject {
             status = "找到 \(fresh.count) 段候选。可逐段预览，再拖动剪点、拆分或合并。"
         }
         endOperation()
+        if let reviewAfterCut {
+            reviewExistingCuts(table: reviewAfterCut, added: adjusted.map(\.id).filter { !previousIDs.contains($0) })
+            return
+        }
         if quick {
             if let selection { select(selection) }
             return
