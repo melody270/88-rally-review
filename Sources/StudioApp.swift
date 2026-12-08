@@ -610,6 +610,14 @@ private struct StudioView: View {
                 Button("选择录像…") { importer = true }.buttonStyle(.borderedProminent)
                 Button("重新选择用途") { model.importMode = nil }.buttonStyle(.link)
             } else {
+                if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+                   let icon = NSImage(contentsOf: iconURL) {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 88, height: 88)
+                        .accessibilityHidden(true)
+                }
                 Text("这次想做什么？").font(.title.bold())
                 HStack(spacing: 16) {
                     taskCard(.highlights, "剪精彩视频", "挑出精彩回合，导出集锦", "scissors")
