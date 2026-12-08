@@ -2,6 +2,8 @@
 
 本地乒乓球录像复盘工具。可以按回合回看、剪出精彩球，并为没有比分的比赛录像添加记分牌。
 
+[下载最新版 Mac 应用](https://github.com/melody270/88-rally-review/releases/latest/download/88-Rally-Review-Mac.zip)。源码采用 [MIT 许可证](LICENSE)。
+
 适用于搭载 Apple 芯片、运行 macOS 15 或更新版本的 Mac。使用 SwiftUI 和 AVFoundation，录像分析与剪辑均在本机完成，无需另装 FFmpeg。
 
 窗口顶部会一直显示五个步骤，并高亮当前步骤。
