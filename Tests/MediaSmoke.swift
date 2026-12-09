@@ -519,6 +519,7 @@ struct MediaSmoke {
         try checkObservedPlayReview()
         try checkPoseBasedRallyRecheck()
         try checkObstructedAudioFallback()
+        try checkAlternatingFlightRecovery()
         typealias E = TimelineEvent
         let scope = AnalysisRange(start: 0, end: 20)
         let incoming = E(time: 3, kind: .crossing, side: .right)
@@ -801,6 +802,30 @@ struct MediaSmoke {
                   !PointDetector.obstructedAudioFallback(clip, crossings: obstructed, stable: [], flights: [],
                                                         motion: [], obstructions: blockers),
                   "retain footage with clear play evidence or insufficient evidence of a foreground approach")
+    }
+
+    static func checkAlternatingFlightRecovery() throws {
+        let gap = AnalysisRange(start: 0, end: 6)
+        let toss = TimelineEvent(time: 1, kind: .toss, side: .left)
+        let rejected = TimelineEvent(time: 1.85, kind: .crossing, side: .left, status: .excluded)
+        let activity = TimelineEvent(time: 1.8, kind: .activity, continuity: 1.6...3.6)
+        let flights = [EndingFlight(start: 2, end: 2.21, from: .left),
+                       EndingFlight(start: 2.44, end: 2.59, from: .right),
+                       EndingFlight(start: 3.12, end: 3.40, from: .left)]
+        let candidates = PointDetector.alternatingFlightCandidates(in: [gap], events: [toss, activity, rejected], flights: flights)
+        try check(candidates.count == 1 && candidates[0].flights == flights &&
+                  abs(candidates[0].window.start - 0.30) < 0.00001,
+                  "three alternating flights after a serve anchor a point that had no accepted crossing")
+        try check(PointDetector.alternatingFlightCandidates(in: [gap], events: [activity, rejected], flights: flights).isEmpty &&
+                  PointDetector.alternatingFlightCandidates(in: [gap], events: [toss, activity, rejected],
+                                                           flights: Array(flights.prefix(2))).isEmpty,
+                  "a throw or unsupported motion does not qualify as an exchange")
+        let detail = [flights[0], EndingFlight(start: 2.32, end: 2.49, from: .right), flights[2]]
+        let motion = [2.15, 2.22, 2.31, 2.39, 2.47].map { PlayerMotion(time: $0, near: 0.105, far: 0.054) }
+        try check(PointDetector.confirmsAlternatingFlights(flights, with: detail, movement: motion, obstructions: []) &&
+                  !PointDetector.confirmsAlternatingFlights(flights, with: detail, movement: motion, obstructions: [2.3, 2.4]) &&
+                  !PointDetector.confirmsAlternatingFlights(flights, with: detail, movement: [], obstructions: []),
+                  "only the original frames with corroborated motion and flights can recover a point")
     }
 
     static func checkRecheckedServiceStart() throws {

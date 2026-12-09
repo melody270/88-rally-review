@@ -2521,7 +2521,7 @@ enum PointDetector {
             let candidates = quietServeCandidates(in: gaps, events: visual)
             for (index, candidate) in candidates.enumerated() {
                 try Task.checkCancellation()
-                await progress(0.92 + 0.08 * Double(index) / Double(candidates.count))
+                await progress(0.92 + 0.04 * Double(index) / Double(candidates.count))
                 let window = AnalysisRange(start: max(candidate.gap.start, candidate.contact.time - 1.55),
                                            end: min(candidate.gap.end, candidate.response.time + 0.25))
                 let poses = try await recheckPoses(asset, track: video, window: window, bounds: bounds, display: display)
@@ -2543,6 +2543,32 @@ enum PointDetector {
                     lastImpact: candidate.response.time, detectedImpacts: [candidate.contact.time, candidate.response.time],
                     observedServeSide: serve.side, motionEnd: point, reconstruction: review))
             }
+        }
+        let occupied = (checked + protected).map { AnalysisRange(start: $0.start, end: $0.end) } + rejectedRanges + reviewedGaps
+        let gaps = uncoveredRanges(in: scopes, subtracting: occupied)
+        let exchanges = alternatingFlightCandidates(in: gaps, events: evidence, flights: baselineFlights)
+        for (index, candidate) in exchanges.enumerated() {
+            try Task.checkCancellation()
+            await progress(0.96 + 0.04 * Double(index) / Double(exchanges.count))
+            let window = candidate.window
+            guard !checked.contains(where: { $0.start < window.end && window.start < $0.end }) else { continue }
+            let detail = try readVideo(asset, track: video, start: window.start, end: window.end, search: table.searchBounds,
+                                       transform: transform, players: table.playerBounds, sampleSize: 1100, recoveryTable: table)
+            let verified = EndingFlight.coalesced(endingFlights(detail.transients, table: table, obstructions: detail.obstructions))
+            guard confirmsAlternatingFlights(candidate.flights, with: verified, movement: detail.movement,
+                                             obstructions: detail.obstructions),
+                  let last = candidate.flights.last else { continue }
+            let point = min(window.end - 0.15, last.end + 0.55)
+            let reason = "两次画面采样都看到了三段方向交替的短球路，前面有发球线索，交手时双方都有动作。"
+            let decision = RallyDecision(time: candidate.toss.time, title: "原画补回 · 短球路往返",
+                                         detail: reason, sources: [candidate.toss.id, candidate.activity.id])
+            let range = AnalysisRange(start: window.start, end: min(window.end, point + 0.25))
+            let review = RallyExplanation(existence: decision.title, start: "保留抛球前的准备",
+                end: "保留末段球路和收拍，待核对", outcome: "待判分", transitions: [reason],
+                first: candidate.toss.time, last: point, requiresReview: true, decisions: [decision],
+                qualification: decision, proposedRange: range, hasExchange: true)
+            checked.append(Rally(start: range.start, end: range.end, score: 0, impulseCount: 0,
+                isHighlightCandidate: false, included: false, motionEnd: point, reconstruction: review))
         }
         await progress(1)
         return checked.sorted { $0.start < $1.start }
@@ -2579,6 +2605,61 @@ enum PointDetector {
         let activity: TimelineEvent
         let contact: TimelineEvent
         let response: TimelineEvent
+    }
+
+    struct AlternatingFlightCandidate {
+        let window: AnalysisRange
+        let toss: TimelineEvent
+        let activity: TimelineEvent
+        let flights: [EndingFlight]
+    }
+
+    static func alternatingFlightCandidates(in gaps: [AnalysisRange], events: [TimelineEvent],
+                                            flights: [EndingFlight]) -> [AlternatingFlightCandidate] {
+        let ordered = flights.sorted { $0.start < $1.start }
+        func switches(_ a: EndingFlight, _ b: EndingFlight) -> Bool {
+            a.from != b.from && (0.045...0.75).contains(b.start - a.end)
+        }
+        return gaps.flatMap { gap -> [AlternatingFlightCandidate] in
+            let local = ordered.filter { gap.start <= $0.start && $0.end <= gap.end }
+            let observations = events.filter { gap.start <= $0.time && $0.time < gap.end }
+            return zip(zip(local, local.dropFirst()), local.dropFirst(2)).compactMap { pair, third in
+                let (first, second) = pair
+                let sequence = [first, second, third]
+                guard switches(first, second), switches(second, third),
+                      (0.8...2.3).contains(third.end - first.start),
+                      sequence.allSatisfy({ (0.14...0.55).contains($0.end - $0.start) }),
+                      observations.contains(where: { $0.kind == .crossing && $0.status == .excluded &&
+                          $0.side == first.from && (-0.35...0.25).contains($0.time - first.start) }),
+                      let toss = observations.last(where: {
+                          [.serve, .toss].contains($0.kind) && $0.status == .observed &&
+                              $0.side == first.from && (0.38...1.65).contains(first.start - $0.time)
+                      }),
+                      let activity = observations.first(where: { event in
+                          guard event.kind == .activity, event.status == .observed, let bout = event.continuity else { return false }
+                          return bout.lowerBound <= first.start && third.end <= bout.upperBound + 0.12
+                      }) else { return nil }
+                return AlternatingFlightCandidate(
+                    window: AnalysisRange(start: max(gap.start, toss.time - 0.70), end: min(gap.end, third.end + 0.85)),
+                    toss: toss, activity: activity, flights: sequence)
+            }
+        }
+    }
+
+    static func confirmsAlternatingFlights(_ expected: [EndingFlight], with detailed: [EndingFlight],
+                                          movement: [PlayerMotion], obstructions: [Double]) -> Bool {
+        guard expected.count == 3, let first = expected.first, let last = expected.last else { return false }
+        let interval = (first.start - 0.18)...(last.end + 0.17)
+        guard obstructions.count(where: interval.contains) < 2,
+              movement.count(where: { interval.contains($0.time) && $0.near >= 0.060 && $0.far >= 0.042 }) >= 5
+        else { return false }
+        return expected.allSatisfy { prior in
+            detailed.contains { new in
+                new.from == prior.from && new.end - new.start >= 0.14 &&
+                    min(new.end, prior.end) - max(new.start, prior.start) >= 0.04 &&
+                    abs((new.start + new.end - prior.start - prior.end) / 2) <= 0.16
+            }
+        }
     }
 
     static func quietServeCandidates(in gaps: [AnalysisRange], events: [TimelineEvent]) -> [QuietServeCandidate] {
