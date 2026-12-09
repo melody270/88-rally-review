@@ -5613,7 +5613,7 @@ private struct RallyEditTimeline: View {
                     Button("移到播放点") { adjust(marker, to: model.position) }
                         .help("在当前播放位置显示这一分")
                 } else {
-                    Text("拖刻度定位 · ⇧拖刻度选段 · ← → 逐帧")
+                    Text("拖刻度定位 · 拖回合行空白选段 · ← → 逐帧")
                         .foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
                 }
@@ -5689,7 +5689,7 @@ private struct RallyEditTimeline: View {
         let next = index.flatMap { $0 + 1 < local.count ? local[$0 + 1] : nil }
             ?? (index == nil ? local.first { $0.time >= model.position } : nil)
         return Group {
-            Text(activeEvent.map(eventDescription) ?? "拖刻度定位 · ⇧拖刻度选段 · ← → 逐帧")
+            Text(activeEvent.map(eventDescription) ?? "拖刻度定位 · 拖回合行空白选段 · ← → 逐帧")
                 .foregroundStyle(activeEvent == nil ? .secondary : .primary).monospacedDigit().lineLimit(1)
             if let activeEvent {
                 Button("判断依据") { showingEvidence = true }
@@ -5874,20 +5874,24 @@ private struct RallyEditTimeline: View {
         return ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: 6).fill(canvas)
                 .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("rallyTimeline"))
-                    .onChanged { updateRailDrag($0, rail: rail) }
-                    .onEnded { finishRailDrag($0, rail: rail) })
-                .contextMenu { timelineMenu() }
-                .help("拖刻度移动播放线。按住 ⇧ 拖刻度，或拖回合轨道的空白处，可选时间段。")
+                .gesture(railDrag(rail, selectsRange: false))
+                .help("拖动移动播放线")
                 .accessibilityHidden(true)
             ruler(rail)
+            Color.clear.frame(width: rail.width, height: rail.laneHeight)
+                .contentShape(Rectangle())
+                .gesture(railDrag(rail, selectsRange: true))
+                .contextMenu { timelineMenu() }
+                .help("拖回合这一行的空白处选段，可添加为回合或导出")
+                .position(x: rail.width / 2, y: rail.rallyY)
+                .accessibilityHidden(true)
             if let selectedRange, rail.sourceOffset(selectedRange.end) > rail.range.start,
                rail.sourceOffset(selectedRange.start) < rail.range.end {
                 let left = rail.x(selectedRange.start), right = rail.x(selectedRange.end)
                 Rectangle().fill(gold.opacity(0.27))
                     .overlay { Rectangle().strokeBorder(amberInk.opacity(0.75), lineWidth: 1) }
-                    .frame(width: max(2, right - left), height: rail.height)
-                    .position(x: (left + right) / 2, y: rail.height / 2)
+                    .frame(width: max(2, right - left), height: rail.laneHeight)
+                    .position(x: (left + right) / 2, y: rail.rallyY)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
             ForEach(model.scoreboard.gameStarts.filter(rail.contains), id: \.self) { time in
@@ -5924,40 +5928,37 @@ private struct RallyEditTimeline: View {
         .coordinateSpace(name: "rallyTimeline")
     }
 
-    private func updateRailDrag(_ value: DragGesture.Value, rail: Rail) {
-        guard model.operation == nil else { return }
-        activeEvent = nil
-        activeScore = nil
-        if drag == nil {
-            let inRuler = value.startLocation.y < rail.rulerHeight
-            let inRallyLane = !inRuler && value.startLocation.y < rail.laneDivider
-            drag = inRallyLane || (inRuler && NSEvent.modifierFlags.contains(.shift)) ? .range : .playhead
-        }
-        switch drag {
-        case .range:
-            if abs(value.translation.width) < 4 {
-                selectedRange = nil
-                return
+    private func railDrag(_ rail: Rail, selectsRange: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named("rallyTimeline"))
+            .onChanged { updateRailDrag($0, rail: rail, selectsRange: selectsRange) }
+            .onEnded { value in
+                defer { drag = nil }
+                guard model.operation == nil else { return }
+                if selectsRange, abs(value.translation.width) >= 4 {
+                    updateRailDrag(value, rail: rail, selectsRange: true)
+                } else {
+                    if selectsRange { selectedRange = nil }
+                    model.seek(to: rail.time(at: value.location.x))
+                }
             }
-            selectedRange = model.timelineRange(from: rail.timeOffset(at: value.startLocation.x), to: rail.timeOffset(at: value.location.x))
-            if let selectedRange { model.seek(to: value.translation.width < 0 ? selectedRange.start : selectedRange.end) }
-        case .playhead:
-            selectedRange = nil
-            model.seek(to: rail.time(at: value.location.x))
-        default:
-            break
-        }
     }
 
-    private func finishRailDrag(_ value: DragGesture.Value, rail: Rail) {
-        defer { drag = nil }
+    private func updateRailDrag(_ value: DragGesture.Value, rail: Rail, selectsRange: Bool) {
         guard model.operation == nil else { return }
-        if case .range = drag, abs(value.translation.width) >= 4 {
-            updateRailDrag(value, rail: rail)
-        } else {
-            selectedRange = nil
+        if !selectsRange {
+            drag = .playhead
             model.seek(to: rail.time(at: value.location.x))
+            return
         }
+        activeEvent = nil
+        activeScore = nil
+        drag = .range
+        guard abs(value.translation.width) >= 4 else {
+            selectedRange = nil
+            return
+        }
+        selectedRange = model.timelineRange(from: rail.timeOffset(at: value.startLocation.x), to: rail.timeOffset(at: value.location.x))
+        if let selectedRange { model.seek(to: value.translation.width < 0 ? selectedRange.start : selectedRange.end) }
     }
 
     private func addSelection(_ range: AnalysisRange) {
