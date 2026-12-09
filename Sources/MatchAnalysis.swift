@@ -961,8 +961,8 @@ struct MatchAnalysisPane: View {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format]
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = "\(board.leftName)对\(board.rightName)-\(scope)复盘.\(format.preferredFilenameExtension ?? "html")".replacingOccurrences(of: "/", with: "／")
-        panel.begin { result in
+        let filename = "\(board.leftName)对\(board.rightName)-\(scope)复盘.\(format.preferredFilenameExtension ?? "html")"
+        panel.begin(suggesting: filename) { result in
             guard result == .OK, let url = panel.url else { return }
             if format != .html {
                 do {

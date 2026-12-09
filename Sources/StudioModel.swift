@@ -4,6 +4,62 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor
+private final class SavePanelName: NSObject, NSOpenSavePanelDelegate {
+    private let preferred: String
+    private var suggested: String
+
+    init(_ preferred: String) {
+        self.preferred = preferred.replacingOccurrences(of: "/", with: "／")
+        suggested = self.preferred
+    }
+
+    func offerName(for panel: NSSavePanel, in directory: URL?) {
+        suggested = availableName(in: directory)
+        panel.nameFieldStringValue = suggested
+    }
+
+    func panel(_ sender: Any, didChangeToDirectoryURL url: URL?) {
+        guard let panel = sender as? NSSavePanel, matchesSuggestion(panel.nameFieldStringValue) else { return }
+        offerName(for: panel, in: url)
+    }
+
+    func panel(_ sender: Any, userEnteredFilename filename: String, confirmed: Bool) -> String? {
+        guard confirmed, let panel = sender as? NSSavePanel, matchesSuggestion(filename) else { return filename }
+        let name = availableName(in: panel.directoryURL)
+        return filename == suggested ? name : (name as NSString).deletingPathExtension
+    }
+
+    private func matchesSuggestion(_ filename: String) -> Bool {
+        filename == suggested || filename == (suggested as NSString).deletingPathExtension
+    }
+
+    private func availableName(in directory: URL?) -> String {
+        guard let directory else { return preferred }
+        let path = preferred as NSString
+        let stem = path.deletingPathExtension
+        let suffix = path.pathExtension.isEmpty ? "" : "." + path.pathExtension
+        var name = preferred
+        var index = 2
+        while FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path) {
+            name = "\(stem)-\(index)\(suffix)"
+            index += 1
+        }
+        return name
+    }
+}
+
+extension NSSavePanel {
+    func begin(suggesting filename: String, completion: @escaping (NSApplication.ModalResponse) -> Void) {
+        let naming = SavePanelName(filename)
+        delegate = naming
+        naming.offerName(for: self, in: directoryURL)
+        begin { [naming] response in
+            withExtendedLifetime(naming) { completion(response) }
+        }
+    }
+}
+
 enum EditorPane: String, Hashable, Codable {
     case scope, rallies, scoreboard, analysis
 }
@@ -3772,9 +3828,8 @@ final class StudioModel: ObservableObject {
         }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.rallyProject]
-        panel.nameFieldStringValue = projectTitle.replacingOccurrences(of: "/", with: "／") + ".rallyproject"
         panel.canCreateDirectories = true
-        panel.begin { [weak self] response in
+        panel.begin(suggesting: projectTitle + ".rallyproject") { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
             Task { @MainActor in
                 guard let self else { return }
@@ -4008,11 +4063,14 @@ final class StudioModel: ObservableObject {
         pausePlayback()
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format == .gif ? .gif : .mpeg4Movie]
-        panel.nameFieldStringValue = clip.source.deletingPathExtension().lastPathComponent + "-片段." + format.rawValue.lowercased()
+        let title = projectTitle ?? clip.source.deletingPathExtension().lastPathComponent
+        let start = filenameTime(navigationOffset(at: clip.range.start))
+        let end = filenameTime(navigationOffset(at: clip.range.end))
+        let filename = "\(title)-片段-\(start)至\(end).\(format.rawValue.lowercased())"
         panel.prompt = "保存 " + format.rawValue
         let projectID = currentProjectHistoryID
         panel.canCreateDirectories = true
-        panel.begin { [weak self] response in
+        panel.begin(suggesting: filename) { [weak self] response in
             Task { @MainActor in
                 guard let self, self.currentProjectHistoryID == projectID else { return }
                 if response == .OK, let destination = panel.url {
@@ -4022,6 +4080,14 @@ final class StudioModel: ObservableObject {
                 }
             }
         }
+    }
+
+    private func filenameTime(_ seconds: Double) -> String {
+        let tenths = Int((max(0, seconds) * 10).rounded())
+        if tenths >= 36_000 {
+            return String(format: "%02d-%02d-%02d.%d", tenths / 36_000, tenths / 600 % 60, tenths / 10 % 60, tenths % 10)
+        }
+        return String(format: "%02d-%02d.%d", tenths / 600, tenths / 10 % 60, tenths % 10)
     }
 
     func dismissScoreExport() { pendingExportReview = nil }
@@ -4061,14 +4127,13 @@ final class StudioModel: ObservableObject {
         let panel = NSSavePanel()
         panel.allowedContentTypes = exportMode == .original ? [.quickTimeMovie] : [.mpeg4Movie]
         let suffix = selection.count == 1 ? "回合" : "\(selection.count)个回合"
-        panel.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + "-\(suffix)" + (exportMode == .original ? "-原画.mov" : exportMode == .analysisVideo ? "-赛后分析.mp4" : exportMode == .highQualityBoard ? "-高清记分牌.mp4" : ".mp4")
-        if preserveOrder {
-            let title = projectTitle ?? source.deletingPathExtension().lastPathComponent
-            panel.nameFieldStringValue = title.replacingOccurrences(of: "/", with: "／") + "-得失分集锦.mp4"
-        }
+        let title = projectTitle ?? source.deletingPathExtension().lastPathComponent
+        let format = exportMode == .original ? "-原画.mov" : exportMode == .analysisVideo ? "-赛后分析.mp4" :
+            exportMode == .highQualityBoard ? "-高清记分牌.mp4" : ".mp4"
+        let filename = preserveOrder ? "\(title)-得失分集锦.mp4" : "\(title)-\(suffix)\(format)"
         let projectID = currentProjectHistoryID
         panel.canCreateDirectories = true
-        panel.begin { [weak self] response in
+        panel.begin(suggesting: filename) { [weak self] response in
             guard response == .OK, let destination = panel.url else { return }
             Task { @MainActor in
                 guard !preserveOrder || self?.currentProjectHistoryID == projectID else { return }
