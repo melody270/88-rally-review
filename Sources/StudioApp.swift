@@ -6139,34 +6139,27 @@ private struct TrimTimeline: View {
 
 private struct PlayerNamesEditor: View {
     @ObservedObject var model: StudioModel
-    @State private var leftName = ""
-    @State private var rightName = ""
+    @FocusState private var activeField: MatchSide?
 
     var body: some View {
         HStack(spacing: 6) {
-            TextField("选手 A", text: $leftName)
+            TextField("选手 A", text: name(.left))
                 .accessibilityLabel("选手 A 姓名")
-            TextField("选手 B", text: $rightName)
+                .focused($activeField, equals: .left)
+            TextField("选手 B", text: name(.right))
                 .accessibilityLabel("选手 B 姓名")
-            Button("保存姓名", action: saveNames)
-                .fixedSize()
-                .disabled(leftName == model.scoreboard.leftName && rightName == model.scoreboard.rightName)
+                .focused($activeField, equals: .right)
         }
         .controlSize(.small)
-        .onSubmit(saveNames)
-        .onAppear(perform: syncNames)
-        .onChange(of: model.scoreboard.leftName) { _, _ in syncNames() }
-        .onChange(of: model.scoreboard.rightName) { _, _ in syncNames() }
+        .onSubmit { model.commitPlayerNames(); activeField = nil }
+        .onChange(of: activeField) { _, field in
+            if field == nil { model.commitPlayerNames() }
+        }
+        .onDisappear { model.commitPlayerNames() }
     }
 
-    private func syncNames() {
-        leftName = model.scoreboard.leftName
-        rightName = model.scoreboard.rightName
-    }
-
-    private func saveNames() {
-        model.setScoreboardNames(left: leftName, right: rightName)
-        syncNames()
+    private func name(_ side: MatchSide) -> Binding<String> {
+        Binding(get: { model.playerNameInput(side) }, set: { model.setPlayerNameInput($0, for: side) })
     }
 }
 

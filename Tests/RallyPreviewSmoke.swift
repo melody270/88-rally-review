@@ -22,7 +22,12 @@ struct RallyPreviewSmoke {
             }
             model.openCrop()
             model.openGameSetup()
+            model.setPlayerNameInput(" 小明 ", for: .left)
+            model.setPlayerNameInput("小李", for: .right)
             model.enterEditor()
+            guard model.scoreboard.leftName == "小明", model.scoreboard.rightName == "小李" else {
+                throw StateError("entering the editor saves the setup names for the scoreboard")
+            }
             try await waitForPlayback("editor ready, scoped: \(scoped)") { model.showingEditor && model.playbackReady }
             model.seek(to: 2)
             model.addManual()

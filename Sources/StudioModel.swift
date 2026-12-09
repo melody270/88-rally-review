@@ -201,6 +201,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var rangeStart: Double?
     @Published private(set) var focusedRangeStart: Double?
     @Published private(set) var scoreboard = Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true)
+    @Published private var playerNameDrafts: [MatchSide: String] = [:]
     @Published private(set) var supplementsScore = false
     @Published private(set) var calibrationRequest: UUID?
     private(set) var calibrationAction: CalibrationAction = .scorePoints
@@ -778,6 +779,7 @@ final class StudioModel: ObservableObject {
 
     func enterEditor() {
         guard canEnterEditor else { return }
+        commitPlayerNames()
         pausePlayback()
         resumePage = .editor
         page = .editor
@@ -1660,6 +1662,7 @@ final class StudioModel: ObservableObject {
                 scoringTable = nil
                 matchReview = nil
                 matchReviewFinished = nil
+                playerNameDrafts = [:]
                 reactionSeconds = Rally.defaultReactionSeconds
                 useVideoForRallies = true
                 useVisualServeDetection = false
@@ -3173,12 +3176,36 @@ final class StudioModel: ObservableObject {
         rallies[index].included = true
     }
 
+    func playerNameInput(_ side: MatchSide) -> String {
+        if let draft = playerNameDrafts[side] { return draft }
+        let name = side == .left ? scoreboard.leftName : scoreboard.rightName
+        return name == defaultPlayerName(side) ? "" : name
+    }
+
+    func setPlayerNameInput(_ value: String, for side: MatchSide) {
+        playerNameDrafts[side] = value
+    }
+
+    func commitPlayerNames() {
+        guard !playerNameDrafts.isEmpty else { return }
+        setScoreboardNames(left: playerNameInput(.left), right: playerNameInput(.right))
+    }
+
+    private func defaultPlayerName(_ side: MatchSide) -> String { side == .left ? "选手 A" : "选手 B" }
+
+    private func cleanPlayerName(_ text: String, side: MatchSide) -> String {
+        let name = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(16))
+        return name.isEmpty ? defaultPlayerName(side) : name
+    }
+
     func setScoreboardNames(left: String, right: String) {
-        let first = String(left.trimmingCharacters(in: .whitespacesAndNewlines).prefix(16))
-        let second = String(right.trimmingCharacters(in: .whitespacesAndNewlines).prefix(16))
+        let first = cleanPlayerName(left, side: .left)
+        let second = cleanPlayerName(right, side: .right)
+        if !playerNameDrafts.isEmpty { playerNameDrafts = [:] }
+        guard first != scoreboard.leftName || second != scoreboard.rightName else { return }
         recordEdit {
-            scoreboard.leftName = first.isEmpty ? "选手 A" : first
-            scoreboard.rightName = second.isEmpty ? "选手 B" : second
+            scoreboard.leftName = first
+            scoreboard.rightName = second
         }
     }
 
@@ -3433,7 +3460,7 @@ final class StudioModel: ObservableObject {
         let rangeStart: Double?
         let focusedRangeStart: Double?
         let crop: FrameCrop
-        let scoreboard: Scoreboard
+        var scoreboard: Scoreboard
         let pane: EditorPane
         let mode: ClipMode
         let supplementsScore: Bool
@@ -3546,7 +3573,12 @@ final class StudioModel: ObservableObject {
 
     private func projectSnapshot(savedFile: URL?) throws -> Project {
         guard let source else { throw ProjectError.invalid }
-        return Project(schema: 1, source: source, bookmark: sourceBookmark, edit: editSnapshot,
+        var savedEdit = editSnapshot
+        if !playerNameDrafts.isEmpty {
+            savedEdit.scoreboard.leftName = cleanPlayerName(playerNameInput(.left), side: .left)
+            savedEdit.scoreboard.rightName = cleanPlayerName(playerNameInput(.right), side: .right)
+        }
+        return Project(schema: 1, source: source, bookmark: sourceBookmark, edit: savedEdit,
                        page: page, resumePage: resumePage, position: position, reviewGame: reviewGameStart,
                        table: scoringTable, useVideo: useVideoForRallies, visualStarts: useVisualServeDetection,
                        sensitivity: sensitivity, rallyGap: rallyGap, reactionSeconds: reactionSeconds,
@@ -3626,6 +3658,7 @@ final class StudioModel: ObservableObject {
     }
 
     func saveProject(to file: URL) throws {
+        commitPlayerNames()
         try projectSnapshot(savedFile: file).encoded().write(to: file, options: .atomic)
         projectURL = file
         status = "已保存项目「\(file.lastPathComponent)」。"
@@ -3746,6 +3779,7 @@ final class StudioModel: ObservableObject {
 
     private func restore(_ edit: EditSnapshot) {
         pausePlayback()
+        if !playerNameDrafts.isEmpty { playerNameDrafts = [:] }
         let refresh = crop != edit.crop || scoreboard.turns != edit.scoreboard.turns || scoreboard.leveling != edit.scoreboard.leveling ||
             rallies.filter { $0.framing != nil } != edit.rallies.filter { $0.framing != nil }
         rallies = edit.rallies
