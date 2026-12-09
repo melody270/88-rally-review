@@ -518,6 +518,7 @@ struct MediaSmoke {
         try checkExchangeWithMissingFlight()
         try checkObservedPlayReview()
         try checkPoseBasedRallyRecheck()
+        try checkObstructedAudioFallback()
         typealias E = TimelineEvent
         let scope = AnalysisRange(start: 0, end: 20)
         let incoming = E(time: 3, kind: .crossing, side: .right)
@@ -780,6 +781,26 @@ struct MediaSmoke {
                   PointDetector.deliveryCue(in: clip, passes: [pass], flights: [flight],
                                             impacts: [E(time: 2.8, kind: .impact)]) == nil,
                   "only review an isolated brief pass when no corroborating serve contact was recorded")
+    }
+
+    static func checkObstructedAudioFallback() throws {
+        let proof = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [],
+                                     first: 1, last: 3.8, requiresReview: true)
+        let clip = Rally(start: 0, end: 5, score: 0, impulseCount: 3, motionEnd: 3.8, reconstruction: proof)
+        let obstructed = [1.8, 1.9, 2.0, 2.1].enumerated().map { index, time in
+            TimelineEvent(time: time, kind: .crossing, side: index.isMultiple(of: 2) ? .left : .right, status: .excluded)
+        }
+        let blockers = [1.73, 1.80, 1.90, 2.00, 2.09, 2.14]
+        let approach = [1.27, 1.35, 1.43, 1.51].map { PlayerMotion(time: $0, near: 0.35, far: 0.02) }
+        try check(PointDetector.obstructedAudioFallback(clip, crossings: obstructed, stable: [], flights: [],
+                                                       motion: approach, obstructions: blockers),
+                  "foreground approach and rejected passes cannot become a point from sound alone")
+        let clearPass = TimelineEvent(time: 2.8, kind: .crossing, side: .left)
+        try check(!PointDetector.obstructedAudioFallback(clip, crossings: obstructed, stable: [clearPass], flights: [],
+                                                        motion: approach, obstructions: blockers) &&
+                  !PointDetector.obstructedAudioFallback(clip, crossings: obstructed, stable: [], flights: [],
+                                                        motion: [], obstructions: blockers),
+                  "retain footage with clear play evidence or insufficient evidence of a foreground approach")
     }
 
     static func checkRecheckedServiceStart() throws {

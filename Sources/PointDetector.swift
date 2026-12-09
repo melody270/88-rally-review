@@ -2368,7 +2368,7 @@ enum PointDetector {
 
         var checked = cuts
         var removed: Set<UUID> = []
-        var deliveryRanges: [AnalysisRange] = []
+        var rejectedRanges: [AnalysisRange] = []
         for (index, clip) in cuts.enumerated() {
             try Task.checkCancellation()
             await progress(0.65 * Double(index) / Double(cuts.count))
@@ -2397,7 +2397,7 @@ enum PointDetector {
                 let poses = try await recheckPoses(asset, track: video, window: window, bounds: bounds, display: display)
                 if let sender = cue.side, ServeActivityDetector.isCasualDelivery(in: poses, sender: sender, crossing: cue.time, bounds: bounds) {
                     removed.insert(clip.id)
-                    deliveryRanges.append(.init(start: clip.start, end: clip.end))
+                    rejectedRanges.append(.init(start: clip.start, end: clip.end))
                     // Removing a candidate must not add its dead time to the preceding point.
                     if index > 0, checked[index - 1].start >= scope.start {
                         checked[index - 1].reconstruction?.reactionEndLimit = clip.start
@@ -2414,6 +2414,16 @@ enum PointDetector {
             let events = detail.traces.flatMap { timelineEvents(in: $0, table: table) }
             let stable = detailedCrossings(flights: detail.flights, transients: detail.transients, table: table)
 
+            if weakCut && obstructedAudioFallback(clip, crossings: crossingCues, stable: stable,
+                                                 flights: baselineFlights, motion: detail.movement,
+                                                 obstructions: detail.obstructions) {
+                removed.insert(clip.id)
+                rejectedRanges.append(.init(start: clip.start, end: clip.end))
+                if index > 0, checked[index - 1].start >= scope.start {
+                    checked[index - 1].reconstruction?.reactionEndLimit = clip.start
+                }
+                continue
+            }
             if weakCut && foregroundOnly(clip, events: events, stable: stable, movement: detail.movement,
                                          obstructions: detail.obstructions, audio: audio) {
                 removed.insert(clip.id)
@@ -2438,7 +2448,7 @@ enum PointDetector {
         // Silence cannot rule out a short point when the return is missed or very soft.
         let anchors = crossingCues.filter { cue in
             cue.status != .excluded && baselineFlights.contains { agrees($0, with: cue) } &&
-                !deliveryRanges.contains { $0.start <= cue.time && cue.time <= $0.end }
+                !rejectedRanges.contains { $0.start <= cue.time && cue.time <= $0.end }
         }
         for (index, cue) in anchors.enumerated() {
             try Task.checkCancellation()
@@ -2506,7 +2516,7 @@ enum PointDetector {
                 motionEnd: ending, reconstruction: review))
         }
         if let bounds = table.poseBounds {
-            let occupied = (checked + protected).map { AnalysisRange(start: $0.start, end: $0.end) } + deliveryRanges + reviewedGaps
+            let occupied = (checked + protected).map { AnalysisRange(start: $0.start, end: $0.end) } + rejectedRanges + reviewedGaps
             let gaps = uncoveredRanges(in: scopes, subtracting: occupied)
             let candidates = quietServeCandidates(in: gaps, events: visual)
             for (index, candidate) in candidates.enumerated() {
@@ -2675,6 +2685,26 @@ enum PointDetector {
 
     private static func bothPlayersActive(_ motion: PlayerMotion) -> Bool {
         motion.near >= 0.035 && motion.far >= 0.065
+    }
+
+    static func obstructedAudioFallback(_ clip: Rally, crossings: [TimelineEvent], stable: [TimelineEvent],
+                                        flights: [EndingFlight], motion: [PlayerMotion], obstructions: [Double]) -> Bool {
+        guard !clip.visualVerified, let proof = clip.reconstruction, proof.qualification == nil else { return false }
+        let interval = clip.start...clip.endWithoutReaction
+        let passes = crossings.filter { interval.contains($0.time) }
+        func blocked(_ time: Double) -> Bool {
+            obstructions.count { abs($0 - time) <= 0.32 } >= 2
+        }
+        guard let first = passes.first, passes.count >= 4,
+              passes.allSatisfy({ $0.status == .excluded && blocked($0.time) }),
+              !stable.contains(where: { interval.contains($0.time) && !blocked($0.time) }),
+              !flights.contains(where: { interval.contains($0.start) && interval.contains($0.end) && !blocked($0.end) }) else { return false }
+        // A player returning across the camera can create several contradictory
+        // passes. Require one-sided approach motion before suppressing the audio fallback.
+        let approach = motion.filter { interval.contains($0.time) && (0.05...0.60).contains(first.time - $0.time) }
+        let nearOnly = approach.count { $0.near >= 0.18 && $0.far < 0.04 }
+        let farOnly = approach.count { $0.far >= 0.18 && $0.near < 0.04 }
+        return max(nearOnly, farOnly) >= 4
     }
 
     private static func foregroundOnly(_ clip: Rally, events: [TimelineEvent], stable: [TimelineEvent],
