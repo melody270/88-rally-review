@@ -199,6 +199,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var crop = FrameCrop.full
     @Published private(set) var position = 0.0
     @Published private(set) var rallies: [Rally] = []
+    private var inactiveRallies: [Rally] = []
     @Published private(set) var clipMode: ClipMode = .highlights
     @Published var editorPane: EditorPane = .rallies
     @Published private(set) var analysisRanges: [AnalysisRange] = []
@@ -704,13 +705,17 @@ final class StudioModel: ObservableObject {
         func rotatedRect(_ r: CGRect) -> CGRect {
             CGRect(x:step > 0 ? 1-r.maxY : r.minY,y:step > 0 ? r.minX : 1-r.maxX,width:r.height,height:r.width)
         }
+        func rotateFraming(_ clips: inout [Rally]) {
+            for index in clips.indices {
+                if let framing = clips[index].framing { clips[index].framing = rotatedRect(framing) }
+                clips[index].reviewSuggestion = nil
+            }
+        }
         recordEdit {
             scoreboard.rotationQuarterTurns = (scoreboard.turns + step + 4) % 4
             if !crop.isFullFrame { crop = FrameCrop(rect:rotatedRect(crop.rect),aspect:.free) }
-            for index in rallies.indices {
-                if let framing = rallies[index].framing { rallies[index].framing = rotatedRect(framing) }
-                rallies[index].reviewSuggestion = nil
-            }
+            rotateFraming(&rallies)
+            rotateFraming(&inactiveRallies)
             if var region = scoreboard.sourceRegion {
                 region.rect = rotatedRect(region.rect)
                 scoreboard.sourceRegion = region
@@ -726,6 +731,7 @@ final class StudioModel: ObservableObject {
             scoreboard.sourceRegion = region
             supplementsScore = false
             for index in rallies.indices { rallies[index].reviewSuggestion?.sourceWinner = nil }
+            for index in inactiveRallies.indices { inactiveRallies[index].reviewSuggestion?.sourceWinner = nil }
         }
         updatePlaybackCrop()
         if region != nil && !rallies.isEmpty { readSourceScore() }
@@ -827,10 +833,32 @@ final class StudioModel: ObservableObject {
         scoreboard.games.flatMap { game in
             selectedSpans(for: game).compactMap { span in
                 // A marker can land on the toss. Read the brief setup before it too.
-                let start = max(span.start, (game.openingServeTime ?? span.start) - leadIn)
+                let opening = game.openingServeTime.flatMap { time in
+                    span.start <= time && time < span.end ? time : nil
+                }
+                let start = max(span.start, (opening ?? span.start) - leadIn)
                 return start < span.end ? AnalysisRange(start: start, end: span.end) : nil
             }
         }
+    }
+
+    private func includesRally(_ rally: Rally) -> Bool {
+        analysisRanges.isEmpty || analysisRanges.contains { $0.start <= rally.start && rally.end <= $0.end }
+    }
+
+    private func scopeRalliesAndScores() {
+        let cuts = rallies + inactiveRallies
+        let active = cuts.filter(includesRally)
+        if active.map(\.id) != rallies.map(\.id) {
+            rallies = active.sorted { $0.start < $1.start }
+        }
+        inactiveRallies = cuts.filter { !includesRally($0) }
+        let allowed = Set(active.map(\.id))
+        let ranges = analysisRanges
+        scoreboard.scopeReview(to: allowed) { time in
+            ranges.isEmpty || ranges.contains { $0.start <= time && time <= $0.end }
+        }
+        if let selectedID, !allowed.contains(selectedID) { self.selectedID = nil }
     }
 
     private var currentScan: TimelineEventScan? {
@@ -1655,6 +1683,7 @@ final class StudioModel: ObservableObject {
                 duration = info.duration.seconds
                 crop = .full
                 rallies = []
+                inactiveRallies = []
                 rejectedRallies = []
                 reasonShortcuts.removeAll()
                 lastAnalysisUsedVideo = nil
@@ -1711,7 +1740,7 @@ final class StudioModel: ObservableObject {
                     } ?? Rally.defaultReactionSeconds
                     setPlaybackRate(project.playbackRate ?? 1)
                     autoAdvanceReview = project.autoAdvanceReview ?? true
-                    timelineWindow = project.timelineWindow
+                    if rallies.map(\.id) == project.edit.rallies.map(\.id) { timelineWindow = project.timelineWindow }
                     updatePlaybackCrop()
                     seek(to: project.position)
                     status = "已继续上次的复盘。"
@@ -2215,6 +2244,7 @@ final class StudioModel: ObservableObject {
 
     private func applyAnalysis(_ candidates: [Rally], checkedVideo: Bool, visualStarts: Bool, quick: Bool = false,
                                reviewAfterCut: TableCorners? = nil, scan: TimelineEventScan? = nil) {
+        let candidates = candidates.filter(includesRally)
         if quick && candidates.isEmpty {
             status = "没有找到画面证据足够的精彩候选。"
             endOperation()
@@ -3520,6 +3550,7 @@ final class StudioModel: ObservableObject {
 
     private struct EditSnapshot: Equatable, Codable {
         let rallies: [Rally]
+        let inactiveRallies: [Rally]?
         let rejectedRallies: [RallyExclusion]?
         let lastAnalysisUsedVideo: Bool?
         let checkedOpeningRanges: [AnalysisRange]?
@@ -3619,11 +3650,12 @@ final class StudioModel: ObservableObject {
         func isValid(duration: Double) -> Bool {
             func valid(_ start: Double, _ end: Double) -> Bool { start >= 0 && end > start && end <= duration + 0.001 }
             let marks = edit.scoreboard.games.map(\.start)
+            let cuts = edit.rallies + (edit.inactiveRallies ?? [])
             return schema == 1 && source.isFileURL && marks.first == 0 && marks == marks.sorted() &&
                 Set(marks).count == marks.count && marks.allSatisfy { $0 >= 0 && $0 < duration } &&
                 position >= 0 && position <= duration + 0.001 && FrameCrop.valid(edit.crop.rect) &&
-                edit.rallies.allSatisfy { valid($0.start, $0.end) && ($0.framing.map(FrameCrop.valid) ?? true) } &&
-                Set(edit.rallies.map(\.id)).count == edit.rallies.count &&
+                cuts.allSatisfy { valid($0.start, $0.end) && ($0.framing.map(FrameCrop.valid) ?? true) } &&
+                Set(cuts.map(\.id)).count == cuts.count &&
                 edit.ranges.allSatisfy { valid($0.start, $0.end) }
         }
 
@@ -3814,7 +3846,8 @@ final class StudioModel: ObservableObject {
     }
 
     private var editSnapshot: EditSnapshot {
-        EditSnapshot(rallies: rallies, rejectedRallies: rejectedRallies, lastAnalysisUsedVideo: lastAnalysisUsedVideo,
+        EditSnapshot(rallies: rallies, inactiveRallies: inactiveRallies.isEmpty ? nil : inactiveRallies,
+                     rejectedRallies: rejectedRallies, lastAnalysisUsedVideo: lastAnalysisUsedVideo,
                      checkedOpeningRanges: checkedOpeningRanges.isEmpty ? nil : checkedOpeningRanges,
                      selectedID: selectedID, ranges: analysisRanges,
                      rangeStart: rangeStart, focusedRangeStart: focusedRangeStart, crop: crop,
@@ -3825,8 +3858,19 @@ final class StudioModel: ObservableObject {
     private func recordEdit(_ edit: () -> Void) {
         let before = editSnapshot
         edit()
+        if before.ranges != analysisRanges {
+            scopeRalliesAndScores()
+            timelineWindow = nil
+            lastAnalysisUsedVideo = rallies.isEmpty ? nil : lastAnalysisUsedVideo
+            matchReview = nil
+            coverageCandidates = [:]
+            checkedOpeningRanges = []
+            coverageReviewReady = nil
+            matchReviewFinished = nil
+        }
         let after = editSnapshot
-        guard before.rallies != after.rallies || before.rejectedRallies != after.rejectedRallies || before.ranges != after.ranges ||
+        guard before.rallies != after.rallies || before.inactiveRallies != after.inactiveRallies ||
+                before.rejectedRallies != after.rejectedRallies || before.ranges != after.ranges ||
                 before.lastAnalysisUsedVideo != after.lastAnalysisUsedVideo ||
                 before.checkedOpeningRanges != after.checkedOpeningRanges ||
                 before.rangeStart != after.rangeStart || before.crop != after.crop ||
@@ -3850,7 +3894,9 @@ final class StudioModel: ObservableObject {
         if !playerNameDrafts.isEmpty { playerNameDrafts = [:] }
         let refresh = crop != edit.crop || scoreboard.turns != edit.scoreboard.turns || scoreboard.leveling != edit.scoreboard.leveling ||
             rallies.filter { $0.framing != nil } != edit.rallies.filter { $0.framing != nil }
+        if analysisRanges != edit.ranges { timelineWindow = nil; coverageCandidates = [:] }
         rallies = edit.rallies
+        inactiveRallies = edit.inactiveRallies ?? []
         rejectedRallies = edit.rejectedRallies ?? []
         lastAnalysisUsedVideo = edit.lastAnalysisUsedVideo
         matchReview = edit.matchReview
@@ -3861,6 +3907,8 @@ final class StudioModel: ObservableObject {
         focusedRangeStart = edit.focusedRangeStart
         crop = edit.crop
         scoreboard = edit.scoreboard
+        scopeRalliesAndScores()
+        if rallies.count != edit.rallies.count { matchReview = nil }
         if refresh { updatePlaybackCrop() }
         scoreboard.onlyConfirmedPoints = true
         if let selection {

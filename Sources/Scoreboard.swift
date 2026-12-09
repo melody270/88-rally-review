@@ -380,6 +380,20 @@ struct Scoreboard: Equatable, Codable, Sendable {
         var changes: [ManualChange]
     }
 
+    private struct InactiveReview: Equatable, Codable, Sendable {
+        var manualEntries: [ManualEntry]
+        var awards: [PointAward]
+        var nonPoints: [UUID: Double]
+        var noServe: Set<UUID>
+        var lets: Set<UUID>
+        var unclear: Set<UUID>
+
+        var isEmpty: Bool {
+            manualEntries.isEmpty && awards.isEmpty && nonPoints.isEmpty &&
+                noServe.isEmpty && lets.isEmpty && unclear.isEmpty
+        }
+    }
+
     var fadesScoreChanges: Bool?
     var sourceUnclear: Set<UUID>?
     var sourceRegion: SourceScoreRegion?
@@ -416,6 +430,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
     private var nonPoints: [UUID: Double] = [:]
     private var noServeSegments: Set<UUID>?
     private var serviceLets: Set<UUID>?
+    private var inactiveReview: InactiveReview?
 
     init(format: MatchFormat = .singleGame, onlyConfirmedPoints: Bool = false) {
         if onlyConfirmedPoints { position = .topCenter }
@@ -585,6 +600,31 @@ struct Scoreboard: Equatable, Codable, Sendable {
 
     func isReviewed(_ rally: Rally) -> Bool { isNonPoint(rally) || award(for: rally) != nil }
     func isConfirmed(_ rally: Rally) -> Bool { isNonPoint(rally) || award(for: rally)?.automatic == false }
+
+    mutating func scopeReview(to active: Set<UUID>, containsTime: (Double) -> Bool) {
+        let previous = inactiveReview
+        let entries = (manualEntries + (previous?.manualEntries ?? [])).sorted { $0.time < $1.time }
+        let points = awards + (previous?.awards ?? [])
+        let ignored = nonPoints.merging(previous?.nonPoints ?? [:]) { current, _ in current }
+        let noServe = (noServeSegments ?? []).union(previous?.noServe ?? [])
+        let lets = (serviceLets ?? []).union(previous?.lets ?? [])
+        let unclear = (sourceUnclear ?? []).union(previous?.unclear ?? [])
+        let archived = InactiveReview(manualEntries: entries.filter { !containsTime($0.time) },
+                                      awards: points.filter { !active.contains($0.id) },
+                                      nonPoints: ignored.filter { !active.contains($0.key) },
+                                      noServe: noServe.subtracting(active), lets: lets.subtracting(active),
+                                      unclear: unclear.subtracting(active))
+        inactiveReview = archived.isEmpty ? nil : archived
+        manualEntries = entries.filter { containsTime($0.time) }
+        awards = points.filter { active.contains($0.id) }
+        nonPoints = ignored.filter { active.contains($0.key) }
+        noServeSegments = active.intersection(noServe)
+        if noServeSegments?.isEmpty == true { noServeSegments = nil }
+        serviceLets = active.intersection(lets)
+        if serviceLets?.isEmpty == true { serviceLets = nil }
+        sourceUnclear = active.intersection(unclear)
+        if sourceUnclear?.isEmpty == true { sourceUnclear = nil }
+    }
 
     mutating func setWinner(_ winner: MatchSide, for rally: Rally, automatic: Bool) {
         if automatic && isNonPoint(rally) { return }

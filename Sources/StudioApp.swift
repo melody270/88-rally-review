@@ -237,7 +237,12 @@ private struct StudioView: View {
             Divider().overlay(line)
             footer
         }
-        .onChange(of: model.analysisRanges) { timelineSelection = nil }
+        .onChange(of: model.analysisRanges) {
+            timelineSelection = nil
+            selectedRallyIDs = []
+            rallySelectionAnchor = nil
+            resetCoverageReview()
+        }
         .onChange(of: model.editorPane) {
             if model.editorPane == .scope { timelineSelection = nil }
         }
@@ -6315,10 +6320,30 @@ private struct RangeTrimTimeline: View {
     @State private var window: AnalysisRange?
     @State private var pinchSpan: Double?
 
+    private var minimumSpan: Double { min(model.duration, 2) }
+
     private func show(span: Double, around time: Double) {
-        let length = min(model.duration, max(2, span))
+        let length = min(model.duration, max(minimumSpan, span))
         let start = min(max(0, time - length / 2), model.duration - length)
         window = length < model.duration ? AnalysisRange(start: start, end: start + length) : nil
+    }
+
+    private func zoomSlider(visible: AnalysisRange, at anchor: Double) -> some View {
+        let length = model.duration
+        let ratio = length > minimumSpan && minimumSpan > 0 ? length / minimumSpan : 1
+        let zoom = ratio > 1 && visible.duration > 0
+            ? min(1, max(0, log(length / visible.duration) / log(ratio))) : 0
+        return HStack(spacing: 5) {
+            Image(systemName: "minus.magnifyingglass").accessibilityHidden(true)
+            Slider(value: Binding(get: { zoom }, set: { show(span: length / pow(ratio, $0), around: anchor) }),
+                   in: 0...1)
+                .frame(minWidth: 64, idealWidth: 110, maxWidth: 146)
+                .accessibilityLabel("选段时间轴缩放")
+            Image(systemName: "plus.magnifyingglass").accessibilityHidden(true)
+        }
+        .foregroundStyle(steel)
+        .disabled(ratio <= 1)
+        .help("滑动放大时间轴，可把几个小时缩到几秒来拖动起止点")
     }
 
     var body: some View {
@@ -6327,15 +6352,15 @@ private struct RangeTrimTimeline: View {
         let visible = window ?? whole
         let anchor = (visible.start...visible.end).contains(model.position) ? model.position : (visible.start + visible.end) / 2
         VStack(spacing: 5) {
-            HStack {
-                Text(formatTime(visible.start) + " – " + formatTime(visible.end)).monospacedDigit()
-                Spacer()
+            HStack(spacing: 6) {
+                Text(formatTime(visible.start) + " – " + formatTime(visible.end)).monospacedDigit().lineLimit(1)
+                Spacer(minLength: 8)
                 Button("定位起点") { let t = model.rangeStart ?? focused?.start ?? 0; model.seek(to:t); show(span: min(visible.duration, 30), around:t) }
                 Button("定位终点") { let t = focused?.end ?? model.duration; model.seek(to:t); show(span: min(visible.duration, 30), around:t) }
-                Button { show(span:visible.duration * 2, around:anchor) } label: { Image(systemName:"minus.magnifyingglass") }.disabled(window == nil).accessibilityLabel("缩小时间轴")
-                Button { show(span:visible.duration / 2, around:anchor) } label: { Image(systemName:"plus.magnifyingglass") }.disabled(visible.duration <= 2).accessibilityLabel("放大时间轴")
+                zoomSlider(visible: visible, at: anchor)
                 Button("全片") { window = nil }.disabled(window == nil)
-            }.font(.caption).controlSize(.small)
+            }
+            .font(.caption).controlSize(.small)
             TrimTimeline(range: focused ?? whole, visible: visible, position: model.position,
                          nearby: model.analysisRanges.filter { $0.id != focused?.id },
                          pendingStart: model.rangeStart, canEdit: model.canDragRange,
@@ -6345,15 +6370,25 @@ private struct RangeTrimTimeline: View {
                 if pinchSpan == nil { pinchSpan = visible.duration }
                 show(span:(pinchSpan ?? visible.duration) / Double(gesture.magnification), around:anchor)
             }.onEnded { _ in pinchSpan = nil })
-            if window != nil, model.duration > visible.duration {
-                HStack {
-                    Text("平移").font(.caption)
-                    Slider(value: Binding(get: { visible.start }, set: { show(span:visible.duration, around:$0 + visible.duration / 2) }),
-                           in: 0...(model.duration - visible.duration)).accessibilityLabel("平移选段时间轴")
-                }.controlSize(.small)
+            HStack(spacing: 8) {
+                Label("平移", systemImage: "arrow.left.and.right").font(.caption).foregroundStyle(steel)
+                Slider(value: Binding(get: { visible.start }, set: { start in
+                    model.pausePlayback()
+                    show(span: visible.duration, around: start + visible.duration / 2)
+                }),
+                       in: 0...max(0.001, model.duration - visible.duration))
+                    .accessibilityLabel("平移选段时间轴")
+                    .disabled(window == nil)
+                    .help("放大后拖动，查看录像其他位置")
             }
+            .controlSize(.small)
         }
         .onChange(of: model.source) { window = nil }
+        .onChange(of: model.currentProjectHistoryID) { window = nil }
+        .onChange(of: model.position) { _, position in
+            guard let window, !(window.start...window.end).contains(position) else { return }
+            show(span: window.duration, around: position)
+        }
         .onChange(of: focused) { previous, current in
             guard let previous, let current, let window else { return }
             let endpoint = previous.start != current.start ? current.start : current.end

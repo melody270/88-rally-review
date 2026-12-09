@@ -7,7 +7,52 @@ struct RallyPreviewSmoke {
         let source = URL(fileURLWithPath: CommandLine.arguments[1])
         let directory = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
         try await checkRallyPreview(source, in: directory)
-        print("PASS: rally preview, context playback, timeline playback, and pause/resume of selected rallies")
+        try await checkRangeReplacement(source, in: directory)
+        print("PASS: rally preview, context playback, timeline playback, pause/resume of selected rallies, and range replacement")
+    }
+
+    private static func checkRangeReplacement(_ source: URL, in directory: URL) async throws {
+        let model = StudioModel(recoveryURL: directory.appendingPathComponent("range-recovery.rallyproject"))
+        model.importMode = .allRallies
+        model.requestImport(source)
+        try await waitForIdle(model)
+        let original = AnalysisRange(start: 1, end: 4)
+        model.trimRange(original, replacing: nil)
+        model.openCrop()
+        model.openGameSetup()
+        model.enterEditor()
+        guard model.addManual(in: AnalysisRange(start: 1.5, end: 3)), let clip = model.selection else {
+            throw StateError("fixture rally was not added")
+        }
+        model.confirmBoundaries(for: clip)
+        model.markWinner(.left, for: clip)
+        let cuts = model.rallies
+        let awards = model.scoreboard.awards
+        guard awards.count == 1 else { throw StateError("fixture score was not recorded") }
+
+        let replacement = AnalysisRange(start: 4.5, end: 5.8)
+        model.editorPane = .scope
+        model.trimRange(replacement, replacing: original)
+        guard model.rallies.isEmpty, model.selection == nil, model.scoreboard.awards.isEmpty,
+              model.exportClips(ids: [clip.id]).isEmpty else {
+            throw StateError("old cuts or scores leaked into the new range")
+        }
+        model.undoEdit()
+        guard model.rallies == cuts, model.scoreboard.awards == awards else {
+            throw StateError("undo did not recover the confirmed cut and score")
+        }
+        model.redoEdit()
+        let file = directory.appendingPathComponent("range-replacement.rallyproject")
+        try model.saveProject(to: file)
+        let reopened = StudioModel(recoveryURL: directory.appendingPathComponent("range-reopened.rallyproject"))
+        reopened.openProject(file)
+        try await waitForIdle(reopened)
+        guard reopened.analysisRanges == [replacement], reopened.rallies.isEmpty,
+              reopened.scoreboard.awards.isEmpty else { throw StateError("reopened project used the wrong range") }
+        reopened.trimRange(original, replacing: replacement)
+        guard reopened.rallies == cuts, reopened.scoreboard.awards == awards else {
+            throw StateError("reselecting the old range after reopening lost its confirmed data")
+        }
     }
 
     private static func checkRallyPreview(_ source: URL, in directory: URL) async throws {
