@@ -1178,7 +1178,7 @@ final class StudioModel: ObservableObject {
             } else if rally.reconstruction?.serviceStartRepair == nil &&
                         rally.softAudioRecovery == true && rally.impulseCount <= 2 &&
                         !rally.visualVerified && rally.reviewSuggestion?.exchange == nil &&
-                        rally.reviewSuggestion?.finish == nil {
+                        rally.reviewSuggestion?.finish == nil && observedPlay(for: rally) == nil {
                 result.append(CoverageFinding(kind: .preparation, range: bounds, rally: rally.id))
             } else if needsRallyConfirmation(rally) {
                 result.append(CoverageFinding(kind: .uncertainRally, range: bounds, rally: rally.id,
@@ -3823,8 +3823,16 @@ final class StudioModel: ObservableObject {
               clip.isAutomatic, !clip.isBoundaryConfirmed, !clip.visualVerified else { return false }
         // Older projects already carry the verified repair, even if they saved a review flag.
         if clip.reconstruction?.serviceStartRepair != nil { return !hasVerifiedServiceStart(clip) }
-        return clip.reconstruction?.requiresReview == true || clip.softAudioRecovery == true ||
+        let suspect = clip.reconstruction?.requiresReview == true || clip.softAudioRecovery == true ||
             (clip.motionEnd == nil && clip.impulseCount <= 2)
+        return suspect && observedPlay(for: clip) == nil
+    }
+
+    func observedPlay(for clip: Rally) -> RallyReconstruction.ObservedPlay? {
+        guard !clip.excludedAsDuplicate, !scoreboard.isNonPoint(clip), let scan = currentScan,
+              let flights = scan.endingFlights, !flights.isEmpty else { return nil }
+        return RallyReconstruction.observedPlay(in: clip, events: scan.events, flights: flights,
+                                                decisions: scan.decisions)
     }
 
     func hasVerifiedServiceStart(_ clip: Rally) -> Bool {

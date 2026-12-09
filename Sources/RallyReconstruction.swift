@@ -713,6 +713,86 @@ struct EndingFlight: Codable, Equatable, Sendable {
 }
 
 extension RallyReconstruction {
+    enum ObservedPlay: String {
+        case exchange = "画面已有往返球路"
+        case shortPoint = "画面与击球声支持短回合"
+    }
+
+    /// Reassess existence independently of the suggested cut and point outcome.
+    static func observedPlay(in clip: Rally, events: [Event], flights: [EndingFlight],
+                             decisions: [Event.Key: Decision]) -> ObservedPlay? {
+        let end = min(clip.end, clip.pointTime + 0.65)
+        let local = events.filter { clip.start <= $0.time && $0.time <= end && decisions[$0.id] != .exclude }
+        let observed = local.filter { $0.status == .observed || decisions[$0.id] == .retain }
+        let passes = observed.filter { $0.kind == .crossing }
+        let hits = observed.filter { $0.kind == .impact }.map(\.time)
+
+        func supports(_ flight: EndingFlight, pass: Event) -> Bool {
+            pass.side == flight.from && flight.start - 0.04 <= pass.time && pass.time <= flight.end + 0.08
+        }
+
+        func separatePlays(from start: Double, to end: Double) -> Bool {
+            var pause: Double?
+            for cue in observed where start <= cue.time && cue.time <= end {
+                if [.net, .long, .serviceLet, .serve].contains(cue.kind) { return true }
+                if cue.kind == .pause { pause = cue.time }
+                if cue.kind == .activity, let pause, cue.time - pause >= 0.8 { return true }
+            }
+            return false
+        }
+
+        let rejectedPasses = events.filter { $0.kind == .crossing && decisions[$0.id] == .exclude }
+        let localFlights = flights.filter { flight in
+            clip.start <= flight.start && flight.end <= end && flight.end - flight.start >= 0.12 &&
+                !rejectedPasses.contains { supports(flight, pass: $0) }
+        }
+        for flight in localFlights {
+            let pass = passes.first { supports(flight, pass: $0) }
+            let launch = hits.last { (-0.20...0.12).contains($0 - flight.start) }
+            let returning = localFlights.contains { reply in
+                guard reply.from == flight.from.opposite, (0.03...0.92).contains(reply.start - flight.end),
+                      !separatePlays(from: flight.end, to: reply.start) else { return false }
+                let replyPass = passes.contains { supports(reply, pass: $0) }
+                let replyHit = hits.contains { (-0.26...0.12).contains($0 - reply.start) }
+                return (pass != nil && replyPass) || (launch != nil && (replyPass || (pass != nil && replyHit)))
+            }
+            if returning { return .exchange }
+
+            // A noisy crossing can be missed by the shape filter while several
+            // moving ball samples and a nearby impact still support its direction.
+            if launch != nil, flight.end - flight.start >= 0.24,
+               local.contains(where: { $0.kind == .crossing && supports(flight, pass: $0) }),
+               passes.contains(where: { reply in
+                   reply.side == flight.from.opposite && (0.10...0.82).contains(reply.time - flight.end) &&
+                       !separatePlays(from: flight.end, to: reply.time)
+               }) { return .exchange }
+
+            guard let pass, let launch, launch < pass.time, flight.end - flight.start >= 0.27,
+                  let active = observed.first(where: {
+                      $0.kind == .activity && $0.time <= pass.time &&
+                          $0.continuity.map { $0.contains(launch) && $0.upperBound >= flight.end + 0.25 } == true
+                  }) else { continue }
+            let landing = observed.first { $0.kind == .bounce && $0.side == flight.from.opposite &&
+                (0.08...0.52).contains($0.time - pass.time) }
+            let receiving = observed.contains { $0.kind == .strike && $0.side == flight.from.opposite &&
+                (0.18...0.58).contains($0.time - pass.time) }
+            let exitsAfterLanding = landing.map { landing in
+                observed.contains { $0.kind == .tableExit && (0.06...0.34).contains($0.time - landing.time) }
+            } ?? false
+            let toss = observed.contains { ($0.kind == .toss || $0.kind == .serve) && $0.side == flight.from &&
+                (0.18...0.85).contains(launch - $0.time) }
+            if toss && (receiving || exitsAfterLanding) { return .shortPoint }
+
+            // Some serves have no tracked toss. Keep a short point only when two
+            // later contacts add evidence while both players are still active.
+            let nextHits = hits.filter { (0.45...1.10).contains($0 - pass.time) }
+            if launch - active.time >= 0.65, let first = nextHits.first, let last = nextHits.last,
+               (0.13...0.45).contains(last - first), let span = active.continuity, span.upperBound >= last + 0.35,
+               !separatePlays(from: launch, to: last) { return .shortPoint }
+        }
+        return nil
+    }
+
     // Only revisit sound-only fallback clips after their neighbours are fixed.
     // A short flight is evidence of continuing play, never an inferred hit or point.
     private func reconsiderEnding(_ clip: inout Rally, flights: [EndingFlight], limit: Double) {

@@ -493,6 +493,7 @@ struct MediaSmoke {
         try checkRecheckedServiceStart()
         try checkTransferBetweenPoints()
         try checkExchangeWithMissingFlight()
+        try checkObservedPlayReview()
         typealias E = TimelineEvent
         let scope = AnalysisRange(start: 0, end: 20)
         let incoming = E(time: 3, kind: .crossing, side: .right)
@@ -660,6 +661,44 @@ struct MediaSmoke {
         let unsupported = RallyReconstruction.evaluate(observations, scopes: [scope], gap: 1.7)
         try check(unsupported.proposals.first?.reconstruction?.requiresReview == true,
                   "keep the review request when the missing flight lacks supporting contacts")
+    }
+
+    static func checkObservedPlayReview() throws {
+        typealias E = TimelineEvent
+        let clip = Rally(start: 0, end: 5, score: 0, impulseCount: 0, motionEnd: 3.1)
+        let pass = E(time: 2.00, kind: .crossing, side: .right)
+        let serveFlight = EndingFlight(start: 1.88, end: 2.36, from: .right)
+        let replyFlight = EndingFlight(start: 2.45, end: 2.71, from: .left)
+        let hit = E(time: 1.78, kind: .impact)
+        let returnHit = E(time: 2.25, kind: .impact)
+        let audioAndPass = [hit, pass, returnHit]
+        try check(RallyReconstruction.observedPlay(in: clip, events: audioAndPass, flights: [serveFlight, replyFlight],
+                                                   decisions: [:]) == .exchange,
+                  "tracked return with a corroborating contact clears the rally doubt")
+        try check(RallyReconstruction.observedPlay(in: clip, events: audioAndPass, flights: [serveFlight, replyFlight],
+                                                   decisions: [pass.id: .exclude]) == nil,
+                  "a user-rejected crossing cannot be reused to clear a rally doubt")
+        let noisyPass = E(time: pass.time, kind: .crossing, side: .right, status: .excluded)
+        let reply = E(time: 2.85, kind: .crossing, side: .left)
+        let oneUntracked = [hit, noisyPass, reply]
+        try check(RallyReconstruction.observedPlay(in: clip, events: oneUntracked, flights: [serveFlight],
+                                                   decisions: [:]) == .exchange,
+                  "a separately tracked pass and an observed return can establish play")
+        let interruption = E(time: 2.55, kind: .serve, side: .left)
+        try check(RallyReconstruction.observedPlay(in: clip, events: [hit, noisyPass, interruption, reply],
+                                                   flights: [serveFlight], decisions: [:]) == nil,
+                  "a new serve prevents linking flights from different points")
+        let toss = E(time: 1.38, kind: .toss, side: .right)
+        let active = E(time: 1.62, kind: .activity, continuity: 1.3...3.0)
+        let receiver = E(time: 2.40, kind: .strike, side: .left)
+        let singleFlight = [toss, active, hit, pass, receiver]
+        try check(RallyReconstruction.observedPlay(in: clip, events: singleFlight, flights: [serveFlight],
+                                                   decisions: [:]) == .shortPoint,
+                  "a verified serve and attempt to receive can establish a short point without a return flight")
+        try check(RallyReconstruction.observedPlay(in: clip, events: [toss, active, pass, receiver], flights: [serveFlight],
+                                                   decisions: [:]) == nil &&
+                  RallyReconstruction.observedPlay(in: clip, events: singleFlight, flights: [], decisions: [:]) == nil,
+                  "one-way ball delivery or unsupported sounds keep the review request")
     }
 
     static func checkRecheckedServiceStart() throws {
