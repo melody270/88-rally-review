@@ -2067,6 +2067,9 @@ final class StudioModel: ObservableObject {
         let cachedScan = currentScan
         let fixed = protectedRallies
         let serviceLets = rallies.filter(scoreboard.isServiceLet).map { AnalysisRange(start: $0.start, end: $0.end) }
+        let reviewedGaps = scoreboard.games.flatMap { $0.reviewedCoverage ?? [] }.filter {
+            [.opening, .gap, .recovered].contains($0.kind)
+        }.map(\.range)
         if reviewAfterCut != nil {
             operation = "\(MatchVideoReview.title) · 查找回合"
         } else {
@@ -2136,7 +2139,7 @@ final class StudioModel: ObservableObject {
                         let retained = Set(observed.decisions.compactMap { $0.value == .retain ? $0.key : nil })
                         candidates = try await PointDetector.recheckRallyCuts(source, cuts: reconciled, scopes: visualRanges,
                             protected: fixed, evidence: evidence, baselineFlights: flights, retainedEvents: retained,
-                            table: layout, turns: turns) { [weak self] fraction in
+                            reviewedGaps: reviewedGaps, table: layout, turns: turns) { [weak self] fraction in
                             await self?.setProgress(0.91 + fraction * 0.09)
                         }
                         observed.isolatedImpacts = ignored.isEmpty ? nil : ignored
@@ -2271,7 +2274,7 @@ final class StudioModel: ObservableObject {
             guard !keptIDs.contains(item.id) else { return item }
             let next = index + 1 < ordered.count ? ordered[index + 1].start : duration
             var rally = item
-            let nextBoundary = min(next, rally.reconstruction?.nextService ?? next)
+            let nextBoundary = min(next, rally.reconstruction?.nextService ?? next, rally.reconstruction?.reactionEndLimit ?? next)
             let limit = reactionLimit(for: rally, nextStart: nextBoundary, scopes: scopedEnds)
             rally.extendForReaction(to: min(limit, rally.pointTime + reactionSeconds))
             if var explanation = rally.reconstruction {

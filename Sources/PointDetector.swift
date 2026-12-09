@@ -2329,7 +2329,8 @@ enum PointDetector {
 
     static func recheckRallyCuts(
         _ url: URL, cuts: [Rally], scopes: [AnalysisRange], protected: [Rally], evidence: [TimelineEvent],
-        baselineFlights: [EndingFlight], retainedEvents: Set<TimelineEvent.Key> = [], table: TableLayout, turns: Int,
+        baselineFlights: [EndingFlight], retainedEvents: Set<TimelineEvent.Key> = [], reviewedGaps: [AnalysisRange] = [],
+        table: TableLayout, turns: Int,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
         guard table.sideViewNetCentre != nil, table.playerBounds.count == 2 else { return cuts }
@@ -2349,6 +2350,7 @@ enum PointDetector {
 
         var checked = cuts
         var removed: Set<UUID> = []
+        var deliveryRanges: [AnalysisRange] = []
         for (index, clip) in cuts.enumerated() {
             try Task.checkCancellation()
             await progress(0.65 * Double(index) / Double(cuts.count))
@@ -2371,6 +2373,20 @@ enum PointDetector {
             let weakCut = (1.8...9).contains(clip.duration) && clip.reconstruction?.hasExchange != true &&
                 !preservedTimes.contains(where: { clip.start <= $0 && $0 <= clip.end }) &&
                 !nearbyPasses.contains { pass in nearbyPasses.contains { $0.side == pass.side?.opposite } }
+            if weakCut, let bounds = table.poseBounds,
+               let cue = deliveryCue(in: clip, passes: nearbyPasses, flights: baselineFlights, impacts: visual) {
+                let window = AnalysisRange(start: max(scope.start, cue.time - 1.40), end: min(clip.end, cue.time + 0.38))
+                let poses = try await recheckPoses(asset, track: video, window: window, bounds: bounds, display: display)
+                if let sender = cue.side, ServeActivityDetector.isCasualDelivery(in: poses, sender: sender, crossing: cue.time, bounds: bounds) {
+                    removed.insert(clip.id)
+                    deliveryRanges.append(.init(start: clip.start, end: clip.end))
+                    // Removing a candidate must not add its dead time to the preceding point.
+                    if index > 0, checked[index - 1].start >= scope.start {
+                        checked[index - 1].reconstruction?.reactionEndLimit = clip.start
+                    }
+                    continue
+                }
+            }
             let possibleLead = clip.start - lead >= 0.5 && localTosses.contains { lead <= $0.time && $0.time <= clip.start + 0.30 }
             guard weakCut || possibleLead else { continue }
             let stop = min(scope.end, weakCut ? clip.endWithoutReaction : clip.start + 2.8)
@@ -2403,11 +2419,12 @@ enum PointDetector {
         // Search only where the initial scan has a real flight cue that no cut covers.
         // Silence cannot rule out a short point when the return is missed or very soft.
         let anchors = crossingCues.filter { cue in
-            cue.status != .excluded && baselineFlights.contains { agrees($0, with: cue) }
+            cue.status != .excluded && baselineFlights.contains { agrees($0, with: cue) } &&
+                !deliveryRanges.contains { $0.start <= cue.time && cue.time <= $0.end }
         }
         for (index, cue) in anchors.enumerated() {
             try Task.checkCancellation()
-            await progress(0.65 + 0.35 * Double(index) / Double(anchors.count))
+            await progress(0.65 + 0.27 * Double(index) / Double(anchors.count))
             guard let scope = scopes.first(where: { $0.start <= cue.time && cue.time < $0.end }) else { continue }
             let occupied = checked + protected
             guard !occupied.contains(where: { $0.start - 0.18 <= cue.time && cue.time <= $0.end + 0.28 }) else { continue }
@@ -2470,8 +2487,100 @@ enum PointDetector {
                 isHighlightCandidate: false, included: false, reviewSuggestion: RallyReviewSuggestion(shortRally: true),
                 motionEnd: ending, reconstruction: review))
         }
+        if let bounds = table.poseBounds {
+            let occupied = (checked + protected).map { AnalysisRange(start: $0.start, end: $0.end) } + deliveryRanges + reviewedGaps
+            let gaps = uncoveredRanges(in: scopes, subtracting: occupied)
+            let candidates = quietServeCandidates(in: gaps, events: visual)
+            for (index, candidate) in candidates.enumerated() {
+                try Task.checkCancellation()
+                await progress(0.92 + 0.08 * Double(index) / Double(candidates.count))
+                let window = AnalysisRange(start: max(candidate.gap.start, candidate.contact.time - 1.55),
+                                           end: min(candidate.gap.end, candidate.response.time + 0.25))
+                let poses = try await recheckPoses(asset, track: video, window: window, bounds: bounds, display: display)
+                guard let serve = ServeActivityDetector.shortServe(in: poses, contact: candidate.contact.time,
+                                                                  end: candidate.response.time, bounds: bounds) else { continue }
+                let start = max(candidate.gap.start, serve.toss - 0.82)
+                let point = min(candidate.gap.end, candidate.response.time + 0.17)
+                let tail = min(candidate.gap.end, point + 0.35)
+                guard !checked.contains(where: { $0.start < tail && start < $0.end }),
+                      !protected.contains(where: { $0.start < tail && start < $0.end }) else { continue }
+                let reason = "空档里看到了抛球、挥拍和接发侧动作，两个弱声响与画面相符。"
+                let decision = RallyDecision(time: serve.toss, title: "原画补回 · 发球与接发动作", detail: reason,
+                                             sources: [candidate.activity.id, candidate.contact.id, candidate.response.id])
+                let review = RallyExplanation(existence: decision.title, start: "从抛球前的准备开始",
+                    end: "估计在接发动作后结束，剪点待核对", outcome: "待判分", transitions: [reason],
+                    first: serve.toss, last: point, requiresReview: false, decisions: [decision], qualification: decision,
+                    proposedRange: .init(start: start, end: tail))
+                checked.append(Rally(start: start, end: tail, score: 0, impulseCount: 2, isHighlightCandidate: false,
+                    lastImpact: candidate.response.time, detectedImpacts: [candidate.contact.time, candidate.response.time],
+                    observedServeSide: serve.side, motionEnd: point, reconstruction: review))
+            }
+        }
         await progress(1)
         return checked.sorted { $0.start < $1.start }
+    }
+
+    static func deliveryCue(in clip: Rally, passes: [TimelineEvent], flights: [EndingFlight],
+                            impacts: [TimelineEvent]) -> TimelineEvent? {
+        guard let service = clip.reconstruction?.qualification?.sources.first,
+              [.toss, .serve].contains(service.kind), let side = service.side,
+              let pass = passes.first(where: { $0.side == side && (0.22...0.85).contains($0.time - service.time) }),
+              flights.contains(where: { $0.from == side && (0.13...0.26).contains($0.end - $0.start) &&
+                  $0.start <= pass.time && pass.time <= $0.end }),
+              !flights.contains(where: { $0.from != side && (-0.15...0.92).contains($0.start - pass.time) }),
+              !impacts.contains(where: { $0.kind == .impact && (-0.53...0.27).contains($0.time - pass.time) }) else { return nil }
+        return pass
+    }
+
+    private static func uncoveredRanges(in scopes: [AnalysisRange], subtracting occupied: [AnalysisRange]) -> [AnalysisRange] {
+        let occupied = occupied.sorted { $0.start < $1.start }
+        return scopes.flatMap { scope -> [AnalysisRange] in
+            var gaps: [AnalysisRange] = []
+            var cursor = scope.start
+            for range in occupied where range.start < scope.end && range.end > scope.start {
+                if range.start - cursor >= 3.4 { gaps.append(.init(start: cursor, end: range.start)) }
+                cursor = max(cursor, range.end)
+            }
+            if scope.end - cursor >= 3.4 { gaps.append(.init(start: cursor, end: scope.end)) }
+            return gaps
+        }
+    }
+
+    struct QuietServeCandidate {
+        let gap: AnalysisRange
+        let activity: TimelineEvent
+        let contact: TimelineEvent
+        let response: TimelineEvent
+    }
+
+    static func quietServeCandidates(in gaps: [AnalysisRange], events: [TimelineEvent]) -> [QuietServeCandidate] {
+        gaps.flatMap { gap in
+            let nearby = events.filter { $0.status == .observed && gap.start <= $0.time && $0.time < gap.end }
+            let sounds = nearby.filter { [.impact, .softImpact].contains($0.kind) }
+            return nearby.compactMap { onset -> QuietServeCandidate? in
+                guard onset.kind == .activity, let continuity = onset.continuity,
+                      gap.start + 0.3 <= onset.time, onset.time <= gap.end - 1.6,
+                      !nearby.contains(where: { $0.kind == .crossing && onset.time - 0.2 <= $0.time &&
+                          $0.time <= min(continuity.upperBound, onset.time + 2.45) }) else { return nil }
+                for contact in sounds where (0.52...1.40).contains(contact.time - onset.time) {
+                    if let response = sounds.first(where: { (0.48...1.15).contains($0.time - contact.time) &&
+                        $0.time <= min(gap.end - 0.2, continuity.upperBound + 0.1) }) {
+                        return QuietServeCandidate(gap: gap, activity: onset, contact: contact, response: response)
+                    }
+                }
+                return nil
+            }
+        }
+    }
+
+    private static func recheckPoses(_ asset: AVURLAsset, track: AVAssetTrack, window: AnalysisRange,
+                                     bounds: ServePoseBounds, display: CGAffineTransform) async throws -> [ServeActivityDetector.Frame] {
+        do {
+            return try await ServeActivityDetector.readPoses(asset, track: track, scope: window, bounds: bounds, display: display) { _ in }
+        } catch {
+            try Task.checkCancellation()
+            return []
+        }
     }
 
     // An early toss and a short track can come from returning the ball. Recheck

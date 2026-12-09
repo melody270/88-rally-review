@@ -494,6 +494,7 @@ struct MediaSmoke {
         try checkTransferBetweenPoints()
         try checkExchangeWithMissingFlight()
         try checkObservedPlayReview()
+        try checkPoseBasedRallyRecheck()
         typealias E = TimelineEvent
         let scope = AnalysisRange(start: 0, end: 20)
         let incoming = E(time: 3, kind: .crossing, side: .right)
@@ -699,6 +700,63 @@ struct MediaSmoke {
                                                    decisions: [:]) == nil &&
                   RallyReconstruction.observedPlay(in: clip, events: singleFlight, flights: [], decisions: [:]) == nil,
                   "one-way ball delivery or unsupported sounds keep the review request")
+    }
+
+    static func checkPoseBasedRallyRecheck() throws {
+        typealias E = TimelineEvent
+        let gap = AnalysisRange(start: 0, end: 6)
+        let activity = E(time: 1.1, kind: .activity, continuity: 1.35...3.5)
+        let contact = E(time: 2, kind: .softImpact)
+        let response = E(time: 2.92, kind: .softImpact)
+        let candidates = PointDetector.quietServeCandidates(in: [gap], events: [activity, contact, response])
+        try check(candidates.count == 1 && candidates.first?.contact.id == contact.id,
+                  "scan an uncovered bout with paired weak contacts even when no crossing was tracked")
+        try check(PointDetector.quietServeCandidates(in: [gap], events: [activity, contact]).isEmpty,
+                  "a single sound does not start the recovery scan")
+
+        let bounds = ServePoseBounds(near: .zero, far: .zero, nearOnLeft: false, aspect: 1.78)
+        func joint(_ x: Double, _ y: Double) -> ServeActivityDetector.Joint {
+            .init(x: x, y: y, confidence: 0.9)
+        }
+        func server(palm: Double, paddle: Double) -> ServeActivityDetector.Pose {
+            .init(neck: joint(0.25, 0.43), root: joint(0.22, 0.59),
+                  leftWrist: joint(0.32, palm), rightWrist: joint(paddle, 0.52))
+        }
+        let ready = ServeActivityDetector.Pose(neck: joint(0.69, 0.50), root: joint(0.705, 0.57))
+        let rising = ServeActivityDetector.Pose(neck: joint(0.69, 0.45), root: joint(0.70, 0.54))
+        let poses: [ServeActivityDetector.Frame] = [
+            .init(time: 1.11, near: ready, far: server(palm: 0.60, paddle: 0.23)),
+            .init(time: 1.17, near: ready, far: server(palm: 0.57, paddle: 0.23)),
+            .init(time: 1.30, near: ready, far: server(palm: 0.43, paddle: 0.22)),
+            .init(time: 1.51, near: ready, far: server(palm: 0.45, paddle: 0.22)),
+            .init(time: 1.88, near: ready, far: server(palm: 0.55, paddle: 0.20)),
+            .init(time: 1.95, near: ready, far: server(palm: 0.55, paddle: 0.26)),
+            .init(time: 2.30, near: rising, far: server(palm: 0.59, paddle: 0.28))
+        ]
+        try check(ServeActivityDetector.shortServe(in: poses, contact: contact.time, end: response.time, bounds: bounds)?.side == .left &&
+                  ServeActivityDetector.shortServe(in: poses, contact: contact.time, end: response.time, bounds: bounds)?.toss == 1.30,
+                  "find the raised toss hand, separate forward paddle swing and opposite player's reaction")
+        let upright = ServeActivityDetector.Pose(neck: joint(0.69, 0.43), root: joint(0.69, 0.53))
+        let casual = (0..<10).map { i in
+            ServeActivityDetector.Frame(time: 1.80 + Double(i) * 0.08, near: upright,
+                                        far: server(palm: 0.56, paddle: 0.26))
+        }
+        try check(ServeActivityDetector.shortServe(in: casual, contact: contact.time, end: response.time, bounds: bounds) == nil &&
+                  ServeActivityDetector.isCasualDelivery(in: casual, sender: .left, crossing: 3, bounds: bounds) &&
+                  !ServeActivityDetector.isCasualDelivery(in: [], sender: .left, crossing: 3, bounds: bounds),
+                  "an upright receiver without a toss is different from missing pose evidence or genuine play")
+
+        let toss = E(time: 2.4, kind: .toss, side: .left)
+        let pass = E(time: 3, kind: .crossing, side: .left)
+        let decision = RallyDecision(time: toss.time, title: "", detail: "", sources: [toss.id, pass.id])
+        let proof = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [],
+                                     first: toss.time, last: pass.time, qualification: decision)
+        let clip = Rally(start: 1.6, end: 4.2, score: 0, impulseCount: 0, motionEnd: pass.time, reconstruction: proof)
+        let flight = EndingFlight(start: 2.83, end: 3.04, from: .left)
+        try check(PointDetector.deliveryCue(in: clip, passes: [pass], flights: [flight], impacts: [])?.id == pass.id &&
+                  PointDetector.deliveryCue(in: clip, passes: [pass], flights: [flight],
+                                            impacts: [E(time: 2.8, kind: .impact)]) == nil,
+                  "only review an isolated brief pass when no corroborating serve contact was recorded")
     }
 
     static func checkRecheckedServiceStart() throws {

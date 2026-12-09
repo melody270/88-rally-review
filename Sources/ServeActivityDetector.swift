@@ -165,6 +165,79 @@ enum ServeActivityDetector {
         return (near > far) == bounds.nearOnLeft ? .left : .right
     }
 
+    private static func body(for side: MatchSide, bounds: ServePoseBounds) -> KeyPath<Frame, Pose> {
+        (side == .left) == bounds.nearOnLeft ? \.near : \.far
+    }
+
+    private static func lean(_ pose: Pose, side: MatchSide, bounds: ServePoseBounds) -> Double? {
+        guard let neck = pose.neck, let root = pose.root, min(neck.confidence, root.confidence) >= 0.36,
+              root.y - neck.y >= 0.045 else { return nil }
+        return (side == .left ? 1.0 : -1.0) * (neck.x - root.x) * bounds.aspect / (root.y - neck.y)
+    }
+
+    private static func tossPeak(in poses: [Frame], body: KeyPath<Frame, Pose>, hand: KeyPath<Pose, Joint?>,
+                                 window: ClosedRange<Double>) -> Double? {
+        poses.last { frame in
+            let pose = frame[keyPath: body]
+            guard window.contains(frame.time), let wrist = pose[keyPath: hand], let neck = pose.neck,
+                  min(wrist.confidence, neck.confidence) >= 0.45, wrist.y <= neck.y + 0.015 else { return false }
+            return poses.contains { earlier in
+                let previous = earlier[keyPath: body]
+                guard (0.15...0.50).contains(frame.time - earlier.time), let prior = previous[keyPath: hand],
+                      let priorNeck = previous.neck, min(prior.confidence, priorNeck.confidence) >= 0.45,
+                      abs(priorNeck.x - neck.x) <= 0.07 else { return false }
+                return (prior.y - priorNeck.y) - (wrist.y - neck.y) >= 0.075
+            }
+        }?.time
+    }
+
+    static func isCasualDelivery(in poses: [Frame], sender: MatchSide, crossing: Double, bounds: ServePoseBounds) -> Bool {
+        let receiver = body(for: sender.opposite, bounds: bounds)
+        let approach = poses.filter { (crossing - 1.25...crossing - 0.34).contains($0.time) }
+            .compactMap { lean($0[keyPath: receiver], side: sender.opposite, bounds: bounds) }
+        guard approach.count >= 6, approach.filter({ $0 < 0.16 }).count * 5 >= approach.count * 4,
+              !approach.contains(where: { $0 >= 0.25 }) else { return false }
+        let sending = body(for: sender, bounds: bounds)
+        return [\Pose.leftWrist, \Pose.rightWrist].allSatisfy {
+            tossPeak(in: poses, body: sending, hand: $0, window: crossing - 1.30...crossing - 0.20) == nil
+        }
+    }
+
+    static func shortServe(in poses: [Frame], contact: Double, end: Double,
+                           bounds: ServePoseBounds) -> (toss: Double, side: MatchSide)? {
+        for side in [MatchSide.left, .right] {
+            let serving = body(for: side, bounds: bounds)
+            let receiving = body(for: side.opposite, bounds: bounds)
+            let ready = poses.filter { (contact - 0.86...contact - 0.28).contains($0.time) &&
+                (lean($0[keyPath: receiving], side: side.opposite, bounds: bounds) ?? 0) >= 0.22 }
+            guard ready.count >= 3, let readyNeck = ready.first?[keyPath: receiving].neck,
+                  poses.contains(where: { frame in
+                      guard (contact...end + 0.15).contains(frame.time), let neck = frame[keyPath: receiving].neck,
+                            neck.confidence >= 0.45 else { return false }
+                      return abs(neck.x - readyNeck.x) <= 0.06 && readyNeck.y - neck.y >= 0.025
+                  }) else { continue }
+            let hands = [(\Pose.leftWrist, \Pose.rightWrist), (\Pose.rightWrist, \Pose.leftWrist)]
+            for (tossHand, paddleHand) in hands {
+                guard let toss = tossPeak(in: poses, body: serving, hand: tossHand, window: contact - 1.10...contact - 0.27),
+                      hasForwardSwing(in: poses, serving: serving, hand: paddleHand, side: side, at: contact) else { continue }
+                return (toss, side)
+            }
+        }
+        return nil
+    }
+
+    private static func hasForwardSwing(in poses: [Frame], serving: KeyPath<Frame, Pose>, hand: KeyPath<Pose, Joint?>,
+                                        side: MatchSide, at contact: Double) -> Bool {
+        let frames = poses.filter { (contact - 0.30...contact + 0.18).contains($0.time) }
+        return zip(frames, frames.dropFirst()).contains { first, second in
+            let before = first[keyPath: serving], after = second[keyPath: serving]
+            guard second.time - first.time <= 0.18, let a = before[keyPath: hand], let b = after[keyPath: hand],
+                  let neckA = before.neck, let neckB = after.neck, min(a.confidence, b.confidence) >= 0.43,
+                  abs(neckB.x - neckA.x) <= 0.035 else { return false }
+            return (side == .left ? 1 : -1) * ((b.x - neckB.x) - (a.x - neckA.x)) >= 0.032
+        }
+    }
+
     static func find(poses: [Frame], movement: [PlayerMotion], sound: [Double],
                      scope: AnalysisRange, bounds: ServePoseBounds) -> [Rally] {
         guard poses.count >= 20, movement.count >= 12 else { return [] }
