@@ -246,25 +246,7 @@ private struct StudioView: View {
     var body: some View {
         workspaceContent
         .background(canvas)
-        .background(StudioKeyboard { key in
-            guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingMatchReview, !showingClipSettings, !showingDetectionSettings, !importer,
-                  framingRally == nil, model.clipExportDraft == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
-                  projectRename == nil, montageRequest == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
-                  model.pendingScoreExport == nil, model.operation == nil else { return false }
-            if key == 49, model.playbackReady, model.page != .importVideo {
-                model.togglePlayback()
-                return true
-            }
-            if (key == 51 || key == 117), timelineSelection != nil {
-                timelineSelection = nil
-                return true
-            }
-            if (key == 51 || key == 117), !showingSequence, coverageReview == nil, model.showingEditor, model.editorPane != .scope, model.selection != nil {
-                model.deleteSelection()
-                return true
-            }
-            return false
-        })
+        .background(StudioKeyboard(handle: handleWorkspaceKey))
         .contentShape(Rectangle())
         .tint(accent)
         .onChange(of: model.source) { _, _ in showingSequence = false }
@@ -420,6 +402,32 @@ private struct StudioView: View {
                                       start: model.completeCalibration)
             }
         }
+    }
+
+    private func handleWorkspaceKey(_ key: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingMatchReview, !showingClipSettings, !showingDetectionSettings, !importer,
+              framingRally == nil, model.clipExportDraft == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
+              projectRename == nil, montageRequest == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
+              model.pendingScoreExport == nil, model.operation == nil else { return false }
+        switch key {
+        case 123, 124:
+            guard model.playbackReady, model.page != .importVideo else { return false }
+            let interval = modifiers.contains(.shift) ? 1 : model.frameStep
+            model.movePlayhead(by: key == 123 ? -interval : interval)
+        case 49:
+            guard model.playbackReady, model.page != .importVideo else { return false }
+            model.togglePlayback()
+        case 51, 117:
+            if timelineSelection != nil {
+                timelineSelection = nil
+            } else {
+                guard !showingSequence, coverageReview == nil, model.showingEditor, model.editorPane != .scope,
+                      model.selection != nil else { return false }
+                model.deleteSelection()
+            }
+        default: return false
+        }
+        return true
     }
 
     private func importDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -853,7 +861,7 @@ private struct StudioView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!model.playbackReady)
-                    .help("空格播放或暂停")
+                    .help("空格播放或暂停。← → 移动一帧，⇧← / ⇧→ 移动一秒。")
                     if model.showingEditor {
                         Button(model.editorPane == .scope ? "完成选段" : "分析范围") {
                             if model.editorPane == .scope { model.editorPane = previousTool; model.seek(to:model.position) }
@@ -2930,13 +2938,13 @@ private struct StudioView: View {
 }
 
 private struct StudioKeyboard: NSViewRepresentable {
-    let handle: (UInt16) -> Bool
+    let handle: (UInt16, NSEvent.ModifierFlags) -> Bool
 
     func makeNSView(context: Context) -> KeyView { KeyView() }
     func updateNSView(_ view: KeyView, context: Context) { view.handle = handle }
 
     final class KeyView: NSView {
-        var handle: ((UInt16) -> Bool)?
+        var handle: ((UInt16, NSEvent.ModifierFlags) -> Bool)?
         private var monitor: Any?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -2949,11 +2957,16 @@ private struct StudioKeyboard: NSViewRepresentable {
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self, let window = self.window, event.window === window,
                       window.attachedSheet == nil, NSApp.modalWindow == nil,
-                      !(window.firstResponder is NSText), !(window.firstResponder is NSTextField),
-                      event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
-                      [49, 51, 117].contains(event.keyCode) else { return event }
-                if event.isARepeat { return nil }
-                return self.handle?(event.keyCode) == true ? nil : event
+                      !(window.firstResponder is NSText), !(window.firstResponder is NSTextField) else { return event }
+                let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                let arrow = event.keyCode == 123 || event.keyCode == 124
+                if arrow {
+                    guard modifiers.isEmpty || modifiers == .shift else { return event }
+                } else {
+                    guard modifiers.isEmpty, [49, 51, 117].contains(event.keyCode) else { return event }
+                    if event.isARepeat { return nil }
+                }
+                return self.handle?(event.keyCode, modifiers) == true ? nil : event
             }
         }
     }
@@ -5362,6 +5375,7 @@ private struct RallyEditTimeline: View {
     private enum EditDrag {
         case playhead
         case range
+        case pan(Double)
         case trim(UUID, AnalysisRange)
         case score(ScoreMarker.ID, Double)
     }
@@ -5486,13 +5500,7 @@ private struct RallyEditTimeline: View {
                 .frame(height: trackHeight + eventHeight)
             }
             HStack(spacing: 6) {
-                Text("平移").foregroundStyle(.secondary)
-                Slider(value: Binding(get: { window.start }, set: { start in
-                    model.pausePlayback()
-                    setWindow(span: window.duration, around: start + window.duration / 2)
-                }), in: 0...max(0.001, model.navigationDuration - window.duration))
-                    .accessibilityLabel("左右滑动时间轴")
-                    .disabled(window.duration >= model.navigationDuration)
+                panTrack
                 Menu("播放点记分") {
                     Button(model.scoreboard.leftName + "得分") { model.scoreAtPlayhead(.left) }
                     Button(model.scoreboard.rightName + "得分") { model.scoreAtPlayhead(.right) }
@@ -5529,7 +5537,7 @@ private struct RallyEditTimeline: View {
                     Button("移到播放点") { adjust(marker, to: model.position) }
                         .help("在当前播放位置显示这一分")
                 } else {
-                    Text("拖刻度或回合空白框选，右键可导出。")
+                    Text("拖刻度定位 · ⇧拖刻度选段 · ← → 逐帧")
                         .foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
                 }
@@ -5605,7 +5613,7 @@ private struct RallyEditTimeline: View {
         let next = index.flatMap { $0 + 1 < local.count ? local[$0 + 1] : nil }
             ?? (index == nil ? local.first { $0.time >= model.position } : nil)
         return Group {
-            Text(activeEvent.map(eventDescription) ?? "拖刻度框选 · 点击标记看事件")
+            Text(activeEvent.map(eventDescription) ?? "拖刻度定位 · ⇧拖刻度选段 · ← → 逐帧")
                 .foregroundStyle(activeEvent == nil ? .secondary : .primary).monospacedDigit().lineLimit(1)
             if let activeEvent {
                 Button("判断依据") { showingEvidence = true }
@@ -5724,6 +5732,67 @@ private struct RallyEditTimeline: View {
         if model.timelineWindow != range { model.timelineWindow = range }
     }
 
+    private var panTrack: some View {
+        let span = window.duration
+        let duration = model.navigationDuration
+        let scrollable = max(0, duration - span)
+        return HStack(spacing: 6) {
+            Label("拖动时间轴", systemImage: "hand.raised")
+                .foregroundStyle(scrollable > 0 ? steel : .secondary)
+                .fixedSize()
+            GeometryReader { geometry in
+                let width = geometry.size.width
+                let thumb = min(width, max(24, width * span / max(0.001, duration)))
+                let trackWidth = max(1, width - thumb)
+                let offset = scrollable > 0 ? trackWidth * window.start / scrollable : 0
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 5).fill(canvas)
+                    RoundedRectangle(cornerRadius: 4).fill(accent.opacity(scrollable > 0 ? 0.20 : 0.08))
+                        .overlay(alignment: .center) {
+                            if scrollable > 0 {
+                                Image(systemName: "line.3.horizontal").font(.system(size: 8, weight: .semibold))
+                                    .foregroundStyle(accent)
+                            }
+                        }
+                        .frame(width: thumb, height: 16)
+                        .offset(x: offset)
+                }
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let anchor: Double
+                        if case let .pan(start) = drag {
+                            anchor = start
+                        } else {
+                            guard drag == nil else { return }
+                            model.pausePlayback()
+                            let onThumb = (offset...(offset + thumb)).contains(value.startLocation.x)
+                            let start = onThumb ? offset : value.startLocation.x - thumb / 2
+                            anchor = Double(start)
+                            drag = .pan(anchor)
+                        }
+                        let start = (anchor + Double(value.translation.width)) / Double(trackWidth) * scrollable
+                        setWindow(span: span, around: start + span / 2)
+                    }
+                    .onEnded { _ in if case .pan = drag { drag = nil } })
+            }
+        }
+        .frame(height: 25)
+        .allowsHitTesting(scrollable > 0)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("左右滑动时间轴")
+        .accessibilityValue(preciseTime(window.start, digits: 1))
+        .accessibilityAdjustableAction { direction in
+            guard scrollable > 0 else { return }
+            switch direction {
+            case .increment: pan(by: span * 0.25)
+            case .decrement: pan(by: -span * 0.25)
+            @unknown default: break
+            }
+        }
+        .help(scrollable > 0 ? "左右拖动查看其他时间，播放线和回合选择会留在原位" : "放大时间轴后可左右拖动")
+    }
+
     private func track(_ rail: Rail, markers: [ScoreMarker], focusedID: ScoreMarker.ID?, events: [TimelineEvent]) -> some View {
         let numbers = Dictionary(uniqueKeysWithValues: model.visibleRallies.enumerated().map { ($0.element.id, $0.offset + 1) })
         return ZStack(alignment: .topLeading) {
@@ -5733,7 +5802,7 @@ private struct RallyEditTimeline: View {
                     .onChanged { updateRailDrag($0, rail: rail) }
                     .onEnded { finishRailDrag($0, rail: rail) })
                 .contextMenu { timelineMenu() }
-                .help("拖刻度或回合空白框选时间段")
+                .help("拖刻度移动播放线。按住 ⇧ 拖刻度，或拖回合轨道的空白处，可选时间段。")
                 .accessibilityHidden(true)
             ruler(rail)
             if let selectedRange, rail.sourceOffset(selectedRange.end) > rail.range.start,
@@ -5783,29 +5852,35 @@ private struct RallyEditTimeline: View {
         guard model.operation == nil else { return }
         activeEvent = nil
         activeScore = nil
-        if value.startLocation.y < rail.laneDivider {
+        if drag == nil {
+            let inRuler = value.startLocation.y < rail.rulerHeight
+            let inRallyLane = !inRuler && value.startLocation.y < rail.laneDivider
+            drag = inRallyLane || (inRuler && NSEvent.modifierFlags.contains(.shift)) ? .range : .playhead
+        }
+        switch drag {
+        case .range:
             if abs(value.translation.width) < 4 {
-                if case .range = drag { selectedRange = nil }
+                selectedRange = nil
                 return
             }
-            drag = .range
             selectedRange = model.timelineRange(from: rail.timeOffset(at: value.startLocation.x), to: rail.timeOffset(at: value.location.x))
             if let selectedRange { model.seek(to: value.translation.width < 0 ? selectedRange.start : selectedRange.end) }
-        } else {
-            drag = .playhead
+        case .playhead:
             selectedRange = nil
-            model.scrubTimeline(to: rail.time(at: value.location.x))
+            model.seek(to: rail.time(at: value.location.x))
+        default:
+            break
         }
     }
 
     private func finishRailDrag(_ value: DragGesture.Value, rail: Rail) {
         defer { drag = nil }
         guard model.operation == nil else { return }
-        if value.startLocation.y < rail.laneDivider, abs(value.translation.width) >= 4 {
+        if case .range = drag, abs(value.translation.width) >= 4 {
             updateRailDrag(value, rail: rail)
         } else {
             selectedRange = nil
-            model.scrubTimeline(to: rail.time(at: value.location.x))
+            model.seek(to: rail.time(at: value.location.x))
         }
     }
 

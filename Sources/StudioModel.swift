@@ -2434,6 +2434,16 @@ final class StudioModel: ObservableObject {
         player.seek(to: time(position), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
+    func movePlayhead(by interval: Double) {
+        guard playbackReady, operation == nil, interval.isFinite, interval != 0 else { return }
+        let offset = min(navigationDuration, max(0, navigationOffset(at: position) + interval))
+        seek(to: sourceTime(atOffset: offset, preferPreviousEnd: interval < 0))
+        if showingEditor, editorPane != .scope, timelineWindow == nil {
+            let game = scoreboard.gameID(at: position)
+            if reviewGameStart != game { reviewGameStart = game }
+        }
+    }
+
     func rally(at seconds: Double) -> Rally? {
         if let selection, selection.start <= seconds, seconds <= selection.end { return selection }
         return rallies.first { $0.start <= seconds && seconds <= $0.end }
