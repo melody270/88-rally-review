@@ -317,6 +317,7 @@ struct CoverageFinding: Identifiable, Equatable, Codable, Sendable {
         case gap = "空档可能漏球"
         case recovered = "画面发现疑似漏球"
         case preparation = "疑似只有发球准备"
+        case uncertainRally = "回合待确认"
         case restart = "疑似连着两个球"
         case overlap = "疑似重复"
         case boundary = "片段跨局"

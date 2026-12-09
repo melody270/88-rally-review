@@ -143,6 +143,7 @@ private struct StudioView: View {
     @State private var showingPointReasons = false
     @State private var showingMatchReview = false
     @State private var coverageReview: CoverageReviewSession?
+    @State private var showMatchReviewAfterCoverage = false
     @State private var choosingSourceScore = false
     @State private var choosingAdditionalRange = false
     @State private var levelingDraft: Double?
@@ -256,8 +257,13 @@ private struct StudioView: View {
         .onChange(of: model.selectedID) { _, id in
             if id == nil { showingSequence = false }
         }
+        .onChange(of: model.coverageReviewReady) { _, value in
+            if value != nil { beginCoverageReview(for: model.selectedGames) }
+        }
         .onChange(of: model.matchReviewFinished) { _, value in
-            if value != nil { showingMatchReview = true }
+            guard value != nil else { return }
+            showMatchReviewAfterCoverage = beginCoverageReview(for: model.selectedGames)
+            showingMatchReview = !showMatchReviewAfterCoverage
         }
         .sheet(isPresented: $showingMatchReview) {
             MatchReviewPanel(model: model, reviewCuts: { report in
@@ -266,7 +272,7 @@ private struct StudioView: View {
                 model.editorPane = .rallies
                 model.showReviewGame(report.game.id)
                 if !report.findings.isEmpty {
-                    coverageReview = CoverageReviewSession(game: report.game, findings: report.findings)
+                    coverageReview = CoverageReviewSession([(report.game, report.findings)])
                 } else if let first = report.pendingCuts.first {
                     model.select(first)
                 }
@@ -279,8 +285,8 @@ private struct StudioView: View {
                 model.select(clip)
             }, close: { showingMatchReview = false })
         }
-        .onChange(of: model.currentProjectHistoryID) { coverageReview = nil }
-        .onChange(of: model.page) { if !model.showingEditor { coverageReview = nil } }
+        .onChange(of: model.currentProjectHistoryID) { resetCoverageReview() }
+        .onChange(of: model.page) { if !model.showingEditor { resetCoverageReview() } }
         .fileImporter(isPresented: $importer, allowedContentTypes: [.movie]) { result in
             switch result {
             case .success(let url): model.requestImport(url)
@@ -1390,9 +1396,16 @@ private struct StudioView: View {
                     CoverageReviewPane(model: model, session: Binding(
                         get: { coverageReview?.id == review.id ? coverageReview ?? review : review },
                         set: { if coverageReview?.id == review.id { coverageReview = $0 } }
-                    )) {
+                    )) { continueReview in
                         model.pausePlayback()
-                        coverageReview = nil
+                        let openReport = showMatchReviewAfterCoverage
+                        resetCoverageReview()
+                        if openReport {
+                            showingMatchReview = true
+                        } else if continueReview {
+                            if let game = review.startGame { model.showReviewGame(game) }
+                            model.startRallyReview()
+                        }
                     }
                     .id(review.id)
                 } else {
@@ -1876,9 +1889,9 @@ private struct StudioView: View {
             if hasGame { openingServerMenu(model.reviewGame) }
             Button("开始核对") {
                 if rallyFilter.requiresConfirmedScore { selectedRallyFilter = .highlight(.all) }
-                model.startRallyReview()
+                if !hasGame || !beginCoverageReview(for: [model.reviewGame]) { model.startRallyReview() }
             }
-            .disabled(model.firstRallyToReview == nil)
+            .disabled(model.firstRallyToReview == nil && (!hasGame || currentCoverageFindings.isEmpty))
             if hasGame {
                 if !model.scoreboard.inferredGameStarts(in: model.rallies).isEmpty {
                     Button("按比分分局") { model.splitGamesFromScores() }
@@ -1886,7 +1899,7 @@ private struct StudioView: View {
                 Button("待核对清单") { showingGameAudit.toggle() }.popover(isPresented: $showingGameAudit) {
                     GameAuditPanel(model: model, game: model.reviewGame, start: { game, findings in
                         showingGameAudit = false
-                        coverageReview = CoverageReviewSession(game: game, findings: findings)
+                        coverageReview = CoverageReviewSession([(game, findings)])
                     }, dismiss: { showingGameAudit = false }).id(model.reviewGame.id)
                 }
             }
@@ -1900,6 +1913,26 @@ private struct StudioView: View {
                 }.font(.caption2).fixedSize()
             }
         }
+    }
+
+    private var currentCoverageFindings: [CoverageFinding] {
+        model.coverageFindings(for: model.reviewGame, audit: model.audit(for: model.reviewGame))
+    }
+
+    @discardableResult
+    private func beginCoverageReview(for games: [GameMark]) -> Bool {
+        let session = CoverageReviewSession(games.map { ($0, model.coverageFindings(for: $0, audit: model.audit(for: $0))) })
+        guard !session.items.isEmpty else { return false }
+        showingGameAudit = false
+        selectedRallyFilter = .highlight(.all)
+        model.editorPane = .rallies
+        coverageReview = session
+        return true
+    }
+
+    private func resetCoverageReview() {
+        coverageReview = nil
+        showMatchReviewAfterCoverage = false
     }
 
     private func rallyRows(_ rows: [(offset: Int, element: Rally)], ids: [UUID], risky: Set<UUID>,
@@ -4373,46 +4406,58 @@ private struct PointReasonsPanel: View {
 }
 
 private struct CoverageReviewSession: Identifiable {
+    struct Item: Identifiable {
+        let game: GameMark
+        let finding: CoverageFinding
+        var id: String { "\(game.id)-\(finding.id)" }
+    }
+
     let id = UUID()
-    let game: GameMark
-    let findings: [CoverageFinding]
+    let startGame: Double?
+    let items: [Item]
     var index = 0
     var decisions: [String: CoverageRepair] = [:]
     var summary = false
 
-    init(game: GameMark, findings: [CoverageFinding]) {
-        self.game = game
-        let precise = findings.filter { $0.kind == .recovered }
-        self.findings = findings.filter { finding in
-            guard finding.kind == .gap || finding.kind == .opening else { return true }
-            return !precise.contains { finding.range.start <= $0.range.start && $0.range.end <= finding.range.end }
+    init(_ batches: [(GameMark, [CoverageFinding])]) {
+        startGame = batches.first?.0.id
+        items = batches.flatMap { game, findings in
+            let precise = findings.filter { $0.kind == .recovered }
+            return findings.compactMap { finding -> Item? in
+                if [.gap, .opening].contains(finding.kind), precise.contains(where: {
+                    finding.range.start <= $0.range.start && $0.range.end <= finding.range.end
+                }) { return nil }
+                return Item(game: game, finding: finding)
+            }
         }
     }
 
-    var current: CoverageFinding? { findings.indices.contains(index) ? findings[index] : nil }
-    var staged: [CoverageRepair] { findings.compactMap { decisions[$0.id] } }
+    var current: Item? { items.indices.contains(index) ? items[index] : nil }
+    var staged: [CoverageRepair] { items.compactMap { decisions[$0.id] } }
 }
 
 private struct CoverageReviewPane: View {
     @ObservedObject var model: StudioModel
     @Binding var session: CoverageReviewSession
-    let close: () -> Void
+    let close: (Bool) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
-                Label("只核对疑点", systemImage: "viewfinder").font(.headline)
+                Label("先核对疑点", systemImage: "viewfinder").font(.headline)
                 Spacer(minLength: 3)
-                Text("第 \(model.selectedGameNumber(at: session.game.start)) 局").font(.caption.weight(.semibold))
-                Button(action: close) {
+                if let item = session.current, !session.summary {
+                    Text("第 \(model.selectedGameNumber(at: item.game.start)) 局").font(.caption.weight(.semibold))
+                }
+                Button { close(false) } label: {
                     Image(systemName: "xmark").accessibilityLabel("退出疑点核对，放弃暂存")
                 }
                 .buttonStyle(.borderless)
                 .help("退出核对，放弃未应用的处理")
             }
             Divider()
-            if let finding = session.current, !session.summary {
-                review(finding)
+            if let item = session.current, !session.summary {
+                review(item)
             } else {
                 summary
             }
@@ -4422,17 +4467,21 @@ private struct CoverageReviewPane: View {
         .modifier(PanelStyle())
         .onChange(of: session.index, initial: true) { preview() }
         .onChange(of: session.summary) { preview() }
+        .onChange(of: model.operation) { if model.operation == nil { preview() } }
+        .onChange(of: model.playbackReady) { if model.playbackReady { preview() } }
     }
 
-    private func review(_ finding: CoverageFinding) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+    private func review(_ item: CoverageReviewSession.Item) -> some View {
+        let finding = item.finding
+        return VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text(finding.label).font(.subheadline.weight(.semibold))
+                Label(finding.label, systemImage: isGap(finding) ? "rectangle.dashed" : "film")
+                    .font(.subheadline.weight(.semibold))
                 Spacer(minLength: 3)
-                Text("\(session.index + 1) / \(session.findings.count)").monospacedDigit().foregroundStyle(steel)
+                Text("\(session.index + 1) / \(session.items.count)").monospacedDigit().foregroundStyle(steel)
             }
             Text(formattedRange(finding)).font(.caption.monospacedDigit()).foregroundStyle(steel)
-            if let decision = session.decisions[finding.id],
+            if let decision = session.decisions[item.id],
                let title = model.coverageRepairLabel(finding, choice: decision.choice) {
                 Label("已暂存 · " + title, systemImage: "checkmark")
                     .font(.caption.weight(.semibold)).foregroundStyle(accent)
@@ -4443,30 +4492,29 @@ private struct CoverageReviewPane: View {
                 }
                 Button("慢放 0.5×") { preview(rate: 0.5) }
                 Button(finding.range.duration > 9 && finding.rally == nil ? "看整个空档" : "看前后") {
-                    model.previewCoverage(finding, in: session.game, context: true)
+                    model.previewCoverage(finding, in: item.game, context: true)
                 }
             }
-            if let label = model.coverageRepairLabel(finding, choice: .keep) {
-                Button { stage(.keep, finding: finding) } label: {
-                    Label(label, systemImage: "checkmark")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(RallyReviewButtonStyle(emphasized: true))
-            }
-            HStack(spacing: 6) {
-                if let label = model.coverageRepairLabel(finding, choice: .serviceLet) {
-                    Button { stage(.serviceLet, finding: finding) } label: {
-                        Label(label, systemImage: "arrow.counterclockwise")
+            HStack(spacing: 7) {
+                if let label = model.coverageRepairLabel(finding, choice: .keep) {
+                    decisionButton(label, icon: isGap(finding) ? "checkmark.shield.fill" : "checkmark.circle.fill",
+                                   fill: isGap(finding) ? gold : accent, ink: isGap(finding) ? accent : .white) {
+                        stage(.keep, item: item)
                     }
-                    .help("片段里只有擦网重发时使用。保留片段和发球人，不计分。")
                 }
                 if let label = model.coverageRepairLabel(finding) {
-                    if finding.kind == .preparation {
-                        Button(label, role: .destructive) { stage(.suggested, finding: finding) }
-                    } else {
-                        Button(label) { stage(.suggested, finding: finding) }
+                    let removesClip = [.preparation, .uncertainRally].contains(finding.kind)
+                    decisionButton(label, icon: removesClip ? "trash" : (isGap(finding) ? "plus.circle.fill" : "scissors"),
+                                   fill: removesClip ? pointRed : stepFill, ink: removesClip ? .white : stepInk) {
+                        stage(.suggested, item: item)
                     }
                 }
+            }
+            if let label = model.coverageRepairLabel(finding, choice: .serviceLet) {
+                Button { stage(.serviceLet, item: item) } label: {
+                    Label(label, systemImage: "arrow.counterclockwise")
+                }
+                .help("片段只有发球擦网重发时使用。保留片段和发球人，此球不计分。")
             }
             Divider()
             HStack {
@@ -4474,8 +4522,8 @@ private struct CoverageReviewPane: View {
                     Label("上一处", systemImage: "chevron.left")
                 }
                 .disabled(session.index == 0)
-                Button(session.decisions[finding.id] == nil ? "稍后核对" : "取消暂存") {
-                    if session.decisions.removeValue(forKey: finding.id) == nil { session.index += 1 }
+                Button(session.decisions[item.id] == nil ? "稍后核对" : "取消暂存") {
+                    if session.decisions.removeValue(forKey: item.id) == nil { session.index += 1 }
                 }
                 Spacer(minLength: 3)
                 Button("查看暂存 \(session.decisions.count) 项") { session.summary = true }
@@ -4486,9 +4534,20 @@ private struct CoverageReviewPane: View {
         .disabled(model.operation != nil || !model.playbackReady)
     }
 
-    private func stage(_ choice: CoverageRepair.Choice, finding: CoverageFinding) {
-        session.decisions[finding.id] = CoverageRepair(finding: finding, game: session.game.id,
-                                                       position: model.position, choice: choice)
+    private func isGap(_ finding: CoverageFinding) -> Bool {
+        [.opening, .gap, .recovered].contains(finding.kind)
+    }
+
+    private func decisionButton(_ label: String, icon: String, fill: Color, ink: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(label, systemImage: icon)
+        }
+        .buttonStyle(CoverageDecisionStyle(fill: fill, ink: ink))
+    }
+
+    private func stage(_ choice: CoverageRepair.Choice, item: CoverageReviewSession.Item) {
+        session.decisions[item.id] = CoverageRepair(finding: item.finding, game: item.game.id,
+                                                    position: model.position, choice: choice)
         session.index += 1
     }
 
@@ -4499,21 +4558,23 @@ private struct CoverageReviewPane: View {
             if !session.staged.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(session.staged, id: \.finding.id) { decision in
-                            Button {
-                                guard let index = session.findings.firstIndex(of: decision.finding) else { return }
-                                session.index = index
-                                session.summary = false
-                            } label: {
-                                HStack {
-                                    Text(model.coverageRepairLabel(decision.finding, choice: decision.choice) ?? decision.finding.label)
-                                    Spacer(minLength: 3)
-                                    Text(formattedRange(decision.finding)).font(.caption2.monospacedDigit())
-                                    Image(systemName: "chevron.right").font(.caption2)
-                                }.padding(5).contentShape(Rectangle())
+                        ForEach(session.items.filter { session.decisions[$0.id] != nil }) { item in
+                            if let decision = session.decisions[item.id] {
+                                Button {
+                                    guard let index = session.items.firstIndex(where: { $0.id == item.id }) else { return }
+                                    session.index = index
+                                    session.summary = false
+                                } label: {
+                                    HStack {
+                                        Text(model.coverageRepairLabel(decision.finding, choice: decision.choice) ?? decision.finding.label)
+                                        Spacer(minLength: 3)
+                                        Text(formattedRange(decision.finding)).font(.caption2.monospacedDigit())
+                                        Image(systemName: "chevron.right").font(.caption2)
+                                    }.padding(5).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .background(canvas, in: RoundedRectangle(cornerRadius: 4))
                             }
-                            .buttonStyle(.plain)
-                            .background(canvas, in: RoundedRectangle(cornerRadius: 4))
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -4521,9 +4582,9 @@ private struct CoverageReviewPane: View {
                 .frame(maxHeight: 165)
                 Button {
                     model.applyCoverageRepairs(session.staged)
-                    close()
+                    close(true)
                 } label: {
-                    Label("应用全部处理", systemImage: "checkmark").frame(maxWidth: .infinity, alignment: .leading)
+                    Label("应用并继续", systemImage: "arrow.right").frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(RallyReviewButtonStyle(emphasized: true))
                 .disabled(model.operation != nil)
@@ -4531,11 +4592,11 @@ private struct CoverageReviewPane: View {
             HStack {
                 if session.current != nil {
                     Button("继续核对") { session.summary = false }
-                } else if !session.findings.isEmpty {
-                    Button("回到最后一处") { session.index = session.findings.count - 1 }
+                } else if !session.items.isEmpty {
+                    Button("回到最后一处") { session.index = session.items.count - 1 }
                 }
                 Spacer(minLength: 3)
-                Button(session.staged.isEmpty ? "完成" : "放弃暂存", action: close)
+                Button(session.staged.isEmpty ? "继续逐球核对" : "放弃暂存") { close(session.staged.isEmpty) }
             }
         }
         .controlSize(.small)
@@ -4547,8 +4608,27 @@ private struct CoverageReviewPane: View {
     }
 
     private func preview(rate: Float? = nil) {
-        guard let finding = session.current, !session.summary else { model.pausePlayback(); return }
-        model.previewCoverage(finding, in: session.game, focused: true, rate: rate)
+        guard let item = session.current, !session.summary else { model.pausePlayback(); return }
+        model.previewCoverage(item.finding, in: item.game, focused: true, rate: rate)
+    }
+}
+
+private struct CoverageDecisionStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    let fill: Color
+    let ink: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(ink)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 34)
+            .background(fill, in: RoundedRectangle(cornerRadius: 6))
+            .opacity(!isEnabled ? 0.46 : configuration.isPressed ? 0.76 : 1)
+            .contentShape(Rectangle())
     }
 }
 

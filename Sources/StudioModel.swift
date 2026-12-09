@@ -210,6 +210,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var scoringTable: TableCorners?
     @Published private(set) var matchReview: MatchReviewReceipt?
     @Published private(set) var matchReviewFinished: UUID?
+    @Published private(set) var coverageReviewReady: UUID?
     @Published var selectedID: UUID?
     @Published private(set) var reviewGameStart: Double = 0
     @Published var timelineWindow: AnalysisRange?
@@ -1177,6 +1178,9 @@ final class StudioModel: ObservableObject {
                         !rally.visualVerified && rally.reviewSuggestion?.exchange == nil &&
                         rally.reviewSuggestion?.finish == nil {
                 result.append(CoverageFinding(kind: .preparation, range: bounds, rally: rally.id))
+            } else if needsRallyConfirmation(rally) {
+                result.append(CoverageFinding(kind: .uncertainRally, range: bounds, rally: rally.id,
+                                              shortRally: rally.reviewSuggestion?.shortRally == true))
             }
         }
         result += audit.duplicates.map { CoverageFinding(kind: .overlap, range: AnalysisRange(start: $0.start, end: $0.end), rally: $0.id) }
@@ -1257,9 +1261,10 @@ final class StudioModel: ObservableObject {
         switch choice {
         case .keep:
             switch finding.kind {
-            case .opening, .gap, .recovered: return "确认无需补球"
-            case .preparation, .restart: return "确认保留回合"
-            case .overlap, .boundary: return "保留现有剪点"
+            case .opening, .gap, .recovered: return "没漏球"
+            case .preparation, .uncertainRally: return "是回合"
+            case .restart: return "是同一球"
+            case .overlap, .boundary: return "保留剪点"
             }
         case .serviceLet:
             guard finding.kind == .preparation,
@@ -1272,10 +1277,10 @@ final class StudioModel: ObservableObject {
         case .recovered: return "补入回合"
         case .opening, .gap: return "从播放点补球"
         case .boundary: return nil
-        case .preparation, .restart, .overlap:
+        case .preparation, .uncertainRally, .restart, .overlap:
             guard let clip = rallies.first(where: { $0.id == finding.rally }), canRepairCoverage(clip) else { return nil }
             switch finding.kind {
-            case .preparation: return "移除误剪"
+            case .preparation, .uncertainRally: return "移除误剪"
             case .restart: return "按建议点拆开"
             default: return "标为重复"
             }
@@ -1313,7 +1318,7 @@ final class StudioModel: ObservableObject {
                         guard canRepairCoverage(clip) else { continue }
                         updated[index].boundariesConfirmed = true
                         board.markServiceLet(clip)
-                    } else if finding.kind == .preparation || finding.kind == .restart {
+                    } else if [.preparation, .uncertainRally, .restart].contains(finding.kind) {
                         updated[index].boundariesConfirmed = true
                         if needsRallyConfirmation(clip), clipMode == .allRallies { updated[index].included = true }
                     }
@@ -1338,7 +1343,7 @@ final class StudioModel: ObservableObject {
                 let clip = Rally(start: start, end: end, score: 0, impulseCount: 0)
                 updated.append(clip)
                 firstChange = firstChange ?? clip
-            case .preparation, .restart, .overlap:
+            case .preparation, .uncertainRally, .restart, .overlap:
                 guard let index = updated.firstIndex(where: { $0.id == finding.rally }),
                       canRepairCoverage(updated[index]), !treated.contains(updated[index].id) else { continue }
                 let clip = updated[index]
@@ -1662,6 +1667,7 @@ final class StudioModel: ObservableObject {
                 scoringTable = nil
                 matchReview = nil
                 matchReviewFinished = nil
+                coverageReviewReady = nil
                 playerNameDrafts = [:]
                 reactionSeconds = Rally.defaultReactionSeconds
                 useVideoForRallies = true
@@ -2330,6 +2336,7 @@ final class StudioModel: ObservableObject {
             if let selection { select(selection) }
             return
         }
+        if clipMode == .allRallies && !rallies.isEmpty { coverageReviewReady = UUID() }
         if scoreboard.sourceRegion != nil && showingEditor { readSourceScore() }
         else if supplementsScore && showingEditor && !rallies.isEmpty {
             startSupplementScoring()
