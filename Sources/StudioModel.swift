@@ -24,6 +24,8 @@ struct ClipCropDraft: Identifiable, Equatable {
     var range: AnalysisRange
     var crop: FrameCrop
     var leveling = VideoLeveling()
+    var caption: ClipCaption?
+    var exportLimits: AnalysisRange?
 }
 
 enum CroppedClipFormat: String, Sendable {
@@ -3952,7 +3954,7 @@ final class StudioModel: ObservableObject {
         clipExportDraft = draft
     }
 
-    func saveCroppedClip(_ clip: ClipCropDraft, as format: CroppedClipFormat) {
+    func saveCroppedClip(_ clip: ClipCropDraft, as format: CroppedClipFormat, reopenOnCancel: Bool = false) {
         guard source == clip.source, operation == nil, clip.range.duration > 0,
               FrameCrop.valid(clip.crop.rect) else { return }
         pausePlayback()
@@ -3963,10 +3965,13 @@ final class StudioModel: ObservableObject {
         let projectID = currentProjectHistoryID
         panel.canCreateDirectories = true
         panel.begin { [weak self] response in
-            guard response == .OK, let destination = panel.url else { return }
             Task { @MainActor in
                 guard let self, self.currentProjectHistoryID == projectID else { return }
-                self.exportCroppedClip(clip, as: format, to: destination)
+                if response == .OK, let destination = panel.url {
+                    self.exportCroppedClip(clip, as: format, to: destination)
+                } else if reopenOnCancel, self.clipExportDraft == nil {
+                    self.clipExportDraft = clip
+                }
             }
         }
     }
@@ -4046,10 +4051,12 @@ final class StudioModel: ObservableObject {
                 switch format {
                 case .gif:
                     try await ClipExporter.exportGIF(clip.range, source: source, to: destination, crop: clip.crop,
-                                                     turns: clip.turns, leveling: clip.leveling, progress: progress)
+                                                     turns: clip.turns, leveling: clip.leveling, caption: clip.caption,
+                                                     progress: progress)
                 case .mp4:
                     try await ClipExporter.exportCroppedMP4(clip.range, source: source, to: destination, crop: clip.crop,
-                                                            turns: clip.turns, leveling: clip.leveling, progress: progress)
+                                                            turns: clip.turns, leveling: clip.leveling, caption: clip.caption,
+                                                            progress: progress)
                 }
                 await self?.finishExport(destination)
             } catch { await self?.endOperation(error) }

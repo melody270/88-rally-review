@@ -1,7 +1,9 @@
 import AVFoundation
 import Combine
+import CoreText
 import Foundation
 import ImageIO
+import QuartzCore
 import UniformTypeIdentifiers
 
 struct Rally: Identifiable, Equatable, Codable, Sendable {
@@ -779,6 +781,92 @@ enum RallyDetector {
     }
 }
 
+struct ClipCaption: Equatable, Sendable {
+    enum Placement: String, CaseIterable, Sendable {
+        case top = "上"
+        case middle = "中"
+        case bottom = "下"
+    }
+
+    enum Size: String, CaseIterable, Sendable {
+        case small = "小"
+        case medium = "中"
+        case large = "大"
+
+        var scale: Double {
+            switch self {
+            case .small: 0.047
+            case .medium: 0.067
+            case .large: 0.091
+            }
+        }
+    }
+
+    var text = ""
+    var placement: Placement = .bottom
+    var size: Size = .medium
+
+    var isEmpty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    func image(at canvas: CGSize) -> CGImage? {
+        guard !isEmpty, canvas.width.isFinite, canvas.height.isFinite, min(canvas.width, canvas.height) >= 2 else {
+            return nil
+        }
+        let width = Int(canvas.width.rounded()), height = Int(canvas.height.rounded())
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let shortEdge = min(canvas.width, canvas.height)
+        let margin = shortEdge * 0.055
+        let limits = CGSize(width: canvas.width - 2 * margin, height: canvas.height * 0.40)
+        let content = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var fontSize = max(1, shortEdge * size.scale)
+        var alignment = CTTextAlignment.center
+        let paragraph = withUnsafePointer(to: &alignment) { pointer in
+            var setting = CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size,
+                                                  value: pointer)
+            return CTParagraphStyleCreate(&setting, 1)
+        }
+        let full = CFRange(location: 0, length: 0)
+        while true {
+            let font = CTFontCreateWithName("PingFangSC-Semibold" as CFString, fontSize, nil)
+            let attributes: [NSAttributedString.Key: Any] = [
+                .init(kCTFontAttributeName as String): font,
+                .init(kCTForegroundColorAttributeName as String): CGColor(gray: 1, alpha: 1),
+                .init(kCTParagraphStyleAttributeName as String): paragraph,
+            ]
+            let attributed = NSAttributedString(string: content, attributes: attributes)
+            let setter = CTFramesetterCreateWithAttributedString(attributed)
+            var fit = CFRange()
+            let measured = CTFramesetterSuggestFrameSizeWithConstraints(setter, full, nil, limits, &fit)
+            if fit.length < attributed.length && fontSize > 1 {
+                fontSize = max(1, fontSize * 0.85)
+                continue
+            }
+            let paddingX = fontSize * 0.34
+            let paddingY = fontSize * 0.19
+            let textWidth = min(limits.width, ceil(measured.width) + 2)
+            let textHeight = ceil(measured.height) + 2
+            let centerY: CGFloat
+            switch placement {
+            case .top: centerY = canvas.height - margin - paddingY - textHeight / 2
+            case .middle: centerY = canvas.height / 2
+            case .bottom: centerY = margin + paddingY + textHeight / 2
+            }
+            let rect = CGRect(x: (canvas.width - textWidth) / 2, y: centerY - textHeight / 2,
+                              width: textWidth, height: textHeight)
+            let backing = rect.insetBy(dx: -paddingX, dy: -paddingY)
+            context.setFillColor(CGColor(gray: 0.05, alpha: 0.72))
+            context.addPath(CGPath(roundedRect: backing, cornerWidth: paddingY, cornerHeight: paddingY, transform: nil))
+            context.fillPath()
+            context.textMatrix = .identity
+            let path = CGPath(rect: rect, transform: nil)
+            CTFrameDraw(CTFramesetterCreateFrame(setter, full, path, nil), context)
+            return context.makeImage()
+        }
+    }
+}
+
 enum ClipExporter {
     static func gifSizeLimit(for aspect: CropAspect) -> CGSize {
         let maximum: CGFloat = 540
@@ -790,6 +878,7 @@ enum ClipExporter {
     static func exportCroppedMP4(
         _ clip: AnalysisRange, source: URL, to destination: URL, crop: FrameCrop, turns: Int,
         leveling: VideoLeveling = VideoLeveling(),
+        caption: ClipCaption? = nil,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         var board = Scoreboard()
@@ -798,12 +887,13 @@ enum ClipExporter {
         board.levelingDegrees = leveling.degrees
         let rally = Rally(start: clip.start, end: clip.end, score: 0, impulseCount: 0)
         try await export([rally], source: source, to: destination, scoreboard: board, crop: crop,
-                         preserveSourceScore: false, progress: progress)
+                         preserveSourceScore: false, caption: caption, progress: progress)
     }
 
     static func exportGIF(
         _ clip: AnalysisRange, source: URL, to destination: URL, crop: FrameCrop, turns: Int,
         leveling: VideoLeveling = VideoLeveling(),
+        caption: ClipCaption? = nil,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -839,12 +929,26 @@ enum ClipExporter {
             kCGImagePropertyGIFUnclampedDelayTime as String: delay, kCGImagePropertyGIFDelayTime as String: delay,
         ]] as CFDictionary
         CGImageDestinationSetProperties(output, settings)
+        var overlay: CGImage?
         for index in 0..<frames {
             try Task.checkCancellation()
             let offset = (Double(index) + 0.5) * delay
             let time = range.start + CMTime(seconds: offset, preferredTimescale: 60_000)
             let image = try await generator.image(at: time).image
-            CGImageDestinationAddImage(output, image, timing)
+            var annotated = image
+            if let caption, !caption.isEmpty {
+                let size = CGSize(width: image.width, height: image.height)
+                if overlay?.width != image.width || overlay?.height != image.height { overlay = caption.image(at: size) }
+                guard let overlay, let context = CGContext(data: nil, width: image.width, height: image.height,
+                    bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw MediaError.cannotExport }
+                let rect = CGRect(origin: .zero, size: size)
+                context.draw(image, in: rect)
+                context.draw(overlay, in: rect)
+                guard let combined = context.makeImage() else { throw MediaError.cannotExport }
+                annotated = combined
+            }
+            CGImageDestinationAddImage(output, annotated, timing)
             if index.isMultiple(of: 4) { await progress(Double(index + 1) / Double(frames)) }
         }
         try Task.checkCancellation()
@@ -963,6 +1067,7 @@ enum ClipExporter {
         analysisCards: [CGImage] = [],
         preserveOrder: Bool = false,
         preserveSourceScore: Bool = true,
+        caption: ClipCaption? = nil,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -1041,7 +1146,8 @@ enum ClipExporter {
               session.supportedFileTypes.contains(fileType) else { throw MediaError.cannotExport }
         if !analysisCards.isEmpty { session.fileLengthLimit = Int64(cursor.seconds * 600_000) }
         session.shouldOptimizeForNetworkUse = true
-        if highQualityBoard || (!original && (scoreboard.enabled || !crop.isFullFrame || scoreboard.turns != 0 ||
+        let hasCaption = caption?.isEmpty == false
+        if highQualityBoard || (!original && (hasCaption || scoreboard.enabled || !crop.isFullFrame || scoreboard.turns != 0 ||
                                                scoreboard.leveling.degrees != 0 || !exportFraming.isEmpty)) {
             guard naturalSize.width > 0, naturalSize.height > 0 else { throw MediaError.cannotExport }
             let geometry = presentation.geometry
@@ -1055,6 +1161,18 @@ enum ClipExporter {
             }
             if scoreboard.enabled || highQualityBoard {
                 ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies), duration: gameplayEnd, analysisCards: analysisCards, to: rendered)
+            } else if let caption, hasCaption {
+                guard let image = caption.image(at: rendered.renderSize) else { throw MediaError.cannotExport }
+                let parent = CALayer()
+                parent.frame = CGRect(origin: .zero, size: rendered.renderSize)
+                let picture = CALayer()
+                picture.frame = parent.bounds
+                parent.addSublayer(picture)
+                let text = CALayer()
+                text.frame = parent.bounds
+                text.contents = image
+                parent.addSublayer(text)
+                rendered.animationTool = AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: picture, in: parent)
             }
             session.videoComposition = rendered
         }

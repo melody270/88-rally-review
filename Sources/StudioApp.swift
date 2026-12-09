@@ -320,7 +320,7 @@ private struct StudioView: View {
         .sheet(item: $model.clipExportDraft, onDismiss: {
             guard let request = queuedClipExport else { return }
             queuedClipExport = nil
-            model.saveCroppedClip(request.clip, as: request.format)
+            model.saveCroppedClip(request.clip, as: request.format, reopenOnCancel: true)
         }) { clip in
             ClipRangeCropSheet(clip: clip, exportMP4: { queuedClipExport = CroppedClipExportRequest(clip: $0, format: .mp4) }) {
                 queuedClipExport = CroppedClipExportRequest(clip: $0, format: .gif)
@@ -2407,8 +2407,8 @@ private struct StudioView: View {
                     Button("GIF / MP4") { model.cropClip(from: rally) }
                         .fixedSize()
                         .disabled(!model.canCropClip(rally))
-                        .help("裁剪本球并导出 GIF 或 MP4（⌥⌘G）")
-                        .accessibilityLabel("裁剪本球并导出 GIF 或 MP4")
+                        .help("裁剪或加字，再导出 GIF 或 MP4（⌥⌘G）")
+                        .accessibilityLabel("裁剪或加字并导出 GIF 或 MP4")
                     Menu {
                         rallyMarkActions(rally)
                         highlightReviewActions(rally)
@@ -4953,7 +4953,7 @@ private struct ClipRangeCropSheet: View {
 
         var title: String {
             switch self {
-            case .exportClip: "裁剪片段"
+            case .exportClip: "编辑导出片段"
             case .serveStudy: "调整对比范围"
             case .montage: "调整成片剪点"
             }
@@ -4976,6 +4976,7 @@ private struct ClipRangeCropSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var range: AnalysisRange
     @State private var crop: FrameCrop
+    @State private var caption: ClipCaption
     @State private var cursor: Double
     @State private var frame: CGImage?
     @State private var error: String?
@@ -4988,13 +4989,14 @@ private struct ClipRangeCropSheet: View {
         self.clip = clip
         self.exportMP4 = exportMP4
         self.confirm = confirm
-        let limits = limits ?? clip.range
+        let limits = limits ?? clip.exportLimits ?? clip.range
         self.limits = limits
         self.purpose = purpose
         let start = clip.range.start - limits.start
         _range = State(initialValue: AnalysisRange(start: start, end: clip.range.end - limits.start))
         _cursor = State(initialValue: start)
         _crop = State(initialValue: purpose == .exportClip ? clip.crop : FrameCrop(rect: clip.crop.rect, aspect: .free))
+        _caption = State(initialValue: clip.caption ?? ClipCaption())
     }
 
     private var span: AnalysisRange { AnalysisRange(start: 0, end: limits.duration) }
@@ -5050,6 +5052,17 @@ private struct ClipRangeCropSheet: View {
                     Color.black
                     if previewing {
                         PlayerSurface(player: player, scoreboard: nil, score: MatchScore(), showControls: false)
+                        if purpose == .exportClip, !caption.isEmpty, let frame {
+                            let size = CGSize(width: CGFloat(frame.width) * crop.rect.width,
+                                              height: CGFloat(frame.height) * crop.rect.height)
+                            GeometryReader { geometry in
+                                let scale = min(geometry.size.width / size.width, geometry.size.height / size.height)
+                                ClipCaptionOverlay(caption: caption)
+                                    .frame(width: size.width * scale, height: size.height * scale)
+                                    .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
+                            }
+                            .allowsHitTesting(false)
+                        }
                     } else if let frame {
                         if purpose == .montage {
                             let rect = crop.rect.applying(CGAffineTransform(scaleX: CGFloat(frame.width), y: CGFloat(frame.height)))
@@ -5058,7 +5071,7 @@ private struct ClipRangeCropSheet: View {
                             ZStack {
                                 Image(decorative: frame, scale: 1).resizable().scaledToFit()
                                 CropGuide(source: CGSize(width: frame.width, height: frame.height), crop: crop,
-                                          drawsNewFrame: true) { crop = $0 }
+                                          drawsNewFrame: true, caption: purpose == .exportClip ? caption : nil) { crop = $0 }
                             }
                             .padding(10)
                         }
@@ -5067,11 +5080,12 @@ private struct ClipRangeCropSheet: View {
                     }
                 }
                 .padding(.vertical, 2)
-                .frame(height: 310)
+                .frame(height: purpose == .exportClip ? 278 : 310)
                 .background(.black, in: RoundedRectangle(cornerRadius: 9))
                 .clipShape(RoundedRectangle(cornerRadius: 9))
                 if let error { Text(error).font(.caption).foregroundStyle(amberInk) }
             }
+            if purpose == .exportClip { captionControls }
             HStack(spacing: 10) {
                 Button {
                     if previewing { stopPreview() }
@@ -5099,6 +5113,36 @@ private struct ClipRangeCropSheet: View {
         .onDisappear { stopPreview() }
     }
 
+    private var captionControls: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                step(3, "加文字", hint: "可选")
+                Spacer()
+                HStack(spacing: 5) {
+                    Text("位置")
+                    Picker("位置", selection: $caption.placement) {
+                        ForEach(ClipCaption.Placement.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .frame(width: 95)
+                    Text("字号")
+                    Picker("字号", selection: $caption.size) {
+                        ForEach(ClipCaption.Size.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .frame(width: 95)
+                }
+                .font(.caption)
+                .foregroundStyle(steel)
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+            }
+            TextField("输入要显示的文字", text: $caption.text, axis: .vertical)
+                .textFieldStyle(.roundedBorder)
+                .lineLimit(1...3)
+                .accessibilityLabel("片段文字")
+        }
+    }
+
     private var gifSizeLabel: String {
         let limit = ClipExporter.gifSizeLimit(for: crop.aspect)
         if crop.aspect == .original || crop.aspect == .free { return "GIF 长边最多 \(Int(limit.width)) 像素" }
@@ -5115,6 +5159,10 @@ private struct ClipRangeCropSheet: View {
         var edited = clip
         edited.range = sourceRange
         edited.crop = crop
+        if purpose == .exportClip {
+            edited.caption = caption.isEmpty ? nil : caption
+            edited.exportLimits = limits
+        }
         action(edited)
         dismiss()
     }
@@ -5177,12 +5225,29 @@ private struct ClipRangeCropSheet: View {
     }
 }
 
+private struct ClipCaptionOverlay: View {
+    let caption: ClipCaption
+
+    var body: some View {
+        GeometryReader { geometry in
+            if let image = caption.image(at: geometry.size) {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 private struct CropGuide: View {
     let source: CGSize
     let crop: FrameCrop
     var lockedRatio: CGFloat? = nil
     var drawsNewFrame = false
     var showsLevelGuide = false
+    var caption: ClipCaption? = nil
     let commit: (FrameCrop) -> Void
 
     @State private var draft: FrameCrop?
@@ -5227,6 +5292,12 @@ private struct CropGuide: View {
                     }
                     .stroke(Color.white.opacity(0.45), lineWidth: 1)
                     .allowsHitTesting(false)
+
+                    if let caption, !caption.isEmpty {
+                        ClipCaptionOverlay(caption: caption)
+                            .frame(width: box.width, height: box.height)
+                            .position(x: box.midX, y: box.midY)
+                    }
 
                     if showsLevelGuide {
                         Path { path in
@@ -5906,7 +5977,7 @@ private struct RallyEditTimeline: View {
             Button("导出 MP4…") {
                 if let draft = model.rallyClipDraft(for: clip) { model.saveCroppedClip(draft, as: .mp4) }
             }
-            Button("裁剪画面再导出…") { model.cropClip(from: clip) }
+            Button("裁剪或加字再导出…") { model.cropClip(from: clip) }
         } else {
             Button("从播放点加回合") { if model.addManual() { revealAddedRally() } }
         }
@@ -5919,7 +5990,7 @@ private struct RallyEditTimeline: View {
         Button("导出 MP4…") {
             if let draft = model.timelineClipDraft(for: range) { model.saveCroppedClip(draft, as: .mp4) }
         }
-        Button("裁剪画面再导出…") { model.cropTimelineClip(range) }
+        Button("裁剪或加字再导出…") { model.cropTimelineClip(range) }
     }
 
     private func ruler(_ rail: Rail) -> some View {
