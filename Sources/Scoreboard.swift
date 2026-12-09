@@ -108,6 +108,8 @@ enum ReviewStroke: String, Codable, CaseIterable {
     static let receiveWinner = "接发直接得分"
     static let unansweredWinner = "对方未接到球"
     static let unansweredLoss = "未接到球"
+    static let netCordWin = "擦网得分"
+    static let netCordLoss = "对方擦网得分"
 
     enum CourtPosition: String, CaseIterable, Codable, Sendable {
         case forehand = "正手位", backhand = "反手位"
@@ -153,13 +155,13 @@ enum ReviewStroke: String, Codable, CaseIterable {
             choices = won ? ["对方接发下网", "对方接发出界", "对方漏接发球"] : ["发球下网", "发球出台", "发球违例", "发球被抢攻得分"]
         case .receive:
             choices = won ? ["摆短得分", "劈长得分", "挑打得分", "拧拉得分", "接发抢拉得分", "对方第三板抢攻失误",
-                             Self.receiveWinner, Self.opponentReturnNet, Self.opponentReturnLong] :
-                ["接发下网", "接发出界", "漏接发球", Self.receivePopup, Self.receiveLong, Self.receiveAttacked]
+                             Self.receiveWinner, Self.opponentReturnNet, Self.opponentReturnLong, Self.netCordWin] :
+                ["接发下网", "接发出界", "漏接发球", Self.receivePopup, Self.receiveLong, Self.receiveAttacked, Self.netCordLoss]
         case .third, .fourth, .later:
             choices = won ? ["拉球得分", "攻球得分", "搓球得分", "防守得分"] + (self == .third ? ["对方第四板拉球失误"] : []) +
-                [Self.opponentReturnNet, Self.opponentReturnLong, Self.unansweredWinner] :
+                [Self.opponentReturnNet, Self.opponentReturnLong, Self.unansweredWinner, Self.netCordWin] :
                 ["拉球失误", "攻球失误", "搓球失误", "防守失误", Self.lineChange, "被对方直接打穿",
-                 Self.returnNet, Self.returnLong, Self.unansweredLoss]
+                 Self.returnNet, Self.returnLong, Self.unansweredLoss, Self.netCordLoss]
         case .opponentServe, .opponentError, .unclear: return []
         }
         return choices + ["只记拍次"]

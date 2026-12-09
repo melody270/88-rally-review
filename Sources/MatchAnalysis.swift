@@ -116,6 +116,9 @@ struct MatchAnalysis {
         let scene: String?
         var label: String { [stage.rawValue, scene].compactMap { $0 }.joined(separator: " · ") }
         var drill: String {
+            if scene == ReviewStroke.netCordLoss {
+                return "回看擦网前的站位。让陪练随机送短球，练习读到来球减速后快速上步。"
+            }
             if scene == ReviewStroke.lineChange {
                 return "先练固定斜线两拍后变线，再让陪练随机变到正反手位，分别记录两边的回球上台率。"
             }
