@@ -291,7 +291,7 @@ struct RallySequenceView: View {
             }
             DisclosureGroup("上次剪辑依据") {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(saved.existence).bold()
+                    Text(model.hasVerifiedServiceStart(rally) ? ServiceStartRepair.exchangeSummary : saved.existence).bold()
                     if let range = saved.proposedRange {
                         Text("初始建议 " + sequenceTime(range.start) + " – " + sequenceTime(range.end))
                     }

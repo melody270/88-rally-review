@@ -672,8 +672,13 @@ struct MediaSmoke {
         let raw = [earlier, earlierPass, toss, hit]
         let repair = ServiceStartRepair(earlier: earlier.id, toss: toss.id, impact: hit.id)
         let summary = RallyExplanation(existence: "", start: "从发球准备开始", end: "待核对", outcome: "",
-                                       transitions: [], first: toss.time, last: 8.4, serviceStartRepair: repair)
+                                       transitions: [], first: toss.time, last: 8.4, requiresReview: true,
+                                       serviceStartRepair: repair)
         let clip = Rally(start: 5.35, end: 9, score: 0, impulseCount: 2, reconstruction: summary)
+        let restored = try JSONDecoder().decode(Rally.self, from: JSONEncoder().encode(clip))
+        try check(restored.verifiedServiceStart([:]) == repair &&
+                  restored.verifiedServiceStart([hit.id: .exclude]) == nil,
+                  "a saved service repair remains valid even with the old review flag unless its evidence is rejected")
         let initial = RallyReconstruction.evaluate(raw, scopes: [scope], gap: 1.7)
         try check(initial.events.contains { $0.kind == .serve && $0.status == .inferred && $0.sources.contains(earlier.id) },
                   "the example initially treats ball retrieval as service")
@@ -690,6 +695,18 @@ struct MediaSmoke {
         try check(retained.events.contains { $0.id == earlier.id && $0.status == .observed } &&
                   !retained.events.contains { $0.kind == .serve && $0.status == .inferred && $0.sources.contains(toss.id) },
                   "manual retention takes precedence over an automatic correction")
+
+        let original = Rally(start: 3, end: 10, score: 0, impulseCount: 4, detectedImpacts: [hit.time, 7.1, 7.9, 8.25])
+        let outgoing = EndingFlight(start: 6.52, end: 6.73, from: .left)
+        let reply = EndingFlight(start: 7.19, end: 7.42, from: .right)
+        let revised = PointDetector.recoverRealServe(original, earlier: earlier, toss: toss, impact: hit.time,
+                                                     flights: [outgoing, reply], audio: [hit], lower: 3)
+        try check(revised?.reconstruction?.requiresReview == false && revised?.reconstruction?.hasExchange == true &&
+                  revised?.reconstruction?.outcome == "待判分" && revised?.isBoundaryConfirmed == false,
+                  "verified service and return resolve rally existence while keeping boundaries and winner for review")
+        try check(PointDetector.recoverRealServe(original, earlier: earlier, toss: toss, impact: hit.time,
+                                                 flights: [outgoing], audio: [hit], lower: 3) == nil,
+                  "a one-way flight cannot resolve the repaired rally")
     }
 
     static func checkTimelineEvents() throws {

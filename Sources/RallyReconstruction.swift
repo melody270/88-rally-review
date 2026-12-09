@@ -16,6 +16,8 @@ struct ServiceStartRepair: Codable, Equatable, Sendable {
     let earlier: TimelineEvent.Key
     let toss: TimelineEvent.Key
     let impact: TimelineEvent.Key?
+
+    static let exchangeSummary = "原画复查 · 已看到往返球路"
 }
 
 /// Evidence used for the last automatic cut. Older projects have no explanation.
@@ -40,6 +42,16 @@ struct RallyExplanation: Codable, Equatable, Sendable {
     var nextService: Double?
     var serviceStartRepair: ServiceStartRepair?
     var trajectoryGaps: [AnalysisRange]?
+}
+
+extension Rally {
+    func verifiedServiceStart(_ decisions: [TimelineEvent.Key: RallyReconstruction.Decision]) -> ServiceStartRepair? {
+        guard !excludedAsDuplicate, let reconstruction, let repair = reconstruction.serviceStartRepair,
+              start <= repair.toss.time, repair.toss.time < reconstruction.last, reconstruction.last <= end,
+              decisions[repair.earlier] != .retain, decisions[repair.toss] != .exclude,
+              repair.impact.map({ decisions[$0] != .exclude }) ?? true else { return nil }
+        return repair
+    }
 }
 
 extension TimelineEvent {
@@ -128,11 +140,8 @@ struct RallyReconstruction: Sendable {
                          recheckedCuts: [Rally] = []) -> Self {
         let eventIDs = recheckedCuts.isEmpty ? [] : Set(raw.map(\.id))
         let rechecked = recheckedCuts.compactMap { rally -> (Rally, RallyExplanation, ServiceStartRepair)? in
-            guard !rally.excludedAsDuplicate, let explanation = rally.reconstruction,
-                  let repair = explanation.serviceStartRepair, eventIDs.contains(repair.earlier), eventIDs.contains(repair.toss),
-                  decisions[repair.earlier] != .retain, decisions[repair.toss] != .exclude,
-                  rally.start <= repair.toss.time, repair.toss.time < explanation.last,
-                  explanation.last <= rally.end else { return nil }
+            guard let explanation = rally.reconstruction, let repair = rally.verifiedServiceStart(decisions),
+                  eventIDs.contains(repair.earlier), eventIDs.contains(repair.toss) else { return nil }
             return (rally, explanation, repair)
         }
         let superseded = Set(rechecked.map { $0.2.earlier })

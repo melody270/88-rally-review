@@ -1175,7 +1175,8 @@ final class StudioModel: ObservableObject {
             } else if rally.duration >= 7, rally.detectedImpacts.count >= 4,
                       let split = audioPause(in: rally) {
                 result.append(CoverageFinding(kind: .restart, range: bounds, rally: rally.id, split: split))
-            } else if rally.softAudioRecovery == true && rally.impulseCount <= 2 &&
+            } else if rally.reconstruction?.serviceStartRepair == nil &&
+                        rally.softAudioRecovery == true && rally.impulseCount <= 2 &&
                         !rally.visualVerified && rally.reviewSuggestion?.exchange == nil &&
                         rally.reviewSuggestion?.finish == nil {
                 result.append(CoverageFinding(kind: .preparation, range: bounds, rally: rally.id))
@@ -3818,9 +3819,16 @@ final class StudioModel: ObservableObject {
     }
 
     func needsRallyConfirmation(_ clip: Rally) -> Bool {
-        (useVideoForRallies || clip.motionEnd != nil) &&
-            !scoreboard.isNoServeSegment(clip) && clip.isAutomatic && !clip.isBoundaryConfirmed && !clip.visualVerified &&
-            (clip.reconstruction?.requiresReview == true || clip.softAudioRecovery == true || (clip.motionEnd == nil && clip.impulseCount <= 2))
+        guard (useVideoForRallies || clip.motionEnd != nil), !scoreboard.isNoServeSegment(clip),
+              clip.isAutomatic, !clip.isBoundaryConfirmed, !clip.visualVerified else { return false }
+        // Older projects already carry the verified repair, even if they saved a review flag.
+        if clip.reconstruction?.serviceStartRepair != nil { return !hasVerifiedServiceStart(clip) }
+        return clip.reconstruction?.requiresReview == true || clip.softAudioRecovery == true ||
+            (clip.motionEnd == nil && clip.impulseCount <= 2)
+    }
+
+    func hasVerifiedServiceStart(_ clip: Rally) -> Bool {
+        clip.verifiedServiceStart(currentScan?.decisions ?? [:]) != nil
     }
 
     func canExportRally(_ clip: Rally) -> Bool { !clip.excludedAsDuplicate && !needsRallyConfirmation(clip) }

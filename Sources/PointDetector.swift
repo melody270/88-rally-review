@@ -2499,7 +2499,7 @@ enum PointDetector {
         return nil
     }
 
-    private static func recoverRealServe(_ clip: Rally, earlier: TimelineEvent, toss: TimelineEvent,
+    static func recoverRealServe(_ clip: Rally, earlier: TimelineEvent, toss: TimelineEvent,
         impact: Double, flights: [EndingFlight], audio: [TimelineEvent], lower: Double) -> Rally? {
         guard let first = flights.first(where: {
             $0.from == toss.side && (0.035...0.42).contains($0.start - impact) && $0.end - $0.start >= 0.11
@@ -2524,11 +2524,11 @@ enum PointDetector {
         revised.detectedImpacts = clip.detectedImpacts.filter { impact <= $0 && $0 <= end }
         revised.impulseCount = revised.detectedImpacts.count
         revised.lastImpact = revised.detectedImpacts.last
-        revised.reconstruction = RallyExplanation(existence: "原画复查 · 回合待核对", start: "从发球准备开始",
+        revised.reconstruction = RallyExplanation(existence: ServiceStartRepair.exchangeSummary, start: "从发球准备开始",
             end: "按末段球路估计，待核对", outcome: "待判分", transitions: [note], first: toss.time, last: end,
-            requiresReview: true, decisions: [decision], qualification: decision,
+            requiresReview: false, decisions: [decision], qualification: decision,
             proposedRange: .init(start: start, end: clip.end), cutNotes: (clip.reconstruction?.cutNotes ?? []) + [note],
-            serviceStartRepair: repair)
+            hasExchange: true, serviceStartRepair: repair)
         return revised
     }
 
