@@ -2327,6 +2327,196 @@ enum PointDetector {
         return windows
     }
 
+    static func recheckRallyCuts(
+        _ url: URL, cuts: [Rally], scopes: [AnalysisRange], protected: [Rally], evidence: [TimelineEvent],
+        baselineFlights: [EndingFlight], retainedEvents: Set<TimelineEvent.Key> = [], table: TableLayout, turns: Int,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> [Rally] {
+        guard table.sideViewNetCentre != nil, table.playerBounds.count == 2 else { return cuts }
+        let asset = AVURLAsset(url: url)
+        guard let video = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
+        let (size, orientation) = try await video.load(.naturalSize, .preferredTransform)
+        guard max(size.width, size.height) > 680 else { return cuts }
+        let display = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: 0).rotated(turns).orientation
+        let transform = DisplayTransform(source: size, rotation: display)
+        let visual = evidence.filter { $0.status == .observed }
+        let audio = visual.filter { [.impact, .softImpact].contains($0.kind) }.map(\.time)
+        let passes = visual.filter { $0.kind == .crossing }
+        let localTosses = visual.filter { [.toss, .serve].contains($0.kind) }
+        let crossingCues = evidence.filter { $0.kind == .crossing && $0.status != .inferred }
+        let preservedTimes = retainedEvents.map(\.time)
+
+        var checked = cuts
+        var removed: Set<UUID> = []
+        for (index, clip) in cuts.enumerated() {
+            try Task.checkCancellation()
+            await progress(0.65 * Double(index) / Double(cuts.count))
+            guard let scope = scopes.first(where: { $0.start <= clip.start && clip.pointTime < $0.end }) else { continue }
+            let before = index > 0 ? cuts[index - 1].endWithoutReaction : scope.start
+            let reviewedBoundary = protected.filter { $0.start < clip.start }.map(\.end).max() ?? scope.start
+            let lead = max(scope.start, reviewedBoundary, before, clip.start - 2.2)
+            let nearbyPasses = passes.filter { clip.start <= $0.time && $0.time <= clip.pointTime }
+            let weakCut = (1.8...9).contains(clip.duration) && clip.reconstruction?.hasExchange != true &&
+                !preservedTimes.contains(where: { clip.start <= $0 && $0 <= clip.end }) &&
+                !nearbyPasses.contains { pass in nearbyPasses.contains { $0.side == pass.side?.opposite } }
+            let possibleLead = clip.start - lead >= 0.5 && localTosses.contains { lead <= $0.time && $0.time <= clip.start + 0.30 }
+            guard weakCut || possibleLead else { continue }
+            let stop = min(scope.end, weakCut ? clip.endWithoutReaction : clip.start + 2.8)
+            guard stop - lead >= 0.9 else { continue }
+            let detail = try readVideo(asset, track: video, start: lead, end: stop, search: table.searchBounds,
+                                       transform: transform, players: table.playerBounds, sampleSize: 1100, recoveryTable: table)
+            let events = detail.traces.flatMap { timelineEvents(in: $0, table: table) }
+            let stable = detailedCrossings(flights: detail.flights, transients: detail.transients, table: table)
+
+            if weakCut && foregroundOnly(clip, events: events, stable: stable, movement: detail.movement,
+                                         obstructions: detail.obstructions, audio: audio) {
+                removed.insert(clip.id)
+                continue
+            }
+            guard possibleLead else { continue }
+            let related = events.filter { pass in
+                pass.kind == .crossing && pass.status == .observed && crossingCues.contains { cue in
+                    pass.side == cue.side && abs(pass.time - cue.time) <= 0.12
+                }
+            }
+            let flights = EndingFlight.coalesced(endingFlights(detail.transients, table: table, obstructions: detail.obstructions))
+            guard let start = recheckedServeLead(clip, limit: lead, tosses: localTosses, detailed: events,
+                passes: stable + related, flights: flights, movement: detail.movement, audio: audio) else { continue }
+            checked[index].start = start
+            let note = "局部原画复查找到发球前动作，剪点提前至 " + sequenceTime(start) + "。"
+            checked[index].reconstruction?.cutNotes = (clip.reconstruction?.cutNotes ?? []) + [note]
+        }
+
+        checked.removeAll { removed.contains($0.id) }
+        // Search only where the initial scan has a real flight cue that no cut covers.
+        // Silence cannot rule out a short point when the return is missed or very soft.
+        let anchors = crossingCues.filter { cue in
+            cue.status != .excluded && baselineFlights.contains { agrees($0, with: cue) }
+        }
+        for (index, cue) in anchors.enumerated() {
+            try Task.checkCancellation()
+            await progress(0.65 + 0.35 * Double(index) / Double(anchors.count))
+            guard let scope = scopes.first(where: { $0.start <= cue.time && cue.time < $0.end }) else { continue }
+            let occupied = checked + protected
+            guard !occupied.contains(where: { $0.start - 0.18 <= cue.time && cue.time <= $0.end + 0.28 }) else { continue }
+            let lower = max(scope.start, occupied.filter { $0.end < cue.time }.map(\.end).max() ?? scope.start, cue.time - 2.1)
+            let next = occupied.filter { $0.start > cue.time }.min(by: { $0.start < $1.start })
+            let nextIndex = next.flatMap { neighbor in checked.firstIndex(where: { $0.id == neighbor.id }) }
+            var boundary = next?.start ?? scope.end
+            if let next, nextIndex != nil, let proof = next.reconstruction, proof.hasExchange == true {
+                let first = min(proof.first, next.detectedImpacts.first ?? proof.first)
+                // The next cut may begin in unused padding. Allow a look past that
+                // cut's start when its own first evidence leaves room for a separate point.
+                if first - max(cue.time, next.start) >= 2,
+                   !preservedTimes.contains(where: { next.start <= $0 && $0 <= first }) {
+                    boundary = max(boundary, min(next.start + 1.25, first - 0.95))
+                }
+            }
+            let upper = min(scope.end, boundary, cue.time + 2.25)
+            guard cue.time - lower >= 0.85, upper - cue.time >= 0.8 else { continue }
+            let detail = try readVideo(asset, track: video, start: lower, end: upper, search: table.searchBounds,
+                                       transform: transform, players: table.playerBounds, sampleSize: 1100, recoveryTable: table)
+            let incoming = localMovement(detail.movement, from: cue.time - 0.65, to: cue.time)
+            let response = localMovement(detail.movement, from: cue.time, to: cue.time + 0.65)
+            guard incoming.count(where: bothPlayersActive) >= 4, response.count(where: bothPlayersActive) >= 4,
+                  detail.obstructions.count(where: { abs($0 - cue.time) <= 0.65 }) < 2 else { continue }
+            let flights = EndingFlight.coalesced(endingFlights(detail.transients, table: table, obstructions: detail.obstructions))
+            guard let flight = flights.first(where: { agrees($0, with: cue) }) else { continue }
+            let hasCrossing = detailedCrossings(flights: detail.flights, transients: detail.transients, table: table)
+                .contains { $0.side == cue.side && abs($0.time - cue.time) <= 0.16 } ||
+                (cue.status == .observed && detail.traces.contains { path in
+                    rallySignals(in: path, table: table).contains {
+                        $0.kind == .crossing && $0.fromSide == cue.side && abs($0.time - cue.time) <= 0.16
+                    }
+                })
+            // A marginal crossing may still have a continuous directed flight
+            // in both scans. Keep this as a provisional short rally for review.
+            let continuous = cue.status == .uncertain && flight.end - flight.start >= 0.39 &&
+                baselineFlights.contains { agrees($0, with: cue) && $0.end - $0.start >= 0.39 }
+            guard hasCrossing || continuous else { continue }
+            let start = max(lower, cue.time - 1.45)
+            // End at the first sustained break in two-player motion, bounded by neighbours.
+            let recoveryTail = localMovement(detail.movement, from: cue.time + 0.42, to: min(upper, cue.time + 1.55))
+            let stopped = recoveryTail.indices.first { i in
+                let after = recoveryTail[i...].prefix(5)
+                guard after.count == 5, let last = after.last else { return false }
+                return last.time - recoveryTail[i].time <= 0.43 &&
+                    after.count(where: bothPlayersActive) <= 1
+            }.map { recoveryTail[$0].time }
+            let ending = min(upper - 0.15, stopped ?? cue.time + 1.55)
+            let reason = "两种采样精度看到同方向过网，过网前后双方都有动作。短回合起止待核对。"
+            let review = RallyExplanation(existence: "原画补回 · 短回合待核对", start: "保留过网前的准备",
+                end: "估计在双方动作减弱后结束", outcome: "待判分", transitions: [reason], first: cue.time,
+                last: ending, requiresReview: true, qualification: .init(time: cue.time, title: "双重画面核实", detail: reason, sources: [cue.id]))
+            let end = min(upper, ending + 0.55)
+            if let nextIndex, checked[nextIndex].start < end {
+                let notes = checked[nextIndex].reconstruction?.cutNotes ?? []
+                checked[nextIndex].reconstruction?.cutNotes = notes + ["独立短回合结束于 " + sequenceTime(end) + "，缩去本段重叠的前垫。"]
+                checked[nextIndex].start = end
+            }
+            checked.append(Rally(start: start, end: end, score: 0, impulseCount: 0,
+                isHighlightCandidate: false, included: false, reviewSuggestion: RallyReviewSuggestion(shortRally: true),
+                motionEnd: ending, reconstruction: review))
+        }
+        await progress(1)
+        return checked.sorted { $0.start < $1.start }
+    }
+
+    private static func detailedCrossings(flights: [[BallSample]], transients: [[BallSample]], table: TableLayout) -> [TimelineEvent] {
+        var stable = transientCrossings(transients, table: table, existing: [])
+        _ = additionalCrossings(in: flights, table: table, existing: []) { signal, samples in
+            let crossing = TimelineEvent.flight(signal, samples: samples, table: table)
+            if crossing.status == .observed { stable.append(crossing) }
+        }
+        return stable
+    }
+
+    private static func agrees(_ flight: EndingFlight, with crossing: TimelineEvent) -> Bool {
+        flight.from == crossing.side && flight.end - flight.start >= 0.24 &&
+            flight.start + 0.035 <= crossing.time && crossing.time <= flight.end - 0.035
+    }
+
+    private static func bothPlayersActive(_ motion: PlayerMotion) -> Bool {
+        motion.near >= 0.035 && motion.far >= 0.065
+    }
+
+    private static func foregroundOnly(_ clip: Rally, events: [TimelineEvent], stable: [TimelineEvent],
+                                       movement: [PlayerMotion], obstructions: [Double], audio: [Double]) -> Bool {
+        let interval = clip.start...clip.endWithoutReaction
+        let crossings = events.filter { $0.kind == .crossing && $0.status == .observed && interval.contains($0.time) }
+        guard !crossings.isEmpty, Set(crossings.compactMap(\.side)).count == 1,
+              !stable.contains(where: { interval.contains($0.time) }),
+              !crossings.contains(where: { pass in audio.contains { (-0.34...0.14).contains($0 - pass.time) } }),
+              crossings.contains(where: { pass in obstructions.count(where: { abs($0 - pass.time) <= 0.6 }) >= 2 }) else { return false }
+        let motion = localMovement(movement, from: clip.start, to: clip.endWithoutReaction)
+        let nearOnly = motion.count { $0.near >= 0.18 && $0.far < 0.04 }
+        let farOnly = motion.count { $0.far >= 0.18 && $0.near < 0.04 }
+        return motion.count >= 18 && max(nearOnly, farOnly) * 4 >= motion.count
+    }
+
+    private static func recheckedServeLead(_ clip: Rally, limit: Double, tosses: [TimelineEvent], detailed: [TimelineEvent],
+                                           passes: [TimelineEvent], flights: [EndingFlight], movement: [PlayerMotion],
+                                           audio: [Double]) -> Double? {
+        for pass in passes.sorted(by: { $0.time < $1.time }) where pass.time <= clip.start + 1.05 {
+            guard let toss = tosses.filter({ cue in
+                cue.side == pass.side && (0.16...0.85).contains(pass.time - cue.time) &&
+                    limit <= cue.time && cue.time <= clip.start + 0.15 && detailed.contains { high in
+                        high.status == .observed && high.side == cue.side && [.serve, .toss].contains(high.kind) &&
+                            abs(high.time - cue.time) <= 0.19
+                    }
+            }).min(by: { $0.time < $1.time }),
+                  flights.contains(where: { flight in
+                      flight.from == pass.side && toss.time - 0.05 <= flight.start &&
+                          (-0.12...0.37).contains(pass.time - flight.end)
+                  }) || audio.contains(where: { max(toss.time, pass.time - 0.32) <= $0 && $0 <= pass.time + 0.10 }),
+                  localMovement(movement, from: toss.time, to: pass.time + 0.48)
+                    .count(where: bothPlayersActive) >= 3 else { continue }
+            let start = max(limit, toss.time - 0.72)
+            if start <= clip.start - 0.36 { return start }
+        }
+        return nil
+    }
+
     static func scanTimelineEvents(
         _ url: URL, duration: Double, ranges: [AnalysisRange], gameStarts: [Double],
         table: TableLayout, turns: Int, progress: @escaping @Sendable (Double) async -> Void

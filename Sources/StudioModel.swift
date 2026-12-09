@@ -2054,6 +2054,8 @@ final class StudioModel: ObservableObject {
         let useRules = !checkingOpenings && !visualStarts && clipMode == .allRallies && table != nil
         let selectedRanges = analysisRanges
         let cachedScan = currentScan
+        let fixed = protectedRallies
+        let serviceLets = rallies.filter(scoreboard.isServiceLet).map { AnalysisRange(start: $0.start, end: $0.end) }
         if reviewAfterCut != nil {
             operation = "\(MatchVideoReview.title) · 查找回合"
         } else {
@@ -2086,7 +2088,7 @@ final class StudioModel: ObservableObject {
                         } else {
                             let video = try await PointDetector.scanTimelineEvents(source, duration: length, ranges: selectedRanges,
                                 gameStarts: gameStarts, table: layout, turns: turns) { [weak self] fraction in
-                                await self?.setProgress(0.65 + fraction * 0.20)
+                                await self?.setProgress(0.65 + fraction * 0.16)
                             }
                             let fullAudio: RallyDetector.AudioEvidence
                             if openingServes.isEmpty { fullAudio = audio }
@@ -2103,9 +2105,31 @@ final class StudioModel: ObservableObject {
                         }
                     }
                     let servers = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, serving: true, turns: turns) {
-                        [weak self] fraction in await self?.setProgress(0.85 + fraction * 0.15)
+                        [weak self] fraction in await self?.setProgress(0.81 + fraction * (useRules ? 0.10 : 0.19))
                     }
                     for i in candidates.indices { candidates[i].observedServeSide = servers[candidates[i].id] }
+                    if var observed = scan, let layout = table.rotated(turns).layout {
+                        let gameScopes = analysisScopes(duration: length, ranges: selectedRanges, gameStarts: gameStarts)
+                        let reconstruction = RallyReconstruction.evaluate(observed.events, scopes: gameScopes, gap: gap,
+                                                                          decisions: observed.decisions, lets: serviceLets)
+                        var ignored: Set<TimelineEvent.Key> = []
+                        let flights = observed.endingFlights ?? []
+                        let reconciled = reconstruction.reconcile(candidates, scopes: visualRanges, protected: fixed,
+                                                                   flights: flights) { ignored.insert($0) }
+                        let evidence = observed.events.filter { event in
+                            observed.decisions[event.id] != .exclude && !serviceLets.contains {
+                                $0.start <= event.time && event.time < $0.end
+                            }
+                        }
+                        let retained = Set(observed.decisions.compactMap { $0.value == .retain ? $0.key : nil })
+                        candidates = try await PointDetector.recheckRallyCuts(source, cuts: reconciled, scopes: visualRanges,
+                            protected: fixed, evidence: evidence, baselineFlights: flights, retainedEvents: retained,
+                            table: layout, turns: turns) { [weak self] fraction in
+                            await self?.setProgress(0.91 + fraction * 0.09)
+                        }
+                        observed.isolatedImpacts = ignored.isEmpty ? nil : ignored
+                        scan = observed
+                    }
                 } else {
                     candidates = audio.rallies
                 }
@@ -2178,18 +2202,9 @@ final class StudioModel: ObservableObject {
         }
         let previousIDs = Set(rallies.map(\.id))
         let kept = protectedRallies
-        var candidates = candidates
-        if var scan {
-            scan.isolatedImpacts = nil
+        if let scan {
             timelineEventScan = scan
             rebuildEvents()
-            var ignored: Set<TimelineEvent.Key> = []
-            candidates = reconstruction.reconcile(candidates, scopes: detectionRanges(leadIn: 0.65), protected: kept,
-                                                  flights: scan.endingFlights ?? []) { ignored.insert($0) }
-            if !ignored.isEmpty {
-                timelineEventScan?.isolatedImpacts = ignored
-                rebuildEvents()
-            }
         }
         let keptIDs = Set(kept.map(\.id))
         var unmatched = rallies.filter { !keptIDs.contains($0.id) }
