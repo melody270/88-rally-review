@@ -135,6 +135,7 @@ private struct StudioView: View {
     @ObservedObject var model: StudioModel
     @Binding var importer: Bool
     @State private var confirmReanalysis = false
+    @State private var confirmFullHighlightIndex = false
     @State private var quickOnReanalysis = true
     @State private var dropTargeted = false
     @State private var showingCalibration = false
@@ -239,7 +240,7 @@ private struct StudioView: View {
         .background(StudioKeyboard { key in
             guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingMatchReview, !showingClipSettings, !showingDetectionSettings, !importer,
                   framingRally == nil, model.clipExportDraft == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
-                  projectRename == nil, montageRequest == nil, !confirmReanalysis, model.errorMessage == nil,
+                  projectRename == nil, montageRequest == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
                   model.pendingScoreExport == nil, model.operation == nil else { return false }
             if key == 49, model.playbackReady, model.page != .importVideo {
                 model.togglePlayback()
@@ -380,6 +381,14 @@ private struct StudioView: View {
         } message: {
             Text("会保留手动调整的片段，也会跳过你已经删掉的误识别片段。")
         }
+        .confirmationDialog("预扫原片全长？", isPresented: $confirmFullHighlightIndex, titleVisibility: .visible) {
+            Button("开始预扫全片") { model.prepareFullHighlightIndex() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(model.analysisRanges.isEmpty
+                 ? "将扫描 \(formatTime(model.duration)) 的原片，供以后复用。"
+                 : "当前选段 \(formatTime(model.analysisDuration))。这项操作将扫描原片全长 \(formatTime(model.duration))，供以后复用。")
+        }
         .onChange(of: model.calibrationRequest) { _, request in
             if request != nil { showingCalibration = true }
         }
@@ -471,6 +480,10 @@ private struct StudioView: View {
                 }
                 Button("发接发对比…") { openServeStudy() }
                     .disabled(model.rallies.isEmpty)
+                if model.showingEditor && model.clipMode == .highlights {
+                    Button("预扫原片全长…") { confirmFullHighlightIndex = true }
+                        .disabled(model.rangeStart != nil)
+                }
                 if model.page != .importVideo {
                     Button("恢复默认布局") { resetWorkspaceLayout() }
                 }
@@ -491,9 +504,10 @@ private struct StudioView: View {
                             }
                         }
                         Divider()
-                        Button("预扫整段录像…") { model.prepareHighlightIndex() }
                         Button("沿用同录像的球台") { model.reuseHighlightCalibration() }
-                    } label: { Label("快速找精彩", systemImage: "star") }
+                    } label: {
+                        Label(model.analysisRanges.isEmpty ? "快速找精彩" : "选段找精彩", systemImage: "star")
+                    }
                     .fixedSize()
                     .disabled(model.operation != nil || model.rangeStart != nil)
                 } else {
@@ -804,7 +818,7 @@ private struct StudioView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay {
                 if let operation = model.operation, showsLoadingCard(operation) {
-                    RallyLoadingView(title: operation, progress: model.progress)
+                    RallyLoadingView(title: operation, subtitle: highlightScanScope(for: operation), progress: model.progress)
                 }
             }
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(line).allowsHitTesting(false) }
@@ -2844,7 +2858,18 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation.hasPrefix(MatchVideoReview.title) || operation == StudioModel.timelineEventOperation || operation == "导出 GIF" || operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == "快速筛选精彩片段" || operation == "预扫整段录像"
+        operation.hasPrefix(MatchVideoReview.title) || operation == StudioModel.timelineEventOperation || operation == "导出 GIF" || operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == StudioModel.highlightSearchOperation || operation == StudioModel.fullHighlightIndexOperation
+    }
+
+    private func highlightScanScope(for operation: String) -> String? {
+        switch operation {
+        case StudioModel.highlightSearchOperation:
+            return model.analysisRanges.isEmpty ? "全片 · \(formatTime(model.duration))" : "已选片段 · \(formatTime(model.analysisDuration))"
+        case StudioModel.fullHighlightIndexOperation:
+            return formatTime(model.duration)
+        default:
+            return nil
+        }
     }
 
     private var footer: some View {
@@ -3445,6 +3470,7 @@ private struct RallyTableFrame: View {
 
 private struct RallyLoadingView: View {
     let title: String
+    let subtitle: String?
     let progress: Double
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -3456,7 +3482,10 @@ private struct RallyLoadingView: View {
             }
             .frame(width: 182, height: 84)
             .accessibilityHidden(true)
-            Text(title).font(.headline)
+            VStack(spacing: 4) {
+                Text(title).font(.headline)
+                if let subtitle { Text(subtitle).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+            }
             ProgressView(value: progress).frame(width: 182)
             Text("\(Int(progress * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
@@ -6652,7 +6681,7 @@ private struct TableCalibrationSheet: View {
         case .scorePoints: "开始判分"
         case .reviewRallies: "生成复盘建议"
         case .reviewCoverage: "开始补查本局"
-        case .indexHighlights: "预扫整段录像"
+        case .indexFullHighlights: "预扫原片全长"
         case .matchReview: "开始\(MatchVideoReview.title)"
         case .timelineEvents: "标记关键事件"
         }

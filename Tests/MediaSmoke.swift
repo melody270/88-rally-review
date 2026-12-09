@@ -5,12 +5,14 @@ import Foundation
 struct MediaSmoke {
     static func main() async throws {
         if CommandLine.arguments.dropFirst().elementsEqual(["--timeline-events"]) {
+            try checkHighlightMotionScope()
             try checkTimelineEvents()
             try checkReconstruction()
             print("Timeline event checks passed")
             return
         }
         try checkObliqueTable()
+        try checkHighlightMotionScope()
         try checkTimelineEvents()
         try checkReconstruction()
         for format in [MatchFormat.bestOfThree, .bestOfFive, .bestOfSeven] {
@@ -484,6 +486,27 @@ struct MediaSmoke {
         var decisions: [E.Key] = []
         _ = result.reconcile([audio], scopes: [scope], protected: [audio]) { decisions.append($0) }
         try check(decisions.isEmpty, "do not suppress a protected point")
+    }
+
+    static func checkHighlightMotionScope() throws {
+        let duration = 13_042.047
+        let scope = AnalysisRange(start: 6_132.853, end: 6_919.505)
+        let first = PointDetector.highlightMotionBlock(at: scope.start, in: scope, duration: duration)
+        let last = PointDetector.highlightMotionBlock(at: 6_912, in: scope, duration: duration)
+        try check(first.read.start == scope.start && last.read.end == scope.end && last.end == scope.end,
+                  "limit a short selection inside a long source to its requested endpoints")
+        try check(first.cacheName != first.fullCacheName && last.cacheName != last.fullCacheName,
+                  "partial results cannot overwrite a reusable full block")
+        let interior = PointDetector.highlightMotionBlock(at: 6_240, in: scope, duration: duration)
+        try check(interior.cacheName == interior.fullCacheName && interior.cacheName == "130.json",
+                  "preserve cached full blocks entirely enclosed by the selection")
+
+        let left = AnalysisRange(start: 10, end: 14)
+        let right = AnalysisRange(start: 19, end: 24)
+        let a = PointDetector.highlightMotionBlock(at: left.start, in: left, duration: duration)
+        let b = PointDetector.highlightMotionBlock(at: right.start, in: right, duration: duration)
+        try check(a.read == left && b.read == right && a.fullCacheName == b.fullCacheName && a.cacheName != b.cacheName,
+                  "disjoint selections inside one video block must not read or cache the gap between them")
     }
 
     static func checkReconstruction() throws {

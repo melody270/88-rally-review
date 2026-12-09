@@ -529,10 +529,30 @@ enum PointDetector {
                                      inspectedDuration: inspected, reusedBlocks: blocks.reused)
     }
 
-    static func prepareHighlightIndex(_ url: URL, table: TableCorners, turns: Int, cache: URL,
-                                      progress: @escaping @Sendable (Double) async -> Void) async throws -> HighlightScanCount {
+    static func prepareFullHighlightIndex(_ url: URL, table: TableCorners, turns: Int, cache: URL,
+                                          progress: @escaping @Sendable (Double) async -> Void) async throws -> HighlightScanCount {
         try await highlightMotion(url, ranges: [], table: table, turns: turns, cache: cache,
                                   collectWindows: false, progress: progress).1
+    }
+
+    struct HighlightMotionBlock {
+        let end: Double
+        let read: AnalysisRange
+        let cacheName: String
+        let fullCacheName: String
+    }
+
+    static func highlightMotionBlock(at start: Double, in scope: AnalysisRange, duration: Double) -> HighlightMotionBlock {
+        let blockDuration = 48.0
+        let number = Int(start / blockDuration)
+        let blockStart = Double(number) * blockDuration
+        let blockEnd = blockStart + blockDuration
+        let full = AnalysisRange(start: max(0, blockStart - 7), end: min(duration, blockEnd + 7))
+        let read = AnalysisRange(start: max(scope.start, full.start), end: min(scope.end, full.end))
+        let fullName = "\(number).json"
+        // A partial scan can reuse a full block, but must never replace one in the shared cache.
+        let name = read == full ? fullName : "\(number)-\(read.start.bitPattern)-\(read.end.bitPattern).json"
+        return HighlightMotionBlock(end: min(scope.end, blockEnd), read: read, cacheName: name, fullCacheName: fullName)
     }
 
     private static func highlightMotion(_ url: URL, ranges: [AnalysisRange], table: TableCorners, turns: Int,
@@ -564,8 +584,6 @@ enum PointDetector {
             })
         }
         let total = scopes.reduce(0) { $0 + $1.duration }
-        let blockDuration = 48.0
-        var cachedBlock: (number: Int, samples: [PlayerMotion])?
         var candidates: [(range: AnalysisRange, strength: Double)] = []
         var scanned = 0.0
         var counts = HighlightScanCount()
@@ -573,21 +591,22 @@ enum PointDetector {
             var start = scope.start
             while start < scope.end {
                 try Task.checkCancellation()
-                let number = Int(start / blockDuration)
-                let blockStart = Double(number) * blockDuration
-                let blockEnd = blockStart + blockDuration
-                let end = min(scope.end, blockEnd)
+                let block = highlightMotionBlock(at: start, in: scope, duration: duration)
+                let file = folder?.appending(path: block.cacheName)
+                let stored = folder.flatMap { folder in
+                    let cacheNames = block.cacheName == block.fullCacheName ? [block.cacheName] : [block.fullCacheName, block.cacheName]
+                    return cacheNames.lazy.compactMap { name -> [PlayerMotion]? in
+                        guard let data = try? Data(contentsOf: folder.appending(path: name)) else { return nil }
+                        return try? JSONDecoder().decode([PlayerMotion].self, from: data)
+                    }.first
+                }
                 let samples: [PlayerMotion]
-                let file = folder?.appending(path: "\(number).json")
-                if let cachedBlock, cachedBlock.number == number {
-                    samples = cachedBlock.samples
-                } else if let file, let data = try? Data(contentsOf: file),
-                          let saved = try? JSONDecoder().decode([PlayerMotion].self, from: data) {
-                    samples = saved
+                if let stored {
+                    samples = stored
                     counts.reused += 1
                 } else {
-                    samples = try readVideo(asset, track: track, start: max(0, blockStart - 7),
-                                            end: min(duration, blockEnd + 7), search: layout.searchBounds,
+                    samples = try readVideo(asset, track: track, start: block.read.start,
+                                            end: block.read.end, search: layout.searchBounds,
                                             transform: transform, exchangePlayers: regions, trackBall: false,
                                             motionInterval: 1.0 / 6, sampleSize: 240).exchangeMotion
                     if let file {
@@ -597,14 +616,13 @@ enum PointDetector {
                         } catch where collectWindows { }
                     }
                 }
-                cachedBlock = (number, samples)
                 if collectWindows {
                     let local = samples.filter { scope.start <= $0.time && $0.time < scope.end }
-                    candidates += highlightWindows(in: local, within: scope, start: start, end: end)
+                    candidates += highlightWindows(in: local, within: scope, start: start, end: block.end)
                 }
-                scanned += end - start
+                scanned += block.end - start
                 await progress(scanned / max(0.001, total))
-                start = end
+                start = block.end
             }
         }
         return (candidates, counts)

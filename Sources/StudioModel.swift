@@ -117,7 +117,7 @@ struct TechniqueMontageCandidate: Identifiable {
 }
 
 enum CalibrationAction {
-    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies, reviewCoverage, indexHighlights, matchReview, timelineEvents
+    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies, reviewCoverage, indexFullHighlights, matchReview, timelineEvents
 }
 
 enum StudioPage: Int, CaseIterable, Codable {
@@ -172,6 +172,8 @@ struct PointReasonProposal: Identifiable {
 @MainActor
 final class StudioModel: ObservableObject {
     static let timelineEventOperation = "扫描关键事件"
+    static let highlightSearchOperation = "正在找精彩球"
+    static let fullHighlightIndexOperation = "预扫原片全长"
 
     private struct TimelineEventScan: Codable, Sendable {
         // Missing in older projects. Keep their timeline inspectable until the next analysis.
@@ -1946,7 +1948,7 @@ final class StudioModel: ObservableObject {
         let turns = scoreboard.turns
         let sensitivity = sensitivity
         let cache = highlightCache
-        operation = "快速筛选精彩片段"
+        operation = Self.highlightSearchOperation
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
@@ -1982,26 +1984,27 @@ final class StudioModel: ObservableObject {
         status = "这段原片没有可沿用的同方向球台标记。"
     }
 
-    func prepareHighlightIndex() {
-        guard showingEditor, source != nil, operation == nil else { return }
-        if let scoringTable { prepareHighlightIndex(table: scoringTable) }
+    func prepareFullHighlightIndex() {
+        guard showingEditor, source != nil, operation == nil, rangeStart == nil else { return }
+        if let scoringTable { prepareFullHighlightIndex(table: scoringTable) }
         else {
             pausePlayback()
-            calibrationAction = .indexHighlights
+            calibrationAction = .indexFullHighlights
             calibrationRequest = UUID()
         }
     }
 
-    private func prepareHighlightIndex(table: TableCorners) {
+    private func prepareFullHighlightIndex(table: TableCorners) {
         guard let source, operation == nil else { return }
         pausePlayback()
         let turns = scoreboard.turns
         let cache = highlightCache
-        operation = "预扫整段录像"
+        operation = Self.fullHighlightIndexOperation
         progress = 0
+        status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let count = try await PointDetector.prepareHighlightIndex(source, table: table, turns: turns, cache: cache) {
+                let count = try await PointDetector.prepareFullHighlightIndex(source, table: table, turns: turns, cache: cache) {
                     [weak self] fraction in await self?.setProgress(fraction)
                 }
                 try Task.checkCancellation()
@@ -2816,9 +2819,9 @@ final class StudioModel: ObservableObject {
         case .reviewCoverage:
             scoringTable = table
             if let game = selectedGames.first(where: { $0.id == coverageGame }) { scanCoverage(table: table, game: game) }
-        case .indexHighlights:
+        case .indexFullHighlights:
             scoringTable = table
-            prepareHighlightIndex(table: table)
+            prepareFullHighlightIndex(table: table)
         case .matchReview:
             scoringTable = table
             runMatchReview(table: table)
