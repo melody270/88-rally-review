@@ -151,6 +151,7 @@ private struct StudioView: View {
     @State private var showingSteps = false
     @State private var showingBoardSettings = false
     @State private var previousTool: EditorPane = .rallies
+    @State private var timelineSelection: AnalysisRange?
     @State private var showingClipSettings = false
     @AppStorage("showRallyTechniqueColumn") private var showRallyTechniqueColumn = false
     @AppStorage("workspaceSidebarWidth") private var sidebarWidth = 0.0
@@ -203,7 +204,7 @@ private struct StudioView: View {
         let format: CroppedClipFormat
     }
 
-    var body: some View {
+    private var workspaceContent: some View {
         VStack(spacing: 0) {
             toolbar
             Divider().overlay(line)
@@ -236,6 +237,14 @@ private struct StudioView: View {
             Divider().overlay(line)
             footer
         }
+        .onChange(of: model.analysisRanges) { timelineSelection = nil }
+        .onChange(of: model.editorPane) {
+            if model.editorPane == .scope { timelineSelection = nil }
+        }
+    }
+
+    var body: some View {
+        workspaceContent
         .background(canvas)
         .background(StudioKeyboard { key in
             guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingMatchReview, !showingClipSettings, !showingDetectionSettings, !importer,
@@ -244,6 +253,10 @@ private struct StudioView: View {
                   model.pendingScoreExport == nil, model.operation == nil else { return false }
             if key == 49, model.playbackReady, model.page != .importVideo {
                 model.togglePlayback()
+                return true
+            }
+            if (key == 51 || key == 117), timelineSelection != nil {
+                timelineSelection = nil
                 return true
             }
             if (key == 51 || key == 117), !showingSequence, coverageReview == nil, model.showingEditor, model.editorPane != .scope, model.selection != nil {
@@ -286,8 +299,16 @@ private struct StudioView: View {
                 model.select(clip)
             }, close: { showingMatchReview = false })
         }
-        .onChange(of: model.currentProjectHistoryID) { resetCoverageReview() }
-        .onChange(of: model.page) { if !model.showingEditor { resetCoverageReview() } }
+        .onChange(of: model.currentProjectHistoryID) {
+            timelineSelection = nil
+            resetCoverageReview()
+        }
+        .onChange(of: model.page) {
+            if !model.showingEditor {
+                timelineSelection = nil
+                resetCoverageReview()
+            }
+        }
         .fileImporter(isPresented: $importer, allowedContentTypes: [.movie]) { result in
             switch result {
             case .success(let url): model.requestImport(url)
@@ -865,18 +886,14 @@ private struct StudioView: View {
                     }
                     Text(formatTime(model.navigationDuration))
                         .monospacedDigit().foregroundStyle(.secondary)
-                    if model.showingEditor {
-                        if model.selection == nil && model.gapForMissingRally != nil {
-                            Button { model.insertMissingRally() } label: {
-                                Label("两球间补漏球", systemImage: "plus")
-                            }
-                            .help("用两球之间的空档添加一个待核对片段")
-                        } else {
-                            Button { model.addManual() } label: {
-                                Label("添加片段", systemImage: "plus")
-                            }
-                            .disabled(model.operation != nil)
+                    if model.showingEditor && model.editorPane != .scope && timelineSelection == nil {
+                        Button {
+                            if model.addManual() { selectedRallyFilter = .highlight(.all) }
+                        } label: {
+                            Label("从播放点加回合", systemImage: "plus")
                         }
+                        .disabled(model.operation != nil)
+                        .help("以播放线为入点，添加最长 6 秒的回合")
                     }
                 }
             }
@@ -893,7 +910,9 @@ private struct StudioView: View {
             }
         } else if model.showingEditor {
             resizableTrack($editTrackHeight, initial: 84, minimum: 66, availableHeight: availableHeight) { height in
-                RallyEditTimeline(model: model, trackHeight: height).id(model.source)
+                RallyEditTimeline(model: model, trackHeight: height, selectedRange: $timelineSelection) {
+                    selectedRallyFilter = .highlight(.all)
+                }.id(model.source)
             }
         } else if model.page == .markGames {
             resizableTrack($gameTrackHeight, initial: 32, minimum: 24, availableHeight: availableHeight) { height in
@@ -5305,6 +5324,8 @@ private struct CropGuide: View {
 private struct RallyEditTimeline: View {
     @ObservedObject var model: StudioModel
     let trackHeight: CGFloat
+    @Binding var selectedRange: AnalysisRange?
+    let revealAddedRally: () -> Void
     @State private var pinchStart: Double?
     @State private var activeScore: ScoreMarker.ID?
     @State private var drag: EditDrag?
@@ -5340,6 +5361,7 @@ private struct RallyEditTimeline: View {
 
     private enum EditDrag {
         case playhead
+        case range
         case trim(UUID, AnalysisRange)
         case score(ScoreMarker.ID, Double)
     }
@@ -5370,7 +5392,10 @@ private struct RallyEditTimeline: View {
             margin + usable * min(1, max(0, (time - range.start) / max(0.001,range.duration)))
         }
         func time(at x: CGFloat) -> Double {
-            sourceAt(range.start + range.duration * min(1, max(0, (x - margin) / usable)))
+            sourceAt(timeOffset(at: x))
+        }
+        func timeOffset(at x: CGFloat) -> Double {
+            range.start + range.duration * min(1, max(0, (x - margin) / usable))
         }
         func offset(_ translation: CGFloat) -> Double { range.duration * translation / usable }
     }
@@ -5476,7 +5501,22 @@ private struct RallyEditTimeline: View {
                 .help("在竖线所在时间记分")
             }
             HStack(spacing: 6) {
-                if hasEventTrack, activeEvent != nil || focusedMarker == nil {
+                if let selectedRange {
+                    let selectedTime = preciseTime(model.navigationOffset(at: selectedRange.start), digits: 2) + " – " +
+                        preciseTime(model.navigationOffset(at: selectedRange.end), digits: 2)
+                    Text(selectedTime)
+                        .fontWeight(.semibold).monospacedDigit().lineLimit(1)
+                        .accessibilityLabel("所选时间段 · " + selectedTime)
+                        .foregroundStyle(accent)
+                    Spacer(minLength: 0)
+                    Button { model.previewTimelineRange(selectedRange) } label: {
+                        Label("预览", systemImage: "play.fill")
+                    }
+                    Button("添加为回合") { addSelection(selectedRange) }.buttonStyle(.borderedProminent)
+                    Menu("导出") { exportButtons(for: selectedRange) }
+                    Button { self.selectedRange = nil } label: { Image(systemName: "xmark") }
+                        .accessibilityLabel("清除时间段")
+                } else if hasEventTrack, activeEvent != nil || focusedMarker == nil {
                     eventNavigation(events)
                 } else if let marker = focusedMarker {
                     Text(marker.label + " · " + preciseTime(model.navigationOffset(at:displayTime(marker))))
@@ -5489,7 +5529,7 @@ private struct RallyEditTimeline: View {
                     Button("移到播放点") { adjust(marker, to: model.position) }
                         .help("在当前播放位置显示这一分")
                 } else {
-                    Text("拖动两端调整回合，拖动菱形调整比分显示时间。")
+                    Text("拖刻度或回合空白框选，右键可导出。")
                         .foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
                 }
@@ -5565,7 +5605,7 @@ private struct RallyEditTimeline: View {
         let next = index.flatMap { $0 + 1 < local.count ? local[$0 + 1] : nil }
             ?? (index == nil ? local.first { $0.time >= model.position } : nil)
         return Group {
-            Text(activeEvent.map(eventDescription) ?? (local.isEmpty ? "本局没有此类候选事件" : "点击事件标记跳到对应画面"))
+            Text(activeEvent.map(eventDescription) ?? "拖刻度框选 · 点击标记看事件")
                 .foregroundStyle(activeEvent == nil ? .secondary : .primary).monospacedDigit().lineLimit(1)
             if let activeEvent {
                 Button("判断依据") { showingEvidence = true }
@@ -5613,6 +5653,7 @@ private struct RallyEditTimeline: View {
     }
 
     private func focus(_ event: TimelineEvent) {
+        selectedRange = nil
         activeScore = nil
         activeEvent = event
         model.seek(to: event.time)
@@ -5630,7 +5671,7 @@ private struct RallyEditTimeline: View {
                 Menu {
                     ForEach(Array(games.enumerated()), id: \.element.id) { index, game in
                         let name = "第\(index + 1)局"
-                        Button { model.showReviewGame(game.id) } label: {
+                        Button { selectedRange = nil; model.showReviewGame(game.id) } label: {
                             if game.id == model.reviewGame.id {
                                 Label(name, systemImage: "checkmark")
                             } else {
@@ -5689,17 +5730,21 @@ private struct RallyEditTimeline: View {
             RoundedRectangle(cornerRadius: 6).fill(canvas)
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("rallyTimeline"))
-                    .onChanged { value in
-                        drag = .playhead
-                        activeEvent = nil
-                        model.scrubTimeline(to: rail.time(at: value.location.x))
-                    }
-                    .onEnded { value in
-                        model.scrubTimeline(to: rail.time(at: value.location.x))
-                        drag = nil
-                    })
+                    .onChanged { updateRailDrag($0, rail: rail) }
+                    .onEnded { finishRailDrag($0, rail: rail) })
+                .contextMenu { timelineMenu() }
+                .help("拖刻度或回合空白框选时间段")
                 .accessibilityHidden(true)
             ruler(rail)
+            if let selectedRange, rail.sourceOffset(selectedRange.end) > rail.range.start,
+               rail.sourceOffset(selectedRange.start) < rail.range.end {
+                let left = rail.x(selectedRange.start), right = rail.x(selectedRange.end)
+                Rectangle().fill(gold.opacity(0.27))
+                    .overlay { Rectangle().strokeBorder(amberInk.opacity(0.75), lineWidth: 1) }
+                    .frame(width: max(2, right - left), height: rail.height)
+                    .position(x: (left + right) / 2, y: rail.height / 2)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
             ForEach(model.scoreboard.gameStarts.filter(rail.contains), id: \.self) { time in
                 Rectangle().fill(accent.opacity(0.30))
                     .frame(width: 1, height: rail.height - rail.rulerHeight)
@@ -5732,6 +5777,74 @@ private struct RallyEditTimeline: View {
             }
         }
         .coordinateSpace(name: "rallyTimeline")
+    }
+
+    private func updateRailDrag(_ value: DragGesture.Value, rail: Rail) {
+        guard model.operation == nil else { return }
+        activeEvent = nil
+        activeScore = nil
+        if value.startLocation.y < rail.laneDivider {
+            if abs(value.translation.width) < 4 {
+                if case .range = drag { selectedRange = nil }
+                return
+            }
+            drag = .range
+            selectedRange = model.timelineRange(from: rail.timeOffset(at: value.startLocation.x), to: rail.timeOffset(at: value.location.x))
+            if let selectedRange { model.seek(to: value.translation.width < 0 ? selectedRange.start : selectedRange.end) }
+        } else {
+            drag = .playhead
+            selectedRange = nil
+            model.scrubTimeline(to: rail.time(at: value.location.x))
+        }
+    }
+
+    private func finishRailDrag(_ value: DragGesture.Value, rail: Rail) {
+        defer { drag = nil }
+        guard model.operation == nil else { return }
+        if value.startLocation.y < rail.laneDivider, abs(value.translation.width) >= 4 {
+            updateRailDrag(value, rail: rail)
+        } else {
+            selectedRange = nil
+            model.scrubTimeline(to: rail.time(at: value.location.x))
+        }
+    }
+
+    private func addSelection(_ range: AnalysisRange) {
+        if model.addManual(in: range) {
+            selectedRange = nil
+            revealAddedRally()
+        }
+    }
+
+    @ViewBuilder private func timelineMenu(clip: Rally? = nil) -> some View {
+        if let selectedRange {
+            Button("添加为回合") { addSelection(selectedRange) }
+            Button("预览所选时间段") { model.previewTimelineRange(selectedRange) }
+            Divider()
+            exportButtons(for: selectedRange)
+            Divider()
+            Button("清除时间段") { self.selectedRange = nil }
+        } else if let clip {
+            Button("导出 GIF…") {
+                if let draft = model.rallyClipDraft(for: clip) { model.saveCroppedClip(draft, as: .gif) }
+            }
+            Button("导出 MP4…") {
+                if let draft = model.rallyClipDraft(for: clip) { model.saveCroppedClip(draft, as: .mp4) }
+            }
+            Button("裁剪画面再导出…") { model.cropClip(from: clip) }
+        } else {
+            Button("从播放点加回合") { if model.addManual() { revealAddedRally() } }
+        }
+    }
+
+    @ViewBuilder private func exportButtons(for range: AnalysisRange) -> some View {
+        Button("导出 GIF…") {
+            if let draft = model.timelineClipDraft(for: range) { model.saveCroppedClip(draft, as: .gif) }
+        }
+        Button("导出 MP4…") {
+            if let draft = model.timelineClipDraft(for: range) { model.saveCroppedClip(draft, as: .mp4) }
+        }
+        Button("裁剪画面再导出…") { model.cropTimelineClip(range) }
     }
 
     private func ruler(_ rail: Rail) -> some View {
@@ -5852,6 +5965,7 @@ private struct RallyEditTimeline: View {
         let marks = clip.markDescription
         return ZStack(alignment: .topLeading) {
             Button {
+                selectedRange = nil
                 model.select(clip)
             } label: {
                 RoundedRectangle(cornerRadius: 3)
@@ -5883,6 +5997,7 @@ private struct RallyEditTimeline: View {
             }
             .buttonStyle(.plain)
             .frame(width: max(4, endX - startX), height: min(34, rail.laneHeight - 8))
+            .contextMenu { timelineMenu(clip: clip) }
             .position(x: (startX + endX) / 2, y: rail.rallyY)
             .accessibilityLabel("回合 \(preciseTime(model.navigationOffset(at:bounds.start))) 至 \(preciseTime(model.navigationOffset(at:bounds.end)))，\(step.title(for: clip, noServe: noServe))")
             .accessibilityHint(marks)
@@ -5977,6 +6092,7 @@ private struct RallyEditTimeline: View {
     }
 
     private func focus(_ marker: ScoreMarker, at time: Double) {
+        selectedRange = nil
         activeEvent = nil
         if case let .rally(id) = marker.id, let clip = model.rallies.first(where: { $0.id == id }) {
             model.select(clip, at: time)

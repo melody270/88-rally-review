@@ -2543,13 +2543,51 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    func addManual() {
-        guard showingEditor, source != nil, operation == nil else { return }
+    @discardableResult
+    func addManual() -> Bool {
+        guard showingEditor, source != nil, operation == nil else { return false }
         let game = scoreboard.games.last { $0.start <= position } ?? scoreboard.games[0]
-        let span = gameRange(game)
-        let start = min(position, max(span.start, span.end - min(1, span.duration)))
-        insertManual(in: AnalysisRange(start: start, end: min(span.end, start + 6)))
-        status = "已添加手动片段。拖动两个把手调整入点和出点。"
+        guard let span = selectedSpans(for: game).first(where: { $0.start <= position && position < $0.end }),
+              addManual(in: AnalysisRange(start: position, end: min(span.end, position + 6))) else {
+            status = "播放点后需要留出一点时间。可以往前移，或拖动时间轴选段。"
+            return false
+        }
+        return true
+    }
+
+    func timelineRange(from anchor: Double, to edge: Double) -> AnalysisRange? {
+        guard anchor.isFinite, edge.isFinite, anchor != edge else { return nil }
+        let backwards = edge < anchor
+        let start = sourceTime(atOffset: min(navigationDuration, max(0, anchor)), preferPreviousEnd: backwards)
+        let finish = sourceTime(atOffset: min(navigationDuration, max(0, edge)), preferPreviousEnd: !backwards)
+        let spans = usesSelectionClock ? analysisRanges : [AnalysisRange(start: 0, end: duration)]
+        // A drag stops at the edge of the source span where it began. On the
+        // selected-footage clock, another span can be adjacent despite a cut in the source.
+        guard let span = spans.first(where: {
+            backwards ? $0.start < start && start <= $0.end : $0.start <= start && start < $0.end
+        }) else { return nil }
+        let range = AnalysisRange(start: max(span.start, min(start, finish)), end: min(span.end, max(start, finish)))
+        return range.duration >= Rally.minimumLength ? range : nil
+    }
+
+    private func canUseTimelineRange(_ range: AnalysisRange) -> Bool {
+        showingEditor && editorPane != .scope && source != nil && operation == nil &&
+            range.start.isFinite && range.end.isFinite && range.start >= 0 && range.end <= duration &&
+            range.duration >= Rally.minimumLength &&
+            (analysisRanges.isEmpty || analysisRanges.contains { $0.start <= range.start && range.end <= $0.end })
+    }
+
+    @discardableResult
+    func addManual(in range: AnalysisRange) -> Bool {
+        guard canUseTimelineRange(range) else { return false }
+        insertManual(in: range)
+        status = "已添加回合，播放线已定位到入点。"
+        return true
+    }
+
+    func previewTimelineRange(_ range: AnalysisRange) {
+        guard canUseTimelineRange(range) else { return }
+        playPreview(from: range.start, to: range.end)
     }
 
     var gapForMissingRally: AnalysisRange? {
@@ -3880,17 +3918,34 @@ final class StudioModel: ObservableObject {
     }
 
     func cropClip(from rally: Rally) {
-        guard canCropClip(rally), let source else { return }
+        guard let draft = rallyClipDraft(for: rally) else { return }
         pausePlayback()
-        let framing = crop.framed(rally.framing, preserving: leveledSourceScore)
-        clipExportDraft = ClipCropDraft(id: rally.id, source: source, turns: scoreboard.turns,
-                                       range: AnalysisRange(start: rally.start, end: rally.end), crop: framing,
-                                       leveling: scoreboard.leveling)
+        clipExportDraft = draft
+    }
+
+    func rallyClipDraft(for rally: Rally) -> ClipCropDraft? {
+        guard canCropClip(rally), let source else { return nil }
+        return ClipCropDraft(id: rally.id, source: source, turns: scoreboard.turns,
+                             range: AnalysisRange(start: rally.start, end: rally.end),
+                             crop: crop.framed(rally.framing, preserving: leveledSourceScore), leveling: scoreboard.leveling)
+    }
+
+    func timelineClipDraft(for range: AnalysisRange) -> ClipCropDraft? {
+        guard canUseTimelineRange(range), let source else { return nil }
+        return ClipCropDraft(id: UUID(), source: source, turns: scoreboard.turns, range: range,
+                             crop: crop.preservingScore(leveledSourceScore), leveling: scoreboard.leveling)
+    }
+
+    func cropTimelineClip(_ range: AnalysisRange) {
+        guard let draft = timelineClipDraft(for: range), clipExportDraft == nil else { return }
+        pausePlayback()
+        clipExportDraft = draft
     }
 
     func saveCroppedClip(_ clip: ClipCropDraft, as format: CroppedClipFormat) {
         guard source == clip.source, operation == nil, clip.range.duration > 0,
               FrameCrop.valid(clip.crop.rect) else { return }
+        pausePlayback()
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format == .gif ? .gif : .mpeg4Movie]
         panel.nameFieldStringValue = clip.source.deletingPathExtension().lastPathComponent + "-片段." + format.rawValue.lowercased()
