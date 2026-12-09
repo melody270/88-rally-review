@@ -39,6 +39,7 @@ struct RallyExplanation: Codable, Equatable, Sendable {
     var originalAudioEnd: Double?
     var nextService: Double?
     var serviceStartRepair: ServiceStartRepair?
+    var trajectoryGaps: [AnalysisRange]?
 }
 
 extension TimelineEvent {
@@ -112,9 +113,15 @@ extension TimelineEvent {
 struct RallyReconstruction: Sendable {
     typealias Event = TimelineEvent
     enum Decision: String, Codable, Sendable { case retain, exclude }
+    struct BallTransfer: Sendable {
+        let crossing: Event.Key
+        let exit: Double
+        let nextExchange: Double
+    }
     var events: [Event] = []
     var proposals: [Rally] = []
     var rejectedSequences: [RallyExplanation] = []
+    private(set) var ballTransfers: [BallTransfer] = []
 
     static func evaluate(_ raw: [Event], scopes: [AnalysisRange], gap: Double,
                          decisions: [Event.Key: Decision] = [:], lets: [AnalysisRange] = [],
@@ -373,10 +380,18 @@ struct RallyReconstruction: Sendable {
             }
         }
         events += observations + inferred
-        var machine = RallyMachine(scope: scope, gap: gap, observations: observations)
+        let retained = Set(decisions.compactMap { $0.value == .retain ? $0.key : nil })
+        var machine = RallyMachine(scope: scope, gap: gap, observations: observations, retained: retained)
         for event in trusted { machine.observe(event, missingReturn: bridgedPasses.contains(event.id), doubleEvidence: doubleEvidence[event.id]) }
         machine.finish(reason: "到达选段或分局边界")
         rejectedSequences += machine.rejected
+        ballTransfers += machine.ballTransfers
+        for transfer in machine.ballTransfers {
+            if let index = events.lastIndex(where: { $0.id == transfer.crossing }) {
+                let note = "这次过网后的球路一直朝同一侧，缺少发球或回击证据。随后接球侧另起交手，本段按疑似递球处理。"
+                events[index].reason = events[index].observationReason + " " + note
+            }
+        }
         for clip in machine.clips {
             guard let summary = clip.reconstruction else { continue }
             let evidence = trusted.filter { summary.first <= $0.time && $0.time <= summary.last &&
@@ -402,6 +417,7 @@ private struct RallyMachine {
     let gap: Double
     private(set) var clips: [Rally] = []
     private(set) var rejected: [RallyExplanation] = []
+    private(set) var ballTransfers: [RallyReconstruction.BallTransfer] = []
     private var phase = Phase.idle
     private var activity: Double?
     private var lastPause: Double?
@@ -409,14 +425,17 @@ private struct RallyMachine {
     private var steps: [RallyDecision] = []
     private var terminal: TimelineEvent?
     private var extended = false
+    private var trajectoryGaps: [AnalysisRange] = []
     private var secondBounce = false
     private var missingReturnEvidence: [TimelineEvent.Key] = []
 
     private let observations: [TimelineEvent]
-    init(scope: AnalysisRange, gap: Double, observations: [TimelineEvent]) {
+    private let retained: Set<TimelineEvent.Key>
+    init(scope: AnalysisRange, gap: Double, observations: [TimelineEvent], retained: Set<TimelineEvent.Key>) {
         self.observations = observations
         self.scope = scope
         self.gap = gap
+        self.retained = retained
     }
 
     private func stamp(_ time: Double) -> String {
@@ -467,6 +486,7 @@ private struct RallyMachine {
                 let support = continuity(from: last, to: event)
                 if !support.isEmpty {
                     extended = true
+                    trajectoryGaps.append(AnalysisRange(start: last.time, end: event.time))
                     steps.append(.init(time: event.time, title: "跨过漏检区间",
                         detail: String(format: "球路线索相隔 %.2f 秒。两端活动或反向回球支持接续，未见明确复位或新发球。中间板数待核对。", pause),
                         sources: [last.id] + support + [event.id]))
@@ -534,6 +554,7 @@ private struct RallyMachine {
             terminal = nil
             secondBounce = false
             extended = false
+            trajectoryGaps.removeAll()
             missingReturnEvidence.removeAll()
             phase = .ended
         }
@@ -561,6 +582,15 @@ private struct RallyMachine {
         } else if served, let next = terminal ?? passes.first ?? landing {
             basis = .init(time: next.time, title: "发球及后续球路", detail: "发球候选后出现了" + next.title + "，可能是短回合。", sources: [first.id, next.id])
         } else if let pass = passes.first, let landing, terminal != nil || active {
+            if let terminal, let transfer = ballTransfer(pass: pass, landing: landing, exit: terminal) {
+                ballTransfers.append(transfer)
+                let decision = RallyDecision(time: terminal.time, title: "疑似递球 · 跳过",
+                    detail: "单向过网后球离台，随后由接球侧另起交手。未发现本段的发球或回击。",
+                    sources: [pass.id, landing.id, terminal.id])
+                rejected.append(RallyExplanation(existence: decision.title, start: "", end: reason, outcome: "不计分",
+                    transitions: [], first: first.time, last: last.time, decisions: steps + [decision], qualification: decision))
+                return
+            }
             var sources = [pass.id, landing.id]
             if let terminal { sources.append(terminal.id) }
             else if let activity { sources.append(.init(time: activity, kind: .activity, side: nil)) }
@@ -591,7 +621,9 @@ private struct RallyMachine {
         let start = max(scope.start, weakRange.map { $0.lowerBound - 1.9 } ?? (lead - (served ? 0.55 : 1.25)))
         let end = min(scope.end, weakRange?.upperBound ?? (last.time + (terminal == nil ? 0.85 : 0.45)))
         guard end - start >= Rally.minimumLength else { return }
-        let strength = pair != nil && !extended ? "较高 · 双向过网" : basis.title + "，待核对"
+        let supportedPlayWithGap = pair.map { confirmedExchangeAcrossGaps(from: $0.0, to: $0.1) } ?? false
+        let strength = supportedPlayWithGap ? "双向过网 · 中间球路待核对" :
+            pair != nil && !extended ? "较高 · 双向过网" : basis.title + "，待核对"
         var outcome = "待判分"
         if let terminal, let side = terminal.side, secondBounce || terminal.kind == .net || terminal.kind == .long {
             outcome = "疑似画面" + (side == .left ? "右侧" : "左侧") + "得分，需确认"
@@ -602,10 +634,52 @@ private struct RallyMachine {
         let explanation = RallyExplanation(existence: strength, start: served ? "发球动作附近" : "向前估计，待核对",
             end: weakRange != nil ? "按两端活动减弱估计，待核对" : (terminal == nil ? "末次球路附近，待核对" : "疑似结束，待核对"), outcome: outcome,
             transitions: steps.map { stamp($0.time) + " " + $0.detail }, first: first.time, last: finalTime,
-            requiresReview: pair == nil || extended, decisions: steps, qualification: basis, proposedRange: .init(start: start, end: end), hasExchange: pair != nil)
+            requiresReview: pair == nil || (extended && !supportedPlayWithGap), decisions: steps, qualification: basis,
+            proposedRange: .init(start: start, end: end), hasExchange: pair != nil,
+            trajectoryGaps: supportedPlayWithGap ? trajectoryGaps : nil)
         clips.append(Rally(start: start, end: end, score: Double(passes.count) * 3, impulseCount: 0,
                            isHighlightCandidate: passes.count >= 3, reactionStart: finalTime, motionEnd: finalTime,
                            reconstruction: explanation))
+    }
+
+    private func ballTransfer(pass: TimelineEvent, landing: TimelineEvent, exit: TimelineEvent) -> RallyReconstruction.BallTransfer? {
+        guard let sender = pass.side, landing.side == sender.opposite, exit.kind == .tableExit,
+              (0.10...0.65).contains(landing.time - pass.time), (0.06...0.40).contains(exit.time - landing.time),
+              let activity = observations.last(where: {
+                  $0.kind == .activity && $0.status == .observed && $0.time <= pass.time
+              }), pass.time - activity.time <= 0.20,
+              !sequence.contains(where: { retained.contains($0.id) }) else { return nil }
+        let local = observations.filter { (pass.time - 1.95...exit.time + 0.24).contains($0.time) }
+        // Activity begins as the ball is delivered. Earlier same-direction
+        // tracks were obstructed and there is no independent serve contact.
+        guard local.count(where: { $0.kind == .crossing && $0.side == sender && $0.status == .excluded &&
+            (0.65...1.95).contains(pass.time - $0.time) }) >= 2,
+            !local.contains(where: {
+                if $0.kind == .serve || $0.kind == .toss { return $0.status != .excluded }
+                return $0.kind == .impact && $0.status == .observed && $0.time >= pass.time - 0.55
+            }) else { return nil }
+        let following = Array(observations.lazy.filter {
+            $0.kind == .crossing && $0.status == .observed && (exit.time...exit.time + 5.2).contains($0.time)
+        }.prefix(3))
+        guard following.count == 3, (1.45...4.3).contains(following[0].time - exit.time),
+              following[0].side == sender.opposite, following[1].side == sender, following[2].side == sender.opposite,
+              zip(following, following.dropFirst()).allSatisfy({ earlier, later in
+                  (0.20...1.20).contains(later.time - earlier.time)
+              }) else { return nil }
+        return .init(crossing: pass.id, exit: exit.time, nextExchange: following[0].time)
+    }
+
+    private func confirmedExchangeAcrossGaps(from incoming: TimelineEvent, to reply: TimelineEvent) -> Bool {
+        guard !trajectoryGaps.isEmpty, trajectoryGaps.allSatisfy({ incoming.time <= $0.start && $0.end <= reply.time }),
+              sequence.contains(where: { $0.kind == .strike && $0.side == reply.side &&
+                  incoming.time < $0.time && $0.time < reply.time }) else { return false }
+        return trajectoryGaps.allSatisfy { gap in
+            let impacts = observations.filter { $0.kind == .impact && $0.status == .observed &&
+                (gap.start...gap.end).contains($0.time) }.map(\.time)
+            return impacts.count >= 3 && zip(impacts, impacts.dropFirst()).allSatisfy { earlier, later in
+                (0.17...1.10).contains(later - earlier)
+            }
+        }
     }
 }
 
@@ -805,6 +879,10 @@ extension RallyReconstruction {
                     }
                     continue
                 }
+                if old.softAudioRecovery == true, !old.visualVerified, ballTransfers.contains(where: { transfer in
+                    old.start <= transfer.crossing.time && transfer.exit <= old.end &&
+                        abs(old.pointTime - transfer.exit) <= 1.1 && old.end < transfer.nextExchange
+                }) { continue }
                 let related = events.filter { old.start <= $0.time && $0.time < old.end && $0.status != .inferred }
                 if related.contains(where: { $0.status == .excluded }),
                    !related.contains(where: { $0.status == .observed && [.crossing, .strike, .impact, .softImpact].contains($0.kind) }) {

@@ -491,6 +491,8 @@ struct MediaSmoke {
         try checkIsolatedImpact()
         try checkRallyContinuationAndTail()
         try checkRecheckedServiceStart()
+        try checkTransferBetweenPoints()
+        try checkExchangeWithMissingFlight()
         typealias E = TimelineEvent
         let scope = AnalysisRange(start: 0, end: 20)
         let incoming = E(time: 3, kind: .crossing, side: .right)
@@ -608,6 +610,56 @@ struct MediaSmoke {
         let noReturn = RallyReconstruction.evaluate([incoming, cut], scopes: [scope], gap: 1.7)
         try check(noReturn.proposals.isEmpty && !noReturn.events.contains { $0.status == .inferred },
                   "an excluded crossing cannot create a return")
+    }
+
+    static func checkTransferBetweenPoints() throws {
+        typealias E = TimelineEvent
+        let scope = AnalysisRange(start: 0, end: 15)
+        let transfer = E(time: 3.04, kind: .crossing, side: .right)
+        let next = E(time: 7.31, kind: .crossing, side: .left)
+        let observations = [E(time: 1.54, kind: .crossing, side: .right, status: .excluded),
+                            E(time: 1.67, kind: .crossing, side: .right, status: .excluded),
+                            E(time: 2.91, kind: .softImpact), E(time: 3, kind: .activity), transfer,
+                            E(time: 3.39, kind: .softImpact), E(time: 3.41, kind: .bounce, side: .left),
+                            E(time: 3.61, kind: .tableExit), E(time: 4.74, kind: .pause),
+                            E(time: 6.91, kind: .activity), next, E(time: 7.84, kind: .crossing, side: .right),
+                            E(time: 8.34, kind: .crossing, side: .left)]
+        let audioCut = Rally(start: 0.86, end: 4.94, score: 1, impulseCount: 4,
+                             softAudioRecovery: true, motionEnd: 4.34)
+        let result = RallyReconstruction.evaluate(observations, scopes: [scope], gap: 1.7)
+        let cuts = result.reconcile([audioCut], scopes: [scope], protected: [])
+        try check(result.ballTransfers.map(\.crossing) == [transfer.id] && cuts.count == 1 &&
+                  cuts[0].start > transfer.time && cuts[0].end > next.time &&
+                  result.events.contains { $0.id == transfer.id && $0.status == .observed && $0.reason.contains("递球") },
+                  "show the observed ball delivery, suppress its audio cut and keep the next exchange")
+        let served = RallyReconstruction.evaluate(observations + [E(time: 2.7, kind: .serve, side: .right)],
+                                                   scopes: [scope], gap: 1.7)
+        try check(served.ballTransfers.isEmpty && served.proposals.count == 2,
+                  "preserve a one-way point with a detected serve")
+        let retained = RallyReconstruction.evaluate(observations, scopes: [scope], gap: 1.7,
+                                                     decisions: [transfer.id: .retain])
+        try check(retained.ballTransfers.isEmpty && retained.proposals.count == 2,
+                  "honor an explicit decision to keep the crossing")
+    }
+
+    static func checkExchangeWithMissingFlight() throws {
+        typealias E = TimelineEvent
+        let scope = AnalysisRange(start: 0, end: 10)
+        let contact = E(time: 2.216, kind: .strike, side: .left)
+        let landing = E(time: 4.316, kind: .bounce, side: .left)
+        let observations = [E(time: 1.483, kind: .activity, continuity: 0...4.65),
+                            E(time: 1.65, kind: .crossing, side: .right), E(time: 1.883, kind: .bounce, side: .left),
+                            contact, landing, E(time: 4.483, kind: .pause),
+                            E(time: 4.668, kind: .crossing, side: .left)]
+        let impacts = [2.715, 3.131, 4.011].map { E(time: $0, kind: .impact) }
+        let supported = RallyReconstruction.evaluate(observations + impacts, scopes: [scope], gap: 1.7)
+        let explanation = supported.proposals.first?.reconstruction
+        try check(supported.proposals.count == 1 && explanation?.requiresReview == false &&
+                  explanation?.trajectoryGaps == [.init(start: contact.time, end: landing.time)] &&
+                  explanation?.outcome == "待判分", "flag the missing middle ball path without questioning the exchange or inferring a winner")
+        let unsupported = RallyReconstruction.evaluate(observations, scopes: [scope], gap: 1.7)
+        try check(unsupported.proposals.first?.reconstruction?.requiresReview == true,
+                  "keep the review request when the missing flight lacks supporting contacts")
     }
 
     static func checkRecheckedServiceStart() throws {

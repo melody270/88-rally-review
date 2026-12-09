@@ -2386,8 +2386,15 @@ private struct StudioView: View {
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 }
                 Button { showingSequence = true } label: {
-                    Label("查看事件顺序图", systemImage: "arrow.left.arrow.right")
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 8) {
+                        Label("查看事件顺序图", systemImage: "arrow.left.arrow.right")
+                        if rally.reconstruction?.trajectoryGaps?.isEmpty == false {
+                            Text("中间球路待核对")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.link)
                 .help("查看这一球的检测、推断和剪点依据")

@@ -2126,8 +2126,9 @@ final class StudioModel: ObservableObject {
                         let flights = observed.endingFlights ?? []
                         let reconciled = reconstruction.reconcile(candidates, scopes: visualRanges, protected: fixed,
                                                                    flights: flights) { ignored.insert($0) }
+                        let transferCrossings = Set(reconstruction.ballTransfers.map(\.crossing))
                         let evidence = observed.events.filter { event in
-                            observed.decisions[event.id] != .exclude && !serviceLets.contains {
+                            !transferCrossings.contains(event.id) && observed.decisions[event.id] != .exclude && !serviceLets.contains {
                                 $0.start <= event.time && event.time < $0.end
                             }
                         }
