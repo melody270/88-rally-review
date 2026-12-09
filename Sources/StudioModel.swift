@@ -849,8 +849,9 @@ final class StudioModel: ObservableObject {
         guard let scan = currentScan else { reconstruction = RallyReconstruction(); return }
         let scopes = analysisScopes(duration: duration, ranges: analysisRanges, gameStarts: scoreboard.gameStarts)
         let lets = rallies.filter(scoreboard.isServiceLet).map { AnalysisRange(start: $0.start, end: $0.end) }
+        let rechecked = rallies.filter { $0.reconstruction?.serviceStartRepair != nil && !scoreboard.isNonPoint($0) }
         reconstruction = RallyReconstruction.evaluate(scan.events, scopes: scopes, gap: rallyGap,
-                                                       decisions: scan.decisions, lets: lets)
+                                                       decisions: scan.decisions, lets: lets, recheckedCuts: rechecked)
         if let ignored = scan.isolatedImpacts {
             for index in reconstruction.events.indices where ignored.contains(reconstruction.events[index].id) {
                 let reason = reconstruction.events[index].observationReason
@@ -2213,7 +2214,6 @@ final class StudioModel: ObservableObject {
         let kept = protectedRallies
         if let scan {
             timelineEventScan = scan
-            rebuildEvents()
         }
         let keptIDs = Set(kept.map(\.id))
         var unmatched = rallies.filter { !keptIDs.contains($0.id) }
@@ -2239,6 +2239,8 @@ final class StudioModel: ObservableObject {
                 let old = unmatched[index]
                 guard old.start < candidate.end && candidate.start < old.end else { return false }
                 if abs(old.pointTime - candidate.pointTime) < 0.28 { return true }
+                if let repair = candidate.reconstruction?.serviceStartRepair,
+                   old.reconstruction?.first == repair.earlier.time { return true }
                 // Revising an audio ending can move the point by seconds. Keep
                 // the original identity and reviews when the audio clip is unchanged.
                 return (old.reconstruction?.originalAudioPoint != nil || candidate.reconstruction?.originalAudioPoint != nil)
@@ -2303,6 +2305,7 @@ final class StudioModel: ObservableObject {
             editorPane = .rallies
         }
         coverageCandidates = [:]
+        if scan != nil { rebuildEvents() }
         if quick {
             let matching = rankedHighlights(from: rallies).count
             status = matching == 0 ? "没有找到「\(highlightFocus.rawValue)」，可切换类型查看其他候选。" :

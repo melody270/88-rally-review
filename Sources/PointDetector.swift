@@ -2340,7 +2340,8 @@ enum PointDetector {
         let display = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: 0).rotated(turns).orientation
         let transform = DisplayTransform(source: size, rotation: display)
         let visual = evidence.filter { $0.status == .observed }
-        let audio = visual.filter { [.impact, .softImpact].contains($0.kind) }.map(\.time)
+        let audioEvents = visual.filter { [.impact, .softImpact].contains($0.kind) }
+        let audio = audioEvents.map(\.time)
         let passes = visual.filter { $0.kind == .crossing }
         let localTosses = visual.filter { [.toss, .serve].contains($0.kind) }
         let crossingCues = evidence.filter { $0.kind == .crossing && $0.status != .inferred }
@@ -2356,6 +2357,17 @@ enum PointDetector {
             let reviewedBoundary = protected.filter { $0.start < clip.start }.map(\.end).max() ?? scope.start
             let lead = max(scope.start, reviewedBoundary, before, clip.start - 2.2)
             let nearbyPasses = passes.filter { clip.start <= $0.time && $0.time <= clip.pointTime }
+            if let opening = replacementServeCue(clip, tosses: localTosses, retained: preservedTimes) {
+                let detail = try readVideo(asset, track: video, start: max(lead, opening.toss.time - 0.85),
+                    end: min(clip.end, opening.impact + 3.55), search: table.searchBounds,
+                    transform: transform, players: table.playerBounds, sampleSize: 1100, recoveryTable: table)
+                let flights = EndingFlight.coalesced(endingFlights(detail.transients, table: table, obstructions: detail.obstructions))
+                if let verified = recoverRealServe(clip, earlier: opening.earlier, toss: opening.toss,
+                    impact: opening.impact, flights: flights, audio: audioEvents, lower: lead) {
+                    checked[index] = verified
+                    continue
+                }
+            }
             let weakCut = (1.8...9).contains(clip.duration) && clip.reconstruction?.hasExchange != true &&
                 !preservedTimes.contains(where: { clip.start <= $0 && $0 <= clip.end }) &&
                 !nearbyPasses.contains { pass in nearbyPasses.contains { $0.side == pass.side?.opposite } }
@@ -2460,6 +2472,64 @@ enum PointDetector {
         }
         await progress(1)
         return checked.sorted { $0.start < $1.start }
+    }
+
+    // An early toss and a short track can come from returning the ball. Recheck
+    // only weak service proposals that end well before a separate run of contacts.
+    private static func replacementServeCue(_ clip: Rally, tosses: [TimelineEvent], retained: [Double])
+        -> (earlier: TimelineEvent, toss: TimelineEvent, impact: Double)? {
+        guard let proof = clip.reconstruction, proof.requiresReview == true, proof.hasExchange != true,
+              clip.end - proof.last >= 3, clip.detectedImpacts.count >= 4,
+              !retained.contains(where: { clip.start <= $0 && $0 <= clip.end }),
+              let first = proof.qualification?.sources.first,
+              [.toss, .serve].contains(first.kind), let side = first.side,
+              let earlier = tosses.first(where: { $0.id == first }) else { return nil }
+        let hits = clip.detectedImpacts.sorted()
+        for i in hits.indices.dropLast(2) {
+            let hit = hits[i]
+            guard hit - proof.last >= 1.35, hits[i + 2] < clip.end,
+                  i == 0 || hit - hits[i - 1] >= 1.08,
+                  (0.19...1.06).contains(hits[i + 1] - hit),
+                  (0.19...1.06).contains(hits[i + 2] - hits[i + 1]),
+                  let cue = tosses.last(where: {
+                      $0.side == side.opposite && $0.time >= proof.last + 0.95 && (0.18...0.72).contains(hit - $0.time)
+                  }) else { continue }
+            return (earlier, cue, hit)
+        }
+        return nil
+    }
+
+    private static func recoverRealServe(_ clip: Rally, earlier: TimelineEvent, toss: TimelineEvent,
+        impact: Double, flights: [EndingFlight], audio: [TimelineEvent], lower: Double) -> Rally? {
+        guard let first = flights.first(where: {
+            $0.from == toss.side && (0.035...0.42).contains($0.start - impact) && $0.end - $0.start >= 0.11
+        }), let reply = flights.last(where: { flight in
+            flight.from == toss.side?.opposite && (0.18...3.15).contains(flight.start - first.end) &&
+                clip.detectedImpacts.contains { (-0.21...0.15).contains($0 - flight.start) }
+        }) else { return nil }
+        let start = max(lower, toss.time - 0.72)
+        let end = min(clip.end - 0.15, reply.end + 0.22)
+        guard start > clip.start + 0.65, end > toss.time else { return nil }
+        let impactKey = audio.first { abs($0.time - impact) <= 0.08 }?.id
+        let repair = ServiceStartRepair(earlier: earlier.id, toss: toss.id, impact: impactKey)
+        let note = "前段只有较早的抛球候选。原画复查在 " + sequenceTime(toss.time) +
+            " 找到另一侧抛球，随后有击球声和主桌附近的往返轨迹，起点改到本球发球准备。"
+        let decision = RallyDecision(time: toss.time, title: "原画复查 · 发球准备", detail: note,
+                                     sources: [toss.id] + [impactKey].compactMap { $0 })
+        var revised = clip
+        revised.start = start
+        revised.motionEnd = end
+        revised.reactionStart = end
+        revised.observedServeSide = toss.side
+        revised.detectedImpacts = clip.detectedImpacts.filter { impact <= $0 && $0 <= end }
+        revised.impulseCount = revised.detectedImpacts.count
+        revised.lastImpact = revised.detectedImpacts.last
+        revised.reconstruction = RallyExplanation(existence: "原画复查 · 回合待核对", start: "从发球准备开始",
+            end: "按末段球路估计，待核对", outcome: "待判分", transitions: [note], first: toss.time, last: end,
+            requiresReview: true, decisions: [decision], qualification: decision,
+            proposedRange: .init(start: start, end: clip.end), cutNotes: (clip.reconstruction?.cutNotes ?? []) + [note],
+            serviceStartRepair: repair)
+        return revised
     }
 
     private static func detailedCrossings(flights: [[BallSample]], transients: [[BallSample]], table: TableLayout) -> [TimelineEvent] {

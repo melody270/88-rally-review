@@ -490,6 +490,7 @@ struct MediaSmoke {
         try checkAudioEndings()
         try checkIsolatedImpact()
         try checkRallyContinuationAndTail()
+        try checkRecheckedServiceStart()
         typealias E = TimelineEvent
         let scope = AnalysisRange(start: 0, end: 20)
         let incoming = E(time: 3, kind: .crossing, side: .right)
@@ -607,6 +608,36 @@ struct MediaSmoke {
         let noReturn = RallyReconstruction.evaluate([incoming, cut], scopes: [scope], gap: 1.7)
         try check(noReturn.proposals.isEmpty && !noReturn.events.contains { $0.status == .inferred },
                   "an excluded crossing cannot create a return")
+    }
+
+    static func checkRecheckedServiceStart() throws {
+        typealias E = TimelineEvent
+        let scope = AnalysisRange(start: 0, end: 12)
+        let earlier = E(time: 3, kind: .toss, side: .right)
+        let earlierPass = E(time: 3.35, kind: .crossing, side: .right)
+        let toss = E(time: 6, kind: .toss, side: .left)
+        let hit = E(time: 6.35, kind: .impact)
+        let raw = [earlier, earlierPass, toss, hit]
+        let repair = ServiceStartRepair(earlier: earlier.id, toss: toss.id, impact: hit.id)
+        let summary = RallyExplanation(existence: "", start: "从发球准备开始", end: "待核对", outcome: "",
+                                       transitions: [], first: toss.time, last: 8.4, serviceStartRepair: repair)
+        let clip = Rally(start: 5.35, end: 9, score: 0, impulseCount: 2, reconstruction: summary)
+        let initial = RallyReconstruction.evaluate(raw, scopes: [scope], gap: 1.7)
+        try check(initial.events.contains { $0.kind == .serve && $0.status == .inferred && $0.sources.contains(earlier.id) },
+                  "the example initially treats ball retrieval as service")
+        let result = RallyReconstruction.evaluate(raw, scopes: [scope], gap: 1.7, recheckedCuts: [clip])
+        try check(result.events.contains { $0.id == earlier.id && $0.status == .uncertain } &&
+                  result.events.contains { $0.id == earlierPass.id && $0.status == .observed },
+                  "a rechecked service demotes the early toss while preserving observed ball motion")
+        let serves = result.events.filter { $0.kind == .serve && $0.status == .inferred }
+        try check(serves.count == 1 && serves[0].time == toss.time && serves[0].sources == [toss.id, hit.id] &&
+                  result.events.contains { $0.kind == .start && $0.time == clip.start && $0.status == .inferred },
+                  "the timeline follows the replacement toss and its preparation cut")
+        let retained = RallyReconstruction.evaluate(raw, scopes: [scope], gap: 1.7, decisions: [earlier.id: .retain],
+                                                    recheckedCuts: [clip])
+        try check(retained.events.contains { $0.id == earlier.id && $0.status == .observed } &&
+                  !retained.events.contains { $0.kind == .serve && $0.status == .inferred && $0.sources.contains(toss.id) },
+                  "manual retention takes precedence over an automatic correction")
     }
 
     static func checkTimelineEvents() throws {

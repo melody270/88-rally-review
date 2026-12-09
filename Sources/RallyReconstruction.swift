@@ -12,6 +12,12 @@ struct RallyDecision: Codable, Equatable, Sendable {
     var sources: [TimelineEvent.Key] = []
 }
 
+struct ServiceStartRepair: Codable, Equatable, Sendable {
+    let earlier: TimelineEvent.Key
+    let toss: TimelineEvent.Key
+    let impact: TimelineEvent.Key?
+}
+
 /// Evidence used for the last automatic cut. Older projects have no explanation.
 struct RallyExplanation: Codable, Equatable, Sendable {
     let existence: String
@@ -32,6 +38,7 @@ struct RallyExplanation: Codable, Equatable, Sendable {
     var originalAudioPoint: Double?
     var originalAudioEnd: Double?
     var nextService: Double?
+    var serviceStartRepair: ServiceStartRepair?
 }
 
 extension TimelineEvent {
@@ -110,7 +117,25 @@ struct RallyReconstruction: Sendable {
     var rejectedSequences: [RallyExplanation] = []
 
     static func evaluate(_ raw: [Event], scopes: [AnalysisRange], gap: Double,
-                         decisions: [Event.Key: Decision] = [:], lets: [AnalysisRange] = []) -> Self {
+                         decisions: [Event.Key: Decision] = [:], lets: [AnalysisRange] = [],
+                         recheckedCuts: [Rally] = []) -> Self {
+        let eventIDs = recheckedCuts.isEmpty ? [] : Set(raw.map(\.id))
+        let rechecked = recheckedCuts.compactMap { rally -> (Rally, RallyExplanation, ServiceStartRepair)? in
+            guard !rally.excludedAsDuplicate, let explanation = rally.reconstruction,
+                  let repair = explanation.serviceStartRepair, eventIDs.contains(repair.earlier), eventIDs.contains(repair.toss),
+                  decisions[repair.earlier] != .retain, decisions[repair.toss] != .exclude,
+                  rally.start <= repair.toss.time, repair.toss.time < explanation.last,
+                  explanation.last <= rally.end else { return nil }
+            return (rally, explanation, repair)
+        }
+        let superseded = Set(rechecked.map { $0.2.earlier })
+        let observations = superseded.isEmpty ? raw : raw.map { event -> Event in
+            guard superseded.contains(event.id) else { return event }
+            var cue = event
+            cue.status = .uncertain
+            cue.reason = "原画复查发现随后才进入这一分的发球准备，此线索未用于剪点。"
+            return cue
+        }
         var result = Self()
         for scope in scopes {
             // A reviewed let is a hard boundary. Its observations remain available for inspection.
@@ -118,15 +143,27 @@ struct RallyReconstruction: Sendable {
             for replay in lets.sorted(by: { $0.start < $1.start }) where replay.end > cursor && replay.start < scope.end {
                 let start = max(cursor, replay.start), end = min(scope.end, replay.end)
                 if cursor < start {
-                    result.process(raw, scope: .init(start: cursor, end: start), gap: gap, decisions: decisions)
+                    result.process(observations, scope: .init(start: cursor, end: start), gap: gap, decisions: decisions)
                 }
-                result.events += raw.filter { start <= $0.time && $0.time < end }
+                result.events += observations.filter { start <= $0.time && $0.time < end }
                 result.events.append(Event(time: start, kind: .serviceLet, interval: start...end))
                 cursor = end
             }
             if cursor < scope.end {
-                result.process(raw, scope: .init(start: cursor, end: scope.end), gap: gap, decisions: decisions)
+                result.process(observations, scope: .init(start: cursor, end: scope.end), gap: gap, decisions: decisions)
             }
+        }
+        for (rally, explanation, repair) in rechecked {
+            result.events.removeAll { event in
+                event.status == .inferred && [.serve, .start, .end].contains(event.kind) &&
+                    repair.earlier.time - 0.55 <= event.time && event.time < rally.end
+            }
+            let sources = [repair.toss] + [repair.impact].compactMap { $0 }
+            result.events.append(Event(time: rally.start, kind: .start, status: .inferred,
+                reason: explanation.start, interval: rally.start...repair.toss.time, sources: sources))
+            result.events.append(Event(time: repair.toss.time, kind: .serve, side: repair.toss.side, status: .inferred,
+                reason: "抛球、击球声与后续往返球路互相支持。", sources: sources))
+            result.events.append(Event(time: explanation.last, kind: .end, status: .inferred, reason: explanation.end))
         }
         result.events.sort(by: Event.chronological)
         return result
@@ -449,7 +486,8 @@ private struct RallyMachine {
             } else {
                 finish(reason: "出现新的发球动作。", trigger: event)
                 phase = event.kind == .toss ? .preparing : .playing
-                steps.append(.init(time: event.time, title: "开始跟踪", detail: "检测到发球动作。", sources: [event.id]))
+                let note = event.kind == .toss ? "出现抛球候选，结合后续球路判断是否发球。" : "出现发球候选。"
+                steps.append(.init(time: event.time, title: "开始跟踪", detail: note, sources: [event.id]))
             }
         case .crossing, .strike, .bounce:
             let priorPass = sequence.last { $0.kind == .crossing }
@@ -521,7 +559,7 @@ private struct RallyMachine {
         } else if let key = missingReturnEvidence.last {
             basis = .init(time: key.time, title: "落台支持接续", detail: "两次同向过网之间出现两侧落台，支持中间漏掉了一次回击。", sources: missingReturnEvidence)
         } else if served, let next = terminal ?? passes.first ?? landing {
-            basis = .init(time: next.time, title: "发球及后续球路", detail: "发球动作后出现了" + next.title + "，短回合也可成立。", sources: [first.id, next.id])
+            basis = .init(time: next.time, title: "发球及后续球路", detail: "发球候选后出现了" + next.title + "，可能是短回合。", sources: [first.id, next.id])
         } else if let pass = passes.first, let landing, terminal != nil || active {
             var sources = [pass.id, landing.id]
             if let terminal { sources.append(terminal.id) }
