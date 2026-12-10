@@ -2424,9 +2424,11 @@ enum PointDetector {
             let events = detail.traces.flatMap { timelineEvents(in: $0, table: table) }
             let stable = detailedCrossings(flights: detail.flights, transients: detail.transients, table: table)
 
-            if weakCut && obstructedAudioFallback(clip, crossings: crossingCues, stable: stable,
-                                                 flights: baselineFlights, motion: detail.movement,
-                                                 obstructions: detail.obstructions) {
+            let blockedVisual = weakCut && obstructedVisualFallback(clip, evidence: evidence, stable: stable,
+                                                                    flights: baselineFlights, obstructions: detail.obstructions)
+            if blockedVisual || (weakCut && obstructedAudioFallback(clip, crossings: crossingCues, stable: stable,
+                                                                   flights: baselineFlights, motion: detail.movement,
+                                                                   obstructions: detail.obstructions)) {
                 removed.insert(clip.id)
                 rejectedRanges.append(.init(start: clip.start, end: clip.end))
                 if index > 0, checked[index - 1].start >= scope.start {
@@ -2784,6 +2786,31 @@ enum PointDetector {
 
     private static func bothPlayersActive(_ motion: PlayerMotion) -> Bool {
         motion.near >= 0.035 && motion.far >= 0.065
+    }
+
+    static func obstructedVisualFallback(_ clip: Rally, evidence: [TimelineEvent], stable: [TimelineEvent],
+                                         flights: [EndingFlight], obstructions: [Double]) -> Bool {
+        guard clip.visualVerified, let proof = clip.reconstruction, proof.qualification == nil,
+              proof.first <= clip.pointTime else { return false }
+        let interval = proof.first...clip.pointTime
+        let passes = evidence.filter { $0.kind == .crossing && interval.contains($0.time) }
+        func blocked(_ time: Double) -> Bool {
+            obstructions.count { abs($0 - time) <= 0.75 } >= 2
+        }
+        // The initial tracker can pair movement at the end of one point with
+        // foreground tracks while the players walk away from the table.
+        guard passes.count >= 4, passes.allSatisfy({ $0.status == .excluded && blocked($0.time) }),
+              evidence.contains(where: { $0.kind == .serve && $0.status == .excluded &&
+                  (0...1.1).contains($0.time - proof.first) && blocked($0.time) }) else { return false }
+        let clear = stable.filter { interval.contains($0.time) && !blocked($0.time) }
+        // A single track from the finer scan can still come from a moving
+        // player. Look for a return, a matching flight in the first scan or a contact.
+        return !clear.contains { pass in
+            flights.contains { agrees($0, with: pass) } ||
+                clear.contains { $0.side == pass.side?.opposite && (0.16...1.7).contains($0.time - pass.time) } ||
+                evidence.contains { $0.kind == .impact && $0.status == .observed &&
+                    (-0.53...0.10).contains($0.time - pass.time) && !blocked($0.time) }
+        }
     }
 
     static func obstructedAudioFallback(_ clip: Rally, crossings: [TimelineEvent], stable: [TimelineEvent],

@@ -802,6 +802,22 @@ struct MediaSmoke {
                   !PointDetector.obstructedAudioFallback(clip, crossings: obstructed, stable: [], flights: [],
                                                         motion: [], obstructions: blockers),
                   "retain footage with clear play evidence or insufficient evidence of a foreground approach")
+
+        var visual = clip
+        visual.visualEnd = 4.6
+        let falseServe = TimelineEvent(time: 1.7, kind: .serve, side: .left, status: .excluded)
+        let soloPass = TimelineEvent(time: 3.7, kind: .crossing, side: .left)
+        let reply = TimelineEvent(time: 4.15, kind: .crossing, side: .right)
+        let flight = EndingFlight(start: 3.56, end: 3.85, from: .left)
+        let noisy = obstructed + [falseServe]
+        try check(PointDetector.obstructedVisualFallback(visual, evidence: noisy, stable: [soloPass],
+                                                         flights: [], obstructions: blockers),
+                  "a rejected serve and blocked crossings cannot be rescued by one uncorroborated track")
+        try check(!PointDetector.obstructedVisualFallback(visual, evidence: noisy, stable: [soloPass, reply],
+                                                          flights: [], obstructions: blockers) &&
+                  !PointDetector.obstructedVisualFallback(visual, evidence: noisy, stable: [soloPass],
+                                                          flights: [flight], obstructions: blockers),
+                  "a clear return or an independently corroborated flight protects a real point")
     }
 
     static func checkAlternatingFlightRecovery() throws {

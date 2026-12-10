@@ -947,7 +947,9 @@ extension RallyReconstruction {
             }
             var remaining: [Rally] = []
             for var old in original {
-                if fixed.contains(where: { $0.start <= old.pointTime && old.pointTime <= $0.end }) { continue }
+                if fixed.contains(where: {
+                    ($0.start <= old.pointTime && old.pointTime <= $0.end) || old.repeatsReviewedExchange($0)
+                }) { continue }
                 let matches = proposed.indices.filter { i in
                     guard let evidence = proposed[i].reconstruction else { return false }
                     return old.start <= evidence.last && old.end >= evidence.first
