@@ -873,6 +873,18 @@ struct MediaSmoke {
         try check(PointDetector.recoverRealServe(original, earlier: earlier, toss: toss, impact: hit.time,
                                                  flights: [outgoing], audio: [hit], lower: 3) == nil,
                   "a one-way flight cannot resolve the repaired rally")
+
+        guard var prefix = initial.proposals.first else {
+            throw TestFailure("the early toss originally creates a separate candidate")
+        }
+        let starts = [earlier.id: clip.start]
+        try check(PointDetector.isSupersededServiceClip(prefix, starts: starts, scope: scope),
+                  "a separate weak cut from the replaced toss is removed when the next cut is already confirmed")
+        try check(!PointDetector.isSupersededServiceClip(prefix, starts: [:], scope: scope),
+                  "a short service clip stays without evidence that its toss was replaced")
+        prefix.reconstruction?.hasExchange = true
+        try check(!PointDetector.isSupersededServiceClip(prefix, starts: starts, scope: scope),
+                  "a clip with independent return evidence survives a later serve repair")
     }
 
     static func checkTimelineEvents() throws {

@@ -2348,6 +2348,7 @@ enum PointDetector {
     static func recheckRallyCuts(
         _ url: URL, cuts: [Rally], scopes: [AnalysisRange], protected: [Rally], evidence: [TimelineEvent],
         baselineFlights: [EndingFlight], retainedEvents: Set<TimelineEvent.Key> = [], reviewedGaps: [AnalysisRange] = [],
+        recheckedServes: [TimelineEvent.Key: Double] = [:],
         table: TableLayout, turns: Int,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
@@ -2377,6 +2378,15 @@ enum PointDetector {
             let reviewedBoundary = protected.filter { $0.start < clip.start }.map(\.end).max() ?? scope.start
             let lead = max(scope.start, reviewedBoundary, before, clip.start - 2.2)
             let nearbyPasses = passes.filter { clip.start <= $0.time && $0.time <= clip.pointTime }
+            let hasRetainedEvidence = preservedTimes.contains { clip.start <= $0 && $0 <= clip.end }
+            if !hasRetainedEvidence && isSupersededServiceClip(clip, starts: recheckedServes, scope: scope) {
+                removed.insert(clip.id)
+                rejectedRanges.append(.init(start: clip.start, end: clip.end))
+                if index > 0, checked[index - 1].start >= scope.start {
+                    checked[index - 1].reconstruction?.reactionEndLimit = clip.start
+                }
+                continue
+            }
             if let opening = replacementServeCue(clip, tosses: localTosses, retained: preservedTimes) {
                 let detail = try readVideo(asset, track: video, start: max(lead, opening.toss.time - 0.85),
                     end: min(clip.end, opening.impact + 3.55), search: table.searchBounds,
@@ -2389,7 +2399,7 @@ enum PointDetector {
                 }
             }
             let weakCut = (1.8...9).contains(clip.duration) && clip.reconstruction?.hasExchange != true &&
-                !preservedTimes.contains(where: { clip.start <= $0 && $0 <= clip.end }) &&
+                !hasRetainedEvidence &&
                 !nearbyPasses.contains { pass in nearbyPasses.contains { $0.side == pass.side?.opposite } }
             if weakCut, let bounds = table.poseBounds,
                let cue = deliveryCue(in: clip, passes: nearbyPasses, flights: baselineFlights, impacts: visual) {
@@ -2572,6 +2582,14 @@ enum PointDetector {
         }
         await progress(1)
         return checked.sorted { $0.start < $1.start }
+    }
+
+    static func isSupersededServiceClip(_ clip: Rally, starts: [TimelineEvent.Key: Double], scope: AnalysisRange) -> Bool {
+        guard let proof = clip.reconstruction, proof.requiresReview == true, proof.hasExchange == false,
+              let cue = proof.qualification?.sources.first,
+              [.toss, .serve].contains(cue.kind), cue.time == proof.first,
+              let start = starts[cue], start < scope.end, clip.endWithoutReaction <= start else { return false }
+        return true
     }
 
     static func deliveryCue(in clip: Rally, passes: [TimelineEvent], flights: [EndingFlight],

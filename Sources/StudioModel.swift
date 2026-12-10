@@ -2156,6 +2156,7 @@ final class StudioModel: ObservableObject {
         let selectedRanges = analysisRanges
         let cachedScan = currentScan
         let fixed = protectedRallies
+        let recheckedCuts = fixed.filter { $0.reconstruction?.serviceStartRepair != nil && !scoreboard.isNonPoint($0) }
         let serviceLets = rallies.filter(scoreboard.isServiceLet).map { AnalysisRange(start: $0.start, end: $0.end) }
         let reviewedGaps = scoreboard.games.flatMap { $0.reviewedCoverage ?? [] }.filter {
             [.opening, .gap, .recovered].contains($0.kind)
@@ -2227,9 +2228,18 @@ final class StudioModel: ObservableObject {
                             }
                         }
                         let retained = Set(observed.decisions.compactMap { $0.value == .retain ? $0.key : nil })
+                        // Protected cuts skip the local serve recheck. Their saved evidence can
+                        // still disqualify a separate candidate built from the replaced toss.
+                        let eventIDs = Set(observed.events.map(\.id))
+                        let recheckedServes = recheckedCuts.reduce(into: [TimelineEvent.Key: Double]()) { starts, clip in
+                            guard let repair = clip.verifiedServiceStart(observed.decisions),
+                                  eventIDs.contains(repair.earlier), eventIDs.contains(repair.toss),
+                                  repair.impact.map(eventIDs.contains) ?? true else { return }
+                            starts[repair.earlier] = min(starts[repair.earlier] ?? clip.start, clip.start)
+                        }
                         candidates = try await PointDetector.recheckRallyCuts(source, cuts: reconciled, scopes: visualRanges,
                             protected: fixed, evidence: evidence, baselineFlights: flights, retainedEvents: retained,
-                            reviewedGaps: reviewedGaps, table: layout, turns: turns) { [weak self] fraction in
+                            reviewedGaps: reviewedGaps, recheckedServes: recheckedServes, table: layout, turns: turns) { [weak self] fraction in
                             await self?.setProgress(0.91 + fraction * 0.09)
                         }
                         observed.isolatedImpacts = ignored.isEmpty ? nil : ignored
