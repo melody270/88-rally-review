@@ -69,8 +69,16 @@ enum ClipMode: String, Hashable, Codable {
     case allRallies = "每个回合"
 }
 
-enum ExportMode {
+enum ExportMode: Equatable {
     case combined, separate, original, highQualityBoard, analysisVideo
+    case share(scoreboard: Bool, analysis: Bool)
+
+    static let checkedShare = Self.share(scoreboard: true, analysis: true)
+
+    var includesAnalysis: Bool {
+        if case .share(_, let analysis) = self { return analysis }
+        return self == .analysisVideo
+    }
 }
 
 struct ClipCropDraft: Identifiable, Equatable {
@@ -332,7 +340,11 @@ final class StudioModel: ObservableObject {
     private var savedSeek: Double?
     struct RecentProject: Identifiable {
         let id: URL
+        let pinID: String
         let title: String
+        let filename: String
+        let players: String?
+        let continuation: String
         let mode: ClipMode
         let rallies: Int
         let ranges: [AnalysisRange]
@@ -370,7 +382,23 @@ final class StudioModel: ObservableObject {
                 guard let data = try? Data(contentsOf: file),
                       let p = try? JSONDecoder().decode(Project.self, from: data) else { return nil }
                 let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-                return RecentProject(id: file.resolvingSymlinksInPath(), title: p.displayTitle,
+                let board = p.edit.scoreboard
+                let players = board.leftName == "选手 A" && board.rightName == "选手 B" ? nil :
+                    "\(board.leftName) vs \(board.rightName)"
+                let continuation: String
+                switch p.page == .importVideo ? p.resumePage : p.page {
+                case .importVideo, .selectRanges: continuation = "继续选段"
+                case .cropFrame: continuation = "继续裁剪"
+                case .markGames: continuation = "继续分局"
+                case .editor:
+                    if p.edit.mode == .allRallies,
+                       let index = board.games.firstIndex(where: { $0.id == p.reviewGame }) {
+                        continuation = "继续第\(index + 1)局"
+                    } else { continuation = "继续剪辑" }
+                }
+                return RecentProject(id: file.resolvingSymlinksInPath(), pinID: p.libraryID?.uuidString ?? file.lastPathComponent,
+                                     title: p.displayTitle, filename: p.source.lastPathComponent, players: players,
+                                     continuation: continuation,
                                      mode: p.edit.mode, rallies: p.edit.rallies.count, ranges: p.edit.ranges, date: date ?? .distantPast)
             }.sorted { $0.date > $1.date }
         } catch { finish(error) }
@@ -684,8 +712,18 @@ final class StudioModel: ObservableObject {
         analysisRanges.isEmpty ? duration : analysisRanges.reduce(0) { $0 + $1.duration }
     }
     var includedDuration: Double {
+        exportDuration(for: exportClips(ids: nil))
+    }
+    func exportDuration(for clips: [Rally]) -> Double {
         let timeline = CMTimeRange(start: .zero, duration: CMTime(seconds: duration, preferredTimescale: 60_000))
-        return ClipExporter.merged(exportClips(ids: nil), within: timeline).reduce(0) { $0 + $1.duration.seconds }
+        return ClipExporter.merged(clips, within: timeline).reduce(0) { $0 + $1.duration.seconds }
+    }
+    var shareResolution: CGSize {
+        ShareVideo.renderSize(cropSize, aspect: crop.preservingScore(leveledSourceScore).aspect)
+    }
+    var analysisTailDuration: Double {
+        let report = MatchAnalysis(board: scoreboard, rallies: rallies, games: selectedGames)
+        return Double(report.videoCardCount(board: scoreboard)) * ShareVideo.cardSeconds
     }
 
     init(recoveryURL: URL? = nil) {
@@ -1910,6 +1948,14 @@ final class StudioModel: ObservableObject {
               range != previous,
               previous != nil || range.start > 0 || range.end < duration else { return }
         saveRange(range, replacing: previous)
+    }
+
+    func preciseRange(start: String, end: String, replacing previous: AnalysisRange?) -> AnalysisRange? {
+        guard canDragRange, let lower = AnalysisRange.parseTime(start), let upper = AnalysisRange.parseTime(end),
+              upper - lower >= AnalysisRange.minimumLength - 0.000_001, upper <= duration,
+              !analysisRanges.contains(where: { $0 != previous && lower <= $0.end && $0.start <= upper })
+        else { return nil }
+        return AnalysisRange(start: lower, end: upper)
     }
 
     func nudgedRange(start: Bool, by delta: Double) -> AnalysisRange? {
@@ -4138,18 +4184,28 @@ final class StudioModel: ObservableObject {
         panel.allowedContentTypes = exportMode == .original ? [.quickTimeMovie] : [.mpeg4Movie]
         let suffix = selection.count == 1 ? "回合" : "\(selection.count)个回合"
         let title = projectTitle ?? source.deletingPathExtension().lastPathComponent
-        let format = exportMode == .original ? "-原画.mov" : exportMode == .analysisVideo ? "-赛后分析.mp4" :
-            exportMode == .highQualityBoard ? "-高清记分牌.mp4" : ".mp4"
+        let format: String
+        let shareScoreboard: Bool?
+        switch exportMode {
+        case .original: format = "-原画.mov"; shareScoreboard = nil
+        case .highQualityBoard: format = "-高清记分牌.mp4"; shareScoreboard = nil
+        case .analysisVideo: format = "-赛后分析.mp4"; shareScoreboard = nil
+        case let .share(board, analysis):
+            format = analysis ? "-赛后分析.mp4" : "-高清分享.mp4"
+            shareScoreboard = board
+        default: format = ".mp4"; shareScoreboard = nil
+        }
         let filename = preserveOrder ? "\(title)-得失分集锦.mp4" : "\(title)-\(suffix)\(format)"
         let projectID = currentProjectHistoryID
         panel.canCreateDirectories = true
         panel.begin(suggesting: filename) { [weak self] response in
             guard response == .OK, let destination = panel.url else { return }
             Task { @MainActor in
-                guard !preserveOrder || self?.currentProjectHistoryID == projectID else { return }
+                guard self?.currentProjectHistoryID == projectID else { return }
                 self?.export(selection, to: destination, separate: false, original: exportMode == .original,
                              highQualityBoard: exportMode == .highQualityBoard || exportMode == .analysisVideo,
-                             analysis: exportMode == .analysisVideo, preserveOrder: preserveOrder)
+                             analysis: exportMode.includesAnalysis, preserveOrder: preserveOrder,
+                             shareScoreboard: shareScoreboard)
             }
         }
     }
@@ -4201,7 +4257,8 @@ final class StudioModel: ObservableObject {
     }
 
     private func export(_ selection: [Rally], to destination: URL, separate: Bool, original: Bool = false,
-                        highQualityBoard: Bool = false, analysis: Bool = false, preserveOrder: Bool = false) {
+                        highQualityBoard: Bool = false, analysis: Bool = false, preserveOrder: Bool = false,
+                        shareScoreboard: Bool? = nil) {
         guard let source, operation == nil else { return }
         guard destination.standardizedFileURL.resolvingSymlinksInPath() !=
                 source.standardizedFileURL.resolvingSymlinksInPath() else {
@@ -4214,7 +4271,8 @@ final class StudioModel: ObservableObject {
         let turns = board.serviceSpans(for: rallies)
         let crop = crop
         player.pause()
-        operation = highQualityBoard ? "导出高清记分牌" : original ? "导出原画 MOV" : (separate ? "逐回合导出" : "导出 MP4")
+        operation = analysis ? "导出视频与分析片尾" : highQualityBoard ? "导出高清记分牌" :
+            original ? "导出原画 MOV" : (separate ? "逐回合导出" : "导出 MP4")
         progress = 0
         status = ""
         exportedFile = nil
@@ -4232,7 +4290,7 @@ final class StudioModel: ObservableObject {
                     try await ClipExporter.export(
                         selection, source: source, to: destination, scoreboard: board, crop: crop, service: turns,
                         original: original, highQualityBoard: highQualityBoard, analysisCards: cards,
-                        preserveOrder: preserveOrder, progress: progress
+                        preserveOrder: preserveOrder, shareScoreboard: shareScoreboard, progress: progress
                     )
                     result = destination
                 }

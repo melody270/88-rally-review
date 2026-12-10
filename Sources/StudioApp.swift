@@ -161,6 +161,10 @@ private struct StudioView: View {
     @AppStorage("workspaceRallyListHeight") private var rallyListHeight = 0.0
     @State private var showingDetectionSettings = false
     @State private var showingExportPicker = false
+    @State private var showingShareExport = false
+    @State private var projectSearch = ""
+    @AppStorage("pinnedRallyProjects") private var pinnedRallyProjects = ""
+    @State private var showsSourceClock = false
     @State private var queuedClipExport: CroppedClipExportRequest?
     @State private var techniquePicker: TechniquePicker?
     @State private var editingRallyScore: UUID?
@@ -171,7 +175,7 @@ private struct StudioView: View {
     @State private var queuedMontage: (id: URL, items: [TechniqueMontageItem])?
     @State private var serveReviewRequest: ServeReviewRequest?
     @State private var framingRally: Rally?
-    @State private var queuedExport: (ExportMode, Set<UUID>)?
+    @State private var queuedExport: (ExportMode, Set<UUID>?)?
     @State private var projectRename: ProjectRenameRequest?
 
     private struct ProjectRenameRequest: Identifiable {
@@ -248,13 +252,43 @@ private struct StudioView: View {
         }
     }
 
-    var body: some View {
+    private var exportPresentations: some View {
         workspaceContent
+        .sheet(isPresented: $showingExportPicker, onDismiss: {
+            if let (mode, ids) = queuedExport {
+                queuedExport = nil
+                model.requestExport(mode, ids: ids)
+            }
+        }) {
+            ExportClipsPicker(model: model, initialFilter: selectedRallyFilter ?? .highlight(.all)) { mode, ids in
+                queuedExport = (mode, ids)
+                showingExportPicker = false
+            }
+        }
+        .sheet(isPresented: $showingShareExport, onDismiss: {
+            if let (mode, ids) = queuedExport {
+                queuedExport = nil
+                model.requestExport(mode, ids: ids)
+            }
+        }) {
+            ShareExportPane(model: model) { mode, ids in
+                queuedExport = (mode, ids)
+                showingShareExport = false
+            }
+        }
+    }
+
+    private var reviewWorkspace: some View {
+        exportPresentations
         .background(canvas)
         .background(StudioKeyboard(handle: handleWorkspaceKey))
         .contentShape(Rectangle())
         .tint(accent)
-        .onChange(of: model.source) { _, _ in showingSequence = false }
+        .onChange(of: model.source) { _, _ in
+            showingSequence = false
+            showsSourceClock = false
+        }
+        .onChange(of: model.page) { _, _ in showsSourceClock = false }
         .onChange(of: model.selectedID) { _, id in
             if id == nil { showingSequence = false }
         }
@@ -296,6 +330,10 @@ private struct StudioView: View {
                 resetCoverageReview()
             }
         }
+    }
+
+    private var importWorkspace: some View {
+        reviewWorkspace
         .fileImporter(isPresented: $importer, allowedContentTypes: [.movie]) { result in
             switch result {
             case .success(let url): model.requestImport(url)
@@ -310,17 +348,6 @@ private struct StudioView: View {
             Button("分析比赛") { model.importMode = .allRallies; model.requestImport(url) }
         }
         .onDrop(of: [FileDrop.type], isTargeted: $dropTargeted, perform: importDrop)
-        .sheet(isPresented: $showingExportPicker, onDismiss: {
-            if let (mode, ids) = queuedExport {
-                queuedExport = nil
-                model.requestExport(mode, ids: ids)
-            }
-        }) {
-            ExportClipsPicker(model: model, initialFilter: selectedRallyFilter ?? .highlight(.all)) { mode, ids in
-                queuedExport = (mode, ids)
-                showingExportPicker = false
-            }
-        }
         .sheet(isPresented: $choosingSourceScore) { SourceScorePicker(model:model) }
         .sheet(item: $model.clipExportDraft, onDismiss: {
             guard let request = queuedClipExport else { return }
@@ -340,6 +367,10 @@ private struct StudioView: View {
         .sheet(item: $framingRally) { rally in
             if let source = model.source { RallyFramingSheet(model: model, rally: rally, source: source) }
         }
+    }
+
+    private var studyWorkspace: some View {
+        importWorkspace
         .sheet(isPresented: $showingServeLibrary) {
             ServeLibraryPane(samples: model.serveLibrarySamples(), groups: model.libraryReviewGroups())
         }
@@ -369,6 +400,10 @@ private struct StudioView: View {
                 }
             }
         }
+    }
+
+    var body: some View {
+        studyWorkspace
         .overlay {
             if dropTargeted {
                 RoundedRectangle(cornerRadius: 10).strokeBorder(accent, lineWidth: 2)
@@ -410,7 +445,7 @@ private struct StudioView: View {
     }
 
     private func handleWorkspaceKey(_ key: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
-        guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingProfiles, !showingGameAudit, !showingMatchReview, !showingClipSettings, !showingDetectionSettings, !importer,
+        guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingShareExport, !showingProfiles, !showingGameAudit, !showingMatchReview, !showingClipSettings, !showingDetectionSettings, !importer,
               framingRally == nil, model.clipExportDraft == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
               projectRename == nil, montageRequest == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
               model.pendingScoreExport == nil, model.operation == nil else { return false }
@@ -422,6 +457,9 @@ private struct StudioView: View {
         case 49:
             guard model.playbackReady, model.page != .importVideo else { return false }
             model.togglePlayback()
+        case 34, 31:
+            guard model.page == .selectRanges, model.playbackReady else { return false }
+            setSelectionBoundary(start: key == 34)
         case 51, 117:
             if timelineSelection != nil {
                 timelineSelection = nil
@@ -480,7 +518,7 @@ private struct StudioView: View {
                         .keyboardShortcut("h", modifiers: [.command, .shift])
                 }
                 Menu("最近项目") {
-                    ForEach(model.recentProjects.prefix(12)) { item in
+                    ForEach(orderedProjects.prefix(12)) { item in
                         let suffix = item.ranges.first.map { " · " + formatTime($0.start) } ?? ""
                         Button(item.title + suffix) { model.openProject(item.id, recovering: true) }
                     }
@@ -571,31 +609,37 @@ private struct StudioView: View {
                         }
                     }
                 }
-                Menu {
-                    if let clip = model.selection, !clip.excludedAsDuplicate {
-                        Button("仅导出当前回合…") { model.requestExport(.combined, ids: [clip.id]) }
-                    }
-                    Button("裁剪当前片段…") { model.cropSelectedClip() }
-                        .disabled(!model.canCropSelectedClip)
-                    Button("挑选要导出的片段…") { showingExportPicker = true }
-                    Button("得失分剪辑…") { openMontage() }
-                        .disabled(model.rallies.isEmpty)
-                    Divider()
-                    Button("已勾选片段合成一个 MP4…") { model.requestExport(.combined) }
-                        .disabled(model.includedCount == 0)
-                    Button("高清分享 · 记分牌＋赛后分析…") { model.requestExport(.analysisVideo) }
-                        .disabled(model.includedCount == 0)
-                    Button("高清记分牌 · HEVC 小体积…") { model.requestExport(.highQualityBoard) }
-                        .disabled(model.includedCount == 0)
-                    Button("原画剪辑 MOV（保留码流，无记分牌和裁剪）…") { model.requestExport(.original) }
-                        .disabled(model.includedCount == 0)
-                    Button("已勾选片段分别导出…") { model.requestExport(.separate) }
-                        .disabled(model.includedCount == 0)
-                } label: {
-                    Label("导出视频", systemImage: "square.and.arrow.up")
-                }
-                .buttonStyle(.borderedProminent)
-                .fixedSize(horizontal: true, vertical: false)
+                HStack(spacing: 5) {
+                    Button { showingShareExport = true } label: {
+                        Label("导出视频", systemImage: "square.and.arrow.up")
+                    }.buttonStyle(.borderedProminent)
+                    Button {
+                        model.requestExport(.checkedShare)
+                    } label: {
+                        Label("已勾选＋分析片尾", systemImage: "film.stack")
+                            .font(.callout.weight(.semibold)).padding(.horizontal, 8)
+                            .frame(minHeight: 26)
+                            .foregroundStyle(model.includedCount > 0 ? accent : steel)
+                            .background(model.includedCount > 0 ? gold : canvas, in: RoundedRectangle(cornerRadius: 6))
+                    }.buttonStyle(.plain)
+                        .disabled(model.includedCount == 0 || model.operation != nil)
+                        .help("一键导出已勾选片段，附记分牌和整场分析片尾")
+                    Menu {
+                        Button("裁剪当前片段…") { model.cropSelectedClip() }
+                            .disabled(!model.canCropSelectedClip)
+                        Button("挑选要导出的片段…") { showingExportPicker = true }
+                        Button("得失分剪辑…") { openMontage() }.disabled(model.rallies.isEmpty)
+                        Divider()
+                        Button("已勾选片段合成 MP4（兼容优先）…") { model.requestExport(.combined) }
+                            .disabled(model.includedCount == 0)
+                        Button("原画剪辑 MOV…") { model.requestExport(.original) }
+                            .disabled(model.includedCount == 0)
+                        Button("已勾选片段分别导出…") { model.requestExport(.separate) }
+                            .disabled(model.includedCount == 0)
+                    } label: { Image(systemName: "ellipsis.circle").accessibilityLabel("更多导出方式") }
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                }.fixedSize()
                 .disabled(model.rallies.isEmpty || model.operation != nil)
                 .alert("还有回合需要核对", isPresented: Binding(
                     get: { model.pendingScoreExport != nil },
@@ -683,54 +727,103 @@ private struct StudioView: View {
                 }
                 Button("打开已有项目…") { model.chooseProjectToOpen() }.buttonStyle(.link)
             }
-            if !model.recentProjects.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("最近项目").font(.headline)
-                    ScrollView {
-                        LazyVStack(spacing: 4) {
-                            ForEach(model.recentProjects) { item in
-                                HStack(spacing: 10) {
-                                    Button { model.openProject(item.id, recovering: true) } label: {
-                                        HStack {
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                Text(item.title).font(.headline).lineLimit(1)
-                                                Text("\(item.mode.rawValue) · \(item.rallies) 个回合").font(.caption)
-                                                if let range = item.ranges.first {
-                                                    Text(formatTime(range.start) + " – " + formatTime(range.end) +
-                                                         (item.ranges.count > 1 ? " · 共 \(item.ranges.count) 段" : ""))
-                                                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                                }
-                                            }
-                                            Spacer()
-                                            Text(item.date, style: .date).font(.caption)
-                                            Image(systemName: "chevron.right")
-                                        }
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    Button {
-                                        projectRename = ProjectRenameRequest(id: item.id, title: item.title)
-                                    } label: {
-                                        Image(systemName: "pencil")
-                                            .frame(width: 22, height: 24)
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("重命名项目，\(item.title)")
-                                    .help("重命名项目")
-                                }
-                                .padding(10).background(.white, in: RoundedRectangle(cornerRadius: 8))
-                                .disabled(model.operation != nil)
-                            }
-                        }
-                    }.frame(maxHeight: 200)
-                }.frame(maxWidth: 500)
-            }
+            if !model.recentProjects.isEmpty { recentProjectList }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { model.saveRecovery(); model.loadProjectHistory() }
         .padding(20)
         .background(canvas, in: RoundedRectangle(cornerRadius: 11))
         .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(line).allowsHitTesting(false) }
+    }
+
+    private var pinnedProjects: Set<String> {
+        Set(pinnedRallyProjects.split(separator: ",").map(String.init))
+    }
+
+    private var orderedProjects: [StudioModel.RecentProject] {
+        let pins = pinnedProjects
+        let (pinned, recent) = model.recentProjects.reduce(into: ([StudioModel.RecentProject](), [StudioModel.RecentProject]())) {
+            if pins.contains($1.pinID) { $0.0.append($1) } else { $0.1.append($1) }
+        }
+        return pinned + recent
+    }
+
+    private var recentProjectList: some View {
+        let query = projectSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let items = orderedProjects.filter { item in
+            query.isEmpty || [item.title, item.players ?? "", item.filename].contains {
+                $0.localizedStandardContains(query)
+            }
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("最近项目").font(.headline)
+                Spacer()
+                Image(systemName: "magnifyingglass").foregroundStyle(steel)
+                TextField("搜索项目、选手或录像", text: $projectSearch)
+                    .textFieldStyle(.roundedBorder).frame(maxWidth: 225)
+                    .accessibilityLabel("搜索项目、选手或录像")
+                if !projectSearch.isEmpty {
+                    Button { projectSearch = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).accessibilityLabel("清空搜索")
+                }
+            }
+            if items.isEmpty {
+                Label("没有匹配的项目", systemImage: "magnifyingglass")
+                    .font(.callout).foregroundStyle(steel).padding(.vertical, 12)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(items) { item in recentProjectRow(item) }
+                    }
+                }.frame(maxHeight: 270)
+            }
+        }
+        .frame(maxWidth: 700)
+        .padding(.horizontal, 14)
+        .foregroundStyle(accent)
+    }
+
+    private func recentProjectRow(_ item: StudioModel.RecentProject) -> some View {
+        let pinned = pinnedProjects.contains(item.pinID)
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title).font(.callout.bold()).lineLimit(1)
+                if let players = item.players {
+                    Text(players).font(.caption).foregroundStyle(steel).lineLimit(1)
+                }
+                HStack(spacing: 6) {
+                    if let range = item.ranges.first {
+                        Text("原片 " + formatTime(range.start) + "–" + formatTime(range.end))
+                            .monospacedDigit()
+                        if item.ranges.count > 1 { Text("＋\(item.ranges.count - 1) 段") }
+                    } else { Text("原片全长") }
+                    Text(item.date, style: .date)
+                }.font(.caption).foregroundStyle(steel).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button {
+                var pins = pinnedProjects
+                if pinned { pins.remove(item.pinID) } else { pins.insert(item.pinID) }
+                pinnedRallyProjects = pins.sorted().joined(separator: ",")
+            } label: {
+                Image(systemName: pinned ? "pin.fill" : "pin")
+                    .frame(width: 28, height: 30)
+                    .background(pinned ? gold : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+            }.buttonStyle(.plain)
+                .help(pinned ? "取消置顶" : "置顶项目")
+                .accessibilityLabel(pinned ? "取消置顶 \(item.title)" : "置顶 \(item.title)")
+            Button { projectRename = ProjectRenameRequest(id: item.id, title: item.title) } label: {
+                Image(systemName: "pencil").frame(width: 24, height: 30)
+            }.buttonStyle(.plain).accessibilityLabel("重命名 \(item.title)")
+            Button(item.continuation) { model.openProject(item.id, recovering: true) }
+                .buttonStyle(.borderedProminent).fixedSize()
+                .accessibilityLabel(item.continuation + "，" + item.title)
+        }
+        .padding(9).background(panel, in: RoundedRectangle(cornerRadius: 7))
+        .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(line) }
+        .help(item.filename)
+        .disabled(model.operation != nil)
     }
 
     private var workspace: some View {
@@ -883,9 +976,19 @@ private struct StudioView: View {
                     .fixedSize()
                     .controlSize(.small)
                     .disabled(!model.playbackReady || model.operation != nil)
-                    Text(formatTime(model.navigationOffset(at:model.position)))
-                        .monospacedDigit()
-                        .frame(minWidth: 72, alignment: .leading)
+                    if model.usesSelectionClock {
+                        Button { showsSourceClock.toggle() } label: {
+                            HStack(spacing: 4) {
+                                Text(showsSourceClock ? "原片" : "选段").foregroundStyle(steel)
+                                Text(formatTime(showsSourceClock ? model.position : model.navigationOffset(at: model.position)))
+                            }.font(.caption.monospacedDigit())
+                        }
+                        .help("切换时间读数，播放范围仍为已选片段")
+                        .accessibilityHint("切换选段时间和原片时间")
+                    } else {
+                        Text(formatTime(model.position)).monospacedDigit()
+                            .frame(minWidth: 72, alignment: .leading)
+                    }
                     if model.page == .markGames {
                         Text("/").foregroundStyle(.secondary)
                     } else {
@@ -897,7 +1000,7 @@ private struct StudioView: View {
                                in: 0...max(0.001, model.navigationDuration))
                             .accessibilityLabel("播放位置")
                     }
-                    Text(formatTime(model.navigationDuration))
+                    Text(formatTime(model.usesSelectionClock && showsSourceClock ? model.duration : model.navigationDuration))
                         .monospacedDigit().foregroundStyle(.secondary)
                     if model.showingEditor && model.editorPane != .scope && timelineSelection == nil {
                         Button {
@@ -1092,8 +1195,19 @@ private struct StudioView: View {
         .onChange(of: model.source) { choosingAdditionalRange = false }
     }
 
+    private func setSelectionBoundary(start: Bool) {
+        if model.rangeStart != nil {
+            if start { model.markRangeStart() } else { model.finishRange() }
+        } else if !choosingAdditionalRange, model.focusedAnalysisRange != nil {
+            model.setAnalysisRangeBoundaryAtPlayhead(start: start)
+        } else if start, model.canMarkRangeStart {
+            model.markRangeStart()
+            choosingAdditionalRange = false
+        }
+    }
+
     private var selectionBoundaryActions: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             if let start = model.rangeStart {
                 HStack {
                     Label("起点 " + formatTime(start), systemImage: "checkmark.circle.fill")
@@ -1101,30 +1215,38 @@ private struct StudioView: View {
                     Spacer(minLength: 4)
                     Button("取消选段") { model.cancelRange() }.controlSize(.small)
                 }
-                Text("拖播放线到结束处，再加入片段。")
-                    .font(.caption).foregroundStyle(steel)
-                selectionAction("2  设终点并加入", highlighted: true, enabled: model.canFinishRange) {
-                    model.finishRange()
+                selectionAction("O  设终点并加入", highlighted: true, enabled: model.canFinishRange) {
+                    setSelectionBoundary(start: false)
                 }
-            } else if !choosingAdditionalRange, let range = model.focusedAnalysisRange {
-                Text("拖蓝色把手，或用当前播放位置调整起止。")
-                    .font(.caption).foregroundStyle(steel)
-                rangeNudgeRow("起点", time: range.start, start: true, showPlayheadButton: true)
-                rangeNudgeRow("终点", time: range.end, start: false, showPlayheadButton: true)
             } else {
-                Text(choosingAdditionalRange
-                     ? "拖播放线到已选片段之外，设置新片段起点。"
-                     : "拖播放线到开头和结尾，依次设置。也可以直接拖蓝色把手。")
-                    .font(.caption).foregroundStyle(steel)
-                    .fixedSize(horizontal: false, vertical: true)
+                let range = choosingAdditionalRange ? nil : model.focusedAnalysisRange
+                RangeTimeFields(model: model, range: range) {
+                    choosingAdditionalRange = false
+                }.id(range.map { "\($0.start)-\($0.end)" })
                 HStack(spacing: 8) {
-                    selectionAction("1  设起点", highlighted: true, enabled: model.canMarkRangeStart) {
-                        model.markRangeStart()
-                        choosingAdditionalRange = false
+                    selectionAction("I  播放线设起点", highlighted: true,
+                                    enabled: range == nil ? model.canMarkRangeStart : model.rangeAdjustedToPlayhead(start: true) != nil) {
+                        setSelectionBoundary(start: true)
                     }
-                    selectionAction("2  设终点并加入", highlighted: false, enabled: false) {}
+                    selectionAction("O  播放线设终点", highlighted: false,
+                                    enabled: range != nil && model.rangeAdjustedToPlayhead(start: false) != nil) {
+                        setSelectionBoundary(start: false)
+                    }
                 }
-                if choosingAdditionalRange {
+                if let range {
+                    HStack {
+                        Button { model.previewRange(range) } label: {
+                            Label("预览选段", systemImage: "play.fill").font(.callout.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        Spacer()
+                        Text(formatTime(range.duration)).font(.caption.monospacedDigit()).foregroundStyle(steel)
+                    }
+                    DisclosureGroup("微调起止") {
+                        rangeNudgeRow("起点", time: range.start, start: true)
+                        rangeNudgeRow("终点", time: range.end, start: false)
+                    }.font(.caption)
+                } else if choosingAdditionalRange {
                     Button("取消新增") { choosingAdditionalRange = false }.controlSize(.small)
                 }
             }
@@ -2890,7 +3012,7 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation.hasPrefix(MatchVideoReview.title) || operation == StudioModel.timelineEventOperation || operation == "导出 GIF" || operation == "导出高清记分牌" || operation == "导出原画 MOV" || operation == "导出 MP4" || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == StudioModel.highlightSearchOperation || operation == StudioModel.fullHighlightIndexOperation
+        operation.hasPrefix(MatchVideoReview.title) || operation.hasPrefix("导出") || operation == StudioModel.timelineEventOperation || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == StudioModel.highlightSearchOperation || operation == StudioModel.fullHighlightIndexOperation
     }
 
     private func highlightScanScope(for operation: String) -> String? {
@@ -2968,7 +3090,7 @@ private struct StudioKeyboard: NSViewRepresentable {
                 if arrow {
                     guard modifiers.isEmpty || modifiers == .shift else { return event }
                 } else {
-                    guard modifiers.isEmpty, [49, 51, 117].contains(event.keyCode) else { return event }
+                    guard modifiers.isEmpty, [31, 34, 49, 51, 117].contains(event.keyCode) else { return event }
                     if event.isARepeat { return nil }
                 }
                 return self.handle?(event.keyCode, modifiers) == true ? nil : event
@@ -3165,6 +3287,142 @@ private struct RallyFilterOptions: View {
             if selection == filter { Label(title, systemImage: "checkmark") }
             else { Text(title) }
         }
+    }
+}
+
+private struct RangeTimeFields: View {
+    @ObservedObject var model: StudioModel
+    let range: AnalysisRange?
+    let applied: () -> Void
+    @State private var start: String
+    @State private var end: String
+
+    init(model: StudioModel, range: AnalysisRange?, applied: @escaping () -> Void) {
+        self.model = model
+        self.range = range
+        self.applied = applied
+        _start = State(initialValue: range.map { formatTime($0.start, precise: true) } ?? "")
+        _end = State(initialValue: range.map { formatTime($0.end, precise: true) } ?? "")
+    }
+
+    private var proposed: AnalysisRange? {
+        let exactStart = range.flatMap { start == formatTime($0.start, precise: true) ? String($0.start) : nil } ?? start
+        let exactEnd = range.flatMap { end == formatTime($0.end, precise: true) ? String($0.end) : nil } ?? end
+        return model.preciseRange(start: exactStart, end: exactEnd, replacing: range)
+    }
+
+    private func apply() {
+        guard let proposed, proposed != range else { return }
+        model.pausePlayback()
+        model.trimRange(proposed, replacing: range)
+        model.seek(to: proposed.start)
+        applied()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .bottom, spacing: 8) {
+                field("起点", value: $start)
+                field("终点", value: $end)
+                Button(range == nil ? "加入" : "应用") { apply() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(proposed == nil || proposed == range)
+                    .fixedSize()
+            }
+            if proposed == nil && !start.isEmpty && !end.isEmpty {
+                Text("请检查起止时间，并避开已选片段。").font(.caption).foregroundStyle(stepInk)
+            }
+        }
+        .onSubmit { apply() }
+    }
+
+    private func field(_ name: String, value: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(name).font(.caption.weight(.semibold)).foregroundStyle(steel)
+            TextField("00:00.00", text: value).textFieldStyle(.roundedBorder)
+                .font(.callout.monospacedDigit()).accessibilityLabel("原片" + name)
+                .help("可输入时:分:秒、分:秒或总秒数")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ShareExportPane: View {
+    private enum Scope: String, CaseIterable {
+        case current = "当前片段"
+        case checked = "已勾选"
+        case all = "整场回合"
+    }
+
+    @ObservedObject var model: StudioModel
+    let export: (ExportMode, Set<UUID>?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("shareVideoScoreboard") private var scoreboard = true
+    @AppStorage("shareVideoAnalysis") private var analysis = true
+    @State private var scope = Scope.checked
+
+    private var ids: Set<UUID>? {
+        switch scope {
+        case .current: return Set([model.selection?.id].compactMap { $0 })
+        case .checked: return nil
+        case .all: return Set(model.rallies.map(\.id))
+        }
+    }
+
+    var body: some View {
+        let clips = model.exportClips(ids: ids)
+        let footage = model.exportDuration(for: clips)
+        let tail = analysis && !clips.isEmpty ? model.analysisTailDuration : 0
+        let estimatedSize = max(1_000_000, Int64((footage + tail) * ShareVideo.bytesPerSecond))
+        let size = model.shareResolution
+        return VStack(alignment: .leading, spacing: 16) {
+            Label("导出视频", systemImage: "square.and.arrow.up")
+                .font(.title2.bold())
+            VStack(alignment: .leading, spacing: 8) {
+                Text("片段范围").font(.callout.weight(.semibold))
+                Picker("片段范围", selection: $scope) {
+                    ForEach(Scope.allCases, id: \.self) { option in
+                        Text(option.rawValue).tag(option)
+                    }
+                }.labelsHidden().pickerStyle(.segmented)
+                if clips.isEmpty {
+                    Text("这个范围没有可导出的片段。").font(.caption).foregroundStyle(stepInk)
+                } else {
+                    Text("\(clips.count) 段 · 画面 \(formatTime(footage))").font(.caption.monospacedDigit()).foregroundStyle(steel)
+                }
+            }
+            HStack(spacing: 18) {
+                if model.scoreboard.sourceRegion == nil {
+                    Toggle("记分牌", isOn: $scoreboard)
+                } else {
+                    Label("保留原片比分", systemImage: "rectangle.inset.filled")
+                }
+                Toggle("分析片尾", isOn: $analysis)
+            }.font(.callout)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(size.width > 0 ? "\(Int(size.width)) × \(Int(size.height)) · HEVC MP4" : "HEVC MP4")
+                    .font(.callout.monospacedDigit().weight(.semibold))
+                if !clips.isEmpty {
+                    let sizeLabel = ByteCountFormatter.string(fromByteCount: estimatedSize, countStyle: .file)
+                    Text("总长 \(formatTime(footage + tail))" + (tail > 0 ? "（含片尾 \(formatTime(tail))）" : "") +
+                         " · 目标约 \(sizeLabel) 以内")
+                        .font(.caption).foregroundStyle(steel)
+                }
+            }
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(gold.opacity(0.32), in: RoundedRectangle(cornerRadius: 7))
+            HStack {
+                Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("导出 MP4…") {
+                    export(.share(scoreboard: scoreboard && model.scoreboard.sourceRegion == nil, analysis: analysis), ids)
+                }
+                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                .disabled(clips.isEmpty)
+            }
+        }
+        .padding(20).frame(width: 430)
+        .foregroundStyle(accent).tint(accent)
     }
 }
 

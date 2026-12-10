@@ -857,6 +857,7 @@ enum ScoreboardRendering {
         service: [Scoreboard.ServiceSpan] = [],
         duration: CMTime,
         analysisCards: [CGImage] = [],
+        showScoreboard: Bool? = nil,
         to composition: AVMutableVideoComposition
     ) {
         let size = composition.renderSize
@@ -866,14 +867,15 @@ enum ScoreboardRendering {
         video.frame = overlay.bounds
         overlay.addSublayer(video)
 
-        let cues = board.timeline(for: ranges, service: service)
+        let drawBadge = showScoreboard ?? (board.enabled || board.sourceRegion == nil)
+        let cues = drawBadge ? board.timeline(for: ranges, service: service) : []
         let placement = board.position.rect(in: size, format: board.format, sizeFactor: board.sizeFactor)
         let frame = CGRect(x: placement.minX, y: size.height - placement.maxY,
                            width: placement.width, height: placement.height)
         let badge = CALayer()
         badge.frame = frame
         badge.masksToBounds = true
-        if board.enabled || board.sourceRegion == nil { overlay.addSublayer(badge) }
+        if drawBadge { overlay.addSublayer(badge) }
         let pixelScale = min(4, max(2, ceil(frame.width / artboard(for: board.format).width)))
         for (index, cue) in cues.enumerated() {
             let score = CALayer()
@@ -906,8 +908,8 @@ enum ScoreboardRendering {
             card.contentsGravity = .resizeAspect
             card.opacity = 0
             let show = CABasicAnimation(keyPath: "opacity")
-            show.beginTime = AVCoreAnimationBeginTimeAtZero + duration.seconds + Double(index) * 8
-            show.duration = 8
+            show.beginTime = AVCoreAnimationBeginTimeAtZero + duration.seconds + Double(index) * ShareVideo.cardSeconds
+            show.duration = ShareVideo.cardSeconds
             show.fromValue = 1
             show.toValue = 1
             show.fillMode = .forwards

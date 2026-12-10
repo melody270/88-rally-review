@@ -170,6 +170,22 @@ struct AnalysisRange: Identifiable, Equatable, Codable, Sendable {
 
     static let minimumLength = 0.2
 
+    static func parseTime(_ text: String) -> Double? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "：", with: ":").split(separator: ":", omittingEmptySubsequences: false)
+        guard (1...3).contains(parts.count), let last = parts.last,
+              !last.isEmpty, last.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }),
+              let seconds = Double(last), seconds.isFinite, parts.count == 1 || seconds < 60 else { return nil }
+        var leading = 0.0
+        for (index, part) in parts.dropLast().enumerated() {
+            guard part.allSatisfy({ $0.isASCII && $0.isNumber }), let value = Double(part),
+                  value.isFinite, index == 0 || value < 60 else { return nil }
+            leading = leading * 60 + value
+        }
+        let total = leading * 60 + seconds
+        return total.isFinite ? total : nil
+    }
+
     static func merged(_ ranges: [Self]) -> [Self] {
         var result: [Self] = []
         for range in ranges.sorted(by: { $0.start < $1.start }) {
@@ -867,6 +883,24 @@ struct ClipCaption: Equatable, Sendable {
     }
 }
 
+enum ShareVideo {
+    static let cardSeconds = 8.0
+    static let bytesPerSecond = 600_000.0
+
+    static func renderSize(_ source: CGSize, aspect: CropAspect) -> CGSize {
+        guard source.width > 0, source.height > 0 else { return .zero }
+        let landscape = source.width >= source.height
+        let scale = min(1, (landscape ? 1920 : 1080) / source.width, (landscape ? 1080 : 1920) / source.height)
+        guard scale < 1 else { return source }
+        let width = source.width * scale, height = source.height * scale
+        if let ratio = aspect.fixedSize {
+            let steps = floor(min(width / ratio.width, height / ratio.height) / 2 + 0.000001)
+            if steps >= 1 { return CGSize(width: ratio.width * 2 * steps, height: ratio.height * 2 * steps) }
+        }
+        return CGSize(width: max(2, floor(width / 2) * 2), height: max(2, floor(height / 2) * 2))
+    }
+}
+
 enum ClipExporter {
     static func gifSizeLimit(for aspect: CropAspect) -> CGSize {
         let maximum: CGFloat = 540
@@ -1068,6 +1102,7 @@ enum ClipExporter {
         preserveOrder: Bool = false,
         preserveSourceScore: Bool = true,
         caption: ClipCaption? = nil,
+        shareScoreboard: Bool? = nil,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -1132,7 +1167,7 @@ enum ClipExporter {
             let tail = CMTimeMinimum(last.duration, CMTime(seconds: 1, preferredTimescale: 600))
             let range = CMTimeRange(start: last.end - tail, duration: tail)
             try videoTrack.insertTimeRange(range, of: video, at: cursor)
-            let readingTime = CMTime(seconds: Double(analysisCards.count) * 8, preferredTimescale: 600)
+            let readingTime = CMTime(seconds: Double(analysisCards.count) * ShareVideo.cardSeconds, preferredTimescale: 600)
             videoTrack.scaleTimeRange(CMTimeRange(start: cursor, duration: tail), toDuration: readingTime)
             if let last = exportFraming.last {
                 exportFraming.append(FramingSpan(range: CMTimeRange(start: cursor, duration: readingTime), crop: last.crop))
@@ -1140,27 +1175,34 @@ enum ClipExporter {
             cursor = cursor + readingTime
         }
         let fileType: AVFileType = original ? .mov : .mp4
-        let preset = highQualityBoard ? AVAssetExportPresetHEVCHighestQuality :
+        let sharing = shareScoreboard != nil
+        let preset = (highQualityBoard || sharing) ? AVAssetExportPresetHEVCHighestQuality :
             (original ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality)
         guard let session = AVAssetExportSession(asset: composition, presetName: preset),
               session.supportedFileTypes.contains(fileType) else { throw MediaError.cannotExport }
-        if !analysisCards.isEmpty { session.fileLengthLimit = Int64(cursor.seconds * 600_000) }
+        if sharing || !analysisCards.isEmpty {
+            session.fileLengthLimit = max(1_000_000, Int64(cursor.seconds * ShareVideo.bytesPerSecond))
+        }
         session.shouldOptimizeForNetworkUse = true
         let hasCaption = caption?.isEmpty == false
-        if highQualityBoard || (!original && (hasCaption || scoreboard.enabled || !crop.isFullFrame || scoreboard.turns != 0 ||
+        if sharing || highQualityBoard || (!original && (hasCaption || scoreboard.enabled || !crop.isFullFrame || scoreboard.turns != 0 ||
                                                scoreboard.leveling.degrees != 0 || !exportFraming.isEmpty)) {
             guard naturalSize.width > 0, naturalSize.height > 0 else { throw MediaError.cannotExport }
             let geometry = presentation.geometry
             let projectCrop = crop.preservingScore(preserveSourceScore ? presentation.sourceScore : nil)
+            let nativeSize = geometry.renderSize(for: projectCrop)
+            let output = sharing ? ShareVideo.renderSize(nativeSize, aspect: projectCrop.aspect) : nativeSize
             let rendered: AVMutableVideoComposition
-            if exportFraming.isEmpty {
+            if exportFraming.isEmpty && output == nativeSize {
                 rendered = geometry.composition(trackID: videoTrack.trackID, crop: projectCrop, duration: cursor)
             } else {
-                let output = geometry.renderSize(for: projectCrop)
-                rendered = geometry.composition(trackID: videoTrack.trackID, renderSize: output, spans: exportFraming)
+                let spans = exportFraming.isEmpty ? [FramingSpan(range: CMTimeRange(start: .zero, duration: cursor), crop: projectCrop)] : exportFraming
+                rendered = geometry.composition(trackID: videoTrack.trackID, renderSize: output, spans: spans)
             }
-            if scoreboard.enabled || highQualityBoard {
-                ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies), duration: gameplayEnd, analysisCards: analysisCards, to: rendered)
+            let drawScoreboard = shareScoreboard.map { $0 && (scoreboard.enabled || scoreboard.sourceRegion == nil) }
+            if (drawScoreboard ?? (scoreboard.enabled || highQualityBoard)) || !analysisCards.isEmpty {
+                ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies),
+                                               duration: gameplayEnd, analysisCards: analysisCards, showScoreboard: drawScoreboard, to: rendered)
             } else if let caption, hasCaption {
                 guard let image = caption.image(at: rendered.renderSize) else { throw MediaError.cannotExport }
                 let parent = CALayer()

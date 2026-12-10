@@ -4,6 +4,14 @@ import Foundation
 @main
 struct MediaSmoke {
     static func main() async throws {
+        try check(AnalysisRange.parseTime("2:39:05.25") == 9_545.25 &&
+                  AnalysisRange.parseTime(" 12：34.5 ") == 754.5 && AnalysisRange.parseTime("83.25") == 83.25 &&
+                  ["2::30", "1:60", "1:60:00", "1:2.3:04", "-5", "NaN"].allSatisfy { AnalysisRange.parseTime($0) == nil },
+                  "precise trimming accepts hours and decimal seconds without treating invalid input as a selection")
+        try check(ShareVideo.renderSize(CGSize(width: 3840, height: 2160), aspect: .landscape) == CGSize(width: 1920, height: 1080) &&
+                  ShareVideo.renderSize(CGSize(width: 2880, height: 2160), aspect: .fourThree) == CGSize(width: 1440, height: 1080) &&
+                  ShareVideo.renderSize(CGSize(width: 720, height: 1280), aspect: .portrait) == CGSize(width: 720, height: 1280),
+                  "share resolution fits Full HD without stretching the selected aspect or upscaling")
         if CommandLine.arguments.dropFirst().elementsEqual(["--timeline-events"]) {
             try checkHighlightMotionScope()
             try checkTimelineEvents()
@@ -269,7 +277,7 @@ struct MediaSmoke {
             in: CGSize(width: sourceFrame.width, height: sourceFrame.height))
         let shareOutput = directory.appendingPathComponent("four-three-match-report.mp4")
         try await ClipExporter.export([cuts[0]], source: source, to: shareOutput, scoreboard: board,
-                                      crop: shareCrop, highQualityBoard: true, analysisCards: [sourceFrame]) { _ in }
+                                      crop: shareCrop, analysisCards: [sourceFrame], shareScoreboard: false) { _ in }
         let shareAsset = AVURLAsset(url: shareOutput)
         let sharePlay = try await frame(shareAsset, at: 0.5)
         let shareReport = try await frame(shareAsset, at: cuts[0].duration + 1)

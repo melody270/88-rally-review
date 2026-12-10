@@ -1663,27 +1663,24 @@ private struct StageComparison: View {
 }
 
 extension MatchAnalysis {
-    @MainActor func videoCards(board: Scoreboard) -> [CGImage] {
-        let navy = Color(red:0.06,green:0.15,blue:0.25), yellow = Color(red:1,green:0.82,blue:0.43)
-        let palette = AnalysisPlayers(board: board)
-        let side = board.markedPlayer ?? .right, player = players[side] ?? Player()
-        let losses = Dictionary(grouping: player.losses, by: { $0.key.stage }).mapValues { $0.reduce(0) { $0 + $1.value } }
-        let peak = ReviewStroke.allCases.filter { losses[$0] != nil }.max { losses[$0,default:0] < losses[$1,default:0] }
+    private enum VideoPage {
+        case result([ResultSummary.Game])
+        case overview
+        case technique
+        case stages([StageGame], [ReviewStroke])
+        case service([ServiceRow])
+        case flow([StageGame])
+        case training
+    }
+
+    func videoCardCount(board: Scoreboard) -> Int { videoPages(board: board).count }
+
+    private func videoPages(board: Scoreboard) -> [VideoPage] {
+        let side = board.markedPlayer ?? .right
         let allGames = stageGames(side)
-        let widestStageBar = Self.stageScale(allGames)
-        let chartBlue = Color(red: 0.42, green: 0.69, blue: 0.96)
         let service = serviceRows
-        let pairs = allGames.count < 2 ? [allGames] : zip(allGames,allGames.dropFirst()).map { [$0,$1] }
-        enum Page {
-            case result([ResultSummary.Game])
-            case overview
-            case technique
-            case stages([StageGame], [ReviewStroke])
-            case service([ServiceRow])
-            case flow([StageGame])
-            case training
-        }
-        var pages: [Page] = []
+        let pairs = allGames.count < 2 ? [allGames] : zip(allGames, allGames.dropFirst()).map { [$0, $1] }
+        var pages: [VideoPage] = []
         for start in stride(from: 0, to: max(1, result.games.count), by: 4) {
             pages.append(.result(Array(result.games.dropFirst(start).prefix(4))))
         }
@@ -1710,6 +1707,19 @@ extension MatchAnalysis {
             }
         }
         if points > 0 { pages.append(.training) }
+        return pages
+    }
+
+    @MainActor func videoCards(board: Scoreboard) -> [CGImage] {
+        let navy = Color(red:0.06,green:0.15,blue:0.25), yellow = Color(red:1,green:0.82,blue:0.43)
+        let palette = AnalysisPlayers(board: board)
+        let side = board.markedPlayer ?? .right, player = players[side] ?? Player()
+        let losses = Dictionary(grouping: player.losses, by: { $0.key.stage }).mapValues { $0.reduce(0) { $0 + $1.value } }
+        let peak = ReviewStroke.allCases.filter { losses[$0] != nil }.max { losses[$0,default:0] < losses[$1,default:0] }
+        let allGames = stageGames(side)
+        let widestStageBar = Self.stageScale(allGames)
+        let chartBlue = Color(red: 0.42, green: 0.69, blue: 0.96)
+        let pages = videoPages(board: board)
         var cards: [CGImage] = []
         for page in pages {
             let view = VStack(alignment:.leading,spacing:14) {
