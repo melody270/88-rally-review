@@ -21,6 +21,7 @@ struct MatchAnalysis {
 
         let games: [Game]
         let cumulative: Bool
+        let scoped: Bool
         let wins: GamePoints
         let winner: MatchSide?
         var totalPoints: GamePoints? {
@@ -33,7 +34,35 @@ struct MatchAnalysis {
             }
         }
 
+        func title(board: Scoreboard) -> String {
+            guard scoped, let game = games.first else { return "比赛结果" }
+            return "第\(game.id)\(board.unit)比分"
+        }
+
+        func columnTitle(_ game: Game, board: Scoreboard) -> String {
+            scoped ? "本\(board.unit)得分" : "第\(game.id)\(board.unit)"
+        }
+
+        func showsWins(board: Scoreboard) -> Bool {
+            !scoped && !cumulative && (board.format.showsGames || board.kind == .team)
+        }
+
+        func notes(for games: [Game], board: Scoreboard) -> String {
+            games.compactMap { game -> String? in
+                let round = "第\(game.id)\(board.unit)"
+                if let matchup = game.matchup { return scoped ? matchup : round + " " + matchup }
+                if scoped || ["已结束", "累计比分"].contains(game.status) { return nil }
+                return round + game.status
+            }.joined(separator: " · ")
+        }
+
         func status(board: Scoreboard) -> String {
+            if scoped, let game = games.first {
+                if !cumulative, let winner = game.winner {
+                    return board.name(winner) + " 拿下本局"
+                }
+                return game.status
+            }
             if let winner { return board.name(winner) + " 获胜" }
             if board.kind == .team && !cumulative && wins.left + wins.right > 0 {
                 return "已完成 \(wins.left + wins.right) 场"
@@ -41,13 +70,16 @@ struct MatchAnalysis {
             return games.contains { $0.score != nil } ? "赛果待确认" : "待记录比分"
         }
 
-        init(board: Scoreboard, games: [GameMark], rallies: [Rally]) {
+        init(board: Scoreboard, games: [GameMark], rallies: [Rally], selectedGame: Double? = nil) {
             let points = rallies.filter { !$0.excludedAsDuplicate && !board.isNonPoint($0) }
             let groups = Dictionary(grouping: points) { board.gameID(at: $0.pointTime) }
             let timeline = board.confirmedGameScores(for: Set(points.map(\.id)))
             let scores = Dictionary(grouping: timeline) { board.gameID(at: $0.time) }
             let target = board.format.pointTarget
+            let selectedIndex = games.firstIndex { $0.id == selectedGame }
+            scoped = selectedIndex != nil
             cumulative = target != nil
+            let manualGames = target == nil ? [] : Set(board.cues.map { board.gameID(at: $0.time) })
             var reliable = true
             var previous: GameMark?
             let results = games.enumerated().map { index, mark in
@@ -57,19 +89,34 @@ struct MatchAnalysis {
                 let score = mark.expected ?? confirmed
                 let high = max(score.left, score.right)
                 let margin = abs(score.left - score.right)
-                let pending = groups[mark.id]?.contains { board.award(for: $0)?.automatic != false } ?? false
+                let group = groups[mark.id] ?? []
+                let pending = group.contains { board.award(for: $0)?.automatic != false }
+                let locallyScored = manualGames.contains(mark.id) || group.contains { board.award(for: $0)?.automatic == false }
+                let hasResult = mark.expected != nil || locallyScored
                 let finished: Bool
                 if let target {
+                    if selectedIndex == index {
+                        let priorMark = board.games.last { $0.start < mark.start }
+                        let openingIsRecorded = priorMark == nil || mark.resumePoints != nil || priorMark?.expected != nil
+                        let verifiedEnd = openingIsRecorded ? score : confirmed
+                        let added = GamePoints(left: verifiedEnd.left - opening.left, right: verifiedEnd.right - opening.right)
+                        let localEvidence = locallyScored || (openingIsRecorded && mark.expected != nil)
+                        let shown = localEvidence && added.left >= 0 && added.right >= 0 ? added : nil
+                        let status = if shown == nil { "待记录本段比分" }
+                            else if openingIsRecorded && mark.expected != nil { "现场比分" }
+                            else { "本段已确认" }
+                        return Game(id: index + 1, score: shown, winner: nil, status: status, matchup: board.matchup(in: mark))
+                    }
                     if mark.resumePoints != nil || previous?.expected != nil { reliable = true }
                     reliable = mark.expected != nil || (reliable && !pending)
-                    finished = high >= target && margin > 0 && reliable
+                    finished = high >= target && margin > 0 && reliable && hasResult
                     previous = mark
                 } else {
                     let complete = (high == 11 && margin >= 2) || (high > 11 && margin == 2)
                     finished = complete && (mark.expected != nil || !pending)
                 }
                 let winner: MatchSide? = finished ? (score.left > score.right ? .left : .right) : nil
-                let visibleScore = mark.expected != nil || high > 0 ? score : nil
+                let visibleScore = target != nil ? (hasResult ? score : nil) : (mark.expected != nil || high > 0 ? score : nil)
                 let status = if mark.expected != nil { "现场比分" }
                     else if winner != nil { "已结束" }
                     else if visibleScore != nil && target != nil && reliable { "累计比分" }
@@ -78,10 +125,17 @@ struct MatchAnalysis {
                 return Game(id: index + 1, score: visibleScore, winner: winner, status: status,
                             matchup: board.matchup(in: mark))
             }
+            if let selectedIndex {
+                let game = results[selectedIndex]
+                self.games = [game]
+                wins = GamePoints()
+                winner = game.winner
+                return
+            }
             self.games = results
             if target != nil {
                 wins = GamePoints()
-                winner = results.last?.winner
+                winner = results.last { $0.score != nil }?.winner
                 return
             }
 
@@ -615,7 +669,7 @@ struct MatchAnalysis {
         self.games = games
         self.game = game
         unit = board.unit
-        result = ResultSummary(board: board, games: games, rallies: scoreContext ?? rallies)
+        result = ResultSummary(board: board, games: games, rallies: scoreContext ?? rallies, selectedGame: game)
         let groups = Dictionary(grouping: rallies.filter { !$0.excludedAsDuplicate }) { board.gameID(at: $0.pointTime) }
         let context = scoreContext.map {
             Dictionary(grouping: $0.filter { !$0.excludedAsDuplicate }) { board.gameID(at: $0.pointTime) }
@@ -874,13 +928,9 @@ private struct ResultTable: View {
                     }
                 }
             }
-            let notes = games.compactMap { game -> String? in
-                let label = "第\(game.id)\(players.board.unit)"
-                if let matchup = game.matchup { return label + " " + matchup }
-                return ["已结束", "累计比分"].contains(game.status) ? nil : label + game.status
-            }
+            let notes = result.notes(for: games, board: players.board)
             if !notes.isEmpty {
-                Text(notes.joined(separator: " · ")).foregroundStyle(.secondary)
+                Text(notes).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -891,10 +941,10 @@ private struct ResultTable: View {
             GridRow {
                 Text(players.board.kind == .team ? "队伍" : "选手").gridColumnAlignment(.leading)
                 ForEach(columns) { game in
-                    Text("第\(game.id)\(players.board.unit)").fixedSize()
+                    Text(result.columnTitle(game, board: players.board)).fixedSize()
                 }
-                Text(result.cumulative ? "累计总分" : "总得分").fixedSize()
-                if !result.cumulative && (players.board.format.showsGames || players.board.kind == .team) {
+                if !result.scoped { Text(result.cumulative ? "累计总分" : "总得分").fixedSize() }
+                if result.showsWins(board: players.board) {
                     Text(players.board.kind == .team ? "胜场" : "大比分").fixedSize()
                 }
             }.fontWeight(.semibold).foregroundStyle(.secondary)
@@ -905,8 +955,8 @@ private struct ResultTable: View {
                     ForEach(columns) { game in
                         score(points(for: side, from: game.score), side: side)
                     }
-                    score(points(for: side, from: result.totalPoints), side: side)
-                    if !result.cumulative && (players.board.format.showsGames || players.board.kind == .team) {
+                    if !result.scoped { score(points(for: side, from: result.totalPoints), side: side) }
+                    if result.showsWins(board: players.board) {
                         score(points(for: side, from: result.wins), side: side)
                     }
                 }
@@ -1428,7 +1478,7 @@ private struct MatchAnalysisContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 9) {
-                Text("比赛结果").font(.headline)
+                Text(report.result.title(board: board)).font(.headline)
                 Text(report.result.status(board: board)).fontWeight(.bold)
                 ResultTable(result: report.result, games: report.result.games, players: players).font(.caption)
             }
@@ -1453,7 +1503,7 @@ private struct MatchAnalysisContent: View {
                     Text("实色为得分，虚线为失分。只统计已标位置的球。")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
-                if !report.serviceRows.isEmpty {
+                if !report.result.scoped && !report.serviceRows.isEmpty {
                     Text("逐\(board.unit)发接发得分率").font(.headline)
                     ServiceRateTable(rows: report.serviceRows, players: players).font(.caption)
                 }
@@ -1522,7 +1572,7 @@ private struct MatchAnalysisContent: View {
     @ViewBuilder private func stageComparison(_ side: MatchSide) -> some View {
         let rounds = report.stageGames(side)
         if rounds.contains(where: \.hasLabels) {
-            Text("逐局拍次对比").bold()
+            Text(report.result.scoped ? "本\(board.unit)拍次分布" : "逐局拍次对比").bold()
             let show: ((MatchAnalysis.StageGame, ReviewStroke, Bool) -> Void)? = openFootage.map { open in
                 { game, stage, won in
                     open(report.footage(for: side, won: won, stage: stage, game: game.id,
@@ -1644,10 +1694,10 @@ extension MatchAnalysis {
                 "<i class='analysis-meter' aria-hidden='true'><em class='\(palette.color(.left).rawValue)' style='width:\(pct)%'></em><em class='\(palette.color(.right).rawValue)' style='width:\(100 - pct)%'></em></i>"
         }
         let gameHeaders = result.games.map {
-            let matchup = $0.matchup.map { "<br><small>\(escape($0))</small>" } ?? ""
-            return "<th scope='col'>第\($0.id)\(board.unit)\(matchup)</th>"
+            let matchup = result.scoped ? "" : $0.matchup.map { "<br><small>\(escape($0))</small>" } ?? ""
+            return "<th scope='col'>\(result.columnTitle($0, board: board))\(matchup)</th>"
         }.joined()
-        let showsWins = !result.cumulative && (board.format.showsGames || board.kind == .team)
+        let showsWins = result.showsWins(board: board)
         let results = sides.map { side in
             func count(_ score: GamePoints?) -> String {
                 let count = side == .left ? score?.left : score?.right
@@ -1655,15 +1705,15 @@ extension MatchAnalysis {
             }
             let cells = result.games.map { count($0.score) }.joined()
             let wins = showsWins ? count(result.wins) : ""
-            return "<tr><th scope='row'>\(playerTag(side))</th>\(cells)\(count(result.totalPoints))\(wins)</tr>"
+            let total = result.scoped ? "" : count(result.totalPoints)
+            return "<tr><th scope='row'>\(playerTag(side))</th>\(cells)\(total)\(wins)</tr>"
         }.joined()
         let winsHeader = showsWins ? "<th scope='col'>\(board.kind == .team ? "胜场" : "大比分")</th>" : ""
-        let totalHeader = result.cumulative ? "累计总分" : "总得分"
-        let scoreNotes = result.games.filter { !["已结束", "累计比分"].contains($0.status) }
-            .map { "第\($0.id)\(board.unit)\($0.status)" }.joined(separator: " · ")
+        let totalHeader = result.scoped ? "" : "<th scope='col'>\(result.cumulative ? "累计总分" : "总得分")</th>"
+        let scoreNotes = escape(result.notes(for: result.games, board: board))
         let resultHeader = """
-        <div class="hero"><div class="report-brand">\(ReportBrand.htmlLogo)<small>\(ReportBrand.title)　／　\(escape(scope))技术报告</small></div><h1>比赛结果</h1><b>\(escape(result.status(board: board)))</b></div>
-        <article class="results"><div class="table-scroller"><table><thead><tr><th scope='col'>\(board.kind == .team ? "队伍" : "选手")</th>\(gameHeaders)<th scope='col'>\(totalHeader)</th>\(winsHeader)</tr></thead><tbody>\(results)</tbody></table></div><small>\(scoreNotes)</small></article>
+        <div class="hero"><div class="report-brand">\(ReportBrand.htmlLogo)<small>\(ReportBrand.title)　／　\(escape(scope))技术报告</small></div><h1>\(result.title(board: board))</h1><b>\(escape(result.status(board: board)))</b></div>
+        <article class="results"><div class="table-scroller"><table><thead><tr><th scope='col'>\(board.kind == .team ? "队伍" : "选手")</th>\(gameHeaders)\(totalHeader)\(winsHeader)</tr></thead><tbody>\(results)</tbody></table></div><small>\(scoreNotes)</small></article>
         """
         if points == 0 {
             return reportPage(title: names.joined(separator: " 对 "), body: resultHeader, scope: escape(scope))
@@ -1752,7 +1802,8 @@ extension MatchAnalysis {
                 tables += "<table class='stage-chart'><thead><tr><th>结束拍次</th>\(headings)</tr></thead><tbody>\(rows)</tbody></table>"
             }
             let emptyLegend = rounds.contains(where: { !$0.hasLabels }) ? "<small>— 表示该局未标拍次</small>" : ""
-            return "<h3>逐局拍次对比</h3><small class='point-colors'><span>得分</span><span>失分</span></small>\(tables)\(emptyLegend)"
+            let title = result.scoped ? "本\(unit)拍次分布" : "逐局拍次对比"
+            return "<h3>\(title)</h3><small class='point-colors'><span>得分</span><span>失分</span></small>\(tables)\(emptyLegend)"
         }
         let chaseRows = sides.map { side in
             guard let summary = chaseSummary(for: side) else {
@@ -1810,7 +1861,7 @@ extension MatchAnalysis {
         <p><b>\(escape(openingShift(board: board) ?? ""))</b></p>\(flowTable)
         <div class="grid">\(trends)</div>
         <h2>双方对比</h2><small>已确认 \(points) 分 · 待判 \(pending) 球 · 正反手位只统计已标位置</small>
-        \(comparisonChart(comparison))\(placementChart)\(rateTable(serviceRows))
+        \(comparisonChart(comparison))\(placementChart)\(result.scoped ? "" : rateTable(serviceRows))
         <h2>个人复盘</h2><div class="grid">\(profiles)</div>
         \(receiveStudy.isEmpty ? "" : "<h3>接发冒高被抢攻</h3>" + receiveStudy)
         """
@@ -2157,7 +2208,7 @@ extension MatchAnalysis {
                 Divider().overlay(yellow)
                 switch page {
                 case .result(let games):
-                    Text("比赛结果").font(.system(size:56,weight:.heavy))
+                    Text(result.title(board: board)).font(.system(size:56,weight:.heavy))
                     Text(result.status(board: board)).font(.system(size:32,weight:.bold))
                     ResultTable(result: result, games: games, players: palette).font(.system(size:26,weight:.medium))
                 case .overview:
