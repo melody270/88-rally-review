@@ -6,9 +6,22 @@ struct RallyPreviewSmoke {
     static func main() async throws {
         let source = URL(fileURLWithPath: CommandLine.arguments[1])
         let directory = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+        try checkFoldedClock()
         try await checkRallyPreview(source, in: directory)
         try await checkRangeReplacement(source, in: directory)
-        print("PASS: rally preview, context playback, timeline playback, pause/resume of selected rallies, and range replacement")
+        print("PASS: folded clock, bounded in-rally playback, original timeline/context, selected-rally sequence, and range replacement")
+    }
+
+    private static func checkFoldedClock() throws {
+        guard let clock = FoldedRallyClock([
+            AnalysisRange(start: 2, end: 3), AnalysisRange(start: 3, end: 4),
+            AnalysisRange(start: 6, end: 7), AnalysisRange(start: 6.25, end: 7.5)
+        ]), clock.duration == 3.5, clock.seams == [2],
+            clock.offset(at: 5) == 2, !clock.contains(5),
+            clock.sourceTime(at: 2, preferPreviousEnd: true) == 4,
+            clock.sourceTime(at: 2) == 6, clock.sourceTime(at: 2.25) == 6.25 else {
+            throw StateError("folded clock must skip gaps, count overlapping footage once, and map both sides of a join")
+        }
     }
 
     private static func checkRangeReplacement(_ source: URL, in directory: URL) async throws {
@@ -104,7 +117,47 @@ struct RallyPreviewSmoke {
             try await waitForPlayback("timeline playback crosses the cut") { model.player.currentTime().seconds > next.start + 0.15 }
             model.pausePlayback()
 
+            model.confirmBoundaries(for: first)
+            model.markWinner(.left, for: first)
+            let cuts = model.rallies
+            let awards = model.scoreboard.awards
+            guard awards.count == 1 else { throw StateError("folded preview fixture requires a confirmed score") }
+            model.setPlaybackRate(1)
+            model.seek(to: 2.6)
+            model.setFoldedRallyTimeline(true)
+            guard model.foldedRallyClock?.duration == 2, model.selectedID == first.id else {
+                throw StateError("folded mode must cover the selected rally")
+            }
+            try await waitForPlayback("seek inside first rally") { abs(model.player.currentTime().seconds - 2.6) < 0.02 }
+            model.togglePlayback()
+            do {
+                try await waitForPlayback("play from inside the rally") { model.player.rate > 0 }
+            } catch {
+                throw StateError("folded playback did not start at \(model.player.currentTime().seconds); editor position \(model.position), limit \(String(describing: model.player.currentItem?.forwardPlaybackEndTime))")
+            }
+            guard model.player.currentTime().seconds >= 2.59 else {
+                throw StateError("the folded preview restarted at the rally's in point")
+            }
+            try await verifyBoundedPreview(model, first: first, next: next)
+            model.togglePlayback()
+            try await waitForPlayback("replay the current rally from its in point") {
+                model.player.rate > 0 && model.player.currentTime().seconds < 2.35
+            }
+            model.pausePlayback()
+            model.setFoldedRallyTimeline(false)
+            guard model.rallies == cuts, model.scoreboard.awards == awards else {
+                throw StateError("folding changed cut or score data")
+            }
+
             model.trimRally(next.id, to: AnalysisRange(start: 3.5, end: next.end))
+            model.seek(to: 2.8)
+            model.setFoldedRallyTimeline(true)
+            try await waitForPlayback("seek before the omitted gap") { abs(model.player.currentTime().seconds - 2.8) < 0.02 }
+            model.movePlayhead(by: 0.4)
+            guard model.selectedID == next.id, abs(model.position - 3.7) < 0.001 else {
+                throw StateError("stepping the folded clock must skip the omitted gap")
+            }
+            model.setFoldedRallyTimeline(false)
             model.setPlaybackRate(0.5)
             model.toggleRallyPreview(ids: [first.id, next.id])
             model.toggleRallyPreview()

@@ -300,6 +300,7 @@ final class StudioModel: ObservableObject {
     @Published var selectedID: UUID?
     @Published private(set) var reviewGameStart: Double = 0
     @Published var timelineWindow: AnalysisRange?
+    @Published private(set) var foldsRallyTimeline = false
     @Published private var timelineEventScan: TimelineEventScan?
     @Published private(set) var reconstruction = RallyReconstruction()
     @Published var autoAdvanceReview = true
@@ -705,6 +706,27 @@ final class StudioModel: ObservableObject {
             remaining -= range.duration
         }
         return last.end
+    }
+
+    func isFoldableRally(_ rally: Rally) -> Bool {
+        !rally.excludedAsDuplicate && !scoreboard.isNoServeSegment(rally) && rally.end > rally.start
+    }
+
+    var canFoldRallyTimeline: Bool { rallies.contains(where: isFoldableRally) }
+
+    var foldedRallyClock: FoldedRallyClock? {
+        guard foldsRallyTimeline, showingEditor, editorPane == .rallies else { return nil }
+        return FoldedRallyClock(rallies.filter(isFoldableRally).map { AnalysisRange(start: $0.start, end: $0.end) })
+    }
+
+    func setFoldedRallyTimeline(_ folded: Bool) {
+        guard operation == nil, folded != foldsRallyTimeline, !folded || canFoldRallyTimeline else { return }
+        pausePlayback()
+        foldsRallyTimeline = folded
+        timelineWindow = nil
+        guard folded, let clock = foldedRallyClock else { return }
+        let time = clock.contains(position) ? position : clock.sourceTime(at: clock.offset(at: position))
+        scrubTimeline(to: time)
     }
 
     private func boundedSourceTime(_ seconds: Double) -> Double {
@@ -1408,6 +1430,7 @@ final class StudioModel: ObservableObject {
 
     func previewCoverageGap(_ gap: AnalysisRange, in game: GameMark) {
         guard operation == nil else { return }
+        setFoldedRallyTimeline(false)
         showReviewGame(game.start)
         selectedID = nil
         playPreview(from: gap.start, to: gap.end)
@@ -1560,6 +1583,7 @@ final class StudioModel: ObservableObject {
             }
             locate(rally, at: finding.split ?? rally.start)
         } else { selectedID = nil }
+        setFoldedRallyTimeline(false)
         let padding = context ? 3.0 : 0.9
         let start = (context ? nil : finding.split).map { $0 - 3 } ?? (finding.range.start - padding)
         let end = (context ? nil : finding.split).map { $0 + 3 } ?? (finding.range.end + padding)
@@ -1972,6 +1996,7 @@ final class StudioModel: ObservableObject {
                 rangeStart = nil
                 focusedRangeStart = nil
                 scoreboard = Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true)
+                foldsRallyTimeline = false
                 timelineWindow = nil
                 timelineEventScan = nil
                 reconstruction = RallyReconstruction()
@@ -2086,8 +2111,12 @@ final class StudioModel: ObservableObject {
         guard playbackReady, operation == nil else { return }
         if isPreviewingRallies {
             toggleRallySequencePlayback()
-        } else if isPlaying || previewRequest != nil || previewEnd != nil {
+        } else if player.timeControlStatus != .paused || previewRequest != nil || previewEnd != nil {
             pausePlayback()
+        } else if let clock = foldedRallyClock {
+            let start = clock.contains(position) ? position : clock.sourceTime(at: clock.offset(at: position))
+            guard let rally = rally(at: start, folded: true) else { return }
+            beginRallyPreview(rally, from: start)
         } else if usesSelectionClock, let first = analysisRanges.first {
             let range = analysisRanges.first { position < $0.end - 0.015 } ?? first
             let start = position < range.end - 0.015 ? max(range.start,position) : range.start
@@ -2766,6 +2795,11 @@ final class StudioModel: ObservableObject {
 
     func movePlayhead(by interval: Double) {
         guard playbackReady, operation == nil, interval.isFinite, interval != 0 else { return }
+        if let clock = foldedRallyClock {
+            let target = clock.offset(at: position) + interval
+            scrubTimeline(to: clock.sourceTime(at: target, preferPreviousEnd: interval < 0))
+            return
+        }
         let offset = min(navigationDuration, max(0, navigationOffset(at: position) + interval))
         seek(to: sourceTime(atOffset: offset, preferPreviousEnd: interval < 0))
         if showingEditor, editorPane != .scope, timelineWindow == nil {
@@ -2774,13 +2808,19 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    func rally(at seconds: Double) -> Rally? {
-        if let selection, selection.start <= seconds, seconds <= selection.end { return selection }
-        return rallies.first { $0.start <= seconds && seconds <= $0.end }
+    func rally(at seconds: Double, folded: Bool = false) -> Rally? {
+        func contains(_ rally: Rally) -> Bool {
+            rally.start <= seconds && (folded ? seconds < rally.end && isFoldableRally(rally) : seconds <= rally.end)
+        }
+        if let selection, contains(selection) { return selection }
+        if let clip = rallies.first(where: contains) { return clip }
+        // The last frame of a folded rail can refer to an exact source out point.
+        return folded ? rallies.last { isFoldableRally($0) && $0.end == seconds } : nil
     }
 
     func scrubTimeline(to seconds: Double) {
-        if let rally = rally(at: seconds) {
+        let folded = foldsRallyTimeline && showingEditor && editorPane == .rallies
+        if let rally = rally(at: seconds, folded: folded) {
             select(rally, at: seconds)
         } else {
             selectedID = nil
@@ -2851,12 +2891,14 @@ final class StudioModel: ObservableObject {
         beginRallyPreview(first)
     }
 
-    private func beginRallyPreview(_ rally: Rally, rate: Float? = nil) {
-        locate(rally, at: rally.start)
+    private func beginRallyPreview(_ rally: Rally, from position: Double? = nil, rate: Float? = nil) {
         let end = time(rally.end)
         // The out point is exclusive. For adjacent clips, seeking to that
         // exact frame can display the first frame of the next rally.
-        beginPreview(from: rally.start, to: end - CMTime(value: 1, timescale: end.timescale), rate: rate)
+        let stop = end - CMTime(value: 1, timescale: end.timescale)
+        let start = position.flatMap { rally.start <= $0 && time($0) < stop ? $0 : nil } ?? rally.start
+        locate(rally, at: start)
+        beginPreview(from: start, to: stop, rate: rate)
     }
 
     func playPreview(from start: Double, to end: Double, continueRanges: Bool = false, rate: Float? = nil) {

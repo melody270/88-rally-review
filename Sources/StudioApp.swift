@@ -937,7 +937,10 @@ private struct StudioView: View {
     }
 
     private func previewPane(availableHeight: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let foldedClock = model.foldedRallyClock
+        let playbackDuration = foldedClock?.duration ?? model.navigationDuration
+        let playbackOffset = foldedClock?.offset(at: model.position) ?? model.navigationOffset(at: model.position)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(model.projectTitle ?? "比赛录像")
                     .font(.headline).lineLimit(1).truncationMode(.middle)
@@ -974,7 +977,7 @@ private struct StudioView: View {
                         }
                 }
                 if model.source != nil, model.page != .cropFrame {
-                    Text((model.usesSelectionClock ? "选段 " : "") + formatTime(model.navigationDuration)).monospacedDigit().foregroundStyle(.secondary)
+                    Text((foldedClock != nil ? "回合 " : model.usesSelectionClock ? "选段 " : "") + formatTime(playbackDuration)).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
             ZStack(alignment: .topLeading) {
@@ -991,7 +994,7 @@ private struct StudioView: View {
                     PlayerSurface(player: model.player,
                                   scoreboard: model.showingEditor && model.scoreboard.enabled ? model.scoreboard : nil,
                                   score: model.liveScore, sourceTime: model.position, rallies: model.rallies,
-                                  showControls: !model.usesSelectionClock && !model.isPreviewingRallies)
+                                  showControls: foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
                 }
                 if let reason = model.playbackFailure {
                     ContentUnavailableView(
@@ -1016,10 +1019,10 @@ private struct StudioView: View {
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(line).allowsHitTesting(false) }
             .frame(minHeight: 100, maxHeight: .infinity)
             if model.source != nil {
-                workspaceTimeline(availableHeight: availableHeight)
+                workspaceTimeline(availableHeight: availableHeight, foldedClock: foldedClock)
                 HStack {
                     Button { model.togglePlayback() } label: {
-                        Label(model.isPlaying ? "暂停" : "播放",
+                        Label(model.isPlaying ? "暂停" : (foldedClock == nil ? "播放" : "播到球尾"),
                               systemImage: model.isPlaying ? "pause.fill" : "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
@@ -1041,15 +1044,15 @@ private struct StudioView: View {
                     .fixedSize()
                     .controlSize(.small)
                     .disabled(!model.playbackReady || model.operation != nil)
-                    if model.usesSelectionClock {
+                    if foldedClock != nil || model.usesSelectionClock {
                         Button { showsSourceClock.toggle() } label: {
                             HStack(spacing: 4) {
-                                Text(showsSourceClock ? "原片" : "选段").foregroundStyle(steel)
-                                Text(formatTime(showsSourceClock ? model.position : model.navigationOffset(at: model.position)))
+                                Text(showsSourceClock ? "原片" : (foldedClock == nil ? "选段" : "回合")).foregroundStyle(steel)
+                                Text(formatTime(showsSourceClock ? model.position : playbackOffset))
                             }.font(.caption.monospacedDigit())
                         }
-                        .help("切换时间读数，播放范围仍为已选片段")
-                        .accessibilityHint("切换选段时间和原片时间")
+                        .help("切换当前时间和原片时间")
+                        .accessibilityHint("切换时间读数")
                     } else {
                         Text(formatTime(model.position)).monospacedDigit()
                             .frame(minWidth: 72, alignment: .leading)
@@ -1057,20 +1060,20 @@ private struct StudioView: View {
                     if model.page == .markGames {
                         Text("/").foregroundStyle(.secondary)
                     } else {
-                        Slider(value: Binding(get: { model.navigationOffset(at:model.position) }, set: { offset in
-                            let seconds = model.sourceTime(atOffset:offset)
+                        Slider(value: Binding(get: { playbackOffset }, set: { offset in
+                            let seconds = foldedClock?.sourceTime(at: offset) ?? model.sourceTime(atOffset: offset)
                             if model.showingEditor && model.editorPane != .scope { model.scrubTimeline(to: seconds) }
                             else {
                                 if usesTrimTimeline { trimViewport.followsPlayhead = true }
                                 model.seek(to: seconds)
                             }
                         }),
-                               in: 0...max(0.001, model.navigationDuration))
+                               in: 0...max(0.001, playbackDuration))
                             .accessibilityLabel("播放位置")
                     }
-                    Text(formatTime(model.usesSelectionClock && showsSourceClock ? model.duration : model.navigationDuration))
+                    Text(formatTime((foldedClock != nil || model.usesSelectionClock) && showsSourceClock ? model.duration : playbackDuration))
                         .monospacedDigit().foregroundStyle(.secondary)
-                    if model.showingEditor && model.editorPane != .scope && timelineSelection == nil {
+                    if foldedClock == nil && model.showingEditor && model.editorPane != .scope && timelineSelection == nil {
                         Button {
                             if model.addManual() { selectedRallyFilter = .highlight(.all) }
                         } label: {
@@ -1091,7 +1094,7 @@ private struct StudioView: View {
         model.page == .selectRanges || (model.showingEditor && model.editorPane == .scope)
     }
 
-    @ViewBuilder private func workspaceTimeline(availableHeight: CGFloat) -> some View {
+    @ViewBuilder private func workspaceTimeline(availableHeight: CGFloat, foldedClock: FoldedRallyClock?) -> some View {
         if usesTrimTimeline {
             resizableTrack($trimTrackHeight, initial: 33, minimum: 24, availableHeight: availableHeight) { height in
                 RangeTrimTimeline(model: model, trackHeight: height, viewport: $trimViewport,
@@ -1099,7 +1102,7 @@ private struct StudioView: View {
             }
         } else if model.showingEditor {
             resizableTrack($editTrackHeight, initial: 84, minimum: 66, availableHeight: availableHeight) { height in
-                RallyEditTimeline(model: model, trackHeight: height, selectedRange: $timelineSelection) {
+                RallyEditTimeline(model: model, trackHeight: height, selectedRange: $timelineSelection, foldedClock: foldedClock) {
                     selectedRallyFilter = .highlight(.all)
                 }.id(model.source)
             }
@@ -5908,6 +5911,7 @@ private struct RallyEditTimeline: View {
     @ObservedObject var model: StudioModel
     let trackHeight: CGFloat
     @Binding var selectedRange: AnalysisRange?
+    let foldedClock: FoldedRallyClock?
     let revealAddedRally: () -> Void
     @State private var pinchStart: Double?
     @State private var activeScore: ScoreMarker.ID?
@@ -5951,7 +5955,7 @@ private struct RallyEditTimeline: View {
     }
 
     private struct Rail {
-        let range: AnalysisRange  // Selected-footage clock.
+        let range: AnalysisRange
         let sourceOffset: (Double) -> Double
         let sourceAt: (Double) -> Double
         let visible: (Double) -> Bool
@@ -5984,10 +5988,26 @@ private struct RallyEditTimeline: View {
         func offset(_ translation: CGFloat) -> Double { range.duration * translation / usable }
     }
 
+    private var railDuration: Double { foldedClock?.duration ?? model.navigationDuration }
+
+    private func railOffset(_ time: Double) -> Double {
+        foldedClock?.offset(at: time) ?? model.navigationOffset(at: time)
+    }
+
+    private func sourceTime(_ offset: Double, preferPreviousEnd: Bool = false) -> Double {
+        foldedClock?.sourceTime(at: offset, preferPreviousEnd: preferPreviousEnd) ??
+            model.sourceTime(atOffset: offset, preferPreviousEnd: preferPreviousEnd)
+    }
+
+    private func isOnRail(_ time: Double) -> Bool {
+        if let foldedClock { return foldedClock.contains(time) }
+        return !model.usesSelectionClock || model.analysisRanges.contains { $0.start <= time && time <= $0.end }
+    }
+
     private var window: AnalysisRange {
         let source = model.timelineWindow ?? model.gameRange(model.reviewGame)
-        let start = model.navigationOffset(at:source.start), end = model.navigationOffset(at:source.end)
-        return end > start ? AnalysisRange(start:start,end:end) : AnalysisRange(start:0,end:model.navigationDuration)
+        let start = railOffset(source.start), end = railOffset(source.end)
+        return end > start ? AnalysisRange(start: start, end: end) : AnalysisRange(start: 0, end: railDuration)
     }
     private var markers: [ScoreMarker] {
         let board = model.scoreboard
@@ -6002,7 +6022,7 @@ private struct RallyEditTimeline: View {
         }
     }
 
-    private var hasEventTrack: Bool { showsEventTrack && model.timelineEvents != nil }
+    private var hasEventTrack: Bool { foldedClock == nil && showsEventTrack && model.timelineEvents != nil }
 
     private var filteredEvents: [TimelineEvent] {
         guard hasEventTrack, let events = model.timelineEvents else { return [] }
@@ -6031,11 +6051,24 @@ private struct RallyEditTimeline: View {
                     .help("滑动缩放，也可以在时间轴上捏合")
                 Image(systemName: "plus.magnifyingglass").accessibilityHidden(true)
                 gameControl
-                eventMenu
-                TimelineEventLegendButton()
+                if model.editorPane == .rallies {
+                    Button {
+                        model.setFoldedRallyTimeline(!model.foldsRallyTimeline)
+                    } label: {
+                        Label("回合预览", systemImage: foldedClock == nil ? "rectangle.split.3x1" : "checkmark")
+                    }
+                    .foregroundStyle(foldedClock == nil ? accent : amberInk)
+                    .accessibilityAddTraits(foldedClock == nil ? [] : .isSelected)
+                    .help(foldedClock == nil ? "折叠回合之间的空档，播放到本球结束" : "切回原片时间轴")
+                    .disabled(!model.foldsRallyTimeline && !model.canFoldRallyTimeline)
+                }
+                if foldedClock == nil {
+                    eventMenu
+                    TimelineEventLegendButton()
+                }
                 Button("定位回合") {
                     guard let clip = model.selection else { return }
-                    setWindow(span: clip.duration + 1.6, around: model.navigationOffset(at:(clip.start + clip.end) / 2))
+                    setWindow(span: clip.duration + 1.6, around: railOffset((clip.start + clip.end) / 2))
                     if model.position < clip.start || model.position > clip.end { model.seek(to: clip.start) }
                 }
                 .disabled(model.selection == nil)
@@ -6053,11 +6086,13 @@ private struct RallyEditTimeline: View {
                 .font(.caption).foregroundStyle(.secondary)
                 .padding(.top, 20)
                 GeometryReader { geometry in
-                    let rail = Rail(range:window, sourceOffset:model.navigationOffset, sourceAt:{ model.sourceTime(atOffset:$0) }, visible:{ t in !model.usesSelectionClock || model.analysisRanges.contains { $0.start <= t && t <= $0.end } }, width:geometry.size.width, height:geometry.size.height, eventHeight:eventHeight)
+                    let rail = Rail(range: window, sourceOffset: { railOffset($0) }, sourceAt: { sourceTime($0) },
+                                    visible: { isOnRail($0) }, width: geometry.size.width,
+                                    height: geometry.size.height, eventHeight: eventHeight)
                     track(rail, markers: markers, focusedID: focusedID, events: events)
                         .popover(item: $openEventGroup) { eventGroupPanel($0) }
                         .background(TimelineScrollMonitor { delta in
-                            guard model.operation == nil, drag == nil, window.duration < model.navigationDuration else { return false }
+                            guard model.operation == nil, drag == nil, window.duration < railDuration else { return false }
                             pan(by: rail.offset(delta))
                             return true
                         })
@@ -6080,7 +6115,11 @@ private struct RallyEditTimeline: View {
                 .help("在竖线所在时间记分")
             }
             HStack(spacing: 6) {
-                if let selectedRange {
+                if foldedClock != nil {
+                    Label("空档已折叠 · 点回合内任意位置，按空格播到球尾", systemImage: "scissors")
+                        .foregroundStyle(steel).lineLimit(1)
+                    Spacer()
+                } else if let selectedRange {
                     let selectedTime = preciseTime(model.navigationOffset(at: selectedRange.start), digits: 2) + " – " +
                         preciseTime(model.navigationOffset(at: selectedRange.end), digits: 2)
                     Text(selectedTime)
@@ -6120,7 +6159,14 @@ private struct RallyEditTimeline: View {
         .disabled(model.operation != nil)
         .onChange(of: model.position) { _, seconds in
             guard drag == nil, let range = model.timelineWindow, seconds < range.start || seconds > range.end else { return }
-            setWindow(span: window.duration, around: model.navigationOffset(at:seconds))
+            setWindow(span: window.duration, around: railOffset(seconds))
+        }
+        .onChange(of: model.foldsRallyTimeline) {
+            selectedRange = nil
+            drag = nil
+            activeScore = nil
+            activeEvent = nil
+            openEventGroup = nil
         }
         .onChange(of: model.selectedID) { _, id in
             if let activeScore, activeScore != id.map({ .rally($0) }) { self.activeScore = nil }
@@ -6273,21 +6319,22 @@ private struct RallyEditTimeline: View {
         .fixedSize()
     }
 
-    private var minimumSpan: Double { min(model.navigationDuration, max(0.5, model.frameStep * 12)) }
+    private var minimumSpan: Double { min(railDuration, max(0.5, model.frameStep * 12)) }
 
     private var zoomAmount: Double {
-        guard model.navigationDuration > minimumSpan, window.duration > 0 else { return 0 }
-        return min(1, max(0, log(model.navigationDuration / window.duration) / log(model.navigationDuration / minimumSpan)))
+        guard railDuration > minimumSpan, window.duration > 0 else { return 0 }
+        return min(1, max(0, log(railDuration / window.duration) / log(railDuration / minimumSpan)))
     }
 
     private var zoomAnchor: Double {
         let range = window
-        let current = model.navigationOffset(at:model.position)
+        let current = railOffset(model.position)
         return (range.start...range.end).contains(current) ? current : (range.start + range.end) / 2
     }
 
     private func zoom(to fraction: Double) {
-        let length = model.navigationDuration * pow(minimumSpan / model.navigationDuration, fraction)
+        guard railDuration > minimumSpan else { return }
+        let length = railDuration * pow(minimumSpan / railDuration, fraction)
         setWindow(span: length, around: zoomAnchor)
     }
 
@@ -6297,15 +6344,15 @@ private struct RallyEditTimeline: View {
     }
 
     private func setWindow(span: Double, around center: Double) {
-        let length = min(model.navigationDuration, max(minimumSpan, span))
-        let start = max(0, min(model.navigationDuration - length, center - length / 2))
-        let range = AnalysisRange(start:model.sourceTime(atOffset:start), end:model.sourceTime(atOffset:start+length,preferPreviousEnd:true))
+        let length = min(railDuration, max(minimumSpan, span))
+        let start = max(0, min(railDuration - length, center - length / 2))
+        let range = AnalysisRange(start: sourceTime(start), end: sourceTime(start + length, preferPreviousEnd: true))
         if model.timelineWindow != range { model.timelineWindow = range }
     }
 
     private var panTrack: some View {
         let span = window.duration
-        let duration = model.navigationDuration
+        let duration = railDuration
         let scrollable = max(0, duration - span)
         return HStack(spacing: 6) {
             Label("拖动时间轴", systemImage: "hand.raised")
@@ -6375,9 +6422,9 @@ private struct RallyEditTimeline: View {
             ruler(rail)
             Color.clear.frame(width: rail.width, height: rail.laneHeight)
                 .contentShape(Rectangle())
-                .gesture(railDrag(rail, selectsRange: true))
-                .contextMenu { timelineMenu() }
-                .help("拖回合这一行的空白处选段，可添加为回合或导出")
+                .gesture(railDrag(rail, selectsRange: foldedClock == nil))
+                .contextMenu { if foldedClock == nil { timelineMenu() } }
+                .help(foldedClock == nil ? "拖回合这一行的空白处选段，可添加为回合或导出" : "拖动播放线浏览回合")
                 .position(x: rail.width / 2, y: rail.rallyY)
                 .accessibilityHidden(true)
             if let selectedRange, rail.sourceOffset(selectedRange.end) > rail.range.start,
@@ -6395,7 +6442,8 @@ private struct RallyEditTimeline: View {
                     .position(x: rail.x(time), y: rail.lineY)
                     .allowsHitTesting(false)
             }
-            ForEach(model.rallies.filter { rail.sourceOffset($0.start) < rail.range.end && rail.sourceOffset($0.end) > rail.range.start && rail.sourceOffset($0.end) > rail.sourceOffset($0.start) }) { clip in
+            let clips = foldedClock == nil ? model.rallies : model.rallies.filter { model.isFoldableRally($0) }
+            ForEach(clips.filter { rail.sourceOffset($0.start) < rail.range.end && rail.sourceOffset($0.end) > rail.range.start && rail.sourceOffset($0.end) > rail.sourceOffset($0.start) }) { clip in
                 clipBand(clip, number: numbers[clip.id], rail: rail).zIndex(model.selectedID == clip.id ? 2 : 1)
             }
             ForEach(markers.filter { rail.contains(displayTime($0)) }) { marker in
@@ -6412,6 +6460,15 @@ private struct RallyEditTimeline: View {
             ForEach(eventGroups(events, rail: rail)) { group in
                 eventMarker(group, rail: rail)
                     .zIndex(group.events.contains(where: { $0.id == activeEvent?.id }) ? 4 : 3)
+            }
+            if let foldedClock {
+                ForEach(foldedClock.seams.filter { rail.range.start < $0 && $0 < rail.range.end }, id: \.self) { seam in
+                    Image(systemName: "scissors")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(steel)
+                        .position(x: rail.xOffset(seam), y: rail.laneDivider)
+                        .allowsHitTesting(false).accessibilityHidden(true).zIndex(3)
+                }
             }
             if rail.contains(model.position) {
                 Rectangle().fill(Color.primary.opacity(0.85))
@@ -6433,7 +6490,7 @@ private struct RallyEditTimeline: View {
                     updateRailDrag(value, rail: rail, selectsRange: true)
                 } else {
                     if selectsRange { selectedRange = nil }
-                    model.seek(to: rail.time(at: value.location.x))
+                    seekOnRail(rail.time(at: value.location.x))
                 }
             }
     }
@@ -6442,7 +6499,7 @@ private struct RallyEditTimeline: View {
         guard model.operation == nil else { return }
         if !selectsRange {
             drag = .playhead
-            model.seek(to: rail.time(at: value.location.x))
+            seekOnRail(rail.time(at: value.location.x))
             return
         }
         activeEvent = nil
@@ -6454,6 +6511,11 @@ private struct RallyEditTimeline: View {
         }
         selectedRange = model.timelineRange(from: rail.timeOffset(at: value.startLocation.x), to: rail.timeOffset(at: value.location.x))
         if let selectedRange { model.seek(to: value.translation.width < 0 ? selectedRange.start : selectedRange.end) }
+    }
+
+    private func seekOnRail(_ time: Double) {
+        if foldedClock != nil { model.scrubTimeline(to: time) }
+        else { model.seek(to: time) }
     }
 
     private func addSelection(_ range: AnalysisRange) {
@@ -6610,45 +6672,61 @@ private struct RallyEditTimeline: View {
         let step = model.reviewStep(for: clip)
         let noServe = model.scoreboard.isNoServeSegment(clip)
         let marks = clip.markDescription
+        let width = max(4, endX - startX)
+        let height = min(34, rail.laneHeight - 8)
+        let face = RoundedRectangle(cornerRadius: 3)
+                .fill(step.tint.opacity(clip.included ? (selected ? 0.88 : 0.36) : 0.12))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 3)
+                        .strokeBorder(selected ? accent : step.tint.opacity(0.62),
+                                      style: StrokeStyle(lineWidth: selected ? 1.5 : 1,
+                                                         dash: step == .boundaries ? [3, 2] : []))
+                }
+                .overlay(alignment: .bottom) {
+                    if let color = clip.labelColor {
+                        Capsule().fill(color.swatch).frame(height: 2)
+                            .padding(.horizontal, 2).padding(.bottom, 1)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .overlay {
+                    if endX - startX >= 31 {
+                        HStack(spacing: 3) {
+                            Image(systemName: noServe ? "film" : step.symbol)
+                            if let number, endX - startX >= 44 { Text("\(number)").monospacedDigit() }
+                        }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(selected && clip.included ? Color.white : Color.primary)
+                            .allowsHitTesting(false)
+                    }
+                }
         return ZStack(alignment: .topLeading) {
-            Button {
-                selectedRange = nil
-                model.select(clip)
-            } label: {
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(step.tint.opacity(clip.included ? (selected ? 0.88 : 0.36) : 0.12))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 3)
-                            .strokeBorder(selected ? accent : step.tint.opacity(0.62),
-                                          style: StrokeStyle(lineWidth: selected ? 1.5 : 1,
-                                                             dash: step == .boundaries ? [3, 2] : []))
-                    }
-                    .overlay(alignment: .bottom) {
-                        if let color = clip.labelColor {
-                            Capsule().fill(color.swatch).frame(height: 2)
-                                .padding(.horizontal, 2).padding(.bottom, 1)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .overlay {
-                        if endX - startX >= 31 {
-                            HStack(spacing: 3) {
-                                Image(systemName: noServe ? "film" : step.symbol)
-                                if let number, endX - startX >= 44 { Text("\(number)").monospacedDigit() }
-                            }
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(selected && clip.included ? Color.white : Color.primary)
-                                .allowsHitTesting(false)
-                        }
-                    }
+            Group {
+                if foldedClock != nil {
+                    face.frame(width: width, height: height)
+                        .contentShape(Rectangle())
+                        .gesture(SpatialTapGesture().onEnded { tap in
+                            let fraction = min(1, max(0, tap.location.x / width))
+                            let requested = rail.time(at: startX + (endX - startX) * fraction)
+                            let inside = max(clip.start, min(clip.end - 2.0 / 60_000, requested))
+                            model.select(clip, at: inside)
+                        })
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { model.select(clip) }
+                } else {
+                    Button {
+                        selectedRange = nil
+                        model.select(clip)
+                    } label: { face }
+                    .buttonStyle(.plain)
+                    .frame(width: width, height: height)
+                }
             }
-            .buttonStyle(.plain)
-            .frame(width: max(4, endX - startX), height: min(34, rail.laneHeight - 8))
             .contextMenu { timelineMenu(clip: clip) }
             .position(x: (startX + endX) / 2, y: rail.rallyY)
             .accessibilityLabel("回合 \(preciseTime(model.navigationOffset(at:bounds.start))) 至 \(preciseTime(model.navigationOffset(at:bounds.end)))，\(step.title(for: clip, noServe: noServe))")
             .accessibilityHint(marks)
-            if selected {
+            if selected && foldedClock == nil {
                 if rail.contains(bounds.start) { clipHandle(clip, start: true, at: startX, rail: rail) }
                 if rail.contains(bounds.end) { clipHandle(clip, start: false, at: endX, rail: rail) }
             }
@@ -6720,12 +6798,12 @@ private struct RallyEditTimeline: View {
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("rallyTimeline"))
                 .onChanged { value in
                     let time = scoreTime(marker, near: rail.time(at: rail.x(marker.time) + value.translation.width))
-                    drag = .score(marker.id, time)
-                    focus(marker, at: time)
+                    if foldedClock == nil { drag = .score(marker.id, time) }
+                    focus(marker, at: foldedClock == nil ? time : marker.time)
                 }
                 .onEnded { value in
                     let time = scoreTime(marker, near: rail.time(at: rail.x(marker.time) + value.translation.width))
-                    if abs(value.translation.width) >= 1 { adjust(marker, to: time) }
+                    if foldedClock == nil, abs(value.translation.width) >= 1 { adjust(marker, to: time) }
                     drag = nil
                 })
             .position(x: rail.x(displayTime(marker)), y: rail.scoreY)
@@ -6734,6 +6812,7 @@ private struct RallyEditTimeline: View {
             .accessibilityLabel(marker.label)
             .accessibilityValue(preciseTime(model.navigationOffset(at:displayTime(marker))))
             .accessibilityAdjustableAction { direction in
+                guard foldedClock == nil else { return }
                 adjust(marker, to: marker.time + (direction == .increment ? model.frameStep : -model.frameStep))
             }
     }

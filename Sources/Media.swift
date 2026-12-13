@@ -199,6 +199,49 @@ struct AnalysisRange: Identifiable, Equatable, Codable, Sendable {
     }
 }
 
+struct FoldedRallyClock {
+    private struct Span {
+        let source: AnalysisRange
+        let start: Double
+        var end: Double { start + source.duration }
+    }
+
+    private let spans: [Span]
+    var duration: Double { spans.last?.end ?? 0 }
+    var seams: [Double] { spans.dropFirst().map(\.start) }
+
+    init?(_ ranges: [AnalysisRange]) {
+        var result: [Span] = []
+        for range in AnalysisRange.merged(ranges.filter { $0.end > $0.start }) {
+            result.append(Span(source: range, start: result.last?.end ?? 0))
+        }
+        guard !result.isEmpty else { return nil }
+        spans = result
+    }
+
+    func offset(at time: Double) -> Double {
+        let index = spans.firstIndex(atOrAfter: time, by: \.source.end)
+        guard index < spans.endIndex else { return duration }
+        let span = spans[index]
+        return span.start + max(0, time - span.source.start)
+    }
+
+    func contains(_ time: Double) -> Bool {
+        let index = spans.firstIndex(atOrAfter: time, by: \.source.end)
+        return index < spans.endIndex && time >= spans[index].source.start
+    }
+
+    func sourceTime(at offset: Double, preferPreviousEnd: Bool = false) -> Double {
+        let offset = min(duration, max(0, offset))
+        var index = spans.firstIndex(atOrAfter: offset, by: \.end)
+        if !preferPreviousEnd, index + 1 < spans.endIndex, spans[index].end == offset {
+            index += 1
+        }
+        let span = spans[min(index, spans.endIndex - 1)]
+        return min(span.source.end, span.source.start + offset - span.start)
+    }
+}
+
 @MainActor
 final class ServeStudyPlayback: ObservableObject {
     @Published private(set) var players: [UUID: AVPlayer] = [:]
