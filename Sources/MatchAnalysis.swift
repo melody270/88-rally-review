@@ -246,36 +246,41 @@ struct MatchAnalysis {
     }
 
     struct Coaching {
-        let strength: String
-        let priority: String
-        let training: String
+        struct Finding {
+            let title: String
+            let count: Int
+            let positions: [String]
+            let takeaway: String
+        }
+
+        let strength: Finding?
+        let priority: Finding?
+        let exercise: String
+        let target: String?
     }
 
     func coaching(for side: MatchSide) -> Coaching {
         let player = players[side] ?? Player()
-        let strengths = player.ranked(player.wins)
-        let weaknesses = player.ranked(player.losses)
-        func evidence(_ entry: (key: Technique, value: Int), won: Bool) -> String {
+        func finding(_ entry: (key: Technique, value: Int), won: Bool, takeaway: String) -> Coaching.Finding {
             let positions = won ? player.positionWins : player.positionLosses
             let placements = ReviewStroke.CourtPosition.allCases.compactMap { place -> String? in
                 guard let count = positions[place]?[entry.key], count > 0 else { return nil }
-                return place.rawValue + " " + String(count) + " 分"
+                return "\(place.rawValue) \(count) 分"
             }
-            let location = placements.isEmpty ? "" : "（" + placements.joined(separator: "、") + "）"
-            return entry.key.label + (won ? "拿到 " : "丢了 ") + String(entry.value) + " 分" + location
+            return Coaching.Finding(title: entry.key.label, count: entry.value, positions: placements, takeaway: takeaway)
         }
-        let strength = strengths.first.map { entry in
-            let detail: String
+        let strength = player.ranked(player.wins).first.map { entry in
+            let takeaway: String
             if entry.key.stage == .opponentServe || entry.key.stage == .opponentError {
-                detail = "。另看主动得分的回合，确定可重复使用的球路。"
+                takeaway = "另看主动得分的回合，确定可重复使用的球路。"
             } else {
-                detail = entry.value == 1 ? "，可回看这球的得分条件。" : "，复打时可优先尝试这套球路。"
+                takeaway = entry.value == 1 ? "回看这一球的得分条件。" : "再打时优先尝试这套球路。"
             }
-            return evidence(entry, won: true) + detail
-        } ?? "补充得分原因后，可找出适合重复使用的球路。"
-        guard let loss = weaknesses.first else {
-            return Coaching(strength: strength, priority: "补充失分拍次和原因，定位优先要改的一板。",
-                            training: "先回看关键分，分别标记发接发和相持中的失分。")
+            return finding(entry, won: true, takeaway: takeaway)
+        }
+        guard let loss = player.ranked(player.losses).first else {
+            return Coaching(strength: strength, priority: nil,
+                            exercise: "先回看关键分，标记发接发和相持中的失分。", target: nil)
         }
         let places = ReviewStroke.CourtPosition.allCases.sorted {
             (player.positionLosses[$0]?[loss.key] ?? 0) > (player.positionLosses[$1]?[loss.key] ?? 0)
@@ -284,24 +289,50 @@ struct MatchAnalysis {
         let firstCount = player.positionLosses[first]?[loss.key] ?? 0
         let otherCount = player.positionLosses[other]?[loss.key] ?? 0
         let directed = firstCount >= 2 && firstCount > otherCount
-        let priority = evidence(loss, won: false) + (loss.value == 1 ? "，先回看同类球再定训练量。" : "，优先修这一项。")
-        let plan = directed ? "先固定在\(first.rawValue)，再随机混入\(other.rawValue)。" : ""
+        let priority = finding(loss, won: false, takeaway: loss.value == 1 ? "回看同类球再定训练量。" : "优先修这一项。")
+        let plan = directed ? "先固定\(first.rawValue)，再混入\(other.rawValue)。" : ""
         let check = if loss.key.scene == ReviewStroke.receivePopup || loss.key.scene == ReviewStroke.receiveAttacked {
-            "每组 10 球，记录接发冒高或被第三板直接抢攻的次数。"
+            "每组 10 球，记冒高次数和被第三板直接抢攻的次数。"
         } else if loss.key.stage == .serve {
-            "每组 10 球，记录发到目标区的球数和直接失误数。"
+            "每组 10 球，记目标区命中数和直接失误数。"
         } else {
-            "每组 10 球，记录目标拍上台和下一板续上的次数。"
+            "每组 10 球，记目标拍上台数和下一板续上数。"
         }
         let receiveStudy = loss.key.scene == ReviewStroke.receivePopup ? receivePopupSummary(for: side) : nil
         let drill = (receiveStudy?.annotated ?? 0) > 0 ? receiveStudy?.drill ?? loss.key.drill : loss.key.drill
-        return Coaching(strength: strength, priority: priority, training: drill + plan + check)
+        return Coaching(strength: strength, priority: priority, exercise: drill + plan, target: check)
     }
 
     struct Comparison {
+        struct Reading {
+            let text: String
+            var detail: String? = nil
+            var solid = 0.0
+            var outline = 0.0
+            var available = true
+
+            static func count(_ value: Int?, scale: Int) -> Reading {
+                guard let value else { return Reading(text: "暂无", available: false) }
+                return Reading(text: "\(value) 分", solid: Double(value) / Double(max(1, scale)))
+            }
+
+            static func rate(_ value: Rate) -> Reading {
+                guard let percent = value.percentage else { return Reading(text: "暂无", available: false) }
+                return Reading(text: "\(percent)%", detail: "\(value.won)/\(value.total)",
+                               solid: Double(value.won) / Double(value.total))
+            }
+
+            static func position(_ count: GamePoints, scale: Int) -> Reading {
+                guard count.left + count.right > 0 else { return Reading(text: "未标位置", available: false) }
+                return Reading(text: "得 \(count.left) / 失 \(count.right)",
+                               solid: Double(count.left) / Double(scale),
+                               outline: Double(count.right) / Double(scale))
+            }
+        }
+
         let label: String
-        let left: String
-        let right: String
+        let left: Reading
+        let right: Reading
     }
 
     var comparison: [Comparison] {
@@ -312,36 +343,45 @@ struct MatchAnalysis {
         }
         let closeRight = Rate(won: close.total - close.won, total: close.total)
         let runs = [MatchSide.left, .right].map { side in
-            flowRows.compactMap { $0.flow.runs[side]?.count }.max().map { "\($0) 分" } ?? "—"
+            flowRows.compactMap { $0.flow.runs[side]?.count }.max()
         }
-        let roundStats = [
-            Comparison(label: "确认得分", left: String(left.points), right: String(right.points)),
-            Comparison(label: "发球轮", left: left.serve.label, right: right.serve.label),
-            Comparison(label: "接发轮", left: left.receive.label, right: right.receive.label),
-            Comparison(label: "胶着分", left: close.label, right: closeRight.label),
-            Comparison(label: "最长连得", left: runs[0], right: runs[1])
+        let pointScale = max(left.points, right.points)
+        let runScale = runs.compactMap { $0 }.max() ?? 1
+        return [
+            Comparison(label: "确认得分", left: .count(left.points, scale: pointScale), right: .count(right.points, scale: pointScale)),
+            Comparison(label: "发球轮", left: .rate(left.serve), right: .rate(right.serve)),
+            Comparison(label: "接发轮", left: .rate(left.receive), right: .rate(right.receive)),
+            Comparison(label: "胶着分", left: .rate(close), right: .rate(closeRight)),
+            Comparison(label: "最长连得", left: .count(runs[0], scale: runScale), right: .count(runs[1], scale: runScale))
         ]
-        let placementStats = ReviewStroke.CourtPosition.allCases.compactMap { place -> Comparison? in
-            func tally(_ player: Player) -> (won: Int, lost: Int) {
-                ((player.positionWins[place] ?? [:]).values.reduce(0, +),
-                 (player.positionLosses[place] ?? [:]).values.reduce(0, +))
-            }
-            let a = tally(left), b = tally(right)
-            guard a.won + a.lost + b.won + b.lost > 0 else { return nil }
-            func label(_ counts: (won: Int, lost: Int)) -> String {
-                counts.won + counts.lost > 0 ? "得\(counts.won) / 失\(counts.lost)" : "—"
-            }
-            return Comparison(label: place.rawValue, left: label(a), right: label(b))
-        }
-        return roundStats + placementStats
     }
 
-    func chaseSummary(for side: MatchSide) -> String? {
+    var positionComparison: [Comparison] {
+        let rows = ReviewStroke.CourtPosition.allCases.map { place in
+            func tally(_ side: MatchSide) -> GamePoints {
+                let player = players[side] ?? Player()
+                return GamePoints(left: (player.positionWins[place] ?? [:]).values.reduce(0, +),
+                                  right: (player.positionLosses[place] ?? [:]).values.reduce(0, +))
+            }
+            return (place, tally(.left), tally(.right))
+        }
+        let scale = rows.map { max($0.1.left + $0.1.right, $0.2.left + $0.2.right) }.max() ?? 0
+        guard scale > 0 else { return [] }
+        return rows.map { place, left, right in
+            Comparison(label: place.rawValue, left: .position(left, scale: scale), right: .position(right, scale: scale))
+        }
+    }
+
+    struct ChaseSummary {
+        let round: String
+        let chase: GameFlow.Chase
+        var result: String { chase.after.left == chase.after.right ? "追平" : "缩小分差" }
+    }
+
+    func chaseSummary(for side: MatchSide) -> ChaseSummary? {
         guard let best = flowRows.compactMap({ row in row.flow.chases[side].map { (row.id, $0) } })
             .max(by: { $0.1.recovered < $1.1.recovered }) else { return nil }
-        let (number, chase) = best
-        let even = chase.after.left == chase.after.right ? " · 追平" : ""
-        return "第\(number)\(unit) · \(chase.before.left):\(chase.before.right) → \(chase.after.left):\(chase.after.right) · 追回 \(chase.recovered) 分" + even
+        return ChaseSummary(round: "第\(best.0)\(unit)", chase: best.1)
     }
 
     struct TechniqueBranch {
@@ -759,6 +799,7 @@ private enum AnalysisPlayerColor: String {
     private var inkRGB: UInt32 { self == .blue ? 0x21578A : 0x86540B }
     private var fillRGB: UInt32 { self == .blue ? 0xDFEEFA : 0xFFEDC4 }
     var ink: Color { color(inkRGB) }
+    var plotOnDark: Color { color(self == .blue ? 0x81B9F1 : 0xFFD278) }
     var fill: Color { color(fillRGB) }
     var inkHex: String { String(format: "#%06X", inkRGB) }
     var fillHex: String { String(format: "#%06X", fillRGB) }
@@ -919,8 +960,17 @@ private struct GameFlowTable: View {
     }
 
     @ViewBuilder private func score(_ rate: MatchAnalysis.Rate) -> some View {
-        if rate.total > 0 { players.score(rate.won, rate.total - rate.won) }
-        else { Text("—").foregroundStyle(.secondary) }
+        if rate.total > 0 {
+            let share = Double(rate.won) / Double(rate.total)
+            VStack(spacing: 2) {
+                players.score(rate.won, rate.total - rate.won)
+                AnalysisMeter(reading: .init(text: "", solid: share, outline: 1 - share),
+                              color: players.color(.left), height: 4, secondColor: players.color(.right))
+                    .frame(maxWidth: 48)
+            }
+        } else {
+            Text("—").foregroundStyle(.secondary)
+        }
     }
 
     private func heading(_ title: String, detail: String) -> some View {
@@ -1036,10 +1086,10 @@ private struct ServiceRateTable: View {
                     ForEach(rows) { row in
                         GridRow {
                             Text("第\(row.id)\(players.board.unit)").fontWeight(.semibold).fixedSize()
-                            result(row.left.serve)
-                            result(row.left.receive)
-                            result(row.right.serve)
-                            result(row.right.receive)
+                            result(row.left.serve, side: .left)
+                            result(row.left.receive, side: .left)
+                            result(row.right.serve, side: .right)
+                            result(row.right.receive, side: .right)
                         }
                     }
                 }
@@ -1053,7 +1103,7 @@ private struct ServiceRateTable: View {
         }
     }
 
-    private func result(_ result: MatchAnalysis.ServiceResult) -> some View {
+    private func result(_ result: MatchAnalysis.ServiceResult, side: MatchSide) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             if let percent = result.rate.percentage {
                 Text("\(percent)%").bold().fixedSize()
@@ -1063,11 +1113,11 @@ private struct ServiceRateTable: View {
                         .foregroundStyle(change > 0 ? increaseColor : decreaseColor)
                         .accessibilityLabel("较上局\(change > 0 ? "增加" : "减少") \(abs(change)) 个百分点")
                 }
+                AnalysisMeter(reading: .rate(result.rate), color: players.color(side), height: 4)
             } else {
                 Text("—").foregroundStyle(.secondary)
             }
         }
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var increaseColor: Color {
@@ -1199,46 +1249,169 @@ struct MatchAnalysisPane: View {
 
 }
 
+private struct AnalysisMeter: View {
+    let reading: MatchAnalysis.Comparison.Reading
+    let color: AnalysisPlayerColor
+    var height: CGFloat = 6
+    var secondColor: AnalysisPlayerColor? = nil
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let tint = scheme == .dark ? color.plotOnDark : color.ink
+        GeometryReader { geometry in
+            HStack(spacing: 0) {
+                Rectangle().fill(tint)
+                    .frame(width: geometry.size.width * reading.solid)
+                if reading.outline > 0 {
+                    let width = geometry.size.width * reading.outline
+                    if let secondColor {
+                        Rectangle().fill(scheme == .dark ? secondColor.plotOnDark : secondColor.ink)
+                            .frame(width: width)
+                    } else {
+                        Rectangle().strokeBorder(tint, style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                            .frame(width: width)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(.primary.opacity(0.09))
+        .clipShape(RoundedRectangle(cornerRadius: 2))
+        .frame(height: height)
+        .accessibilityHidden(true)
+    }
+}
+
 private struct MatchChases: View {
     let report: MatchAnalysis
     let players: AnalysisPlayers
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        HStack(alignment: .top, spacing: 8) {
             ForEach([MatchSide.left, .right], id: \.self) { side in
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                VStack(alignment: .leading, spacing: 7) {
                     players.tag(side)
-                    Text(report.chaseSummary(for: side) ?? "已核对比分里暂无追分记录")
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let summary = report.chaseSummary(for: side) {
+                        Text("追回 \(summary.chase.recovered) 分").font(.title3.bold()).monospacedDigit()
+                        HStack(spacing: 4) {
+                            players.score(summary.chase.before.left, summary.chase.before.right)
+                            Image(systemName: "arrow.right").accessibilityHidden(true)
+                            players.score(summary.chase.after.left, summary.chase.after.right)
+                        }
+                        Text(summary.round + " · " + summary.result).foregroundStyle(.secondary)
+                    } else {
+                        Text("暂无追分记录").foregroundStyle(.secondary)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .padding(8)
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
             }
         }
     }
 }
 
 private struct MatchComparison: View {
-    let report: MatchAnalysis
+    let rows: [MatchAnalysis.Comparison]
     let players: AnalysisPlayers
 
     var body: some View {
-        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 7) {
+        Grid(alignment: .leading, horizontalSpacing: 9, verticalSpacing: 9) {
             GridRow {
-                Text("指标").foregroundStyle(.secondary)
+                Color.clear.frame(width: 0, height: 0).gridCellUnsizedAxes([.horizontal, .vertical])
                 players.tag(.left)
                 players.tag(.right)
             }
-            Divider()
-            ForEach(report.comparison, id: \.label) { row in
-                GridRow {
-                    Text(row.label).foregroundStyle(.secondary)
-                    Text(row.left)
-                    Text(row.right)
+            ForEach(rows, id: \.label) { row in
+                GridRow(alignment: .center) {
+                    Text(row.label).fontWeight(.medium).fixedSize()
+                    cell(row.left, side: .left)
+                    cell(row.right, side: .right)
                 }
             }
         }
         .monospacedDigit()
+        .padding(10)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func cell(_ reading: MatchAnalysis.Comparison.Reading, side: MatchSide) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if reading.available {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(reading.text).bold().fixedSize()
+                    if let detail = reading.detail {
+                        Text(detail).font(.caption2).foregroundStyle(.secondary).fixedSize()
+                    }
+                }
+                AnalysisMeter(reading: reading, color: players.color(side))
+            } else {
+                Text(reading.text).foregroundStyle(.secondary).fixedSize()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct MatchCoaching: View {
+    let notes: MatchAnalysis.Coaching
+    var video = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if video {
+                HStack(alignment: .top, spacing: 10) {
+                    finding(notes.strength, won: true)
+                    finding(notes.priority, won: false)
+                }
+            } else {
+                finding(notes.strength, won: true)
+                finding(notes.priority, won: false)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Label("下次练", systemImage: "target").fontWeight(.bold)
+                Text(notes.exercise)
+                if let target = notes.target {
+                    Text(target).fontWeight(.semibold).padding(.top, 2)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(9)
+            .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7))
+        }
+    }
+
+    private func finding(_ finding: MatchAnalysis.Coaching.Finding?, won: Bool) -> some View {
+        let color: AnalysisPlayerColor = won ? .blue : .gold
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(won ? "可复用" : "优先改").fontWeight(.bold)
+                Spacer(minLength: 4)
+                if let finding {
+                    Text("\(won ? "得" : "失") \(finding.count) 分")
+                        .fontWeight(.bold).monospacedDigit()
+                        .foregroundStyle(color.ink)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(color.fill, in: RoundedRectangle(cornerRadius: 4))
+                }
+            }
+            if let finding {
+                Text(finding.title).fontWeight(.semibold)
+                if !finding.positions.isEmpty {
+                    Text(finding.positions.joined(separator: " · "))
+                        .fontWeight(.medium).monospacedDigit()
+                }
+                Text(finding.takeaway).foregroundStyle(.secondary)
+            } else {
+                Text(won ? "尚缺得分原因" : "尚缺失分原因").foregroundStyle(.secondary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(9)
-        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6))
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
     }
 }
 
@@ -1247,6 +1420,7 @@ private struct MatchAnalysisContent: View {
     let board: Scoreboard
     var forExport = false
     var openFootage: ((AnalysisFootage) -> Void)? = nil
+    @Environment(\.colorScheme) private var scheme
     private let navy = Color(red: 0.08, green: 0.18, blue: 0.28)
     private let ochre = Color(red: 0.82, green: 0.58, blue: 0.12)
     private var players: AnalysisPlayers { AnalysisPlayers(board: board) }
@@ -1272,9 +1446,13 @@ private struct MatchAnalysisContent: View {
                 Text("双方对比").font(.headline)
                 Text("已确认 \(report.points) 分 · 待判 \(report.pending) 球")
                     .font(.caption).foregroundStyle(.secondary)
-                MatchComparison(report: report, players: players).font(.caption)
-                Text("发接发按已知发球方统计。正反手位只统计已标位置的球。")
-                    .font(.caption2).foregroundStyle(.secondary)
+                MatchComparison(rows: report.comparison, players: players).font(.caption)
+                if !report.positionComparison.isEmpty {
+                    Text("正反手位").font(.subheadline.bold())
+                    MatchComparison(rows: report.positionComparison, players: players).font(.caption)
+                    Text("实色为得分，虚线为失分。只统计已标位置的球。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
                 if !report.serviceRows.isEmpty {
                     Text("逐\(board.unit)发接发得分率").font(.headline)
                     ServiceRateTable(rows: report.serviceRows, players: players).font(.caption)
@@ -1335,25 +1513,10 @@ private struct MatchAnalysisContent: View {
     @ViewBuilder private func playerAnalysis(_ side: MatchSide) -> some View {
         let notes = report.coaching(for: side)
         players.tag(side).font(.headline)
-        VStack(alignment: .leading, spacing: 8) {
-            coachingLine("可复用", content: notes.strength)
-            coachingLine("优先改", content: notes.priority)
-            coachingLine("下次练", content: notes.training)
-        }
-        .font(.caption)
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(navy.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
+        MatchCoaching(notes: notes).font(.caption)
         Text("得失分树").font(.subheadline.bold())
         TechniqueTree(report: report, side: side, players: players, showAll: forExport, open: openFootage)
             .font(.caption)
-    }
-
-    private func coachingLine(_ label: String, content: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Text(label).fontWeight(.bold).fixedSize()
-            Text(content).fixedSize(horizontal: false, vertical: true)
-        }
     }
 
     @ViewBuilder private func stageComparison(_ side: MatchSide) -> some View {
@@ -1366,7 +1529,8 @@ private struct MatchAnalysisContent: View {
                         title: "第\(game.number)局 · " + players.name(side) + " · " + stage.rawValue + (won ? "得分" : "失分")))
                 }
             }
-            StageComparison(games: rounds, blue: navy, yellow: ochre, cellWidth: forExport ? 64 : 47,
+            StageComparison(games: rounds, blue: scheme == .dark ? AnalysisPlayerColor.blue.plotOnDark : navy,
+                            yellow: scheme == .dark ? AnalysisPlayerColor.gold.plotOnDark : ochre, cellWidth: forExport ? 64 : 47,
                             barHeight: forExport ? 6 : 5, open: show)
                 .font(.caption)
             if rounds.count >= 2, let change = MatchAnalysis.stageChange(rounds[rounds.count - 2], rounds[rounds.count - 1]) {
@@ -1382,6 +1546,8 @@ private struct MatchAnalysisContent: View {
             right.append((right.last ?? 0) + (winner == .right ? 1 : 0))
         }
         let leftColor = players.color(.left), rightColor = players.color(.right)
+        let leftPlot = scheme == .dark ? leftColor.plotOnDark : leftColor.ink
+        let rightPlot = scheme == .dark ? rightColor.plotOnDark : rightColor.ink
         let leftScore = left.last ?? 0, rightScore = right.last ?? 0
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
@@ -1399,15 +1565,15 @@ private struct MatchAnalysisContent: View {
             Chart {
                 ForEach(left.indices, id: \.self) { i in
                     LineMark(x: .value("已确认回合", i), y: .value("得分", left[i]), series: .value("选手", 0))
-                        .foregroundStyle(leftColor.ink).lineStyle(leftColor.stroke).interpolationMethod(.stepEnd)
+                        .foregroundStyle(leftPlot).lineStyle(leftColor.stroke).interpolationMethod(.stepEnd)
                     LineMark(x: .value("已确认回合", i), y: .value("得分", right[i]), series: .value("选手", 1))
-                        .foregroundStyle(rightColor.ink).lineStyle(rightColor.stroke).interpolationMethod(.stepEnd)
+                        .foregroundStyle(rightPlot).lineStyle(rightColor.stroke).interpolationMethod(.stepEnd)
                 }
                 if leftScore != rightScore {
                     PointMark(x: .value("已确认回合", sequence.count), y: .value("得分", leftScore))
-                        .symbol { Text(leftColor.marker).font(.system(size: 8)).foregroundStyle(leftColor.ink) }
+                        .symbol { Text(leftColor.marker).font(.system(size: 8)).foregroundStyle(leftPlot) }
                     PointMark(x: .value("已确认回合", sequence.count), y: .value("得分", rightScore))
-                        .symbol { Text(rightColor.marker).font(.system(size: 8)).foregroundStyle(rightColor.ink) }
+                        .symbol { Text(rightColor.marker).font(.system(size: 8)).foregroundStyle(rightPlot) }
                 }
             }.chartYScale(domain: 0...scale).frame(height: forExport ? 140 : 100)
         }
@@ -1473,7 +1639,9 @@ extension MatchAnalysis {
             }.joined(separator: " ")
         }
         func score(_ rate: Rate) -> String {
-            rate.total > 0 ? scorePair(rate.won, rate.total - rate.won) : "—"
+            guard let pct = rate.percentage else { return "—" }
+            return scorePair(rate.won, rate.total - rate.won) +
+                "<i class='analysis-meter' aria-hidden='true'><em class='\(palette.color(.left).rawValue)' style='width:\(pct)%'></em><em class='\(palette.color(.right).rawValue)' style='width:\(100 - pct)%'></em></i>"
         }
         let gameHeaders = result.games.map {
             let matchup = $0.matchup.map { "<br><small>\(escape($0))</small>" } ?? ""
@@ -1535,14 +1703,21 @@ extension MatchAnalysis {
         func row(_ name: String, _ value: Int, _ maxValue: Int, _ label: String, gold: Bool) -> String {
             "<div class='row'><span>\(name)</span><i><em class='\(gold ? "gold" : "")' style='width:\(100 * value / max(1,maxValue))%'></em></i><strong>\(label)</strong></div>"
         }
+        func meter(_ reading: Comparison.Reading, side: MatchSide) -> String {
+            guard reading.available else { return "" }
+            let filled = Int((reading.solid * 100).rounded())
+            let outline = Int((reading.outline * 100).rounded())
+            let loss = outline > 0 ? "<em class='outlined' style='width:\(outline)%'></em>" : ""
+            return "<i class='analysis-meter \(palette.color(side).rawValue)' aria-hidden='true'><em style='width:\(filled)%'></em>\(loss)</i>"
+        }
         func rateTable(_ rows: [ServiceRow]) -> String {
             guard !rows.isEmpty else { return "" }
-            func cell(_ result: ServiceResult) -> String {
+            func cell(_ result: ServiceResult, side: MatchSide) -> String {
                 guard let percent = result.rate.percentage else { return "<td>—</td>" }
                 let arrow = result.arrowLabel.map { " <small>\($0)</small>" } ?? ""
-                return "<td><b>\(percent)%</b>\(arrow)<br><small>\(result.rate.won)/\(result.rate.total)</small></td>"
+                return "<td><b>\(percent)%</b>\(arrow)<br><small>\(result.rate.won)/\(result.rate.total)</small>\(meter(.rate(result.rate), side: side))</td>"
             }
-            let entries = rows.map { "<tr><th scope='row'>第\($0.id)\(unit)</th>\(cell($0.left.serve))\(cell($0.left.receive))\(cell($0.right.serve))\(cell($0.right.receive))</tr>" }.joined()
+            let entries = rows.map { "<tr><th scope='row'>第\($0.id)\(unit)</th>\(cell($0.left.serve, side: .left))\(cell($0.left.receive, side: .left))\(cell($0.right.serve, side: .right))\(cell($0.right.receive, side: .right))</tr>" }.joined()
             let legend = rows.contains(where: \.hasChanges) ? "<small>\(ServiceRow.changeLegend)</small>" : ""
             return """
             <article><h3>逐\(unit)发接发得分率</h3><div class="table-scroller"><table class="service-rates">
@@ -1580,12 +1755,34 @@ extension MatchAnalysis {
             return "<h3>逐局拍次对比</h3><small class='point-colors'><span>得分</span><span>失分</span></small>\(tables)\(emptyLegend)"
         }
         let chaseRows = sides.map { side in
-            "<p>\(playerTag(side)) \(escape(chaseSummary(for: side) ?? "已核对比分里暂无追分记录"))</p>"
+            guard let summary = chaseSummary(for: side) else {
+                return "<article>\(playerTag(side))<div><small>暂无追分记录</small></div></article>"
+            }
+            let chase = summary.chase
+            return "<article>\(playerTag(side))<h3>追回 \(chase.recovered) 分</h3><div>\(scorePair(chase.before.left, chase.before.right)) → \(scorePair(chase.after.left, chase.after.right))</div><small>\(summary.round) · \(summary.result)</small></article>"
         }.joined()
-        let comparisonRows = comparison.map {
-            "<tr><th scope='row'>\(escape($0.label))</th><td>\(escape($0.left))</td><td>\(escape($0.right))</td></tr>"
-        }.joined()
-        let comparisonTable = "<article><table class='service-rates'><thead><tr><th>指标</th><th>\(playerTag(.left))</th><th>\(playerTag(.right))</th></tr></thead><tbody>\(comparisonRows)</tbody></table></article>"
+        func comparisonChart(_ rows: [Comparison]) -> String {
+            func value(_ reading: Comparison.Reading, side: MatchSide) -> String {
+                guard reading.available else { return "<span><small>\(escape(reading.text))</small></span>" }
+                let detail = reading.detail.map { " <small>\(escape($0))</small>" } ?? ""
+                return "<span><b>\(escape(reading.text))</b>\(detail)\(meter(reading, side: side))</span>"
+            }
+            let content = rows.map {
+                "<div class='compare-line'><span>\(escape($0.label))</span>\(value($0.left, side: .left))\(value($0.right, side: .right))</div>"
+            }.joined()
+            return "<article class='compare-chart'><div class='compare-line'><span></span><span>\(playerTag(.left))</span><span>\(playerTag(.right))</span></div>\(content)</article>"
+        }
+        let placement = positionComparison
+        let placementChart = placement.isEmpty ? "" :
+            "<h3>正反手位</h3><small>实色为得分，虚线为失分。只统计已标位置的球。</small>" + comparisonChart(placement)
+        func coachingFinding(_ finding: Coaching.Finding?, won: Bool) -> String {
+            let heading = won ? "可复用" : "优先改"
+            guard let finding else { return "<section class='coaching-line'><b>\(heading)</b><p>\(won ? "尚缺得分原因" : "尚缺失分原因")</p></section>" }
+            let outcome = won ? "得" : "失"
+            let color = won ? "blue" : "gold"
+            let positions = finding.positions.isEmpty ? "" : "<small>\(escape(finding.positions.joined(separator: " · ")))</small>"
+            return "<section class='coaching-line'><header><b>\(heading)</b><span class='player-chip \(color)'>\(outcome) \(finding.count) 分</span></header><strong>\(escape(finding.title))</strong>\(positions)<p>\(escape(finding.takeaway))</p></section>"
+        }
         var profiles = ""
         for (i, p) in stats.enumerated() {
             var bars = ""
@@ -1603,15 +1800,17 @@ extension MatchAnalysis {
                 return "<li><span class='player-chip \(branch.won ? "blue" : "gold")'>\(branch.label) \(branch.total) 分</span> \(unmarked)\(stages.isEmpty ? "" : "<ul>" + stages + "</ul>")</li>"
             }.joined()
             let notes = coaching(for: sides[i])
-            profiles += "<article><h3>\(playerTag(sides[i]))</h3><p><b>可复用</b>　\(escape(notes.strength))</p><p><b>优先改</b>　\(escape(notes.priority))</p><p><b>下次练</b>　\(escape(notes.training))</p><h4>发接发效率</h4>\(bars)<h4>得失分树</h4><ul class='technique-tree'>\(branches)</ul>\(stageChart(stageGames(sides[i])))</article>"
+            let target = notes.target.map { "<strong>\(escape($0))</strong>" } ?? ""
+            let training = "<section class='coaching-line'><b>下次练</b><p>\(escape(notes.exercise))</p>\(target)</section>"
+            profiles += "<article><h3>\(playerTag(sides[i]))</h3>\(coachingFinding(notes.strength, won: true))\(coachingFinding(notes.priority, won: false))\(training)<h4>发接发效率</h4>\(bars)<h4>得失分树</h4><ul class='technique-tree'>\(branches)</ul>\(stageChart(stageGames(sides[i])))</article>"
         }
         let body = """
         \(resultHeader)
-        <h2>追分走势</h2>\(chaseRows)<small>\(GameFlow.keyDefinition(target: board.format.pointTarget))</small>
+        <h2>追分走势</h2><div class="grid chase-grid">\(chaseRows)</div><small>\(GameFlow.keyDefinition(target: board.format.pointTarget))</small>
         <p><b>\(escape(openingShift(board: board) ?? ""))</b></p>\(flowTable)
         <div class="grid">\(trends)</div>
         <h2>双方对比</h2><small>已确认 \(points) 分 · 待判 \(pending) 球 · 正反手位只统计已标位置</small>
-        \(comparisonTable)\(rateTable(serviceRows))
+        \(comparisonChart(comparison))\(placementChart)\(rateTable(serviceRows))
         <h2>个人复盘</h2><div class="grid">\(profiles)</div>
         \(receiveStudy.isEmpty ? "" : "<h3>接发冒高被抢攻</h3>" + receiveStudy)
         """
@@ -1628,6 +1827,19 @@ extension MatchAnalysis {
         .table-scroller { overflow-x:auto; }
         .service-rates { width:100%; text-align:center; border-spacing:8px 4px; }
         .service-rates th, .service-rates td { white-space:nowrap; }
+        .chase-grid { margin-bottom:10px; }
+        .compare-chart { margin:8px 0; display:grid; gap:10px; }
+        .compare-line { display:grid; grid-template-columns:5.2em repeat(2,minmax(0,1fr)); gap:10px; align-items:center; }
+        .compare-line > span:first-child { font-size:.9em; }
+        .compare-line b { margin-right:4px; }
+        .analysis-meter { display:flex; height:7px; border-radius:2px; background:#edf1f4; overflow:hidden; margin-top:4px; }
+        .analysis-meter em { display:block; height:100%; background:var(--player-ink); }
+        .analysis-meter .outlined { border:1px dashed var(--player-ink); background:transparent; }
+        .service-rates .analysis-meter { height:4px; }
+        .coaching-line { display:grid; row-gap:3px; margin:8px 0; padding:10px; background:#f1f5f8; border-radius:6px; }
+        .coaching-line p { margin:0; }
+        .chase-grid h3 { margin:8px 0 2px; }
+        .chase-grid article { padding:12px; }
         .stage-chart { width:100%; font-size:12px; border-spacing:4px 5px; margin-bottom:12px; }
         .stage-chart th:first-child { text-align:left; }
         .stage-chart td { text-align:center; }
@@ -1950,8 +2162,17 @@ extension MatchAnalysis {
                     ResultTable(result: result, games: games, players: palette).font(.system(size:26,weight:.medium))
                 case .overview:
                     Text("双方对比").font(.system(size: 50, weight: .heavy))
-                    MatchComparison(report: self, players: palette)
-                        .font(.system(size: 23, weight: .medium))
+                    HStack(alignment: .top, spacing: 18) {
+                        MatchComparison(rows: comparison, players: palette)
+                        if !positionComparison.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("正反手位").fontWeight(.bold)
+                                MatchComparison(rows: positionComparison, players: palette)
+                                Text("实色得分 · 虚线失分").foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .font(.system(size: 23, weight: .medium))
                     Text("已确认 \(points) 分 · 待判 \(pending) 球").font(.system(size: 20)).foregroundStyle(.secondary)
                 case .chase:
                     Text("追分走势").font(.system(size: 52, weight: .heavy))
@@ -1978,14 +2199,7 @@ extension MatchAnalysis {
                         Text("下次怎么练").font(.system(size: 48, weight: .heavy))
                         palette.tag(competitor).font(.system(size: 23))
                     }
-                    ForEach(["可复用", "优先改", "下次练"], id: \.self) { heading in
-                        let content = heading == "可复用" ? notes.strength : heading == "优先改" ? notes.priority : notes.training
-                        HStack(alignment: .firstTextBaseline, spacing: 12) {
-                            Text(heading).foregroundStyle(yellow).fixedSize()
-                            Text(content).fixedSize(horizontal: false, vertical: true)
-                        }
-                        .font(.system(size: 24, weight: .medium))
-                    }
+                    MatchCoaching(notes: notes, video: true).font(.system(size: 23, weight: .medium))
                 case .service(let rows):
                     Text("逐\(board.unit)发接发得分率").font(.system(size:50,weight:.heavy))
                     ServiceRateTable(rows: rows, players: palette).font(.system(size:24,weight:.medium))
