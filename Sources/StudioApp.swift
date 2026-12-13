@@ -7811,6 +7811,12 @@ private struct ScoreboardPane: View {
                         Text("轻柔淡变").tag(true)
                     }
                     .pickerStyle(.segmented)
+                    Toggle("比分变化时显示得失分原因", isOn: Binding(
+                        get: { model.scoreboard.showsPointReasons == true }, set: { model.showPointReasons($0) }
+                    ))
+                    .controlSize(.small)
+                    .disabled(!model.scoreboard.enabled)
+                    .help("叠加复盘台记分牌时，在预览和成片中短暂显示已记录的原因。")
                     Stepper(value: Binding(get: { model.scoreboard.sizeFactor }, set: { model.setScoreboardSize($0) }),
                             in: Scoreboard.sizes, step: 0.05) {
                         Text("记分牌大小 \(Int((model.scoreboard.sizeFactor * 100).rounded()))%")
@@ -8237,7 +8243,11 @@ private final class PlaybackScoreOverlay: NSView {
     private var serviceBoard: Scoreboard?
     private var serviceRallies: [Rally] = []
     private var service: [Scoreboard.ServiceSpan] = []
+    private var pointReasons: [Scoreboard.PointReasonCue] = []
+    private var displayedReason: String?
+    private var reasonWidth: CGFloat = 0
     private let badge = NSView()
+    private let reasonLabel = NSView()
     private var placement: ScoreboardPosition = .defaultPosition
     private var sizeFactor = Scoreboard.defaultSize
 
@@ -8256,6 +8266,10 @@ private final class PlaybackScoreOverlay: NSView {
                 badge.wantsLayer = true
                 badge.layer?.masksToBounds = true
                 addSubview(badge)
+                reasonLabel.layer = CALayer()
+                reasonLabel.wantsLayer = true
+                reasonLabel.isHidden = true
+                addSubview(reasonLabel)
             }
         }
         isHidden = board == nil
@@ -8264,6 +8278,19 @@ private final class PlaybackScoreOverlay: NSView {
             serviceBoard = board
             serviceRallies = rallies
             service = board.serviceSpans(for: rallies)
+            pointReasons = board.pointReasonCues()
+        }
+        let title = pointReasons.last { $0.start <= time && time < $0.end }?.title
+        let reasonChanged = title != displayedReason
+        if reasonChanged {
+            displayedReason = title
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let reason = title.flatMap { ScoreboardRendering.reasonImage($0) }
+            reasonWidth = reason?.width ?? 0
+            reasonLabel.layer?.contents = reason?.image
+            reasonLabel.isHidden = reason == nil
+            CATransaction.commit()
         }
         let server = service.last { $0.start <= time && time < $0.end }?.player
         sizeFactor = board.sizeFactor
@@ -8272,7 +8299,8 @@ private final class PlaybackScoreOverlay: NSView {
         let next = Artwork(left: swapped ? board.rightName : board.leftName, right: swapped ? board.leftName : board.rightName,
                            score: swapped ? MatchScore(left: score.right, right: score.left, leftGames: score.rightGames, rightGames: score.leftGames) : score,
                            format: board.format, placement: board.position, server: server)
-        if artwork != next {
+        let artworkChanged = artwork != next
+        if artworkChanged {
             let previous = artwork
             artwork = next
             badge.frame = displayedScoreRect
@@ -8288,13 +8316,16 @@ private final class PlaybackScoreOverlay: NSView {
                 }
             }
             CATransaction.commit()
+        }
+        if artworkChanged || reasonChanged {
             setAccessibilityElement(true)
             setAccessibilityRole(.image)
             let leftGames = next.format.showsGames ? "\(next.score.leftGames) 局，" : ""
             let rightGames = next.format.showsGames ? "\(next.score.rightGames) 局，" : ""
-            setAccessibilityLabel("记分牌，\(next.left) \(leftGames)\(next.score.left) 分，\(next.right) \(rightGames)\(next.score.right) 分")
+            let scoreLabel = "记分牌，\(next.left) \(leftGames)\(next.score.left) 分，\(next.right) \(rightGames)\(next.score.right) 分"
+            setAccessibilityLabel(scoreLabel + (title.map { "，" + $0 } ?? ""))
         }
-        badge.frame = displayedScoreRect
+        layoutBadge()
     }
 
     private var displayedScoreRect: CGRect {
@@ -8304,9 +8335,17 @@ private final class PlaybackScoreOverlay: NSView {
             .offsetBy(dx: video.minX, dy: video.minY)
     }
 
+    private func layoutBadge() {
+        badge.frame = displayedScoreRect
+        reasonLabel.frame = ScoreboardRendering.reasonRect(
+            attachedTo: badge.frame, position: placement, format: artwork?.format ?? .singleGame,
+            artworkWidth: reasonWidth
+        )
+    }
+
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        badge.frame = displayedScoreRect
+        layoutBadge()
     }
 }
 

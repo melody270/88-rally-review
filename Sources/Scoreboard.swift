@@ -103,6 +103,7 @@ struct ScoreCue: Identifiable, Equatable, Sendable {
     let score: MatchScore
     var server: MatchSide?
     var swapped = false
+    var pointReason: String?
     var id: Double { time }
 }
 
@@ -463,6 +464,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
     }
 
     var fadesScoreChanges: Bool?
+    var showsPointReasons: Bool?
     var sourceUnclear: Set<UUID>?
     var sourceRegion: SourceScoreRegion?
     var rotationQuarterTurns: Int?
@@ -842,7 +844,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         return confirmed.first { $0.time == game.start }?.score ?? MatchScore()
     }
 
-    private func buildTimeline(confirmedRallies: Set<UUID>? = nil) -> (all: [ScoreCue], manual: [ScoreCue]) {
+    private func buildTimeline(confirmedRallies: Set<UUID>? = nil, includePointReasons: Bool = false) -> (all: [ScoreCue], manual: [ScoreCue]) {
         let target = format.pointTarget
         // Reports use marked boundaries, even when normal playback can infer games.
         let scoringFormat = confirmedRallies == nil || target != nil ? format : .singleGame
@@ -881,7 +883,8 @@ struct Scoreboard: Equatable, Codable, Sendable {
                 let before = score
                 score.adjustPoint(for: point.winner, by: 1, format: scoringFormat, markedGames: markedGames)
                 if score != before {
-                    all.append(ScoreCue(time: point.time, score: score))
+                    let reason = includePointReasons ? pointReason(for: point, in: current) : nil
+                    all.append(ScoreCue(time: point.time, score: score, pointReason: reason))
                 }
             } else if let change = changes.popFirst() {
                 for action in change.changes { action.apply(to: &score, format: scoringFormat, markedGames: markedGames) }
@@ -891,6 +894,74 @@ struct Scoreboard: Equatable, Codable, Sendable {
             }
         }
         return (all, manual)
+    }
+
+    private func pointReason(for point: PointAward, in game: GameMark) -> String? {
+        guard !point.automatic, let reviews = point.strokeReviews else { return nil }
+        let preferred = markedPlayer ?? point.winner.opposite
+        for side in [preferred, preferred.opposite] {
+            let won = side == point.winner
+            guard let review = reviews[side.rawValue], review.complete(won: won) else { continue }
+            let reason: String
+            switch review.stroke {
+            case .unclear: continue
+            case .opponentServe, .opponentError: reason = review.stroke.rawValue
+            default:
+                guard review.mainScenario != "只记拍次", let label = review.reasonLabel else { continue }
+                reason = label
+            }
+            return lineupName(side, in: game) + (won ? "得分" : "失分") + " · " + reason
+        }
+        return nil
+    }
+
+    struct PointReasonCue: Equatable, Sendable {
+        let start: Double
+        let end: Double
+        let title: String
+    }
+
+    func pointReasonCues() -> [PointReasonCue] {
+        guard showsPointReasons == true else { return [] }
+        return pointReasonCues(from: buildTimeline(includePointReasons: true).all, until: .infinity)
+    }
+
+    func pointReasonCues(for ranges: [CMTimeRange]) -> [PointReasonCue] {
+        guard showsPointReasons == true else { return [] }
+        let changes = buildTimeline(includePointReasons: true).all
+        var outputChanges: [ScoreCue] = []
+        var outputStart = 0.0
+        var previousEnd: Double?
+        var previousChange: Int?
+        for range in ranges {
+            let start = range.start.seconds
+            let end = range.end.seconds
+            let openingChange = changes.lastIndex { $0.time <= start }
+            let opening = openingChange.map { changes[$0] }
+            // Continue through a forward cut only if the same score event still applies.
+            if previousEnd == nil || start < (previousEnd ?? start) || openingChange != previousChange {
+                let reason = opening?.time == start ? opening?.pointReason : nil
+                outputChanges.append(ScoreCue(time: outputStart, score: opening?.score ?? initialScore, pointReason: reason))
+            }
+            for change in changes where start < change.time && change.time < end {
+                outputChanges.append(ScoreCue(time: outputStart + (change.time - start), score: change.score,
+                                              pointReason: change.pointReason))
+            }
+            previousChange = changes.lastIndex { $0.time < end }
+            previousEnd = end
+            outputStart += range.duration.seconds
+        }
+        return pointReasonCues(from: outputChanges, until: outputStart)
+    }
+
+    private func pointReasonCues(from changes: [ScoreCue], until end: Double) -> [PointReasonCue] {
+        changes.enumerated().compactMap { index, change in
+            guard let title = change.pointReason else { return nil }
+            let nextTime = index + 1 < changes.count ? changes[index + 1].time : end
+            let cutoff = min(change.time + 2, nextTime)
+            guard cutoff > change.time else { return nil }
+            return PointReasonCue(start: change.time, end: cutoff, title: title)
+        }
     }
 
     /// Rebase source timestamps onto the exported movie and carry in the score at every cut.
@@ -974,6 +1045,52 @@ enum ScoreboardRendering {
         cover.add(fade, forKey: "fade")
     }
 
+    private static let reasonHeight: CGFloat = 38
+
+    static func reasonRect(attachedTo badge: CGRect, position: ScoreboardPosition, format: MatchFormat,
+                           artworkWidth: CGFloat) -> CGRect {
+        let scale = badge.width / (position == .topCenter ? stripSize.width : artboard(for: format).width)
+        let width = artworkWidth * scale
+        let height = reasonHeight * scale
+        let gap = 6 * scale
+        switch position {
+        case .topCenter:
+            return CGRect(x: badge.midX - width / 2, y: badge.maxY + gap, width: width, height: height)
+        case .topLeft:
+            return CGRect(x: badge.minX, y: badge.maxY + gap, width: width, height: height)
+        case .topRight:
+            return CGRect(x: badge.maxX - width, y: badge.maxY + gap, width: width, height: height)
+        case .bottomLeft:
+            return CGRect(x: badge.minX, y: badge.minY - gap - height, width: width, height: height)
+        case .bottomRight:
+            return CGRect(x: badge.maxX - width, y: badge.minY - gap - height, width: width, height: height)
+        }
+    }
+
+    static func reasonImage(_ title: String, pixelScale: CGFloat = 2) -> (image: CGImage, width: CGFloat)? {
+        let font = CTFontCreateWithName("PingFangSC-Semibold" as CFString, 18, nil)
+        let text = NSAttributedString(string: title, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font])
+        let textWidth = CTLineGetTypographicBounds(CTLineCreateWithAttributedString(text), nil, nil, nil)
+        let artworkWidth = min(480, max(120, CGFloat(ceil(textWidth)) + 44))
+        let width = Int(ceil(artworkWidth * pixelScale))
+        let height = Int(ceil(reasonHeight * pixelScale))
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.scaleBy(x: pixelScale, y: pixelScale)
+        let panel = CGRect(x: 0, y: 0, width: artworkWidth, height: reasonHeight)
+        context.setFillColor(color(17, 38, 62).copy(alpha: 0.96) ?? color(17, 38, 62))
+        context.addPath(CGPath(roundedRect: panel, cornerWidth: 7, cornerHeight: 7, transform: nil))
+        context.fillPath()
+        context.setFillColor(color(255, 211, 120))
+        context.fillEllipse(in: CGRect(x: 13, y: 15, width: 8, height: 8))
+        draw(title, font: font, in: CGRect(x: 29, y: 0, width: panel.width - 41, height: panel.height),
+             centered: false, context: context)
+        guard let image = context.makeImage() else { return nil }
+        return (image, artworkWidth)
+    }
+
     static func addOverlay(
         _ board: Scoreboard,
         ranges: [CMTimeRange],
@@ -1021,6 +1138,26 @@ enum ScoreboardRendering {
                 }
             }
             badge.addSublayer(score)
+        }
+
+        if drawBadge, board.showsPointReasons == true {
+            for cue in board.pointReasonCues(for: ranges) {
+                guard let artwork = reasonImage(cue.title, pixelScale: pixelScale) else { continue }
+                let rect = reasonRect(attachedTo: placement, position: board.position, format: board.format,
+                                      artworkWidth: artwork.width)
+                let label = CALayer()
+                label.frame = CGRect(x: rect.minX, y: size.height - rect.maxY, width: rect.width, height: rect.height)
+                label.contents = artwork.image
+                label.opacity = 0
+                let show = CABasicAnimation(keyPath: "opacity")
+                show.beginTime = AVCoreAnimationBeginTimeAtZero + cue.start
+                show.duration = cue.end - cue.start
+                show.fromValue = 1
+                show.toValue = 1
+                show.isRemovedOnCompletion = false
+                label.add(show, forKey: "reason")
+                overlay.addSublayer(label)
+            }
         }
 
         for (index, analysisCard) in analysisCards.enumerated() {

@@ -3805,6 +3805,10 @@ final class StudioModel: ObservableObject {
         recordEdit { scoreboard.fadesScoreChanges = enabled }
     }
 
+    func showPointReasons(_ enabled: Bool) {
+        recordEdit { scoreboard.showsPointReasons = enabled }
+    }
+
     func setScoreboardSize(_ size: CGFloat) {
         recordEdit { scoreboard.sizeFactor = min(Scoreboard.sizes.upperBound, max(Scoreboard.sizes.lowerBound, size)) }
     }
