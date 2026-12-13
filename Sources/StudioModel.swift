@@ -71,6 +71,7 @@ enum ClipMode: String, Hashable, Codable {
 
 enum ExportMode: Equatable {
     case combined, separate, original, highQualityBoard, analysisVideo
+    case sourceRanges
     case share(scoreboard: Bool, analysis: Bool)
 
     static let checkedShare = Self.share(scoreboard: true, analysis: true)
@@ -4065,7 +4066,17 @@ final class StudioModel: ObservableObject {
         }
     }
 
+    var canExportSourceRanges: Bool {
+        showingEditor && playbackReady && operation == nil && rangeStart == nil && !analysisRanges.isEmpty
+    }
+
     func requestExport(_ mode: ExportMode, ids: Set<UUID>? = nil) {
+        if mode == .sourceRanges {
+            guard canExportSourceRanges else { return }
+            let clips = analysisRanges.map { Rally(start: $0.start, end: $0.end, score: 0, impulseCount: 0) }
+            chooseExportDestination(mode, selection: clips)
+            return
+        }
         let selection = exportClips(ids: ids)
         guard showingEditor, operation == nil, !selection.isEmpty else { return }
         if mode != .original, let notice = exportReviewNotice(for: selection) {
@@ -4190,7 +4201,8 @@ final class StudioModel: ObservableObject {
         }
         let panel = NSSavePanel()
         panel.allowedContentTypes = exportMode == .original ? [.quickTimeMovie] : [.mpeg4Movie]
-        let suffix = selection.count == 1 ? "回合" : "\(selection.count)个回合"
+        let suffix = exportMode == .sourceRanges ? "\(selection.count)段" :
+            (selection.count == 1 ? "回合" : "\(selection.count)个回合")
         let title = projectTitle ?? source.deletingPathExtension().lastPathComponent
         let format: String
         let shareScoreboard: Bool?
@@ -4198,6 +4210,7 @@ final class StudioModel: ObservableObject {
         case .original: format = "-原画.mov"; shareScoreboard = nil
         case .highQualityBoard: format = "-高清记分牌.mp4"; shareScoreboard = nil
         case .analysisVideo: format = "-赛后分析.mp4"; shareScoreboard = nil
+        case .sourceRanges: format = "-原片选段.mp4"; shareScoreboard = false
         case let .share(board, analysis):
             format = analysis ? "-赛后分析.mp4" : "-高清分享.mp4"
             shareScoreboard = board

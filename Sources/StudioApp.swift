@@ -610,9 +610,15 @@ private struct StudioView: View {
                     }
                 }
                 HStack(spacing: 5) {
-                    Button { showingShareExport = true } label: {
+                    let exportRanges = model.includedCount == 0 && model.canExportSourceRanges
+                    Button {
+                        if exportRanges { model.requestExport(.sourceRanges) }
+                        else { showingShareExport = true }
+                    } label: {
                         Label("导出视频", systemImage: "square.and.arrow.up")
-                    }.buttonStyle(.borderedProminent)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .help(exportRanges ? "把前面裁好的原片选段导出为 MP4" : "打开视频导出设置")
                     Button {
                         model.requestExport(.checkedShare)
                     } label: {
@@ -625,9 +631,12 @@ private struct StudioView: View {
                         .disabled(model.includedCount == 0 || model.operation != nil)
                         .help("一键导出已勾选片段，附记分牌和整场分析片尾")
                     Menu {
+                        Button("导出原片选段…") { model.requestExport(.sourceRanges) }
+                            .disabled(!model.canExportSourceRanges)
                         Button("裁剪当前片段…") { model.cropSelectedClip() }
                             .disabled(!model.canCropSelectedClip)
                         Button("挑选要导出的片段…") { showingExportPicker = true }
+                            .disabled(model.rallies.isEmpty)
                         Button("得失分剪辑…") { openMontage() }.disabled(model.rallies.isEmpty)
                         Divider()
                         Button("已勾选片段合成 MP4（兼容优先）…") { model.requestExport(.combined) }
@@ -640,7 +649,7 @@ private struct StudioView: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                 }.fixedSize()
-                .disabled(model.rallies.isEmpty || model.operation != nil)
+                .disabled(model.operation != nil || (model.rallies.isEmpty && !model.canExportSourceRanges))
                 .alert("还有回合需要核对", isPresented: Binding(
                     get: { model.pendingScoreExport != nil },
                     set: { if !$0 { model.dismissScoreExport() } }
