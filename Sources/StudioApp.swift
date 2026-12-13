@@ -152,6 +152,7 @@ private struct StudioView: View {
     @State private var showingBoardSettings = false
     @State private var previousTool: EditorPane = .rallies
     @State private var timelineSelection: AnalysisRange?
+    @State private var mergeConfirmation: UUID?
     @State private var trimViewport = TrimViewport()
     @State private var showingClipSettings = false
     @AppStorage("showRallyTechniqueColumn") private var showRallyTechniqueColumn = false
@@ -436,6 +437,18 @@ private struct StudioView: View {
         } message: {
             Text(model.errorMessage ?? "")
         }
+        .confirmationDialog("合并这两个已计分回合？", isPresented: Binding(
+            get: { mergeConfirmation != nil },
+            set: { if !$0 { mergeConfirmation = nil } }
+        ), titleVisibility: .visible, presenting: mergeConfirmation) { id in
+            Button("合并并保留后段得分", role: .destructive) {
+                if model.selectedID == id { model.mergeSelectionWithNext() }
+                mergeConfirmation = nil
+            }
+            Button("取消", role: .cancel) { mergeConfirmation = nil }
+        } message: { _ in
+            Text("合并后只保留后段的判分和比分记录。")
+        }
         .confirmationDialog("重新分析会替换自动检测的候选回合", isPresented: $confirmReanalysis) {
             Button("重新分析") { model.analyze(quickHighlights: quickOnReanalysis) }
             Button("取消", role: .cancel) {}
@@ -465,11 +478,14 @@ private struct StudioView: View {
     private func handleWorkspaceKey(_ key: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
         guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingShareExport, !showingProfiles, !showingGameAudit, !showingMatchReview, !showingClipSettings, !showingDetectionSettings, !importer,
               framingRally == nil, model.clipExportDraft == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
-              projectRename == nil, montageRequest == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
+              projectRename == nil, montageRequest == nil, mergeConfirmation == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
               model.pendingScoreExport == nil, model.operation == nil else { return false }
+        let rallyTools = model.showingEditor && model.editorPane == .rallies && coverageReview == nil && !showingSequence
         if let command = TrimShortcut(key, modifiers: modifiers) {
-            guard usesTrimTimeline, model.playbackReady else { return false }
-            applyTrimShortcut(command)
+            guard model.playbackReady else { return false }
+            if usesTrimTimeline { applyTrimShortcut(command) }
+            else if rallyTools, case let .locate(start) = command { model.locateRallyEdge(start: start) }
+            else { return false }
             return true
         }
         switch key {
@@ -482,12 +498,14 @@ private struct StudioView: View {
             guard model.playbackReady, model.page != .importVideo else { return false }
             model.togglePlayback()
         case 34, 31:
-            guard usesTrimTimeline, model.playbackReady else { return false }
-            if model.page == .selectRanges {
-                setSelectionBoundary(start: key == 34)
-            } else {
-                model.setAnalysisRangeBoundaryAtPlayhead(start: key == 34)
-            }
+            guard model.playbackReady else { return false }
+            let start = key == 34
+            if usesTrimTimeline { setSelectionBoundary(start: start) }
+            else if rallyTools { model.setRallyEdgeAtPlayhead(start: start) }
+            else { return false }
+        case 1:
+            guard rallyTools, model.canSplitSelection else { return false }
+            model.splitSelection()
         case 51, 117:
             if timelineSelection != nil {
                 timelineSelection = nil
@@ -521,6 +539,12 @@ private struct StudioView: View {
         case .whole:
             trimViewport = TrimViewport()
         }
+    }
+
+    private func requestRallyMerge() {
+        guard model.canMergeSelection else { return }
+        if model.mergeDiscardsConfirmedPoint { mergeConfirmation = model.selectedID }
+        else { model.mergeSelectionWithNext() }
     }
 
     private func importDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -1098,11 +1122,16 @@ private struct StudioView: View {
         if usesTrimTimeline {
             resizableTrack($trimTrackHeight, initial: 33, minimum: 24, availableHeight: availableHeight) { height in
                 RangeTrimTimeline(model: model, trackHeight: height, viewport: $trimViewport,
+                                  choosingNewRange: choosingAdditionalRange,
+                                  canSetStart: canSetSelectionBoundary(start: true),
+                                  canSetEnd: canSetSelectionBoundary(start: false),
+                                  setBoundary: { setSelectionBoundary(start: $0) },
                                   perform: { applyTrimShortcut($0) })
             }
         } else if model.showingEditor {
             resizableTrack($editTrackHeight, initial: 84, minimum: 66, availableHeight: availableHeight) { height in
-                RallyEditTimeline(model: model, trackHeight: height, selectedRange: $timelineSelection, foldedClock: foldedClock) {
+                RallyEditTimeline(model: model, trackHeight: height, selectedRange: $timelineSelection,
+                                  foldedClock: foldedClock, requestMerge: { requestRallyMerge() }) {
                     selectedRallyFilter = .highlight(.all)
                 }.id(model.source)
             }
@@ -1285,12 +1314,22 @@ private struct StudioView: View {
         .onChange(of: model.source) { choosingAdditionalRange = false }
     }
 
+    private func canSetSelectionBoundary(start: Bool) -> Bool {
+        guard model.playbackReady, model.operation == nil else { return false }
+        if model.rangeStart != nil { return start ? model.canMarkRangeStart : model.canFinishRange }
+        if !choosingAdditionalRange, model.focusedAnalysisRange != nil {
+            return model.rangeAdjustedToPlayhead(start: start) != nil
+        }
+        return start && model.canMarkRangeStart
+    }
+
     private func setSelectionBoundary(start: Bool) {
+        guard canSetSelectionBoundary(start: start) else { return }
         if model.rangeStart != nil {
             if start { model.markRangeStart() } else { model.finishRange() }
         } else if !choosingAdditionalRange, model.focusedAnalysisRange != nil {
             model.setAnalysisRangeBoundaryAtPlayhead(start: start)
-        } else if start, model.canMarkRangeStart {
+        } else {
             model.markRangeStart()
             choosingAdditionalRange = false
         }
@@ -1305,7 +1344,7 @@ private struct StudioView: View {
                     Spacer(minLength: 4)
                     Button("取消选段") { model.cancelRange() }.controlSize(.small)
                 }
-                selectionAction("O  设终点并加入", highlighted: true, enabled: model.canFinishRange) {
+                selectionAction("O  确认终点", highlighted: true, enabled: canSetSelectionBoundary(start: false)) {
                     setSelectionBoundary(start: false)
                 }
             } else {
@@ -1315,11 +1354,11 @@ private struct StudioView: View {
                 }.id(range.map { "\($0.start)-\($0.end)" })
                 HStack(spacing: 8) {
                     selectionAction("I  播放线设起点", highlighted: true,
-                                    enabled: range == nil ? model.canMarkRangeStart : model.rangeAdjustedToPlayhead(start: true) != nil) {
+                                    enabled: canSetSelectionBoundary(start: true)) {
                         setSelectionBoundary(start: true)
                     }
                     selectionAction("O  播放线设终点", highlighted: false,
-                                    enabled: range != nil && model.rangeAdjustedToPlayhead(start: false) != nil) {
+                                    enabled: canSetSelectionBoundary(start: false)) {
                         setSelectionBoundary(start: false)
                     }
                 }
@@ -2642,7 +2681,7 @@ private struct StudioView: View {
                         }
                         Divider()
                         Button("补漏球") { model.insertMissingRally() }.disabled(model.gapForMissingRally == nil)
-                        Button("合并下一段") { model.mergeSelectionWithNext() }.disabled(!model.canMergeSelection)
+                        Button("合并下一段") { requestRallyMerge() }.disabled(!model.canMergeSelection)
                         Divider()
                         Button("删除本段", role: .destructive) { model.deleteSelection() }
                     } label: {
@@ -2704,8 +2743,8 @@ private struct StudioView: View {
             }
             DisclosureGroup("剪点微调") {
                 VStack(alignment: .leading, spacing: 7) {
-                    boundary("入点", seconds: rally.start, start: true)
-                    boundary("出点", seconds: rally.end, start: false)
+                    RallyBoundaryRow(model: model, start: true)
+                    RallyBoundaryRow(model: model, start: false)
                     HStack {
                         Button("尾巴 +0.5 秒") { model.extendSelectionReaction() }
                             .disabled(!model.canExtendSelectionReaction)
@@ -3088,32 +3127,6 @@ private struct StudioView: View {
         showingHighlightLibrary = true
     }
 
-    private func boundary(_ label: String, seconds: Double, start: Bool) -> some View {
-        HStack {
-            Text(label).foregroundStyle(.secondary)
-            Text(formatTime(model.navigationOffset(at:seconds), precise: true)).monospacedDigit()
-            Spacer()
-            Button { nudgeBoundary(start: start, to: seconds - model.frameStep) } label: {
-                Image(systemName: "minus")
-            }
-            .help("提前一帧")
-            .accessibilityLabel("\(label)提前一帧")
-            Button { nudgeBoundary(start: start, to: seconds + model.frameStep) } label: {
-                Image(systemName: "plus")
-            }
-            .help("推后一帧")
-            .accessibilityLabel("\(label)推后一帧")
-            Button("设为播放位置") { model.setBoundary(start: start, to: model.position) }
-        }
-        .controlSize(.small)
-        .font(.caption)
-    }
-
-    private func nudgeBoundary(start: Bool, to seconds: Double) {
-        model.setBoundary(start: start, to: seconds)
-        if let rally = model.selection { model.seek(to: start ? rally.start : rally.end) }
-    }
-
     private func showsLoadingCard(_ operation: String) -> Bool {
         operation.hasPrefix(MatchVideoReview.title) || operation.hasPrefix("导出") || operation == StudioModel.timelineEventOperation || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == StudioModel.highlightSearchOperation || operation == StudioModel.fullHighlightIndexOperation
     }
@@ -3197,7 +3210,7 @@ private struct StudioKeyboard: NSViewRepresentable {
                 } else if arrow {
                     guard modifiers.isEmpty || modifiers == .shift else { return event }
                 } else {
-                    guard modifiers.isEmpty, [31, 34, 49, 51, 117].contains(event.keyCode) else { return event }
+                    guard modifiers.isEmpty, [1, 31, 34, 49, 51, 117].contains(event.keyCode) else { return event }
                     if event.isARepeat { return nil }
                 }
                 return self.handle?(event.keyCode, modifiers) == true ? nil : event
@@ -5912,6 +5925,7 @@ private struct RallyEditTimeline: View {
     let trackHeight: CGFloat
     @Binding var selectedRange: AnalysisRange?
     let foldedClock: FoldedRallyClock?
+    let requestMerge: () -> Void
     let revealAddedRally: () -> Void
     @State private var pinchStart: Double?
     @State private var activeScore: ScoreMarker.ID?
@@ -5922,6 +5936,7 @@ private struct RallyEditTimeline: View {
     @State private var showingEvidence = false
     @State private var activeEvent: TimelineEvent?
     @State private var openEventGroup: EventGroup?
+    @State private var showingTrimTools = false
 
     private struct EventGroup: Identifiable {
         struct ID: Hashable {
@@ -5946,11 +5961,25 @@ private struct RallyEditTimeline: View {
         let color: Color
     }
 
+    private struct ClipTrim {
+        let id: UUID
+        let start: Bool
+        let limits: RallyTrimLimits
+        let visible: AnalysisRange
+        let secondsPerPoint: Double
+        let fixedOffset: Double
+        var proposed: AnalysisRange
+
+        var fixedTime: Double { start ? limits.original.end : limits.original.start }
+        var originalEdge: Double { start ? limits.original.start : limits.original.end }
+        var edge: Double { start ? proposed.start : proposed.end }
+    }
+
     private enum EditDrag {
         case playhead
         case range
         case pan(Double)
-        case trim(UUID, AnalysisRange)
+        case trim(ClipTrim)
         case score(ScoreMarker.ID, Double)
     }
 
@@ -5962,6 +5991,7 @@ private struct RallyEditTimeline: View {
         let width: CGFloat
         let height: CGFloat
         let eventHeight: CGFloat
+        let seams: [Double]
         let margin: CGFloat = 12
         let rulerHeight: CGFloat = 20
         var usable: CGFloat { max(1, width - 2 * margin) }
@@ -6009,6 +6039,28 @@ private struct RallyEditTimeline: View {
         let start = railOffset(source.start), end = railOffset(source.end)
         return end > start ? AnalysisRange(start: start, end: end) : AnalysisRange(start: 0, end: railDuration)
     }
+    private var activeTrim: ClipTrim? {
+        if case let .trim(session) = drag { return session }
+        return nil
+    }
+
+    private var draftClock: FoldedRallyClock? {
+        guard foldedClock != nil, let trim = activeTrim else { return nil }
+        return model.foldedRallyClock(replacing: trim.id, with: trim.proposed)
+    }
+
+    private func renderedRail(width: CGFloat, height: CGFloat, eventHeight: CGFloat) -> Rail {
+        let clock = draftClock ?? foldedClock
+        let visible: AnalysisRange
+        if let clock = draftClock, let trim = activeTrim {
+            visible = clock.window(trim.visible, keeping: trim.fixedTime, at: trim.fixedOffset)
+        } else { visible = activeTrim?.visible ?? window }
+        return Rail(range: visible, sourceOffset: { clock?.offset(at: $0) ?? railOffset($0) },
+                    sourceAt: { clock?.sourceTime(at: $0) ?? sourceTime($0) },
+                    visible: { clock?.contains($0) ?? isOnRail($0) },
+                    width: width, height: height, eventHeight: eventHeight, seams: clock?.seams ?? [])
+    }
+
     private var markers: [ScoreMarker] {
         let board = model.scoreboard
         let points = board.awards.filter { !board.onlyConfirmedPoints || !$0.automatic }.map { award in
@@ -6086,9 +6138,7 @@ private struct RallyEditTimeline: View {
                 .font(.caption).foregroundStyle(.secondary)
                 .padding(.top, 20)
                 GeometryReader { geometry in
-                    let rail = Rail(range: window, sourceOffset: { railOffset($0) }, sourceAt: { sourceTime($0) },
-                                    visible: { isOnRail($0) }, width: geometry.size.width,
-                                    height: geometry.size.height, eventHeight: eventHeight)
+                    let rail = renderedRail(width: geometry.size.width, height: geometry.size.height, eventHeight: eventHeight)
                     track(rail, markers: markers, focusedID: focusedID, events: events)
                         .popover(item: $openEventGroup) { eventGroupPanel($0) }
                         .background(TimelineScrollMonitor { delta in
@@ -6107,6 +6157,7 @@ private struct RallyEditTimeline: View {
             }
             HStack(spacing: 6) {
                 panTrack
+                if model.editorPane == .rallies, model.selection != nil { editTools }
                 Menu("播放点记分") {
                     Button(model.scoreboard.leftName + "得分") { model.scoreAtPlayhead(.left) }
                     Button(model.scoreboard.rightName + "得分") { model.scoreAtPlayhead(.right) }
@@ -6116,7 +6167,7 @@ private struct RallyEditTimeline: View {
             }
             HStack(spacing: 6) {
                 if foldedClock != nil {
-                    Label("空档已折叠 · 点回合内任意位置，按空格播到球尾", systemImage: "scissors")
+                    Label("空档已折叠 · 拖两端修剪，空格播到球尾", systemImage: "scissors")
                         .foregroundStyle(steel).lineLimit(1)
                     Spacer()
                 } else if let selectedRange {
@@ -6190,6 +6241,42 @@ private struct RallyEditTimeline: View {
                 self.activeEvent = events?.first { $0.id == activeEvent.id && filteredEvents.contains($0) }
             }
         }
+    }
+
+    private var editTools: some View {
+        HStack(spacing: 4) {
+            Button("设入点") { model.setRallyEdgeAtPlayhead(start: true) }
+                .help("把播放线设为入点（I）")
+                .disabled(!model.canSetRallyEdgeAtPlayhead(start: true))
+            Button("设出点") { model.setRallyEdgeAtPlayhead(start: false) }
+                .help("把播放线设为出点（O）")
+                .disabled(!model.canSetRallyEdgeAtPlayhead(start: false))
+            Button {
+                model.splitSelection()
+            } label: { Label("拆分", systemImage: "scissors") }
+                .help("从播放线拆分（S）").disabled(!model.canSplitSelection)
+            Button("微调") { showingTrimTools.toggle() }
+                .help("逐帧调整入点和出点")
+                .popover(isPresented: $showingTrimTools) {
+                    VStack(spacing: 8) {
+                        RallyBoundaryRow(model: model, start: true)
+                        RallyBoundaryRow(model: model, start: false)
+                    }
+                    .padding(12).frame(width: 285)
+                }
+            Menu {
+                Button("定位入点") { model.locateRallyEdge(start: true) }
+                Button("定位出点") { model.locateRallyEdge(start: false) }
+                Divider()
+                Button("延长片尾 0.5 秒") { model.extendSelectionReaction() }.disabled(!model.canExtendSelectionReaction)
+                Button("合并下一段") { requestMerge() }.disabled(!model.canMergeSelection)
+            } label: {
+                Image(systemName: "ellipsis.circle").accessibilityLabel("更多剪辑工具")
+            }
+            .help("定位剪点、延长片尾、合并下一段")
+        }
+        .fixedSize()
+        .disabled(drag != nil || model.selection?.excludedAsDuplicate == true)
     }
 
     private var eventMenu: some View {
@@ -6461,8 +6548,8 @@ private struct RallyEditTimeline: View {
                 eventMarker(group, rail: rail)
                     .zIndex(group.events.contains(where: { $0.id == activeEvent?.id }) ? 4 : 3)
             }
-            if let foldedClock {
-                ForEach(foldedClock.seams.filter { rail.range.start < $0 && $0 < rail.range.end }, id: \.self) { seam in
+            if !rail.seams.isEmpty {
+                ForEach(rail.seams.filter { rail.range.start < $0 && $0 < rail.range.end }, id: \.self) { seam in
                     Image(systemName: "scissors")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(steel)
@@ -6726,60 +6813,70 @@ private struct RallyEditTimeline: View {
             .position(x: (startX + endX) / 2, y: rail.rallyY)
             .accessibilityLabel("回合 \(preciseTime(model.navigationOffset(at:bounds.start))) 至 \(preciseTime(model.navigationOffset(at:bounds.end)))，\(step.title(for: clip, noServe: noServe))")
             .accessibilityHint(marks)
-            if selected && foldedClock == nil {
-                if rail.contains(bounds.start) { clipHandle(clip, start: true, at: startX, rail: rail) }
-                if rail.contains(bounds.end) { clipHandle(clip, start: false, at: endX, rail: rail) }
+            if selected && !clip.excludedAsDuplicate {
+                let separation = max(0, (20 - width) / 2)
+                if rail.contains(bounds.start) { clipHandle(clip, start: true, at: startX - separation, rail: rail) }
+                if rail.contains(bounds.end) { clipHandle(clip, start: false, at: endX + separation, rail: rail) }
             }
         }
     }
 
     private func clipBounds(_ clip: Rally) -> AnalysisRange {
-        if case let .trim(id, range) = drag, id == clip.id { return range }
+        if let trim = activeTrim, trim.id == clip.id { return trim.proposed }
         return AnalysisRange(start: clip.start, end: clip.end)
     }
 
     private func clipHandle(_ clip: Rally, start: Bool, at x: CGFloat, rail: Rail) -> some View {
         let label = start ? "入点" : "出点"
         return RoundedRectangle(cornerRadius: 3).fill(accent)
-            .overlay { Capsule().fill(.white).frame(width: 2, height: 12).allowsHitTesting(false) }
-            .frame(width: 12, height: min(40, rail.laneHeight - 5))
+            .overlay { Capsule().fill(gold).frame(width: 2, height: 12).allowsHitTesting(false) }
+            .frame(width: 14, height: min(40, rail.laneHeight - 5))
+            .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("rallyTimeline"))
                 .onChanged { value in
-                        let range = trimmedOnRail(clip, start: start, by: rail.offset(value.translation.width), rail: rail)
-                    drag = .trim(clip.id, range)
-                    model.seek(to: start ? range.start : range.end)
+                    let session: ClipTrim
+                    if let activeTrim, activeTrim.id == clip.id, activeTrim.start == start {
+                        session = activeTrim
+                    } else {
+                        guard drag == nil, let limits = model.rallyTrimLimits(for: clip) else { return }
+                        session = ClipTrim(id: clip.id, start: start, limits: limits, visible: rail.range,
+                                           secondsPerPoint: rail.offset(1),
+                                           fixedOffset: rail.sourceOffset(start ? clip.end : clip.start),
+                                           proposed: limits.original)
+                    }
+                    let updated = movedTrim(session, by: value.translation.width)
+                    drag = .trim(updated)
+                    model.seek(to: start ? updated.edge : max(updated.proposed.start, updated.edge - 1.0 / 60_000))
                 }
                 .onEnded { value in
-                    let range = trimmedOnRail(clip, start: start, by: rail.offset(value.translation.width), rail: rail)
-                    model.trimRally(clip.id, to: range)
-                    model.seek(to: start ? range.start : range.end)
-                    drag = nil
+                    guard let session = activeTrim, session.id == clip.id, session.start == start else { return }
+                    defer { drag = nil }
+                    let updated = movedTrim(session, by: value.translation.width)
+                    guard model.editRallyBoundary(start: start, to: updated.edge, for: clip.id) != nil,
+                          let clock = model.foldedRallyClock else { return }
+                    let visible = clock.window(session.visible, keeping: session.fixedTime, at: session.fixedOffset)
+                    let span = min(visible.duration, clock.duration)
+                    let left = max(0, min(visible.start, clock.duration - span))
+                    model.timelineWindow = AnalysisRange(start: clock.sourceTime(at: left),
+                                                         end: clock.sourceTime(at: left + span, preferPreviousEnd: true))
                 })
             .position(x: x, y: rail.rallyY)
             .help("拖动调整" + label)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(label + "把手")
-            .accessibilityValue(preciseTime(model.navigationOffset(at:start ? clipBounds(clip).start : clipBounds(clip).end)))
+            .accessibilityValue(preciseTime(model.navigationOffset(at: start ? clipBounds(clip).start : clipBounds(clip).end)))
             .accessibilityAdjustableAction { direction in
-                let range = trimmed(clip, start: start, by: direction == .increment ? model.frameStep : -model.frameStep)
-                model.trimRally(clip.id, to: range)
-                model.seek(to: start ? range.start : range.end)
+                let edge = start ? clip.start : clip.end
+                let step = direction == .increment ? model.frameStep : -model.frameStep
+                model.editRallyBoundary(start: start, to: edge + step, for: clip.id)
             }
     }
 
-    private func trimmed(_ clip: Rally, start: Bool, by delta: Double) -> AnalysisRange {
-        let minimum = min(Rally.minimumLength, model.duration)
-        if start {
-            return AnalysisRange(start: max(0, min(clip.end - minimum, clip.start + delta)), end: clip.end)
-        }
-        return AnalysisRange(start: clip.start, end: min(model.duration, max(clip.start + minimum, clip.end + delta)))
-    }
-
-    private func trimmedOnRail(_ clip: Rally, start: Bool, by delta: Double, rail: Rail) -> AnalysisRange {
-        let edge = start ? clip.start : clip.end
-        let offset = min(rail.range.end, max(rail.range.start, rail.sourceOffset(edge) + delta))
-        let proposed = model.sourceTime(atOffset:offset,preferPreviousEnd:!start)
-        return trimmed(clip, start: start, by: proposed - edge)
+    private func movedTrim(_ session: ClipTrim, by points: CGFloat) -> ClipTrim {
+        var draft = session
+        draft.proposed = session.limits.moving(start: session.start,
+                                               to: session.originalEdge + Double(points) * session.secondsPerPoint)
+        return draft
     }
 
     private func displayTime(_ marker: ScoreMarker) -> Double {
@@ -6854,6 +6951,39 @@ private struct RallyEditTimeline: View {
         let seconds = rounded - Double(minutes) * 60
         let width = digits == 0 ? 2 : 3 + digits
         return String(format: "%02d:%0*.*f", minutes, width, digits, seconds)
+    }
+}
+
+private struct RallyBoundaryRow: View {
+    @ObservedObject var model: StudioModel
+    let start: Bool
+
+    var body: some View {
+        if let rally = model.selection {
+            let label = start ? "入点" : "出点"
+            let time = start ? rally.start : rally.end
+            HStack(spacing: 6) {
+                Text(label).foregroundStyle(.secondary)
+                Text(formatTime(model.navigationOffset(at: time), precise: true)).monospacedDigit()
+                Spacer(minLength: 4)
+                nudge(label, to: time - model.frameStep, earlier: true)
+                nudge(label, to: time + model.frameStep, earlier: false)
+                Button("定位") { model.locateRallyEdge(start: start) }
+                    .help(label + (start ? "（[）" : "（]）"))
+            }
+            .controlSize(.small)
+            .font(.caption)
+        }
+    }
+
+    private func nudge(_ label: String, to time: Double, earlier: Bool) -> some View {
+        let direction = earlier ? "提前一帧" : "推后一帧"
+        return Button { model.editRallyBoundary(start: start, to: time) } label: {
+            Image(systemName: earlier ? "minus" : "plus")
+        }
+        .disabled(!model.canEditRallyBoundary(start: start, to: time))
+        .help(direction)
+        .accessibilityLabel(label + direction)
     }
 }
 
@@ -6959,6 +7089,10 @@ private struct RangeTrimTimeline: View {
     @ObservedObject var model: StudioModel
     let trackHeight: CGFloat
     @Binding var viewport: TrimViewport
+    let choosingNewRange: Bool
+    let canSetStart: Bool
+    let canSetEnd: Bool
+    let setBoundary: (Bool) -> Void
     let perform: (TrimShortcut) -> Void
 
     @GestureState private var pinchActive = false
@@ -7029,7 +7163,7 @@ private struct RangeTrimTimeline: View {
             .disabled(!model.playbackReady || model.operation != nil)
             TrimTimeline(range: focused ?? whole, visible: visible, position: model.position,
                          nearby: model.analysisRanges.filter { $0.id != focused?.id },
-                         pendingStart: model.rangeStart, canEdit: model.canDragRange,
+                         pendingStart: model.rangeStart, canEdit: model.canDragRange && !choosingNewRange,
                          minimumLength: AnalysisRange.minimumLength, trackHeight: trackHeight, showsRuler: true,
                          pan: { pan(by: $0) }, seek: { seek($0) }) { result in
                 model.trimRange(result, replacing: focused)
@@ -7062,6 +7196,18 @@ private struct RangeTrimTimeline: View {
                     .accessibilityLabel("平移选段时间轴")
                     .disabled(viewport.window == nil || model.operation != nil)
                     .help("拖动平移时间轴（⌥← / ⌥→）")
+                Button(model.rangeStart == nil ? "设起点" : "重设起点") { setBoundary(true) }
+                    .disabled(!canSetStart)
+                    .help("把播放线设为片段起点（I）")
+                Button(model.rangeStart == nil && focused != nil && !choosingNewRange ? "设终点" : "确认终点") {
+                    setBoundary(false)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(accent)
+                .disabled(!canSetEnd)
+                .help(model.rangeStart == nil && (focused == nil || choosingNewRange)
+                      ? "先设起点，再拖动播放线确定终点"
+                      : "把当前播放线设为片段终点（O）")
             }
             .controlSize(.small)
         }

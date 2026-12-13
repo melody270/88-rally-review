@@ -7,9 +7,11 @@ struct RallyPreviewSmoke {
         let source = URL(fileURLWithPath: CommandLine.arguments[1])
         let directory = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
         try checkFoldedClock()
+        try checkTrimWindow()
         try await checkRallyPreview(source, in: directory)
         try await checkRangeReplacement(source, in: directory)
-        print("PASS: folded clock, bounded in-rally playback, original timeline/context, selected-rally sequence, and range replacement")
+        try await checkTimelineEndpoints(source, in: directory)
+        print("PASS: folded trim, cutoff and clip tools, bounded playback, selected-rally sequence, and timeline endpoints")
     }
 
     private static func checkFoldedClock() throws {
@@ -21,6 +23,55 @@ struct RallyPreviewSmoke {
             clock.sourceTime(at: 2, preferPreviousEnd: true) == 4,
             clock.sourceTime(at: 2) == 6, clock.sourceTime(at: 2.25) == 6.25 else {
             throw StateError("folded clock must skip gaps, count overlapping footage once, and map both sides of a join")
+        }
+    }
+
+    private static func checkTrimWindow() throws {
+        let first = AnalysisRange(start: 2, end: 3)
+        let second = AnalysisRange(start: 3.5, end: 4.5)
+        let limits = RallyTrimLimits(original: second, available: AnalysisRange(start: 3, end: 5))
+        guard let before = FoldedRallyClock([first, second]),
+              let after = FoldedRallyClock([first, limits.moving(start: true, to: 3.2)]) else {
+            throw StateError("expected the folded trims to produce two visible clips")
+        }
+        let visible = AnalysisRange(start: 0.3, end: 1.9)
+        let anchored = after.window(visible, keeping: second.end, at: before.offset(at: second.end))
+        guard abs((after.offset(at: second.end) - anchored.start) - (before.offset(at: second.end) - visible.start)) < 0.0001,
+              abs(after.offset(at: second.end) - after.offset(at: 3.2) - 1.3) < 0.0001,
+              limits.moving(start: true, to: 1).start == 3,
+              limits.moving(start: false, to: 7).end == 5 else {
+            throw StateError("folded editing must hold the opposite edge and stop at neighboring footage")
+        }
+    }
+
+    private static func checkTimelineEndpoints(_ source: URL, in directory: URL) async throws {
+        let model = StudioModel(recoveryURL: directory.appendingPathComponent("endpoints-recovery.rallyproject"))
+        model.importMode = .allRallies
+        model.requestImport(source)
+        try await waitForIdle(model)
+        model.seek(to: 1.25)
+        model.markRangeStart()
+        model.seek(to: 3.5)
+        guard model.canFinishRange else { throw StateError("playhead must be available as the new end") }
+        model.finishRange()
+        model.seek(to: 2.5)
+        guard model.rangeAdjustedToPlayhead(start: false)?.end == 2.5 else {
+            throw StateError("the selected range must accept a new end from the playhead")
+        }
+        model.setAnalysisRangeBoundaryAtPlayhead(start: false)
+        guard model.rangeStart == nil, model.analysisRanges == [AnalysisRange(start: 1.25, end: 2.5)] else {
+            throw StateError("setting the end must preserve the start and finish the selection")
+        }
+        model.openCrop()
+        model.openGameSetup()
+        model.enterEditor()
+        model.editorPane = .scope
+        model.seek(to: 4)
+        model.markRangeStart()
+        model.seek(to: 5)
+        model.finishRange()
+        guard model.analysisRanges == [AnalysisRange(start: 1.25, end: 2.5), AnalysisRange(start: 4, end: 5)] else {
+            throw StateError("the editor scope must be able to finish a second selection at the playhead")
         }
     }
 
@@ -157,6 +208,7 @@ struct RallyPreviewSmoke {
             guard model.selectedID == next.id, abs(model.position - 3.7) < 0.001 else {
                 throw StateError("stepping the folded clock must skip the omitted gap")
             }
+            try checkCutTools(model, first: first, next: next, awards: awards)
             model.setFoldedRallyTimeline(false)
             model.setPlaybackRate(0.5)
             model.toggleRallyPreview(ids: [first.id, next.id])
@@ -195,6 +247,35 @@ struct RallyPreviewSmoke {
             guard model.selectedID == next.id, model.position > 3.9, model.position < next.end else {
                 throw StateError("sequence should continue to the next clip and stop within its out point")
             }
+        }
+    }
+
+    private static func checkCutTools(_ model: StudioModel, first: Rally, next: Rally, awards: [PointAward]) throws {
+        model.select(first, at: 2.25)
+        let original = model.rallies
+        guard let extended = model.editRallyBoundary(start: false, to: 5), extended.end == 3.5,
+              model.selection?.id == first.id, model.rallies.last?.id == next.id,
+              model.scoreboard.awards.map(\.winner) == awards.map(\.winner) else {
+            throw StateError("out point should extend into the gap and stop at the next clip without losing the checked score")
+        }
+        model.undoEdit()
+        guard model.rallies == original, model.scoreboard.awards == awards else {
+            throw StateError("one undo must restore the trim and scoreboard")
+        }
+
+        model.select(first, at: 2.25)
+        model.setRallyEdgeAtPlayhead(start: true)
+        guard model.selection?.start == 2.25 else { throw StateError("set in point must use source playhead time") }
+        model.undoEdit()
+
+        model.select(first, at: 2.5)
+        model.splitSelection()
+        guard model.rallies.count == original.count + 1, model.scoreboard.awards.count == awards.count else {
+            throw StateError("splitting should add one clip and keep the recorded point")
+        }
+        model.undoEdit()
+        guard model.rallies == original, model.scoreboard.awards == awards else {
+            throw StateError("undo should restore the original split cut and score")
         }
     }
 

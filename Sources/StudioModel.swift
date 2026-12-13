@@ -674,8 +674,18 @@ final class StudioModel: ObservableObject {
     var canMergeSelection: Bool {
         guard operation == nil, let current = selection, let next = adjacentRally(offset: 1),
               !current.excludedAsDuplicate, !next.excludedAsDuplicate else { return false }
-        return scoreboard.gameID(at: current.pointTime) == scoreboard.gameID(at: next.pointTime)
+        let sameGame = scoreboard.gameID(at: current.pointTime) == scoreboard.gameID(at: next.pointTime)
+        let sameSelection = analysisRanges.isEmpty || analysisRanges.contains {
+            $0.start <= current.start && max(current.end, next.end) <= $0.end
+        }
+        return sameGame && sameSelection
     }
+
+    var mergeDiscardsConfirmedPoint: Bool {
+        guard let current = selection, let next = adjacentRally(offset: 1) else { return false }
+        return scoreboard.award(for: current)?.automatic == false && scoreboard.award(for: next)?.automatic == false
+    }
+
     var frameStep: Double {
         let rate = Double(videoInfo?.geometry.frameRate ?? 30)
         return rate.isFinite && rate > 0 ? 1 / rate : 1 / 30
@@ -714,9 +724,14 @@ final class StudioModel: ObservableObject {
 
     var canFoldRallyTimeline: Bool { rallies.contains(where: isFoldableRally) }
 
-    var foldedRallyClock: FoldedRallyClock? {
+    var foldedRallyClock: FoldedRallyClock? { foldedRallyClock(replacing: nil, with: nil) }
+
+    func foldedRallyClock(replacing id: UUID?, with draft: AnalysisRange?) -> FoldedRallyClock? {
         guard foldsRallyTimeline, showingEditor, editorPane == .rallies else { return nil }
-        return FoldedRallyClock(rallies.filter(isFoldableRally).map { AnalysisRange(start: $0.start, end: $0.end) })
+        return FoldedRallyClock(rallies.filter(isFoldableRally).map { rally in
+            if rally.id == id, let draft { return draft }
+            return AnalysisRange(start: rally.start, end: rally.end)
+        })
     }
 
     func setFoldedRallyTimeline(_ folded: Bool) {
@@ -3008,6 +3023,60 @@ final class StudioModel: ObservableObject {
             editorPane = .rallies
             select(rally)
         }
+    }
+
+    func rallyTrimLimits(for rally: Rally) -> RallyTrimLimits? {
+        guard operation == nil, !rally.excludedAsDuplicate,
+              let index = rallies.firstIndex(where: { $0.id == rally.id }) else { return nil }
+        let gameID = scoreboard.gameID(at: rally.pointTime)
+        let game = scoreboard.games.first { $0.id == gameID } ?? reviewGame
+        let sourceLimit = selectedSpans(for: game).first { $0.start <= rally.pointTime && rally.pointTime <= $0.end }
+            ?? gameRange(game)
+        let previous = rallies[..<index].filter { !$0.excludedAsDuplicate }.map(\.end).max() ?? 0
+        let next = rallies.dropFirst(index + 1).first { !$0.excludedAsDuplicate }?.start ?? duration
+        // Existing overlaps can be shortened. Extending an edge stops at its neighbor.
+        let start = min(rally.start, max(sourceLimit.start, previous))
+        let end = max(rally.end, min(sourceLimit.end, next))
+        return RallyTrimLimits(original: AnalysisRange(start: rally.start, end: rally.end),
+                               available: AnalysisRange(start: start, end: end))
+    }
+
+    func canEditRallyBoundary(start: Bool, to time: Double) -> Bool {
+        guard let rally = selection, let limits = rallyTrimLimits(for: rally) else { return false }
+        return limits.moving(start: start, to: time) != limits.original
+    }
+
+    @discardableResult
+    func editRallyBoundary(start: Bool, to time: Double, for id: UUID? = nil) -> AnalysisRange? {
+        guard let id = id ?? selectedID, let rally = rallies.first(where: { $0.id == id }),
+              let limits = rallyTrimLimits(for: rally) else { return nil }
+        let range = limits.moving(start: start, to: time)
+        guard range != limits.original else { return nil }
+        pausePlayback()
+        trimRally(rally.id, to: range)
+        guard let changed = rallies.first(where: { $0.id == id }),
+              changed.start != rally.start || changed.end != rally.end else { return nil }
+        seek(to: start ? changed.start : max(changed.start, changed.end - 1.0 / 60_000))
+        return AnalysisRange(start: changed.start, end: changed.end)
+    }
+
+    func canSetRallyEdgeAtPlayhead(start: Bool) -> Bool {
+        guard let rally = selection, let limits = rallyTrimLimits(for: rally) else { return false }
+        let range = limits.moving(start: start, to: position)
+        let edge = start ? range.start : range.end
+        return range != limits.original && abs(edge - position) < 1.0 / 60_000
+    }
+
+    func setRallyEdgeAtPlayhead(start: Bool) {
+        guard canSetRallyEdgeAtPlayhead(start: start) else { return }
+        editRallyBoundary(start: start, to: position)
+    }
+
+    func locateRallyEdge(start: Bool) {
+        guard playbackReady, operation == nil, let rally = selection else { return }
+        // Keep the selected rally active at an exact join.
+        let time = start ? rally.start : max(rally.start, rally.end - 1.0 / 60_000)
+        seek(to: time)
     }
 
     func setBoundary(start: Bool, to seconds: Double) {

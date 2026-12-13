@@ -199,6 +199,20 @@ struct AnalysisRange: Identifiable, Equatable, Codable, Sendable {
     }
 }
 
+struct RallyTrimLimits {
+    let original: AnalysisRange
+    let available: AnalysisRange
+
+    func moving(start: Bool, to time: Double) -> AnalysisRange {
+        guard time.isFinite else { return original }
+        let minimum = min(Rally.minimumLength, original.duration)
+        if start {
+            return AnalysisRange(start: max(available.start, min(time, original.end - minimum)), end: original.end)
+        }
+        return AnalysisRange(start: original.start, end: min(available.end, max(time, original.start + minimum)))
+    }
+}
+
 struct FoldedRallyClock {
     private struct Span {
         let source: AnalysisRange
@@ -229,6 +243,11 @@ struct FoldedRallyClock {
     func contains(_ time: Double) -> Bool {
         let index = spans.firstIndex(atOrAfter: time, by: \.source.end)
         return index < spans.endIndex && time >= spans[index].source.start
+    }
+
+    func window(_ visible: AnalysisRange, keeping time: Double, at previousOffset: Double) -> AnalysisRange {
+        let shift = offset(at: time) - previousOffset
+        return AnalysisRange(start: visible.start + shift, end: visible.end + shift)
     }
 
     func sourceTime(at offset: Double, preferPreviousEnd: Bool = false) -> Double {
