@@ -82,7 +82,7 @@ enum ExportMode: Equatable {
     }
 }
 
-struct ClipCropDraft: Identifiable, Equatable {
+struct ClipCropDraft: Identifiable, Equatable, Sendable {
     let id: UUID
     let source: URL
     let turns: Int
@@ -91,6 +91,22 @@ struct ClipCropDraft: Identifiable, Equatable {
     var leveling = VideoLeveling()
     var caption: ClipCaption?
     var exportLimits: AnalysisRange?
+}
+
+struct HighlightLibraryClip: Identifiable {
+    struct ID: Hashable {
+        let source: URL
+        let start: Double
+        let end: Double
+    }
+
+    let clip: ClipCropDraft
+    let project: String
+    let recordedAt: Date?
+    let mark: String
+
+    var id: ID { ID(source: clip.source, start: clip.range.start, end: clip.range.end) }
+    var timelineDate: Date { recordedAt?.addingTimeInterval(clip.range.start) ?? .distantFuture }
 }
 
 enum CroppedClipFormat: String, Sendable {
@@ -424,6 +440,82 @@ final class StudioModel: ObservableObject {
             seen.formUnion(project.edit.rallies.map(\.id))
         }
         return samples
+    }
+
+    func highlightLibrary() async -> [HighlightLibraryClip] {
+        let activeID = currentProjectHistoryID
+        let projects = recentProjects.lazy.filter { $0.id != activeID }.compactMap { try? self.readProject(at: $0.id) }
+        let active = try? projectSnapshot(savedFile: projectURL)
+        var allProjects = active.map { [$0] } ?? []
+        allProjects.append(contentsOf: projects)
+        var library: [HighlightLibraryClip] = []
+        var seen: Set<HighlightLibraryClip.ID> = []
+        var recordedDates: [URL: Date] = [:]
+        for project in allProjects {
+            guard !Task.isCancelled else { return [] }
+            let edit = project.edit
+            let highlights = edit.rallies.filter { rally in
+                !rally.excludedAsDuplicate && rally.highlightReview != false &&
+                    (rally.highlightReview == true || rally.starRating != nil ||
+                     (edit.mode == .highlights && rally.included && rally.hasVisualHighlightEvidence))
+            }
+            guard !highlights.isEmpty, let url = try? project.locateSource() else { continue }
+            let source = url.resolvingSymlinksInPath().standardizedFileURL
+            let board = edit.scoreboard
+            if recordedDates[source] == nil {
+                recordedDates[source] = await VideoInfo.recordingDate(source) ?? .distantFuture
+            }
+            let date: Date? = recordedDates[source].flatMap { $0 == .distantFuture ? nil : $0 }
+            for rally in highlights {
+                let range = AnalysisRange(start: rally.start, end: rally.end)
+                guard range.start.isFinite, range.end.isFinite, range.start >= 0, range.duration > 0 else { continue }
+                let crop = edit.crop.framed(rally.framing, preserving: board.sourceRegion)
+                let clip = ClipCropDraft(id: rally.id, source: source, turns: board.turns, range: range,
+                                         crop: crop, leveling: board.leveling)
+                let mark = rally.starRating.map { "\($0) 星" } ??
+                    (rally.highlightReview == true ? "已确认" : "自动候选")
+                let item = HighlightLibraryClip(clip: clip, project: project.displayTitle, recordedAt: date, mark: mark)
+                if seen.insert(item.id).inserted { library.append(item) }
+            }
+        }
+        return library.sorted {
+            ($0.timelineDate, $0.clip.source.path, $0.clip.range.start, $0.clip.range.end) <
+                ($1.timelineDate, $1.clip.source.path, $1.clip.range.start, $1.clip.range.end)
+        }
+    }
+
+    func requestHighlightLibraryExport(_ entries: [HighlightLibraryClip]) {
+        guard operation == nil, !entries.isEmpty else { return }
+        let clips = entries.map(\.clip)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.mpeg4Movie]
+        panel.canCreateDirectories = true
+        panel.begin(suggesting: "精彩球集锦-\(clips.count)段.mp4") { [weak self] response in
+            guard response == .OK, let destination = panel.url else { return }
+            Task { @MainActor in self?.exportHighlightLibrary(clips, to: destination) }
+        }
+    }
+
+    private func exportHighlightLibrary(_ clips: [ClipCropDraft], to destination: URL) {
+        guard operation == nil else { return }
+        let path = destination.standardizedFileURL.resolvingSymlinksInPath()
+        guard !clips.contains(where: { $0.source.standardizedFileURL.resolvingSymlinksInPath() == path }) else {
+            errorMessage = "请选择其他文件名，避免覆盖原录像。"
+            return
+        }
+        pausePlayback()
+        operation = "导出精彩球集锦"
+        progress = 0
+        status = ""
+        exportedFile = nil
+        job = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try await ClipExporter.exportHighlightLibrary(clips, to: destination) { [weak self] fraction in
+                    await self?.setProgress(fraction)
+                }
+                await self?.finishExport(destination)
+            } catch { await self?.endOperation(error) }
+        }
     }
 
     func libraryReviewGroups() -> [ServeReviewGroup] {

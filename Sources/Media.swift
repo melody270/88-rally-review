@@ -514,6 +514,13 @@ struct VideoInfo: Sendable {
     let trackID: CMPersistentTrackID
     let geometry: VideoGeometry
 
+    static func recordingDate(_ url: URL) async -> Date? {
+        let asset = AVURLAsset(url: url)
+        if let creation = try? await asset.load(.creationDate),
+           let date = try? await creation.load(.dateValue) { return date }
+        return try? url.resourceValues(forKeys: [.creationDateKey]).creationDate
+    }
+
     static func load(_ url: URL) async throws -> Self {
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration)
@@ -902,6 +909,96 @@ enum ShareVideo {
 }
 
 enum ClipExporter {
+    static func exportHighlightLibrary(
+        _ clips: [ClipCropDraft], to destination: URL,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws {
+        guard !clips.isEmpty else { throw MediaError.noSelection }
+        let files = FileManager.default
+        let staging = files.temporaryDirectory.appendingPathComponent("rally-highlights-\(UUID())", isDirectory: true)
+        try files.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: staging) }
+
+        let composition = AVMutableComposition()
+        let output = AVMutableVideoComposition()
+        output.renderSize = CGSize(width: 1920, height: 1080)
+        var instructions: [AVVideoCompositionInstruction] = []
+        var sources: [URL: AVURLAsset] = [:]
+        defer { withExtendedLifetime(sources) {} }
+        var tracks: [URL: AVMutableCompositionTrack] = [:]
+        var audioTrack: AVMutableCompositionTrack?
+        var cursor = CMTime.zero
+        var frameRate: Double = 30
+        let renderProgress = 0.45
+
+        for (index, clip) in clips.enumerated() {
+            try Task.checkCancellation()
+            var url = clip.source
+            var turns = clip.turns
+            var range = CMTimeRange(start: CMTime(seconds: clip.range.start, preferredTimescale: 60_000),
+                                    end: CMTime(seconds: clip.range.end, preferredTimescale: 60_000))
+            // Render only custom framing first so the final aspect fit never exposes cropped pixels.
+            if !clip.crop.isFullFrame || clip.leveling.degrees != 0 {
+                url = staging.appendingPathComponent("\(index).mp4")
+                try await exportCroppedMP4(clip.range, source: clip.source, to: url, crop: clip.crop,
+                                           turns: turns, leveling: clip.leveling) { fraction in
+                    await progress(renderProgress * (Double(index) + fraction) / Double(clips.count))
+                }
+                turns = 0
+                range = CMTimeRange(start: .zero, duration: try await AVURLAsset(url: url).load(.duration))
+            }
+            let asset = sources[url] ?? AVURLAsset(url: url)
+            sources[url] = asset
+            guard let video = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
+            let (available, size, orientation, rate) =
+                try await video.load(.timeRange, .naturalSize, .preferredTransform, .nominalFrameRate)
+            range = range.intersection(available)
+            guard range.isValid, range.duration > .zero,
+                  let track = tracks[url] ?? composition.addMutableTrack(withMediaType: .video,
+                                                                        preferredTrackID: kCMPersistentTrackID_Invalid)
+            else { throw MediaError.cannotExport }
+            tracks[url] = track
+            try track.insertTimeRange(range, of: video, at: cursor)
+            if let audio = try await asset.loadTracks(withMediaType: .audio).first {
+                if audioTrack == nil {
+                    audioTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+                }
+                guard let audioTrack else { throw MediaError.cannotExport }
+                let audioRange = try await audio.load(.timeRange)
+                try insertAudio(audio, available: audioRange, into: audioTrack, for: range, at: cursor)
+            }
+            let geometry = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: rate).rotated(turns)
+            let bounds = geometry.uprightBounds
+            guard bounds.width > 0, bounds.height > 0 else { throw MediaError.noVideo }
+            let scale = min(output.renderSize.width / bounds.width, output.renderSize.height / bounds.height)
+            let transform = geometry.orientation
+                .concatenating(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+                .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+                .concatenating(CGAffineTransform(translationX: (output.renderSize.width - bounds.width * scale) / 2,
+                                                 y: (output.renderSize.height - bounds.height * scale) / 2))
+            let layer = AVMutableVideoCompositionLayerInstruction()
+            layer.trackID = track.trackID
+            layer.setTransform(transform, at: cursor)
+            let instruction = AVMutableVideoCompositionInstruction()
+            instruction.timeRange = CMTimeRange(start: cursor, duration: range.duration)
+            instruction.layerInstructions = [layer]
+            instructions.append(instruction)
+            if rate.isFinite { frameRate = max(frameRate, min(60, Double(rate))) }
+            cursor = cursor + range.duration
+            await progress(renderProgress * Double(index + 1) / Double(clips.count))
+        }
+        output.frameDuration = CMTime(seconds: 1 / frameRate, preferredTimescale: 60_000)
+        output.instructions = instructions
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHEVCHighestQuality),
+              session.supportedFileTypes.contains(.mp4) else { throw MediaError.cannotExport }
+        session.videoComposition = output
+        session.shouldOptimizeForNetworkUse = true
+        session.fileLengthLimit = max(1_000_000, Int64(cursor.seconds * ShareVideo.bytesPerSecond))
+        try await save(session, type: .mp4, to: destination) { fraction in
+            await progress(renderProgress + (1 - renderProgress) * fraction)
+        }
+    }
+
     static func gifSizeLimit(for aspect: CropAspect) -> CGSize {
         let maximum: CGFloat = 540
         guard let ratio = aspect.fixedSize else { return CGSize(width: maximum, height: maximum) }
@@ -1140,16 +1237,7 @@ enum ClipExporter {
             try Task.checkCancellation()
             try videoTrack.insertTimeRange(range, of: video, at: cursor)
             if let audio, let audioTrack, let audioRange {
-                let audible = range.intersection(audioRange)
-                if audible.isValid, audible.duration.seconds > 0 {
-                    let offset = cursor + audible.start - range.start
-                    if offset > audioTrack.timeRange.end {
-                        audioTrack.insertEmptyTimeRange(
-                            CMTimeRange(start: audioTrack.timeRange.end, end: offset)
-                        )
-                    }
-                    try audioTrack.insertTimeRange(audible, of: audio, at: offset)
-                }
+                try insertAudio(audio, available: audioRange, into: audioTrack, for: range, at: cursor)
             }
             if !framedRallies.isEmpty {
                 let framing = preserveOrder ? [orderedCuts[index].clip] : framedRallies
@@ -1219,7 +1307,23 @@ enum ClipExporter {
             session.videoComposition = rendered
         }
 
-        // Stage alongside the destination so a canceled or failed export cannot overwrite an existing file.
+        try await save(session, type: fileType, to: destination, progress: progress)
+    }
+
+    private static func insertAudio(_ audio: AVAssetTrack, available: CMTimeRange,
+                                    into target: AVMutableCompositionTrack, for video: CMTimeRange, at cursor: CMTime) throws {
+        let audible = video.intersection(available)
+        guard audible.isValid, audible.duration > .zero else { return }
+        let offset = cursor + audible.start - video.start
+        if offset > target.timeRange.end {
+            target.insertEmptyTimeRange(CMTimeRange(start: target.timeRange.end, end: offset))
+        }
+        try target.insertTimeRange(audible, of: audio, at: offset)
+    }
+
+    // Stage alongside the destination so cancellation or a failed export cannot overwrite an existing file.
+    private static func save(_ session: AVAssetExportSession, type fileType: AVFileType, to destination: URL,
+                             progress: @escaping @Sendable (Double) async -> Void) async throws {
         let fileManager = FileManager.default
         let temporary = destination.deletingLastPathComponent()
             .appendingPathComponent(".rally-edit-\(UUID().uuidString).\(fileType == .mov ? "mov" : "mp4")")

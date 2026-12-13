@@ -170,6 +170,8 @@ private struct StudioView: View {
     @State private var editingRallyScore: UUID?
     @State private var showingProfiles = false
     @State private var showingServeLibrary = false
+    @State private var showingHighlightLibrary = false
+    @State private var queuedHighlightExport: [HighlightLibraryClip] = []
     @State private var serveStudyRequest: ServeStudyRequest?
     @State private var montageRequest: MontageRequest?
     @State private var queuedMontage: (id: URL, items: [TechniqueMontageItem])?
@@ -371,6 +373,16 @@ private struct StudioView: View {
 
     private var studyWorkspace: some View {
         importWorkspace
+        .sheet(isPresented: $showingHighlightLibrary, onDismiss: {
+            let selected = queuedHighlightExport
+            queuedHighlightExport = []
+            if !selected.isEmpty { model.requestHighlightLibraryExport(selected) }
+        }) {
+            HighlightLibraryPane(model: model) { selected in
+                queuedHighlightExport = selected
+                showingHighlightLibrary = false
+            }
+        }
         .sheet(isPresented: $showingServeLibrary) {
             ServeLibraryPane(samples: model.serveLibrarySamples(), groups: model.libraryReviewGroups())
         }
@@ -546,6 +558,7 @@ private struct StudioView: View {
                 }
                 Button("比赛与选手资料…") { showingProfiles = true }
                     .disabled(model.source == nil)
+                Button("精彩球库…") { openHighlightLibrary() }
                 Button("发球库…") {
                     model.pausePlayback()
                     showingServeLibrary = true
@@ -734,7 +747,12 @@ private struct StudioView: View {
                     taskCard(.highlights, "剪精彩视频", "挑出精彩回合，导出集锦", "scissors")
                     taskCard(.allRallies, "分析比赛", "逐球核对比分，生成复盘报告", "chart.bar")
                 }
-                Button("打开已有项目…") { model.chooseProjectToOpen() }.buttonStyle(.link)
+                HStack(spacing: 14) {
+                    Button("打开已有项目…") { model.chooseProjectToOpen() }.buttonStyle(.link)
+                    Button { openHighlightLibrary() } label: {
+                        Label("精彩球库", systemImage: "star.rectangle")
+                    }.buttonStyle(.bordered)
+                }.disabled(model.operation != nil)
             }
             if !model.recentProjects.isEmpty { recentProjectList }
         }
@@ -3007,6 +3025,11 @@ private struct StudioView: View {
         montageRequest = MontageRequest(id: id, candidates: model.montageCandidates(), items: model.techniqueMontage)
     }
 
+    private func openHighlightLibrary() {
+        model.pausePlayback()
+        showingHighlightLibrary = true
+    }
+
     private func boundary(_ label: String, seconds: Double, start: Bool) -> some View {
         HStack {
             Text(label).foregroundStyle(.secondary)
@@ -3052,7 +3075,9 @@ private struct StudioView: View {
         HStack(spacing: 12) {
             if let operation = model.operation {
                 Text(operation).font(.callout)
-                if !showsLoadingCard(operation) {
+                if model.page == .importVideo && operation.hasPrefix("导出") {
+                    ProgressView(value: model.progress).controlSize(.small).frame(width: 100)
+                } else if !showsLoadingCard(operation) {
                     ProgressView().controlSize(.small)
                 }
                 Button("取消") { model.cancel() }.controlSize(.small)
@@ -4112,6 +4137,136 @@ private struct ServeReceiveForm: View {
     private func finish(_ value: ServeReceiveNote) {
         dismiss()
         save(value)
+    }
+}
+
+private struct HighlightLibraryPane: View {
+    let model: StudioModel
+    let export: ([HighlightLibraryClip]) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var playback = ServeStudyPlayback()
+    @State private var entries: [HighlightLibraryClip] = []
+    @State private var selected: Set<HighlightLibraryClip.ID> = []
+    @State private var previewID: HighlightLibraryClip.ID?
+    @State private var search = ""
+    @State private var loading = true
+
+    private var visible: [HighlightLibraryClip] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return entries.filter {
+            query.isEmpty || $0.project.localizedStandardContains(query) ||
+                $0.clip.source.lastPathComponent.localizedStandardContains(query)
+        }
+    }
+
+    var body: some View {
+        let visible = visible
+        let preview = visible.first { $0.id == previewID }
+        let selection = entries.filter { selected.contains($0.id) }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("精彩球库", systemImage: "star.rectangle").font(.title2.bold())
+                Spacer()
+                Text("按录像时间 · 早到晚").font(.caption).foregroundStyle(steel)
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            if loading {
+                ProgressView("正在读取精彩球…").frame(maxWidth: .infinity, minHeight: 330)
+            } else if entries.isEmpty {
+                ContentUnavailableView("还没有精彩球", systemImage: "star.rectangle",
+                                       description: Text("在任意项目中确认精彩球或给片段标星，原录像可用时会出现在这里。"))
+                    .frame(minHeight: 330)
+            } else {
+                TextField("搜索项目或录像", text: $search).textFieldStyle(.roundedBorder)
+                HStack(alignment: .top, spacing: 12) {
+                    if visible.isEmpty {
+                        ContentUnavailableView("没有匹配的片段", systemImage: "magnifyingglass")
+                            .frame(width: 320, height: 312)
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 5) {
+                                ForEach(visible) { entry in row(entry) }
+                            }
+                        }.frame(width: 320, height: 312)
+                    }
+                    previewPane(preview)
+                }
+                Divider()
+                HStack {
+                    Text("已选 \(selection.count) 段 · " + formatTime(selection.reduce(0) { $0 + $1.clip.range.duration }))
+                        .font(.caption.monospacedDigit()).foregroundStyle(steel)
+                    if !selection.isEmpty { Button("清空勾选") { selected.removeAll() }.controlSize(.small) }
+                    Spacer()
+                    Button { export(selection) } label: {
+                        Label("导出集锦…", systemImage: "square.and.arrow.up")
+                    }.buttonStyle(.borderedProminent).disabled(selection.isEmpty)
+                }
+            }
+        }
+        .padding(18).frame(width: 760)
+        .foregroundStyle(accent).tint(accent)
+        .task {
+            entries = await model.highlightLibrary()
+            previewID = entries.first?.id
+            loading = false
+        }
+        .onChange(of: visible.map(\.id)) { _, ids in
+            if let previewID, ids.contains(previewID) { return }
+            previewID = ids.first
+        }
+        .task(id: previewID) { await playback.prepare(preview.map { [$0.clip] } ?? []) }
+        .onDisappear { playback.pause() }
+    }
+
+    private func row(_ entry: HighlightLibraryClip) -> some View {
+        HStack(spacing: 8) {
+            Toggle(isOn: Binding(get: { selected.contains(entry.id) }, set: { checked in
+                if checked { selected.insert(entry.id) } else { selected.remove(entry.id) }
+            })) {
+                Text("勾选 " + entry.project + " " + formatTime(entry.clip.range.start))
+            }.labelsHidden().toggleStyle(.checkbox)
+            Button { previewID = entry.id } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(entry.project).font(.callout.weight(.semibold)).lineLimit(1)
+                    HStack(spacing: 5) {
+                        if let date = entry.recordedAt { Text(date, style: .date) }
+                        Text(formatTime(entry.clip.range.start)).monospacedDigit()
+                        Text(entry.mark)
+                    }.font(.caption2).foregroundStyle(steel).lineLimit(1)
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            .accessibilityAddTraits(previewID == entry.id ? .isSelected : [])
+        }
+        .padding(8)
+        .background(previewID == entry.id ? gold.opacity(0.44) : canvas, in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func previewPane(_ entry: HighlightLibraryClip?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack {
+                Color.black
+                if let entry, let player = playback.players[entry.clip.id] {
+                    PlayerSurface(player: player, scoreboard: nil, score: .init(), showControls: false)
+                } else if let failure = playback.failure {
+                    Text(failure).foregroundStyle(.white).padding()
+                }
+            }.frame(height: 220).clipShape(RoundedRectangle(cornerRadius: 8))
+            if let entry {
+                Text(entry.project).font(.callout.bold()).lineLimit(1)
+                HStack {
+                    Button {
+                        if playback.isPlaying { playback.pause() }
+                        else { playback.play(speed: 1) }
+                    } label: {
+                        Label(playback.isPlaying ? "暂停" : "播放片段", systemImage: playback.isPlaying ? "pause.fill" : "play.fill")
+                    }.buttonStyle(.borderedProminent)
+                    Slider(value: Binding(get: { playback.position }, set: { playback.seek(to: $0) }),
+                           in: 0...max(0.001, entry.clip.range.duration))
+                        .accessibilityLabel("片段播放位置")
+                    Text(formatTime(entry.clip.range.duration)).font(.caption.monospacedDigit())
+                }.disabled(playback.players[entry.clip.id] == nil)
+            }
+        }.frame(maxWidth: .infinity)
     }
 }
 
