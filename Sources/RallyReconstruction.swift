@@ -719,6 +719,34 @@ extension RallyReconstruction {
         case shortPoint = "画面与击球声支持短回合"
     }
 
+    static func hasGapEvidence(in gap: AnalysisRange, events: [Event], decisions: [Event.Key: Decision]) -> Bool {
+        let observed = events.filter {
+            gap.start <= $0.time && $0.time < gap.end && decisions[$0.id] != .exclude &&
+                ($0.status == .observed || decisions[$0.id] == .retain)
+        }
+        if observed.contains(where: { [.crossing, .serve, .net, .long, .tableExit].contains($0.kind) }) { return true }
+        // Player movement and toss-shaped objects also occur during retrieval. Keep
+        // visually weak sections in review when the recording has a rally-like beat.
+        let impacts = observed.filter { $0.kind == .impact }.map(\.time).sorted()
+        let paired = zip(impacts, impacts.dropFirst()).filter { (0.16...1.1).contains($1 - $0) }
+        return paired.count >= 2 || (paired.count == 1 && observed.contains { $0.kind == .activity })
+    }
+
+    static func isObstructedRecovery(in range: AnalysisRange, events: [Event],
+                                     decisions: [Event.Key: Decision]) -> Bool {
+        guard !hasGapEvidence(in: range, events: events, decisions: decisions) else { return false }
+        let blocked = events.filter {
+            range.start <= $0.time && $0.time < range.end && $0.status == .excluded &&
+                decisions[$0.id] != .retain && $0.reason.hasPrefix("网下前景连续大面积移动")
+        }
+        return blocked.contains { serve in
+            guard serve.kind == .serve, let side = serve.side else { return false }
+            return blocked.count {
+                $0.kind == .crossing && $0.side == side && (0.08...1.1).contains($0.time - serve.time)
+            } >= 2
+        }
+    }
+
     /// Reassess existence independently of the suggested cut and point outcome.
     static func observedPlay(in clip: Rally, events: [Event], flights: [EndingFlight],
                              decisions: [Event.Key: Decision]) -> ObservedPlay? {
@@ -746,6 +774,33 @@ extension RallyReconstruction {
         let localFlights = flights.filter { flight in
             clip.start <= flight.start && flight.end <= end && flight.end - flight.start >= 0.12 &&
                 !rejectedPasses.contains { supports(flight, pass: $0) }
+        }
+        // A quiet serve can produce just one crossing in the recording. Require
+        // the whole visible sequence around it instead of accepting a crossing alone.
+        for pass in passes {
+            guard let sender = pass.side,
+                  let flight = localFlights.first(where: {
+                      $0.from == sender && $0.start - 0.07 <= pass.time && pass.time <= $0.end &&
+                          $0.end - $0.start >= 0.15
+                  }),
+                  let contact = observed.last(where: {
+                      $0.kind == .strike && $0.side == sender && (0.04...0.24).contains(pass.time - $0.time)
+                  }),
+                  observed.contains(where: {
+                      [.toss, .serve].contains($0.kind) && $0.side == sender && (0.18...0.85).contains(contact.time - $0.time)
+                  }),
+                  let landing = observed.first(where: {
+                      $0.kind == .bounce && $0.side == sender.opposite &&
+                          (0.10...0.42).contains($0.time - pass.time) && abs($0.time - flight.end) <= 0.15
+                  }),
+                  let exit = observed.first(where: {
+                      $0.kind == .tableExit && (0.06...0.22).contains($0.time - landing.time) &&
+                          abs($0.time - clip.pointTime) <= 0.24
+                  }),
+                  !separatePlays(from: pass.time, to: exit.time),
+                  !passes.contains(where: { $0.side == sender.opposite && (pass.time...exit.time).contains($0.time) })
+            else { continue }
+            return .shortPoint
         }
         for flight in localFlights {
             let pass = passes.first { supports(flight, pass: $0) }

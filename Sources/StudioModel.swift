@@ -1531,16 +1531,26 @@ final class StudioModel: ObservableObject {
         let opening = openingCoverageGap(for: game, includingReviewed: true)
         let gaps = audit.gaps.filter { gap in opening.map { min($0.end, gap.end) <= max($0.start, gap.start) } ?? true }
         let gapsToCheck = coverageScanRanges(for: game)
+        let scan = currentScan.flatMap { $0.detectorVersion == TimelineEventScan.currentVersion ? $0 : nil }
         let recovered = (coverageCandidates[game.id] ?? []).filter { clip in
-            !rejectedRallies.contains { $0.matches(clip) } &&
-                gapsToCheck.contains { $0.start <= clip.start && clip.end <= $0.end + 0.001 }
+            guard !rejectedRallies.contains(where: { $0.matches(clip) }),
+                  gapsToCheck.contains(where: { $0.start <= clip.start && clip.end <= $0.end + 0.001 }) else { return false }
+            guard let scan else { return true }
+            return !RallyReconstruction.isObstructedRecovery(in: AnalysisRange(start: clip.start, end: clip.end),
+                                                            events: scan.events, decisions: scan.decisions)
         }
         var result = recovered.map {
             CoverageFinding(kind: .recovered, range: AnalysisRange(start: $0.start, end: $0.end),
                             shortRally: $0.reviewSuggestion?.shortRally == true)
         }
         if let opening { result.append(CoverageFinding(kind: .opening, range: opening)) }
-        result += gaps.map { CoverageFinding(kind: .gap, range: $0) }
+        for gap in gaps {
+            if recovered.contains(where: { gap.start <= $0.start && $0.end <= gap.end + 0.001 }) { continue }
+            if let scan, scan.endingFlights != nil,
+               scan.ranges.contains(where: { $0.start <= gap.start && gap.end <= $0.end }),
+               !RallyReconstruction.hasGapEvidence(in: gap, events: scan.events, decisions: scan.decisions) { continue }
+            result.append(CoverageFinding(kind: .gap, range: gap))
+        }
         for rally in rallies(in: game) where canRepairCoverage(rally) {
             let bounds = AnalysisRange(start: rally.start, end: rally.end)
             if let split = rally.reviewSuggestion?.restart, split > rally.start + 0.2, split < rally.end - 0.2 {
