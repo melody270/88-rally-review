@@ -2802,6 +2802,46 @@ private struct StudioView: View {
         }
     }
 
+    private func initiativeMenu(_ rally: Rally) -> some View {
+        let review = model.scoreboard.award(for: rally)?.initiative ?? InitiativeReview()
+        return Menu {
+            Section("谁先上手") {
+                Picker("谁先上手", selection: Binding(
+                    get: { review.firstAttack },
+                    set: { value in
+                        var next = review
+                        next.firstAttack = value
+                        model.setInitiative(next, for: rally)
+                    }
+                )) {
+                    Text(model.scoreboard.leftName + "先上手").tag(Optional(InitiativeReview.FirstAttack.left))
+                    Text(model.scoreboard.rightName + "先上手").tag(Optional(InitiativeReview.FirstAttack.right))
+                    Text("双方都没上手").tag(Optional(InitiativeReview.FirstAttack.noAttack))
+                    Text("待标").tag(nil as InitiativeReview.FirstAttack?)
+                }.labelsHidden()
+            }
+            Section("发球方第三板") {
+                Picker("发球方第三板", selection: Binding(
+                    get: { review.thirdBall },
+                    set: { value in
+                        var next = review
+                        next.thirdBall = value
+                        model.setInitiative(next, for: rally)
+                    }
+                )) {
+                    ForEach(InitiativeReview.ThirdBall.allCases, id: \.self) { option in
+                        Text(option.rawValue).tag(Optional(option))
+                    }
+                    Text("待标").tag(nil as InitiativeReview.ThirdBall?)
+                }.labelsHidden()
+            }
+        } label: {
+            Label(review.isEmpty ? "主动权" : "主动权已记", systemImage: "bolt")
+        }
+        .fixedSize()
+        .help("记录谁先主动进攻，以及发球方第三板有没有机会")
+    }
+
     @ViewBuilder private func reviewActions(_ rally: Rally, step: RallyReviewStep) -> some View {
         let noServe = model.scoreboard.isNoServeSegment(rally)
         VStack(alignment: .leading, spacing: 6) {
@@ -2826,6 +2866,7 @@ private struct StudioView: View {
                             openServeReview(for: rally)
                         }
                         .fixedSize()
+                        if model.scoreboard.award(for: rally)?.automatic == false { initiativeMenu(rally) }
                     }
                     if step == .boundaries || step == .winner {
                         Spacer(minLength: 4)

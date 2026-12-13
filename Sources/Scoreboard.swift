@@ -295,6 +295,28 @@ struct RallyTechniqueFilter: Equatable {
     }
 }
 
+struct InitiativeReview: Equatable, Codable, Sendable {
+    enum FirstAttack: String, CaseIterable, Codable, Sendable {
+        case left, right, noAttack
+
+        var player: MatchSide? {
+            switch self {
+            case .left: .left
+            case .right: .right
+            case .noAttack: nil
+            }
+        }
+    }
+
+    enum ThirdBall: String, CaseIterable, Codable, Sendable {
+        case attacked = "主动进攻", passed = "可攻未攻", noOpportunity = "没形成进攻机会"
+    }
+
+    var firstAttack: FirstAttack?
+    var thirdBall: ThirdBall?
+    var isEmpty: Bool { firstAttack == nil && thirdBall == nil }
+}
+
 struct PointAward: Equatable, Identifiable, Codable, Sendable {
     let id: UUID
     var time: Double
@@ -303,6 +325,7 @@ struct PointAward: Equatable, Identifiable, Codable, Sendable {
     var strokeReviews: [String: StrokeReview]?
     var winningPlay: WinningPlay?
     var fromSourceScore: Bool?
+    var initiative: InitiativeReview?
     var timingEdited = false
 }
 
@@ -742,7 +765,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         removeAward(rally.id)
         let editedTime = old.flatMap { $0.timingEdited ? $0.time : nil }
         let time = awardTime(for: rally, near: editedTime ?? rally.defaultScoreTime)
-        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, strokeReviews: old?.winner == winner ? old?.strokeReviews : nil, winningPlay: old?.winner == winner ? old?.winningPlay : nil, timingEdited: editedTime != nil))
+        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, strokeReviews: old?.winner == winner ? old?.strokeReviews : nil, winningPlay: old?.winner == winner ? old?.winningPlay : nil, initiative: old?.initiative, timingEdited: editedTime != nil))
     }
 
     mutating func applySourceReadings(_ readings: [UUID:MatchSide], candidates: [Rally]) {
@@ -766,6 +789,11 @@ struct Scoreboard: Equatable, Codable, Sendable {
         if awards[index].strokeReviews == nil { awards[index].strokeReviews = [:] }
         awards[index].strokeReviews?[player.rawValue] = entry
         awards[index].fromSourceScore = nil // Keep human-reviewed points on subsequent OCR passes.
+    }
+
+    mutating func setInitiative(_ review: InitiativeReview, for id: UUID) {
+        guard let index = awards.firstIndex(where: { $0.id == id && !$0.automatic }) else { return }
+        awards[index].initiative = review.isEmpty ? nil : review
     }
 
     mutating func setWinningPlay(_ play: WinningPlay?, for id: UUID) {
@@ -825,7 +853,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         let old = awards[index]
         let time = awardTime(for: rally, near: time)
         guard old.time != time else { return }
-        awards[index] = PointAward(id: old.id, time: time, winner: old.winner, automatic: false, strokeReviews: old.strokeReviews, winningPlay: old.winningPlay, timingEdited: true)
+        awards[index] = PointAward(id: old.id, time: time, winner: old.winner, automatic: false, strokeReviews: old.strokeReviews, winningPlay: old.winningPlay, initiative: old.initiative, timingEdited: true)
     }
 
     var initialScore: MatchScore {

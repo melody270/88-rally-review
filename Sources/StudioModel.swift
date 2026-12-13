@@ -3822,6 +3822,13 @@ final class StudioModel: ObservableObject {
         recordEdit { rallies[index].serveReceiveNote = note.hasDetails || note.server != nil ? note : nil }
     }
 
+    func setInitiative(_ review: InitiativeReview, for rally: Rally) {
+        guard operation == nil, let clip = rallies.first(where: { $0.id == rally.id }),
+              clip.isBoundaryConfirmed, !clip.excludedAsDuplicate, !scoreboard.isNonPoint(clip),
+              !scoreboard.isNoServeSegment(clip) else { return }
+        recordEdit { scoreboard.setInitiative(review, for: clip.id) }
+    }
+
     func setWinningPlay(_ play: WinningPlay?, for rally: Rally) {
         recordEdit { scoreboard.setWinningPlay(play, for: rally.id) }
     }
