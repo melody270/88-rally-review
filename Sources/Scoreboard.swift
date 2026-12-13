@@ -958,7 +958,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         changes.enumerated().compactMap { index, change in
             guard let title = change.pointReason else { return nil }
             let nextTime = index + 1 < changes.count ? changes[index + 1].time : end
-            let cutoff = min(change.time + 2, nextTime)
+            let cutoff = min(change.time + 4, nextTime)
             guard cutoff > change.time else { return nil }
             return PointReasonCue(start: change.time, end: cutoff, title: title)
         }
