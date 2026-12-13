@@ -3873,10 +3873,16 @@ final class StudioModel: ObservableObject {
         return target
     }
 
+    func rallyScoreTime(for id: UUID, near seconds: Double) -> Double? {
+        guard operation == nil, seconds.isFinite, let clip = rallies.first(where: { $0.id == id }),
+              clip.isBoundaryConfirmed, scoreboard.award(for: clip)?.automatic == false else { return nil }
+        return scoreboard.awardTime(for: clip, near: seconds)
+    }
+
     func moveRallyScore(_ rally: Rally, to seconds: Double) {
-        guard operation == nil, seconds.isFinite, let clip = rallies.first(where: { $0.id == rally.id }),
-              clip.isBoundaryConfirmed, scoreboard.award(for: clip)?.automatic == false else { return }
-        recordEdit { scoreboard.moveAward(for: clip, to: seconds) }
+        guard let target = rallyScoreTime(for: rally.id, near: seconds),
+              let clip = rallies.first(where: { $0.id == rally.id }) else { return }
+        recordEdit { scoreboard.moveAward(for: clip, to: target) }
     }
 
     func markWinner(_ winner: MatchSide, for rally: Rally) {

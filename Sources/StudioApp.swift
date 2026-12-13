@@ -6177,9 +6177,13 @@ private struct RallyEditTimeline: View {
             }
             HStack(spacing: 6) {
                 if foldedClock != nil {
-                    Label("空档已折叠 · 拖两端修剪", systemImage: "scissors")
-                        .foregroundStyle(steel).lineLimit(1)
-                    Spacer()
+                    if activeScore != nil, let marker = focusedMarker {
+                        scoreTools(marker)
+                    } else {
+                        Label("空档已折叠 · 拖两端修剪", systemImage: "scissors")
+                            .foregroundStyle(steel).lineLimit(1)
+                        Spacer()
+                    }
                     Button { model.toggleFoldedRallyPreview() } label: {
                         let active = model.isPreviewingFoldedRallies
                         Label(active ? (model.isRallyPreviewPaused ? "继续连播" : "暂停连播") : "从这里连播",
@@ -6206,15 +6210,7 @@ private struct RallyEditTimeline: View {
                 } else if hasEventTrack, activeEvent != nil || focusedMarker == nil {
                     eventNavigation(events)
                 } else if let marker = focusedMarker {
-                    Text(marker.label + " · " + preciseTime(model.navigationOffset(at:displayTime(marker))))
-                        .monospacedDigit().lineLimit(1)
-                    Spacer(minLength: 0)
-                    Button { adjust(marker, to: marker.time - model.frameStep) } label: { Image(systemName: "minus") }
-                        .accessibilityLabel("比分提前一帧")
-                    Button { adjust(marker, to: marker.time + model.frameStep) } label: { Image(systemName: "plus") }
-                        .accessibilityLabel("比分推后一帧")
-                    Button("移到播放点") { adjust(marker, to: model.position) }
-                        .help("在当前播放位置显示这一分")
+                    scoreTools(marker)
                 } else {
                     Text("拖刻度定位 · 拖回合行空白选段 · ← → 逐帧")
                         .foregroundStyle(.secondary).lineLimit(1)
@@ -6902,8 +6898,37 @@ private struct RallyEditTimeline: View {
         return marker.time
     }
 
+    @ViewBuilder private func scoreTools(_ marker: ScoreMarker) -> some View {
+        Text(marker.label + " · " + preciseTime(railOffset(displayTime(marker))))
+            .monospacedDigit().lineLimit(1)
+        Spacer(minLength: 0)
+        if scoreTime(marker, near: marker.time) != nil {
+            let earlier = scoreNudgeTime(marker, by: -model.frameStep)
+            let later = scoreNudgeTime(marker, by: model.frameStep)
+            Button { adjust(marker, to: earlier) } label: { Image(systemName: "minus") }
+                .disabled(scoreTime(marker, near: earlier) == marker.time)
+                .help("提前一帧").accessibilityLabel("比分提前一帧")
+            Button { adjust(marker, to: later) } label: { Image(systemName: "plus") }
+                .disabled(scoreTime(marker, near: later) == marker.time)
+                .help("推后一帧").accessibilityLabel("比分推后一帧")
+            Button("移到播放点") { adjust(marker, to: model.position) }
+                .disabled(scoreTime(marker, near: model.position) == marker.time)
+                .help("在当前播放位置显示这一分")
+        } else {
+            Text("确认回合和得分后可调").foregroundStyle(.secondary).lineLimit(1)
+        }
+    }
+
+    private func scoreNudgeTime(_ marker: ScoreMarker, by delta: Double) -> Double {
+        if case .manual = marker.id, let foldedClock {
+            return foldedClock.sourceTime(at: foldedClock.offset(at: marker.time) + delta, preferPreviousEnd: delta < 0)
+        }
+        return marker.time + delta
+    }
+
     private func scoreMarker(_ marker: ScoreMarker, rail: Rail, focused: Bool) -> some View {
-        Rectangle()
+        let editable = scoreTime(marker, near: marker.time) != nil
+        return Rectangle()
             .fill(marker.color)
             .overlay { Rectangle().strokeBorder(.white, lineWidth: focused ? 2 : 0.75) }
             .frame(width: 12, height: 12)
@@ -6912,23 +6937,24 @@ private struct RallyEditTimeline: View {
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("rallyTimeline"))
                 .onChanged { value in
-                    let time = scoreTime(marker, near: rail.time(at: rail.x(marker.time) + value.translation.width))
-                    if foldedClock == nil { drag = .score(marker.id, time) }
-                    focus(marker, at: foldedClock == nil ? time : marker.time)
+                    let requested = rail.time(at: rail.x(marker.time) + value.translation.width)
+                    let time = abs(value.translation.width) >= 1 ? scoreTime(marker, near: requested) : nil
+                    if let time { drag = .score(marker.id, time) }
+                    focus(marker, at: time ?? marker.time)
                 }
                 .onEnded { value in
-                    let time = scoreTime(marker, near: rail.time(at: rail.x(marker.time) + value.translation.width))
-                    if foldedClock == nil, abs(value.translation.width) >= 1 { adjust(marker, to: time) }
-                    drag = nil
+                    defer { drag = nil }
+                    guard abs(value.translation.width) >= 1 else { return }
+                    adjust(marker, to: rail.time(at: rail.x(marker.time) + value.translation.width))
                 })
             .position(x: rail.x(displayTime(marker)), y: rail.scoreY)
-            .help(marker.label + " · " + preciseTime(model.navigationOffset(at:marker.time)) + "，拖动可调整")
+            .help(marker.label + " · " + preciseTime(railOffset(marker.time)) + (editable ? "，拖动可调整" : "，确认回合和得分后可调"))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(marker.label)
-            .accessibilityValue(preciseTime(model.navigationOffset(at:displayTime(marker))))
+            .accessibilityValue(preciseTime(railOffset(displayTime(marker))))
             .accessibilityAdjustableAction { direction in
-                guard foldedClock == nil else { return }
-                adjust(marker, to: marker.time + (direction == .increment ? model.frameStep : -model.frameStep))
+                let delta = direction == .increment ? model.frameStep : -model.frameStep
+                adjust(marker, to: scoreNudgeTime(marker, by: delta))
             }
     }
 
@@ -6943,15 +6969,13 @@ private struct RallyEditTimeline: View {
         activeScore = marker.id
     }
 
-    private func scoreTime(_ marker: ScoreMarker, near time: Double) -> Double {
-        if case let .rally(id) = marker.id, let clip = model.rallies.first(where: { $0.id == id }) {
-            return model.scoreboard.awardTime(for: clip, near: time)
-        }
+    private func scoreTime(_ marker: ScoreMarker, near time: Double) -> Double? {
+        if case let .rally(id) = marker.id { return model.rallyScoreTime(for: id, near: time) }
         return min(model.duration, max(0, time))
     }
 
     private func adjust(_ marker: ScoreMarker, to requested: Double) {
-        let time = scoreTime(marker, near: requested)
+        guard let time = scoreTime(marker, near: requested) else { return }
         focus(marker, at: time)
         switch marker.id {
         case .rally(let id):

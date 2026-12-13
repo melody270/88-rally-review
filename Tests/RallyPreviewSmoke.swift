@@ -13,7 +13,7 @@ struct RallyPreviewSmoke {
         try await checkRangeReplacement(source, in: directory)
         try await checkTimelineEndpoints(source, in: directory)
         try await checkScopeAfterEditing(source, in: directory)
-        print("PASS: folded trim, cutoff and clip tools, bounded playback, folded and selected-rally sequences, calibration zoom, and confirmed scope")
+        print("PASS: folded score timing, trim, cutoff and clip tools, bounded playback, folded and selected-rally sequences, calibration zoom, and confirmed scope")
     }
 
     private static func checkFoldedClock() throws {
@@ -256,6 +256,31 @@ struct RallyPreviewSmoke {
                 throw StateError("stepping the folded clock must skip the omitted gap")
             }
             let foldedCuts = model.rallies
+            guard let clock = model.foldedRallyClock,
+                  let target = model.rallyScoreTime(for: first.id, near: clock.sourceTime(at: 0.45)),
+                  abs(target - 2.45) < 0.0001,
+                  model.rallyScoreTime(for: next.id, near: 3.7) == nil else {
+                throw StateError("the folded clock should resolve the confirmed score point only")
+            }
+            model.moveRallyScore(first, to: target)
+            guard let moved = model.scoreboard.award(for: first), moved.time == target,
+                  moved.winner == awards[0].winner, model.rallies == foldedCuts else {
+                throw StateError("moving the score point must preserve the winner and cuts")
+            }
+            let acrossGap = clock.sourceTime(at: 1.1)
+            guard let bounded = model.rallyScoreTime(for: first.id, near: acrossGap),
+                  acrossGap > first.end, bounded < first.end else {
+                throw StateError("dragging across a folded gap must leave the score inside its own rally")
+            }
+            model.moveRallyScore(first, to: acrossGap)
+            guard model.scoreboard.award(for: first)?.time == bounded, model.rallies == foldedCuts else {
+                throw StateError("the committed score point should use the bounded drag time")
+            }
+            model.undoEdit()
+            model.undoEdit()
+            guard model.scoreboard.awards == awards, model.rallies == foldedCuts else {
+                throw StateError("undoing score-point edits must restore the original timing and cuts")
+            }
             model.setPlaybackRate(0.5)
             model.scrubTimeline(to: 2.35)
             try await waitForPlayback("seek to the middle of the first rally") {
