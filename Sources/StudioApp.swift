@@ -1054,7 +1054,9 @@ private struct StudioView: View {
                 workspaceTimeline(availableHeight: availableHeight, foldedClock: foldedClock)
                 HStack {
                     Button { model.togglePlayback() } label: {
-                        Label(model.isPlaying ? "暂停" : (foldedClock == nil ? "播放" : "播到球尾"),
+                        let title = model.isPreviewingFoldedRallies ? (model.isRallyPreviewPaused ? "继续连播" : "暂停连播") :
+                            (model.isPlaying ? "暂停" : (foldedClock == nil ? "播放" : "播到球尾"))
+                        Label(title,
                               systemImage: model.isPlaying ? "pause.fill" : "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
@@ -6175,9 +6177,17 @@ private struct RallyEditTimeline: View {
             }
             HStack(spacing: 6) {
                 if foldedClock != nil {
-                    Label("空档已折叠 · 拖两端修剪，空格播到球尾", systemImage: "scissors")
+                    Label("空档已折叠 · 拖两端修剪", systemImage: "scissors")
                         .foregroundStyle(steel).lineLimit(1)
                     Spacer()
+                    Button { model.toggleFoldedRallyPreview() } label: {
+                        let active = model.isPreviewingFoldedRallies
+                        Label(active ? (model.isRallyPreviewPaused ? "继续连播" : "暂停连播") : "从这里连播",
+                              systemImage: active && !model.isRallyPreviewPaused ? "pause.fill" : "play.fill")
+                    }
+                    .fixedSize()
+                    .disabled(!model.playbackReady || !model.canContinueFoldedPreview)
+                    .help("从播放点连续预览后续回合，自动跳过空档。")
                 } else if let selectedRange {
                     let selectedTime = preciseTime(model.navigationOffset(at: selectedRange.start), digits: 2) + " – " +
                         preciseTime(model.navigationOffset(at: selectedRange.end), digits: 2)

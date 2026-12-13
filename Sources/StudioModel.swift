@@ -331,6 +331,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var playbackFailure: String?
     @Published private(set) var isPlaying = false
     @Published private(set) var isPreviewingRallies = false
+    @Published private(set) var isPreviewingFoldedRallies = false
     @Published private(set) var isRallyPreviewPaused = false
     @Published private(set) var playbackRate: Float = 1
     @Published var errorMessage: String?
@@ -2887,6 +2888,28 @@ final class StudioModel: ObservableObject {
         playRallySequence(exportClips(ids: ids))
     }
 
+    private var foldedSequenceStart: Int? {
+        let playhead = time(position)
+        if let selectedID, let selected = rallies.firstIndex(where: {
+            $0.id == selectedID && isFoldableRally($0) && time($0.start) <= playhead && playhead < rallyPreviewEnd($0)
+        }) {
+            return selected
+        }
+        return rallies.firstIndex { isFoldableRally($0) && playhead < rallyPreviewEnd($0) }
+    }
+
+    var canContinueFoldedPreview: Bool { isPreviewingFoldedRallies || foldedSequenceStart != nil }
+
+    func toggleFoldedRallyPreview() {
+        guard showingEditor, editorPane == .rallies, foldsRallyTimeline, playbackReady, operation == nil else { return }
+        if isPreviewingFoldedRallies {
+            toggleRallySequencePlayback()
+            return
+        }
+        guard let index = foldedSequenceStart else { return }
+        playRallySequence(rallies[index...].filter(isFoldableRally), from: position, folded: true)
+    }
+
     private func toggleRallySequencePlayback() {
         isRallyPreviewPaused.toggle()
         if isRallyPreviewPaused {
@@ -2921,19 +2944,23 @@ final class StudioModel: ObservableObject {
         })
     }
 
-    private func playRallySequence(_ clips: [Rally]) {
+    private func playRallySequence(_ clips: [Rally], from position: Double? = nil, folded: Bool = false) {
         guard let first = clips.first else { return }
         pausePlayback()
         remainingPreviewRallies = clips.dropFirst()
         isPreviewingRallies = true
-        beginRallyPreview(first)
+        isPreviewingFoldedRallies = folded
+        beginRallyPreview(first, from: position)
+    }
+
+    private func rallyPreviewEnd(_ rally: Rally) -> CMTime {
+        let end = time(rally.end)
+        // The out point is exclusive for adjacent clips.
+        return end - CMTime(value: 1, timescale: end.timescale)
     }
 
     private func beginRallyPreview(_ rally: Rally, from position: Double? = nil, rate: Float? = nil) {
-        let end = time(rally.end)
-        // The out point is exclusive. For adjacent clips, seeking to that
-        // exact frame can display the first frame of the next rally.
-        let stop = end - CMTime(value: 1, timescale: end.timescale)
+        let stop = rallyPreviewEnd(rally)
         let start = position.flatMap { rally.start <= $0 && time($0) < stop ? $0 : nil } ?? rally.start
         locate(rally, at: start)
         beginPreview(from: start, to: stop, rate: rate)
@@ -4673,16 +4700,25 @@ final class StudioModel: ObservableObject {
         remainingPreviewRallies = []
         if isRallyPreviewPaused { isRallyPreviewPaused = false }
         if isPreviewingRallies { isPreviewingRallies = false }
+        if isPreviewingFoldedRallies { isPreviewingFoldedRallies = false }
     }
 
     @discardableResult
     private func finishPreviewIfReached(_ clock: CMTime) -> Bool {
         guard !isRallyPreviewPaused, let end = previewEnd, clock.isNumeric, clock >= end else { return false }
-        if let next = remainingPreviewRallies.popFirst() {
+        var next = remainingPreviewRallies.popFirst()
+        let seam = isPreviewingFoldedRallies ? end + CMTime(value: 1, timescale: end.timescale) : nil
+        if let seam {
+            // Folded playback does not repeat frames in overlapping rally clips.
+            while let clip = next, rallyPreviewEnd(clip) <= seam {
+                next = remainingPreviewRallies.popFirst()
+            }
+        }
+        if let next {
             player.pause()
             previewEnd = nil
             player.currentItem?.forwardPlaybackEndTime = .invalid
-            beginRallyPreview(next)
+            beginRallyPreview(next, from: seam.map { max(next.start, $0.seconds) })
         } else if usesSelectionClock, continuingThroughRanges,
                   let next = analysisRanges.first(where: { time($0.start) >= end }) {
             playPreview(from: next.start, to: next.end, continueRanges: true)

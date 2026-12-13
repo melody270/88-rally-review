@@ -13,7 +13,7 @@ struct RallyPreviewSmoke {
         try await checkRangeReplacement(source, in: directory)
         try await checkTimelineEndpoints(source, in: directory)
         try await checkScopeAfterEditing(source, in: directory)
-        print("PASS: folded trim, cutoff and clip tools, bounded playback, selected-rally sequence, calibration zoom, and confirmed scope")
+        print("PASS: folded trim, cutoff and clip tools, bounded playback, folded and selected-rally sequences, calibration zoom, and confirmed scope")
     }
 
     private static func checkFoldedClock() throws {
@@ -254,6 +254,39 @@ struct RallyPreviewSmoke {
             model.movePlayhead(by: 0.4)
             guard model.selectedID == next.id, abs(model.position - 3.7) < 0.001 else {
                 throw StateError("stepping the folded clock must skip the omitted gap")
+            }
+            let foldedCuts = model.rallies
+            model.setPlaybackRate(0.5)
+            model.scrubTimeline(to: 2.35)
+            try await waitForPlayback("seek to the middle of the first rally") {
+                abs(model.player.currentTime().seconds - 2.35) < 0.02
+            }
+            model.toggleFoldedRallyPreview()
+            try await waitForPlayback("folded sequence starts at the playhead") {
+                model.isPreviewingFoldedRallies && model.player.rate > 0
+            }
+            guard model.selectedID == first.id, model.player.currentTime().seconds >= 2.34 else {
+                throw StateError("folded sequence restarted before the playhead")
+            }
+            model.toggleFoldedRallyPreview()
+            let foldedPausedAt = model.player.currentTime().seconds
+            try await Task.sleep(for: .milliseconds(120))
+            guard model.isRallyPreviewPaused, abs(model.player.currentTime().seconds - foldedPausedAt) < 0.02 else {
+                throw StateError("pausing folded playback moved its position")
+            }
+            model.togglePlayback()
+            try await waitForPlayback("folded sequence resumes at the paused position") {
+                model.selectedID == first.id && model.player.currentTime().seconds >= foldedPausedAt + 0.06
+            }
+            try await waitForPlayback("folded sequence skips the gap") {
+                model.selectedID == next.id && model.player.currentTime().seconds >= 3.5
+            }
+            try await waitForPlayback("folded sequence stops at the final cut") { !model.isPreviewingFoldedRallies }
+            model.toggleFoldedRallyPreview()
+            guard !model.isPreviewingRallies, model.selectedID == next.id,
+                  model.position > 3.9, model.position < next.end,
+                  model.rallies == foldedCuts, model.scoreboard.awards == awards else {
+                throw StateError("folded sequence wrapped at the final cut or changed reviewed data")
             }
             try checkCutTools(model, first: first, next: next, awards: awards)
             model.setFoldedRallyTimeline(false)
