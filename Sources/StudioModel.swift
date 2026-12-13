@@ -4113,6 +4113,14 @@ final class StudioModel: ObservableObject {
         clipExportDraft = draft
     }
 
+    func exportFocusedRange() {
+        guard page == .selectRanges, canDragRange, playbackReady,
+              let range = focusedAnalysisRange, let source else { return }
+        let clip = ClipCropDraft(id: UUID(), source: source, turns: scoreboard.turns,
+                                 range: range, crop: .full, leveling: scoreboard.leveling)
+        saveCroppedClip(clip, as: .mp4)
+    }
+
     func saveCroppedClip(_ clip: ClipCropDraft, as format: CroppedClipFormat, reopenOnCancel: Bool = false) {
         guard source == clip.source, operation == nil, clip.range.duration > 0,
               FrameCrop.valid(clip.crop.rect) else { return }

@@ -1172,6 +1172,19 @@ private struct StudioView: View {
                     }
                     .disabled(selecting || model.operation != nil)
                 }
+                if model.focusedAnalysisRange != nil {
+                    Button { model.exportFocusedRange() } label: {
+                        Label("导出当前选段…", systemImage: "square.and.arrow.up")
+                            .font(.callout.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                            .foregroundStyle(canContinue && model.playbackReady ? accent : steel)
+                            .background(canContinue && model.playbackReady ? gold : canvas, in: RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canContinue || !model.playbackReady)
+                    .help("把选中的时间段直接保存为 MP4")
+                }
                 Button { model.openCrop() } label: {
                     HStack {
                         Text(model.analysisRanges.isEmpty ? "使用全片，去裁剪视野" : "确认片段，去裁剪视野")
@@ -6592,13 +6605,21 @@ private struct RangeTrimTimeline: View {
         let ratio = length > minimumSpan && minimumSpan > 0 ? length / minimumSpan : 1
         let zoom = ratio > 1 && visible.duration > 0
             ? min(1, max(0, log(length / visible.duration) / log(ratio))) : 0
-        return HStack(spacing: 5) {
-            Image(systemName: "minus.magnifyingglass").accessibilityHidden(true)
+        return HStack(spacing: 4) {
+            Button { show(span: visible.duration * 2, around: anchor) } label: {
+                Image(systemName: "minus.magnifyingglass")
+            }
+            .accessibilityLabel("缩小时间轴")
+            .disabled(visible.duration >= length)
             Slider(value: Binding(get: { zoom }, set: { show(span: length / pow(ratio, $0), around: anchor) }),
                    in: 0...1)
                 .frame(minWidth: 64, idealWidth: 110, maxWidth: 146)
                 .accessibilityLabel("选段时间轴缩放")
-            Image(systemName: "plus.magnifyingglass").accessibilityHidden(true)
+            Button { show(span: visible.duration / 2, around: anchor) } label: {
+                Image(systemName: "plus.magnifyingglass")
+            }
+            .accessibilityLabel("放大时间轴")
+            .disabled(visible.duration <= minimumSpan)
         }
         .foregroundStyle(steel)
         .disabled(ratio <= 1)
@@ -6614,8 +6635,16 @@ private struct RangeTrimTimeline: View {
             HStack(spacing: 6) {
                 Text(formatTime(visible.start) + " – " + formatTime(visible.end)).monospacedDigit().lineLimit(1)
                 Spacer(minLength: 8)
-                Button("定位起点") { let t = model.rangeStart ?? focused?.start ?? 0; model.seek(to:t); show(span: min(visible.duration, 30), around:t) }
-                Button("定位终点") { let t = focused?.end ?? model.duration; model.seek(to:t); show(span: min(visible.duration, 30), around:t) }
+                Button("定位起点") {
+                    let time = model.rangeStart ?? focused?.start ?? 0
+                    model.seek(to: time)
+                    show(span: min(visible.duration, 12), around: time)
+                }
+                Button("定位终点") {
+                    let time = focused?.end ?? model.duration
+                    model.seek(to: time)
+                    show(span: min(visible.duration, 12), around: time)
+                }
                 zoomSlider(visible: visible, at: anchor)
                 Button("全片") { window = nil }.disabled(window == nil)
             }
@@ -6623,7 +6652,8 @@ private struct RangeTrimTimeline: View {
             TrimTimeline(range: focused ?? whole, visible: visible, position: model.position,
                          nearby: model.analysisRanges.filter { $0.id != focused?.id },
                          pendingStart: model.rangeStart, canEdit: model.canDragRange,
-                         minimumLength: AnalysisRange.minimumLength, trackHeight: trackHeight, seek: model.seek) { result in
+                         minimumLength: AnalysisRange.minimumLength, trackHeight: trackHeight, showsRuler: true,
+                         seek: model.seek) { result in
                 model.trimRange(result, replacing: focused)
             }.simultaneousGesture(MagnifyGesture().onChanged { gesture in
                 if pinchSpan == nil { pinchSpan = visible.duration }
@@ -6674,10 +6704,11 @@ private struct TrimTimeline: View {
     let canEdit: Bool
     let minimumLength: Double
     let trackHeight: CGFloat
+    var showsRuler = false
     let seek: (Double) -> Void
     let commit: (AnalysisRange) -> Void
     @State private var drag: TrimDrag?
-    private let handleWidth: CGFloat = 19
+    private var handleWidth: CGFloat { showsRuler ? 23 : 19 }
 
     private let startLabel = "起点"
     private let endLabel = "终点"
@@ -6685,6 +6716,7 @@ private struct TrimTimeline: View {
     var body: some View {
         let bounds = drag?.displayed ?? range
         VStack(spacing: 4) {
+            if showsRuler { ruler }
             GeometryReader { geometry in
                 let available = max(1, geometry.size.width - 2 * handleWidth)
                 let length = max(0.001, visible.duration)
@@ -6733,14 +6765,39 @@ private struct TrimTimeline: View {
             }
             .frame(height: trackHeight)
             HStack {
-                Text("\(startLabel) \(formatTime(pendingStart ?? bounds.start))")
+                Text("\(startLabel) \(formatTime(pendingStart ?? bounds.start, precise: showsRuler))")
                 Spacer()
-                Text("\(endLabel) \(formatTime(pendingStart == nil ? bounds.end : position))")
+                Text("\(endLabel) \(formatTime(pendingStart == nil ? bounds.end : position, precise: showsRuler))")
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
             .accessibilityHidden(true)
         }
+    }
+
+    private var ruler: some View {
+        GeometryReader { geometry in
+            let usable = max(1, geometry.size.width - 2 * handleWidth)
+            let span = max(0.001, visible.duration)
+            let intervals = [0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1_800, 3_600, 7_200, 10_800]
+            let minimumStep = span * Double(86 / usable)
+            let step = intervals.first { $0 >= minimumStep } ?? max(10_800, minimumStep)
+            let first = ceil(visible.start / step) * step
+            let ticks = Array(stride(from: first, through: visible.end, by: step))
+            ForEach(ticks, id: \.self) { time in
+                let x = handleWidth + usable * (time - visible.start) / span
+                let label = formatTime(time)
+                VStack(spacing: 1) {
+                    Text(step < 1 ? label : String(label.dropLast(2))).font(.caption2.monospacedDigit())
+                    Rectangle().frame(width: 1, height: 4)
+                }
+                .position(x: x, y: 8)
+            }
+        }
+        .frame(height: 17)
+        .foregroundStyle(steel)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private func band(_ start: CGFloat, _ end: CGFloat, fill: Color) -> some View {
@@ -6788,7 +6845,7 @@ private struct TrimTimeline: View {
             .help("拖动调整" + title)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(title)
-            .accessibilityValue(formatTime(edge == .start ? bounds.start : bounds.end))
+            .accessibilityValue(formatTime(edge == .start ? bounds.start : bounds.end, precise: showsRuler))
             .accessibilityAdjustableAction { direction in
                 guard canEdit else { return }
                 let delta = direction == .increment ? 0.2 : -0.2
