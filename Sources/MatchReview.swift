@@ -75,7 +75,7 @@ enum MatchVideoReview {
             await progress("交叉核对原片比分", stage2End)
             do {
                 let reads = try await SourceScoreReader.scan(plan.source, board: board, rallies: plan.rallies,
-                                                             duration: plan.duration, only: Set(eligible.map(\.id))) {
+                                                             duration: plan.duration, ranges: plan.ranges, only: Set(eligible.map(\.id))) {
                     await progress("交叉核对原片比分", stage2End + (1 - stage2End) * $0)
                 }
                 for (id, winner) in reads { reviews[id]?.sourceWinner = winner }

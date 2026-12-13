@@ -421,7 +421,9 @@ private struct StudioView: View {
         }
     }
 
-    var body: some View {
+    var body: some View { calibratedWorkspace }
+
+    private var workflowDialogs: some View {
         studyWorkspace
         .overlay {
             if dropTargeted {
@@ -455,21 +457,27 @@ private struct StudioView: View {
         } message: {
             Text("会保留手动调整的片段，也会跳过你已经删掉的误识别片段。")
         }
-        .confirmationDialog("预扫原片全长？", isPresented: $confirmFullHighlightIndex, titleVisibility: .visible) {
-            Button("开始预扫全片") { model.prepareFullHighlightIndex() }
+        .confirmationDialog(model.analysisRanges.isEmpty ? "预扫原片全长？" : "预扫已选片段？",
+                            isPresented: $confirmFullHighlightIndex, titleVisibility: .visible) {
+            Button("开始预扫") { model.prepareHighlightIndex() }
             Button("取消", role: .cancel) {}
         } message: {
             Text(model.analysisRanges.isEmpty
-                 ? "将扫描 \(formatTime(model.duration)) 的原片，供以后复用。"
-                 : "当前选段 \(formatTime(model.analysisDuration))。这项操作将扫描原片全长 \(formatTime(model.duration))，供以后复用。")
+                 ? "预扫整段录像，画面扫描可重复使用。"
+                 : "将预扫已选的 \(model.analysisRanges.count) 段，画面扫描可重复使用。")
         }
+    }
+
+    private var calibratedWorkspace: some View {
+        workflowDialogs
         .onChange(of: model.calibrationRequest) { _, request in
             if request != nil { showingCalibration = true }
         }
         .sheet(isPresented: $showingCalibration) {
-            if let source = model.source {
-                TableCalibrationSheet(source: source, duration: model.duration, position: model.position,
-                                      previous: model.scoringTable, turns: model.scoreboard.turns, action: model.calibrationAction,
+            if let source = model.source, let clock = VideoRangeClock(model.calibrationFrameRanges) {
+                TableCalibrationSheet(source: source, clock: clock, position: model.position,
+                                      previous: model.scoringTable, turns: model.scoreboard.turns,
+                                      action: model.calibrationAction, scopeLabel: model.frameSelectionLabel,
                                       start: model.completeCalibration)
             }
         }
@@ -628,7 +636,7 @@ private struct StudioView: View {
                 Button("发接发对比…") { openServeStudy() }
                     .disabled(model.rallies.isEmpty)
                 if model.showingEditor && model.clipMode == .highlights {
-                    Button("预扫原片全长…") { confirmFullHighlightIndex = true }
+                    Button(model.analysisRanges.isEmpty ? "预扫原片全长…" : "预扫已选片段…") { confirmFullHighlightIndex = true }
                         .disabled(model.rangeStart != nil)
                 }
                 if model.page != .importVideo {
@@ -1118,7 +1126,7 @@ private struct StudioView: View {
         model.page == .selectRanges || (model.showingEditor && model.editorPane == .scope)
     }
 
-    @ViewBuilder private func workspaceTimeline(availableHeight: CGFloat, foldedClock: FoldedRallyClock?) -> some View {
+    @ViewBuilder private func workspaceTimeline(availableHeight: CGFloat, foldedClock: VideoRangeClock?) -> some View {
         if usesTrimTimeline {
             resizableTrack($trimTrackHeight, initial: 33, minimum: 24, availableHeight: availableHeight) { height in
                 RangeTrimTimeline(model: model, trackHeight: height, viewport: $trimViewport,
@@ -3128,15 +3136,15 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation.hasPrefix(MatchVideoReview.title) || operation.hasPrefix("导出") || operation == StudioModel.timelineEventOperation || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == StudioModel.highlightSearchOperation || operation == StudioModel.fullHighlightIndexOperation
+        operation.hasPrefix(MatchVideoReview.title) || operation.hasPrefix("导出") || operation == StudioModel.timelineEventOperation || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == StudioModel.highlightSearchOperation || operation == StudioModel.highlightIndexOperation
     }
 
     private func highlightScanScope(for operation: String) -> String? {
         switch operation {
         case StudioModel.highlightSearchOperation:
             return model.analysisRanges.isEmpty ? "全片 · \(formatTime(model.duration))" : "已选片段 · \(formatTime(model.analysisDuration))"
-        case StudioModel.fullHighlightIndexOperation:
-            return formatTime(model.duration)
+        case StudioModel.highlightIndexOperation:
+            return model.frameSelectionLabel + " · " + formatTime(model.analysisDuration)
         default:
             return nil
         }
@@ -5924,7 +5932,7 @@ private struct RallyEditTimeline: View {
     @ObservedObject var model: StudioModel
     let trackHeight: CGFloat
     @Binding var selectedRange: AnalysisRange?
-    let foldedClock: FoldedRallyClock?
+    let foldedClock: VideoRangeClock?
     let requestMerge: () -> Void
     let revealAddedRally: () -> Void
     @State private var pinchStart: Double?
@@ -6044,7 +6052,7 @@ private struct RallyEditTimeline: View {
         return nil
     }
 
-    private var draftClock: FoldedRallyClock? {
+    private var draftClock: VideoRangeClock? {
         guard foldedClock != nil, let trim = activeTrim else { return nil }
         return model.foldedRallyClock(replacing: trim.id, with: trim.proposed)
     }
@@ -7981,8 +7989,9 @@ private struct ScoreboardPane: View {
 private struct TableCalibrationSheet: View {
     let source: URL
     let turns: Int
-    let duration: Double
+    let clock: VideoRangeClock
     let action: CalibrationAction
+    let scopeLabel: String
     let start: (TableCorners) -> Void
     @State private var position: Double
     @State private var corners: [CGPoint]
@@ -7990,16 +7999,22 @@ private struct TableCalibrationSheet: View {
     @State private var frame: CGImage?
     @State private var failure = false
     @State private var refresh = 0
+    @State private var zoom = FrameZoom()
+    @State private var tool = FrameTool.mark
+    @State private var panOrigin: CGPoint?
+
+    private enum FrameTool { case mark, zoom, pan }
     @Environment(\.dismiss) private var dismiss
 
-    init(source: URL, duration: Double, position: Double, previous: TableCorners?, turns: Int,
-         action: CalibrationAction, start: @escaping (TableCorners) -> Void) {
+    init(source: URL, clock: VideoRangeClock, position: Double, previous: TableCorners?, turns: Int,
+         action: CalibrationAction, scopeLabel: String, start: @escaping (TableCorners) -> Void) {
         self.turns = turns
         self.source = source
-        self.duration = duration
+        self.clock = clock
         self.action = action
+        self.scopeLabel = scopeLabel
         self.start = start
-        _position = State(initialValue: min(position, max(0, duration - 0.05)))
+        _position = State(initialValue: clock.offset(at: position))
         _corners = State(initialValue: previous?.rotated(turns).points ?? [])
         _ends = State(initialValue: previous?.ends)
     }
@@ -8010,14 +8025,19 @@ private struct TableCalibrationSheet: View {
         let layout = table.layout
         VStack(alignment: .leading, spacing: 12) {
             Text("标记球台四角").font(.title2.weight(.semibold))
-            Text("从任意一角开始，沿球台边缘依次点击四个角。")
-                .foregroundStyle(.secondary)
+            HStack {
+                Text("沿球台边缘依次点四个角。").foregroundStyle(.secondary)
+                Spacer()
+                zoomControls
+            }
             GeometryReader { geometry in
                 if let frame {
                     let ratio = min(geometry.size.width / Double(frame.width),
                                     geometry.size.height / Double(frame.height))
-                    let width = Double(frame.width) * ratio
-                    let height = Double(frame.height) * ratio
+                    let size = CGSize(width: Double(frame.width) * ratio, height: Double(frame.height) * ratio)
+                    let width = size.width * zoom.scale
+                    let height = size.height * zoom.scale
+                    let visible = zoom.viewport
                     ZStack(alignment: .topLeading) {
                         Image(decorative: frame, scale: 1).resizable()
                         Path { path in
@@ -8049,12 +8069,26 @@ private struct TableCalibrationSheet: View {
                         }
                     }
                     .frame(width: width, height: height)
+                    .offset(x: -visible.minX * width, y: -visible.minY * height)
+                    .frame(width: size.width, height: size.height, alignment: .topLeading)
+                    .clipped()
                     .contentShape(Rectangle())
                     .onTapGesture(coordinateSpace: .local) { point in
-                        guard corners.count < 4 else { return }
-                        corners.append(CGPoint(x: min(1, max(0, point.x / width)),
-                                               y: min(1, max(0, point.y / height))))
+                        let original = zoom.sourcePoint(point, in: size)
+                        if tool == .zoom {
+                            zoom.setScale(max(2.5, zoom.scale * 1.5), around: original)
+                            tool = .mark
+                        } else if tool == .mark && corners.count < 4 {
+                            corners.append(original)
+                        }
                     }
+                    .simultaneousGesture(DragGesture(minimumDistance: 3).onChanged { drag in
+                        guard tool == .pan, zoom.scale > 1 else { return }
+                        if panOrigin == nil { panOrigin = zoom.center }
+                        guard let origin = panOrigin else { return }
+                        zoom.moveCenter(to: CGPoint(x: origin.x - drag.translation.width / width,
+                                                    y: origin.y - drag.translation.height / height))
+                    }.onEnded { _ in panOrigin = nil })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if failure {
                     Text("这帧无法读取，试试移动到其他时间。")
@@ -8063,11 +8097,11 @@ private struct TableCalibrationSheet: View {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .frame(height: 350)
+            .frame(height: 430)
             .background(canvas, in: RoundedRectangle(cornerRadius: 8))
             HStack {
-                Text(formatTime(position)).monospacedDigit()
-                Slider(value: $position, in: 0...max(0.001, duration - 0.05), onEditingChanged: {
+                Text(scopeLabel + "  " + formatTime(position)).monospacedDigit().font(.callout)
+                Slider(value: $position, in: 0...max(0.001, clock.duration), onEditingChanged: {
                     if !$0 { refresh += 1 }
                 })
                 .accessibilityLabel("选择能看清球台的画面")
@@ -8107,16 +8141,42 @@ private struct TableCalibrationSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 700)
+        .frame(width: 850)
         .task(id: refresh) {
             do {
                 failure = false
-                let image = try await PointDetector.calibrationFrame(source, at: position, turns: turns)
+                let image = try await PointDetector.calibrationFrame(source, at: clock.frameTime(at: position), turns: turns)
                 if !Task.isCancelled { frame = image }
             } catch {
                 if !Task.isCancelled { frame = nil; failure = true }
             }
         }
+    }
+
+    private var zoomControls: some View {
+        HStack(spacing: 6) {
+            Button {
+                tool = tool == .zoom ? .mark : .zoom
+            } label: {
+                Label(tool == .zoom ? "点画面放大" : "点一下放大", systemImage: "plus.magnifyingglass")
+                    .foregroundStyle(tool == .zoom ? amberInk : accent)
+            }
+            .help("先点球台角附近放大，再标记角点")
+            Slider(value: Binding(get: { zoom.scale }, set: { scale in
+                zoom.setScale(scale)
+                if scale == 1 && tool == .pan { tool = .mark }
+            }), in: 1...6)
+            .frame(width: 91)
+            .accessibilityLabel("球台画面放大倍数")
+            if zoom.scale > 1 {
+                Button(tool == .pan ? "继续标角" : "拖动画面") {
+                    tool = tool == .pan ? .mark : .pan
+                }
+                Button("全图") { zoom = FrameZoom(); tool = .mark }
+            }
+        }
+        .controlSize(.small)
+        .disabled(frame == nil)
     }
 
     private var startTitle: String {
@@ -8127,7 +8187,7 @@ private struct TableCalibrationSheet: View {
         case .scorePoints: "开始判分"
         case .reviewRallies: "生成复盘建议"
         case .reviewCoverage: "开始补查本局"
-        case .indexFullHighlights: "预扫原片全长"
+        case .indexFullHighlights: "开始预扫"
         case .matchReview: "开始\(MatchVideoReview.title)"
         case .timelineEvents: "标记关键事件"
         }

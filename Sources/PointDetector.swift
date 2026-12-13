@@ -411,7 +411,9 @@ enum PointDetector {
 
     static func calibrationFrame(_ url: URL, at seconds: Double, turns: Int = 0) async throws -> CGImage {
         let generator = try await SourceScoreReader.generator(url, turns: turns)
-        generator.maximumSize = CGSize(width: 1400, height: 1400)
+        generator.maximumSize = CGSize(width: 2048, height: 2048)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
         return try await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 60_000)).image
     }
 
@@ -422,6 +424,7 @@ enum PointDetector {
         table: TableCorners,
         serving: Bool = false,
         turns: Int = 0,
+        ranges: [AnalysisRange] = [],
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [UUID: MatchSide] {
         guard let layout = table.rotated(turns).layout, !rallies.isEmpty else { return [:] }
@@ -438,8 +441,14 @@ enum PointDetector {
             try Task.checkCancellation()
             let hasEndEstimate = rally.visualVerified || rally.motionEnd != nil || rally.lastImpact != nil
             let scoringTime = hasEndEstimate ? rally.pointTime : rally.endWithoutReaction
-            let start = serving ? max(0, rally.start - 0.45) : max(rally.start, scoringTime - 3.2)
-            let end = serving ? min(rally.end, rally.start + 2.3) : min(duration, scoringTime + 0.52)
+            let scope = ranges.isEmpty ? AnalysisRange(start: 0, end: duration) :
+                ranges.first { $0.start <= rally.pointTime && rally.pointTime < $0.end }
+            guard let scope else {
+                await progress(Double(index + 1) / Double(rallies.count))
+                continue
+            }
+            let start = max(scope.start, serving ? rally.start - 0.45 : max(rally.start, scoringTime - 3.2))
+            let end = min(scope.end, serving ? min(rally.end, rally.start + 2.3) : scoringTime + 0.52)
             if end - start >= 0.38 {
                 let traces = try readTrajectories(asset, track: video, start: start, end: end,
                                                   search: layout.searchBounds, transform: transform)
@@ -448,8 +457,9 @@ enum PointDetector {
                     possible = Set(traces.flatMap { rallySignals(in: $0, table: layout) }
                         .filter { $0.kind == .serve }.compactMap(\.fromSide))
                     if let bounds = layout.poseBounds {
-                        let scope = AnalysisRange(start: max(0, rally.start - 0.15), end: min(rally.end, rally.start + 1.55))
-                        let poses = try await ServeActivityDetector.readPoses(asset, track: video, scope: scope, bounds: bounds, display:display) { _ in }
+                        let poseScope = AnalysisRange(start: max(scope.start, rally.start - 0.15),
+                                                      end: min(scope.end, rally.end, rally.start + 1.55))
+                        let poses = try await ServeActivityDetector.readPoses(asset, track: video, scope: poseScope, bounds: bounds, display:display) { _ in }
                         if let side = ServeActivityDetector.tossSide(in: poses, bounds: bounds) { possible.insert(side) }
                     }
                 } else {
@@ -529,9 +539,9 @@ enum PointDetector {
                                      inspectedDuration: inspected, reusedBlocks: blocks.reused)
     }
 
-    static func prepareFullHighlightIndex(_ url: URL, table: TableCorners, turns: Int, cache: URL,
+    static func prepareHighlightIndex(_ url: URL, ranges: [AnalysisRange], table: TableCorners, turns: Int, cache: URL,
                                           progress: @escaping @Sendable (Double) async -> Void) async throws -> HighlightScanCount {
-        try await highlightMotion(url, ranges: [], table: table, turns: turns, cache: cache,
+        try await highlightMotion(url, ranges: ranges, table: table, turns: turns, cache: cache,
                                   collectWindows: false, progress: progress).1
     }
 

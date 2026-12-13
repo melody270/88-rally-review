@@ -256,7 +256,7 @@ struct PointReasonProposal: Identifiable {
 final class StudioModel: ObservableObject {
     static let timelineEventOperation = "扫描关键事件"
     static let highlightSearchOperation = "正在找精彩球"
-    static let fullHighlightIndexOperation = "预扫原片全长"
+    static let highlightIndexOperation = "预扫画面"
 
     private struct TimelineEventScan: Codable, Sendable {
         // Missing in older projects. Keep their timeline inspectable until the next analysis.
@@ -283,7 +283,10 @@ final class StudioModel: ObservableObject {
     private var inactiveRallies: [Rally] = []
     @Published private(set) var clipMode: ClipMode = .highlights
     @Published var editorPane: EditorPane = .rallies
-    @Published private(set) var analysisRanges: [AnalysisRange] = []
+    @Published private(set) var analysisRanges: [AnalysisRange] = [] {
+        didSet { selectedRangeClock = VideoRangeClock(analysisRanges) }
+    }
+    private var selectedRangeClock: VideoRangeClock?
     @Published private(set) var rangeStart: Double?
     @Published private(set) var focusedRangeStart: Double?
     @Published private(set) var scoreboard = Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true)
@@ -703,19 +706,33 @@ final class StudioModel: ObservableObject {
     }
     var navigationDuration: Double { usesSelectionClock ? analysisDuration : duration }
 
+    var frameSelectionClock: VideoRangeClock? {
+        selectedRangeClock ?? VideoRangeClock([AnalysisRange(start: 0, end: duration)])
+    }
+
+    var frameSelectionLabel: String {
+        analysisRanges.isEmpty ? "原片" : "已选 \(analysisRanges.count) 段"
+    }
+
+    var calibrationFrameRanges: [AnalysisRange] {
+        if calibrationAction == .reviewCoverage, let game = selectedGames.first(where: { $0.id == coverageGame }) {
+            return selectedSpans(for: game)
+        }
+        if calibrationAction == .scorePoints, let game = selectedGames.first(where: { $0.id == scoringGame }) {
+            return selectedSpans(for: game)
+        }
+        if calibrationAction == .reviewRallies { return selectedSpans(for: reviewGame) }
+        return analysisRanges.isEmpty ? [AnalysisRange(start: 0, end: duration)] : analysisRanges
+    }
+
     func navigationOffset(at sourceTime: Double) -> Double {
         guard usesSelectionClock else { return sourceTime }
-        return analysisRanges.reduce(0) { $0 + min($1.duration,max(0,sourceTime-$1.start)) }
+        return selectedRangeClock?.offset(at: sourceTime) ?? sourceTime
     }
 
     func sourceTime(atOffset offset: Double, preferPreviousEnd: Bool = false) -> Double {
-        guard usesSelectionClock, let last = analysisRanges.last else { return offset }
-        var remaining = max(0,offset)
-        for range in analysisRanges {
-            if remaining < range.duration || (preferPreviousEnd && remaining == range.duration) { return range.start + remaining }
-            remaining -= range.duration
-        }
-        return last.end
+        guard usesSelectionClock else { return offset }
+        return selectedRangeClock?.sourceTime(at: offset, preferPreviousEnd: preferPreviousEnd) ?? offset
     }
 
     func isFoldableRally(_ rally: Rally) -> Bool {
@@ -724,11 +741,11 @@ final class StudioModel: ObservableObject {
 
     var canFoldRallyTimeline: Bool { rallies.contains(where: isFoldableRally) }
 
-    var foldedRallyClock: FoldedRallyClock? { foldedRallyClock(replacing: nil, with: nil) }
+    var foldedRallyClock: VideoRangeClock? { foldedRallyClock(replacing: nil, with: nil) }
 
-    func foldedRallyClock(replacing id: UUID?, with draft: AnalysisRange?) -> FoldedRallyClock? {
+    func foldedRallyClock(replacing id: UUID?, with draft: AnalysisRange?) -> VideoRangeClock? {
         guard foldsRallyTimeline, showingEditor, editorPane == .rallies else { return nil }
-        return FoldedRallyClock(rallies.filter(isFoldableRally).map { rally in
+        return VideoRangeClock(rallies.filter(isFoldableRally).map { rally in
             if rally.id == id, let draft { return draft }
             return AnalysisRange(start: rally.start, end: rally.end)
         })
@@ -963,13 +980,13 @@ final class StudioModel: ObservableObject {
 
     func readSourceScore() {
         guard let source, scoreboard.sourceRegion != nil, operation == nil, !rallies.isEmpty else { return }
-        let board = scoreboard, clips = rallies, length = duration
+        let board = scoreboard, clips = rallies, length = duration, ranges = analysisRanges
         pausePlayback()
         operation = "读取原片比分"
         progress = 0
         job = Task.detached(priority:.userInitiated) { [weak self] in
             do {
-                let readings = try await SourceScoreReader.scan(source,board:board,rallies:clips,duration:length) { [weak self] in await self?.setProgress($0) }
+                let readings = try await SourceScoreReader.scan(source, board: board, rallies: clips, duration: length, ranges: ranges) { [weak self] in await self?.setProgress($0) }
                 try Task.checkCancellation()
                 await self?.finishSourceScore(readings,clips:clips)
             } catch { await self?.endOperation(error) }
@@ -1152,8 +1169,13 @@ final class StudioModel: ObservableObject {
         }
     }
 
+    private func containsSourceRange(_ range: AnalysisRange) -> Bool {
+        range.start >= 0 && range.end <= duration && range.end > range.start &&
+            (analysisRanges.isEmpty || analysisRanges.contains { $0.start <= range.start && range.end <= $0.end })
+    }
+
     private func includesRally(_ rally: Rally) -> Bool {
-        analysisRanges.isEmpty || analysisRanges.contains { $0.start <= rally.start && rally.end <= $0.end }
+        containsSourceRange(AnalysisRange(start: rally.start, end: rally.end))
     }
 
     private func scopeRalliesAndScores() {
@@ -2347,9 +2369,9 @@ final class StudioModel: ObservableObject {
         status = "这段原片没有可沿用的同方向球台标记。"
     }
 
-    func prepareFullHighlightIndex() {
+    func prepareHighlightIndex() {
         guard showingEditor, source != nil, operation == nil, rangeStart == nil else { return }
-        if let scoringTable { prepareFullHighlightIndex(table: scoringTable) }
+        if let scoringTable { prepareHighlightIndex(table: scoringTable) }
         else {
             pausePlayback()
             calibrationAction = .indexFullHighlights
@@ -2357,17 +2379,18 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private func prepareFullHighlightIndex(table: TableCorners) {
+    private func prepareHighlightIndex(table: TableCorners) {
         guard let source, operation == nil else { return }
         pausePlayback()
         let turns = scoreboard.turns
         let cache = highlightCache
-        operation = Self.fullHighlightIndexOperation
+        let ranges = analysisRanges
+        operation = Self.highlightIndexOperation
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let count = try await PointDetector.prepareFullHighlightIndex(source, table: table, turns: turns, cache: cache) {
+                let count = try await PointDetector.prepareHighlightIndex(source, ranges: ranges, table: table, turns: turns, cache: cache) {
                     [weak self] fraction in await self?.setProgress(fraction)
                 }
                 try Task.checkCancellation()
@@ -2377,7 +2400,7 @@ final class StudioModel: ObservableObject {
     }
 
     private func finishHighlightIndex(_ count: PointDetector.HighlightScanCount) {
-        status = count.indexed == 0 ? "整段录像已有画面扫描。" : "整段画面已预扫，可在这段原片的其他比赛中复用。"
+        status = count.indexed == 0 ? "当前范围已有画面扫描。" : "当前范围已预扫，可复用画面结果。"
         endOperation()
     }
 
@@ -2419,7 +2442,7 @@ final class StudioModel: ObservableObject {
 
     private func runAnalysis(ranges: [AnalysisRange], visualRanges: [AnalysisRange], table: TableCorners?,
                              checkingOpenings: Bool = false, reviewAfterCut: TableCorners? = nil) {
-        guard let source else { return }
+        guard let source, !ranges.isEmpty, table == nil || !visualRanges.isEmpty else { return }
         pausePlayback()
         let length = duration
         let setting = sensitivity
@@ -2485,7 +2508,7 @@ final class StudioModel: ObservableObject {
                             if let cachedScan, cachedScan.table == table { scan?.decisions = cachedScan.decisions }
                         }
                     }
-                    let servers = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, serving: true, turns: turns) {
+                    let servers = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, serving: true, turns: turns, ranges: selectedRanges) {
                         [weak self] fraction in await self?.setProgress(0.81 + fraction * (useRules ? 0.10 : 0.19))
                     }
                     for i in candidates.indices { candidates[i].observedServeSide = servers[candidates[i].id] }
@@ -2917,10 +2940,21 @@ final class StudioModel: ObservableObject {
     }
 
     func playPreview(from start: Double, to end: Double, continueRanges: Bool = false, rate: Float? = nil) {
-        guard playbackReady else { return }
+        guard playbackReady, start < end else { return }
+        let inPoint: Double
+        let outPoint: CMTime
+        if usesSelectionClock {
+            guard let scope = analysisRanges.first(where: { $0.start < end && start < $0.end }) else { return }
+            inPoint = max(start, scope.start)
+            let upper = time(min(end, scope.end))
+            outPoint = end >= scope.end ? upper - CMTime(value: 1, timescale: upper.timescale) : upper
+        } else {
+            inPoint = start
+            outPoint = time(end)
+        }
         pausePlayback()
         continuingThroughRanges = continueRanges
-        beginPreview(from: start, to: time(end), rate: rate)
+        beginPreview(from: inPoint, to: outPoint, rate: rate)
     }
 
     private func beginPreview(from start: Double, to end: CMTime, rate: Float? = nil) {
@@ -3310,7 +3344,7 @@ final class StudioModel: ObservableObject {
             if let game = selectedGames.first(where: { $0.id == coverageGame }) { scanCoverage(table: table, game: game) }
         case .indexFullHighlights:
             scoringTable = table
-            prepareFullHighlightIndex(table: table)
+            prepareHighlightIndex(table: table)
         case .matchReview:
             scoringTable = table
             runMatchReview(table: table)
@@ -3600,6 +3634,7 @@ final class StudioModel: ObservableObject {
         let clips = rallies
         let length = duration
         let scoresToRead = Set(candidates.filter { board.award(for: $0)?.automatic != false }.map(\.id))
+        let ranges = analysisRanges
         let readScores = board.sourceRegion != nil && !scoresToRead.isEmpty
         scoringTable = table
         pausePlayback()
@@ -3613,7 +3648,7 @@ final class StudioModel: ObservableObject {
                     [weak self] fraction in await self?.setProgress(fraction * (readScores ? 0.80 : 1))
                 }
                 if readScores {
-                    let recognized = try? await SourceScoreReader.scan(source, board: board, rallies: clips, duration: length, only: scoresToRead) {
+                    let recognized = try? await SourceScoreReader.scan(source, board: board, rallies: clips, duration: length, ranges: ranges, only: scoresToRead) {
                         [weak self] fraction in await self?.setProgress(0.80 + fraction * 0.20)
                     }
                     for (id, side) in recognized ?? [:] { results[id]?.sourceWinner = side }
@@ -3864,11 +3899,12 @@ final class StudioModel: ObservableObject {
         guard !clips.isEmpty else { return }
         let length = duration
         let turns = scoreboard.turns
+        let ranges = analysisRanges
         operation = "识别本局发球方"
         progress = 0
         job = Task { [weak self] in
             do {
-                let found = try await PointDetector.scan(source, duration: length, rallies: clips, table: table, serving: true, turns: turns) {
+                let found = try await PointDetector.scan(source, duration: length, rallies: clips, table: table, serving: true, turns: turns, ranges: ranges) {
                     [weak self] fraction in await self?.setProgress(fraction)
                 }
                 try Task.checkCancellation()
@@ -3904,12 +3940,13 @@ final class StudioModel: ObservableObject {
         let length = duration
         scoringTable = table
         let turns = scoreboard.turns
+        let ranges = analysisRanges
         operation = "追踪回合末尾的球"
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let points = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, turns: turns) {
+                let points = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, turns: turns, ranges: ranges) {
                     [weak self] fraction in await self?.setProgress(fraction)
                 }
                 try Task.checkCancellation()
@@ -4351,7 +4388,9 @@ final class StudioModel: ObservableObject {
         clip.verifiedServiceStart(currentScan?.decisions ?? [:]) != nil
     }
 
-    func canExportRally(_ clip: Rally) -> Bool { !clip.excludedAsDuplicate && !needsRallyConfirmation(clip) }
+    func canExportRally(_ clip: Rally) -> Bool {
+        includesRally(clip) && !clip.excludedAsDuplicate && !needsRallyConfirmation(clip)
+    }
 
     func exportClips(ids: Set<UUID>?) -> [Rally] {
         rallies.compactMap { clip in
@@ -4392,7 +4431,7 @@ final class StudioModel: ObservableObject {
 
     func canCropClip(_ rally: Rally) -> Bool {
         showingEditor && playbackReady && operation == nil && clipExportDraft == nil &&
-            !rally.excludedAsDuplicate && rally.end > rally.start
+            !rally.excludedAsDuplicate && includesRally(rally)
     }
 
     func cropClip(from rally: Rally) {
@@ -4429,7 +4468,7 @@ final class StudioModel: ObservableObject {
     }
 
     func saveCroppedClip(_ clip: ClipCropDraft, as format: CroppedClipFormat, reopenOnCancel: Bool = false) {
-        guard source == clip.source, operation == nil, clip.range.duration > 0,
+        guard source == clip.source, operation == nil, containsSourceRange(clip.range),
               FrameCrop.valid(clip.crop.rect) else { return }
         pausePlayback()
         let panel = NSSavePanel()
@@ -4528,7 +4567,7 @@ final class StudioModel: ObservableObject {
     }
 
     private func exportCroppedClip(_ clip: ClipCropDraft, as format: CroppedClipFormat, to destination: URL) {
-        guard let source, source == clip.source, operation == nil else { return }
+        guard let source, source == clip.source, operation == nil, containsSourceRange(clip.range) else { return }
         guard destination.standardizedFileURL.resolvingSymlinksInPath() !=
                 source.standardizedFileURL.resolvingSymlinksInPath() else {
             errorMessage = "请选择其他文件名，避免覆盖原录像。"
@@ -4576,7 +4615,8 @@ final class StudioModel: ObservableObject {
     private func export(_ selection: [Rally], to destination: URL, separate: Bool, original: Bool = false,
                         highQualityBoard: Bool = false, analysis: Bool = false, preserveOrder: Bool = false,
                         shareScoreboard: Bool? = nil) {
-        guard let source, operation == nil else { return }
+        let selection = selection.filter(includesRally)
+        guard let source, operation == nil, !selection.isEmpty else { return }
         guard destination.standardizedFileURL.resolvingSymlinksInPath() !=
                 source.standardizedFileURL.resolvingSymlinksInPath() else {
             errorMessage = "请选择其他文件名，避免覆盖原录像。"

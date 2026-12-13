@@ -8,14 +8,16 @@ struct RallyPreviewSmoke {
         let directory = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
         try checkFoldedClock()
         try checkTrimWindow()
+        try checkCalibrationZoom()
         try await checkRallyPreview(source, in: directory)
         try await checkRangeReplacement(source, in: directory)
         try await checkTimelineEndpoints(source, in: directory)
-        print("PASS: folded trim, cutoff and clip tools, bounded playback, selected-rally sequence, and timeline endpoints")
+        try await checkScopeAfterEditing(source, in: directory)
+        print("PASS: folded trim, cutoff and clip tools, bounded playback, selected-rally sequence, calibration zoom, and confirmed scope")
     }
 
     private static func checkFoldedClock() throws {
-        guard let clock = FoldedRallyClock([
+        guard let clock = VideoRangeClock([
             AnalysisRange(start: 2, end: 3), AnalysisRange(start: 3, end: 4),
             AnalysisRange(start: 6, end: 7), AnalysisRange(start: 6.25, end: 7.5)
         ]), clock.duration == 3.5, clock.seams == [2],
@@ -30,8 +32,8 @@ struct RallyPreviewSmoke {
         let first = AnalysisRange(start: 2, end: 3)
         let second = AnalysisRange(start: 3.5, end: 4.5)
         let limits = RallyTrimLimits(original: second, available: AnalysisRange(start: 3, end: 5))
-        guard let before = FoldedRallyClock([first, second]),
-              let after = FoldedRallyClock([first, limits.moving(start: true, to: 3.2)]) else {
+        guard let before = VideoRangeClock([first, second]),
+              let after = VideoRangeClock([first, limits.moving(start: true, to: 3.2)]) else {
             throw StateError("expected the folded trims to produce two visible clips")
         }
         let visible = AnalysisRange(start: 0.3, end: 1.9)
@@ -41,6 +43,51 @@ struct RallyPreviewSmoke {
               limits.moving(start: true, to: 1).start == 3,
               limits.moving(start: false, to: 7).end == 5 else {
             throw StateError("folded editing must hold the opposite edge and stop at neighboring footage")
+        }
+    }
+
+    private static func checkCalibrationZoom() throws {
+        let display = CGSize(width: 700, height: 350)
+        var zoom = FrameZoom()
+        let before = zoom.sourcePoint(CGPoint(x: 525, y: 87.5), in: display)
+        zoom.setScale(4, around: before)
+        let center = zoom.sourcePoint(CGPoint(x: 350, y: 175), in: display)
+        guard abs(center.x - 0.75) < 0.0001, abs(center.y - 0.25) < 0.0001 else {
+            throw StateError("zoomed table clicks must map back to the original frame")
+        }
+        zoom.moveCenter(to: CGPoint(x: -1, y: 3))
+        guard zoom.viewport.minX == 0, zoom.viewport.maxY == 1 else {
+            throw StateError("zoomed calibration view must stay inside the frame")
+        }
+    }
+
+    private static func checkScopeAfterEditing(_ source: URL, in directory: URL) async throws {
+        let model = StudioModel(recoveryURL: directory.appendingPathComponent("scope-recovery.rallyproject"))
+        model.importMode = .allRallies
+        model.requestImport(source)
+        try await waitForIdle(model)
+        model.trimRange(AnalysisRange(start: 1.5, end: 3), replacing: nil)
+        model.trimRange(AnalysisRange(start: 5, end: 7), replacing: nil)
+        model.openCrop()
+        model.openGameSetup()
+        model.enterEditor()
+        try await waitForPlayback("two-scope editor ready") { model.showingEditor && model.playbackReady }
+        model.requestCutCalibration()
+        guard let clock = model.frameSelectionClock,
+              model.calibrationFrameRanges == model.analysisRanges,
+              clock.duration == 3.5, clock.frameTime(at: 1.5) == 5, clock.frameTime(at: 3.5) < 7,
+              !model.canExportRally(Rally(start: 2.5, end: 5.5, score: 0, impulseCount: 0)) else {
+            throw StateError("selected frame and export scope must skip the source gap")
+        }
+        _ = try await PointDetector.calibrationFrame(source, at: clock.frameTime(at: 1.5))
+        model.playPreview(from: 2.2, to: 5.5, rate: 2)
+        try await waitForPlayback("bounded preview starts") { model.player.rate > 0 }
+        let stop = model.player.currentItem!.forwardPlaybackEndTime.seconds
+        guard 2.99 < stop, stop < 3 else {
+            throw StateError("contextual preview must stop before an unselected gap")
+        }
+        try await waitForPlayback("bounded preview finishes") {
+            model.player.rate == 0 && model.player.currentItem?.forwardPlaybackEndTime.isValid == false
         }
     }
 

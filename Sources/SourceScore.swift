@@ -74,7 +74,7 @@ enum SourceScoreReader {
         }
     }
 
-    static func scan(_ url: URL, board: Scoreboard, rallies: [Rally], duration: Double, only ids: Set<UUID>? = nil,
+    static func scan(_ url: URL, board: Scoreboard, rallies: [Rally], duration: Double, ranges: [AnalysisRange] = [], only ids: Set<UUID>? = nil,
                      progress: @escaping @Sendable (Double) async -> Void) async throws -> [UUID:MatchSide] {
         guard let region = board.sourceRegion else { return [:] }
         let readingTurns = region.readingTurns ?? board.turns
@@ -85,29 +85,32 @@ enum SourceScoreReader {
         }
         let ordered = rallies.filter { !$0.excludedAsDuplicate }.sorted { $0.start < $1.start }
         var result: [UUID:MatchSide] = [:]
-        func sample(_ times: [Double]) async throws -> Pair? {
+        func sample(_ times: [Double], within scope: AnalysisRange) async throws -> Pair? {
             var pairs: [Pair] = []
             var seen = Set<Int64>()
             for time in times {
                 try Task.checkCancellation()
                 guard let frame = try? await generator.image(at:CMTime(seconds:time,preferredTimescale:600)),
+                      frame.actualTime.seconds >= scope.start, frame.actualTime.seconds < scope.end,
                       seen.insert(CMTimeConvertScale(frame.actualTime,timescale:600,method:.default).value).inserted else { continue }
                 if let pair = try read(frame.image,rect:readingRect) { pairs.append(pair) }
             }
             return stable(pairs)
         }
         for (i,r) in ordered.enumerated() {
-            if ids?.contains(r.id) != false, !board.isNonPoint(r),
+            let scope = ranges.isEmpty ? AnalysisRange(start: 0, end: duration) :
+                ranges.first { $0.start <= r.pointTime && r.pointTime < $0.end }
+            if let scope, ids?.contains(r.id) != false, !board.isNonPoint(r),
                board.award(for:r)?.automatic != false || board.award(for:r)?.fromSourceScore == true {
-                let start = max(0,r.start)
-                let last = min(duration-0.05, i+1 < ordered.count ? ordered[i+1].start-0.08 : duration-0.05,
+                let start = max(scope.start, r.start)
+                let last = min(scope.end - 0.05, i+1 < ordered.count ? ordered[i+1].start-0.08 : duration-0.05,
                                board.games.first(where: { $0.start > r.pointTime }) .map { $0.start-0.08 } ?? duration,
                                max(r.end,r.pointTime)+2.4)
                 let preEnd = min(start+0.5,r.pointTime-0.10)
                 let postStart = max(r.pointTime+0.12,start)
                 if preEnd-start >= 0.14, last-postStart >= 0.2 {
-                    let before = try await sample([start,(start+preEnd)/2,preEnd])
-                    let after = try await sample([max(postStart,last-0.65),max(postStart,last-0.28),last])
+                    let before = try await sample([start,(start+preEnd)/2,preEnd], within: scope)
+                    let after = try await sample([max(postStart,last-0.65),max(postStart,last-0.28),last], within: scope)
                     var first = region.first
                     if region.followsEnds == true, board.kind == .team || board.format.pointTarget != nil {
                         let boardStartSwapped = board.firstGameLeftPlayer == .right
@@ -154,7 +157,8 @@ struct SourceScorePicker: View {
     }
 
     var body: some View {
-        VStack(alignment:.leading,spacing:12) {
+        let clock = model.frameSelectionClock
+        return VStack(alignment:.leading,spacing:12) {
             Text("框选原片比分").font(.title2.bold())
             Text("只圈住双方的本局分数。数字太小时，可先放大画面。").foregroundStyle(.secondary)
             GeometryReader { proxy in
@@ -187,8 +191,13 @@ struct SourceScorePicker: View {
                 }
             }
             .controlSize(.small)
-            Slider(value:$time,in:0...max(0.01,model.duration-0.05))
-                .accessibilityLabel("选择显示比分的画面")
+            if let clock {
+                HStack {
+                    Text(model.frameSelectionLabel).font(.caption)
+                    Slider(value: $time, in: 0...max(0.001, clock.duration))
+                        .accessibilityLabel("选择显示比分的画面")
+                }
+            }
             Picker(followsEnds ? "第一局开局左侧或上方数字属于" : "左侧或上方数字属于",selection:$first) {
                 Text(model.scoreboard.leftName).tag(MatchSide.left)
                 Text(model.scoreboard.rightName).tag(MatchSide.right)
@@ -198,11 +207,11 @@ struct SourceScorePicker: View {
                 model.configureSourceScore(SourceScoreRegion(rect:rect,followsEnds:followsEnds,readingTurns:model.scoreboard.turns,first:first));dismiss()
             }.buttonStyle(.borderedProminent).disabled(frame == nil || rect.width<0.01 || rect.height<0.01) }
         }.padding(20).frame(width:690,height:490)
-        .onAppear { time=model.position;rect=model.scoreboard.sourceRegion?.rect ?? .zero;first=model.scoreboard.sourceRegion?.first ?? .left;followsEnds=model.scoreboard.sourceRegion?.followsEnds ?? false }
+        .onAppear { time=clock?.offset(at: model.position) ?? 0;rect=model.scoreboard.sourceRegion?.rect ?? .zero;first=model.scoreboard.sourceRegion?.first ?? .left;followsEnds=model.scoreboard.sourceRegion?.followsEnds ?? false }
         .task(id:time) {
-            guard let url=model.source else {return}
+            guard let url = model.source, let clock else { return }
             do {
-                let result=try await SourceScoreReader.preview(url,turns:model.scoreboard.turns,at:min(time,max(0,model.duration-0.05)))
+                let result = try await PointDetector.calibrationFrame(url, at: clock.frameTime(at: time), turns: model.scoreboard.turns)
                 try Task.checkCancellation();frame=result;error=""
             } catch { if !Task.isCancelled {frame=nil;self.error="这一帧无法显示，请拖动时间轴。"} }
         }

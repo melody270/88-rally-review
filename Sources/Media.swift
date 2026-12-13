@@ -213,7 +213,7 @@ struct RallyTrimLimits {
     }
 }
 
-struct FoldedRallyClock {
+struct VideoRangeClock {
     private struct Span {
         let source: AnalysisRange
         let start: Double
@@ -250,6 +250,13 @@ struct FoldedRallyClock {
         return AnalysisRange(start: visible.start + shift, end: visible.end + shift)
     }
 
+    func frameTime(at offset: Double) -> Double {
+        let time = sourceTime(at: offset)
+        let index = min(spans.endIndex - 1, spans.firstIndex(atOrAfter: time, by: \.source.end))
+        let span = spans[index].source
+        return min(time, max(span.start, span.end - 0.05))
+    }
+
     func sourceTime(at offset: Double, preferPreviousEnd: Bool = false) -> Double {
         let offset = min(duration, max(0, offset))
         var index = spans.firstIndex(atOrAfter: offset, by: \.end)
@@ -258,6 +265,32 @@ struct FoldedRallyClock {
         }
         let span = spans[min(index, spans.endIndex - 1)]
         return min(span.source.end, span.source.start + offset - span.start)
+    }
+}
+
+struct FrameZoom {
+    private(set) var scale = 1.0
+    private(set) var center = CGPoint(x: 0.5, y: 0.5)
+
+    var viewport: CGRect {
+        let side = 1 / scale
+        return CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
+    }
+
+    func sourcePoint(_ point: CGPoint, in display: CGSize) -> CGPoint {
+        let visible = viewport
+        return CGPoint(x: min(1, max(0, visible.minX + point.x / max(1, display.width) / scale)),
+                       y: min(1, max(0, visible.minY + point.y / max(1, display.height) / scale)))
+    }
+
+    mutating func setScale(_ requested: Double, around point: CGPoint? = nil) {
+        scale = min(6, max(1, requested))
+        moveCenter(to: point ?? center)
+    }
+
+    mutating func moveCenter(to point: CGPoint) {
+        let inset = 0.5 / scale
+        center = CGPoint(x: min(1 - inset, max(inset, point.x)), y: min(1 - inset, max(inset, point.y)))
     }
 }
 
