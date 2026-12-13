@@ -152,6 +152,7 @@ private struct StudioView: View {
     @State private var showingBoardSettings = false
     @State private var previousTool: EditorPane = .rallies
     @State private var timelineSelection: AnalysisRange?
+    @State private var trimViewport = TrimViewport()
     @State private var showingClipSettings = false
     @AppStorage("showRallyTechniqueColumn") private var showRallyTechniqueColumn = false
     @AppStorage("workspaceSidebarWidth") private var sidebarWidth = 0.0
@@ -289,6 +290,10 @@ private struct StudioView: View {
         .onChange(of: model.source) { _, _ in
             showingSequence = false
             showsSourceClock = false
+            trimViewport = TrimViewport()
+        }
+        .onChange(of: usesTrimTimeline) { _, visible in
+            if !visible { trimViewport = TrimViewport() }
         }
         .onChange(of: model.page) { _, _ in showsSourceClock = false }
         .onChange(of: model.selectedID) { _, id in
@@ -323,6 +328,7 @@ private struct StudioView: View {
             }, close: { showingMatchReview = false })
         }
         .onChange(of: model.currentProjectHistoryID) {
+            trimViewport = TrimViewport()
             timelineSelection = nil
             resetCoverageReview()
         }
@@ -461,17 +467,27 @@ private struct StudioView: View {
               framingRally == nil, model.clipExportDraft == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
               projectRename == nil, montageRequest == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
               model.pendingScoreExport == nil, model.operation == nil else { return false }
+        if let command = TrimShortcut(key, modifiers: modifiers) {
+            guard usesTrimTimeline, model.playbackReady else { return false }
+            applyTrimShortcut(command)
+            return true
+        }
         switch key {
         case 123, 124:
             guard model.playbackReady, model.page != .importVideo else { return false }
             let interval = modifiers.contains(.shift) ? 1 : model.frameStep
+            if usesTrimTimeline { trimViewport.followsPlayhead = true }
             model.movePlayhead(by: key == 123 ? -interval : interval)
         case 49:
             guard model.playbackReady, model.page != .importVideo else { return false }
             model.togglePlayback()
         case 34, 31:
-            guard model.page == .selectRanges, model.playbackReady else { return false }
-            setSelectionBoundary(start: key == 34)
+            guard usesTrimTimeline, model.playbackReady else { return false }
+            if model.page == .selectRanges {
+                setSelectionBoundary(start: key == 34)
+            } else {
+                model.setAnalysisRangeBoundaryAtPlayhead(start: key == 34)
+            }
         case 51, 117:
             if timelineSelection != nil {
                 timelineSelection = nil
@@ -483,6 +499,28 @@ private struct StudioView: View {
         default: return false
         }
         return true
+    }
+
+    private func applyTrimShortcut(_ shortcut: TrimShortcut) {
+        guard model.playbackReady, model.operation == nil else { return }
+        let visible = trimViewport.visible(duration: model.duration)
+        switch shortcut {
+        case .pan(let direction):
+            if trimViewport.pan(by: direction * visible.duration / 2, duration: model.duration), model.isPlaying {
+                model.pausePlayback()
+            }
+        case .zoom(let factor):
+            let anchor = trimViewport.anchor(at: model.position, duration: model.duration)
+            trimViewport.show(span: visible.duration * factor, anchor: anchor, duration: model.duration)
+        case .locate(let start):
+            let focused = model.focusedAnalysisRange
+            let time = start ? (model.rangeStart ?? focused?.start ?? 0) : (focused?.end ?? model.duration)
+            trimViewport.followsPlayhead = true
+            model.seek(to: time)
+            trimViewport.show(span: min(visible.duration, 12), anchor: time, duration: model.duration)
+        case .whole:
+            trimViewport = TrimViewport()
+        }
     }
 
     private func importDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -1022,7 +1060,10 @@ private struct StudioView: View {
                         Slider(value: Binding(get: { model.navigationOffset(at:model.position) }, set: { offset in
                             let seconds = model.sourceTime(atOffset:offset)
                             if model.showingEditor && model.editorPane != .scope { model.scrubTimeline(to: seconds) }
-                            else { model.seek(to: seconds) }
+                            else {
+                                if usesTrimTimeline { trimViewport.followsPlayhead = true }
+                                model.seek(to: seconds)
+                            }
                         }),
                                in: 0...max(0.001, model.navigationDuration))
                             .accessibilityLabel("播放位置")
@@ -1046,10 +1087,15 @@ private struct StudioView: View {
         .modifier(PanelStyle())
     }
 
+    private var usesTrimTimeline: Bool {
+        model.page == .selectRanges || (model.showingEditor && model.editorPane == .scope)
+    }
+
     @ViewBuilder private func workspaceTimeline(availableHeight: CGFloat) -> some View {
-        if model.page == .selectRanges || (model.showingEditor && model.editorPane == .scope) {
+        if usesTrimTimeline {
             resizableTrack($trimTrackHeight, initial: 33, minimum: 24, availableHeight: availableHeight) { height in
-                RangeTrimTimeline(model: model, trackHeight: height)
+                RangeTrimTimeline(model: model, trackHeight: height, viewport: $trimViewport,
+                                  perform: { applyTrimShortcut($0) })
             }
         } else if model.showingEditor {
             resizableTrack($editTrackHeight, initial: 84, minimum: 66, availableHeight: availableHeight) { height in
@@ -3143,7 +3189,9 @@ private struct StudioKeyboard: NSViewRepresentable {
                       !(window.firstResponder is NSText), !(window.firstResponder is NSTextField) else { return event }
                 let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
                 let arrow = event.keyCode == 123 || event.keyCode == 124
-                if arrow {
+                if let shortcut = TrimShortcut(event.keyCode, modifiers: modifiers) {
+                    if event.isARepeat && !shortcut.repeats { return event }
+                } else if arrow {
                     guard modifiers.isEmpty || modifiers == .shift else { return event }
                 } else {
                     guard modifiers.isEmpty, [31, 34, 49, 51, 117].contains(event.keyCode) else { return event }
@@ -6009,8 +6057,9 @@ private struct RallyEditTimeline: View {
                     track(rail, markers: markers, focusedID: focusedID, events: events)
                         .popover(item: $openEventGroup) { eventGroupPanel($0) }
                         .background(TimelineScrollMonitor { delta in
-                            guard model.operation == nil, drag == nil else { return }
+                            guard model.operation == nil, drag == nil, window.duration < model.navigationDuration else { return false }
                             pan(by: rail.offset(delta))
+                            return true
                         })
                         .simultaneousGesture(MagnifyGesture().onChanged { gesture in
                             guard drag == nil else { return }
@@ -6730,13 +6779,13 @@ private struct RallyEditTimeline: View {
 }
 
 private struct TimelineScrollMonitor: NSViewRepresentable {
-    let pan: (CGFloat) -> Void
+    let pan: (CGFloat) -> Bool
 
     func makeNSView(context: Context) -> ScrollView { ScrollView() }
     func updateNSView(_ view: ScrollView, context: Context) { view.pan = pan }
 
     final class ScrollView: NSView {
-        var pan: ((CGFloat) -> Void)?
+        var pan: ((CGFloat) -> Bool)?
         private var monitor: Any?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -6749,116 +6798,230 @@ private struct TimelineScrollMonitor: NSViewRepresentable {
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 guard let self, self.window === event.window,
                       self.bounds.contains(self.convert(event.locationInWindow, from: nil)) else { return event }
-                let horizontal = event.scrollingDeltaX
-                let vertical = event.scrollingDeltaY
-                if abs(horizontal) > abs(vertical) { self.pan?(-horizontal) }
-                else if event.modifierFlags.contains(.shift) { self.pan?(-vertical) }
+                guard let offset = Self.panOffset(horizontal: event.scrollingDeltaX, vertical: event.scrollingDeltaY,
+                                                  precise: event.hasPreciseScrollingDeltas, modifiers: event.modifierFlags)
                 else { return event }
-                return nil
+                return self.pan?(offset) == true ? nil : event
             }
         }
+
+        static func panOffset(horizontal: CGFloat, vertical: CGFloat, precise: Bool,
+                              modifiers: NSEvent.ModifierFlags) -> CGFloat? {
+            guard modifiers.intersection([.control, .command, .option]).isEmpty else { return nil }
+            let delta: CGFloat
+            if abs(horizontal) > abs(vertical) { delta = horizontal }
+            else if modifiers.contains(.shift) { delta = vertical }
+            else { return nil }
+            guard delta.isFinite, delta != 0 else { return nil }
+            return -delta * (precise ? 1 : 12)
+        }
+    }
+}
+
+private enum TrimShortcut {
+    case pan(Double), zoom(Double), locate(Bool), whole
+
+    init?(_ key: UInt16, modifiers: NSEvent.ModifierFlags) {
+        switch (key, modifiers) {
+        case (123, .option): self = .pan(-1)
+        case (124, .option): self = .pan(1)
+        case (24, []), (24, .shift), (69, []): self = .zoom(0.5)
+        case (27, []), (78, []): self = .zoom(2)
+        case (33, []): self = .locate(true)
+        case (30, []): self = .locate(false)
+        case (29, []), (82, []): self = .whole
+        default: return nil
+        }
+    }
+
+    var repeats: Bool {
+        if case .pan = self { return true }
+        if case .zoom = self { return true }
+        return false
+    }
+}
+
+private struct TrimViewport {
+    var window: AnalysisRange?
+    var followsPlayhead = true
+
+    func visible(duration: Double) -> AnalysisRange {
+        window ?? AnalysisRange(start: 0, end: duration)
+    }
+
+    func anchor(at position: Double, duration: Double) -> Double {
+        let visible = visible(duration: duration)
+        return (visible.start...visible.end).contains(position) ? position : (visible.start + visible.end) / 2
+    }
+
+    mutating func show(span: Double, anchor: Double, fraction: Double = 0.5, duration: Double) {
+        guard duration.isFinite, duration > 0, span.isFinite, anchor.isFinite else { return }
+        let length = min(duration, max(min(duration, 2), span))
+        let start = min(max(0, anchor - length * min(1, max(0, fraction))), duration - length)
+        window = length < duration ? AnalysisRange(start: start, end: start + length) : nil
+    }
+
+    @discardableResult
+    mutating func pan(by seconds: Double, duration: Double) -> Bool {
+        guard let old = window, seconds.isFinite, seconds != 0 else { return false }
+        show(span: old.duration, anchor: old.start + seconds, fraction: 0, duration: duration)
+        guard window != old else { return false }
+        followsPlayhead = false
+        return true
+    }
+
+    mutating func follow(_ position: Double, duration: Double) {
+        guard followsPlayhead, let window, !(window.start...window.end).contains(position) else { return }
+        show(span: window.duration, anchor: position, duration: duration)
     }
 }
 
 private struct RangeTrimTimeline: View {
     @ObservedObject var model: StudioModel
     let trackHeight: CGFloat
+    @Binding var viewport: TrimViewport
+    let perform: (TrimShortcut) -> Void
 
-    @State private var window: AnalysisRange?
-    @State private var pinchSpan: Double?
+    @GestureState private var pinchActive = false
+    @State private var pinchReference: AnalysisRange?
+    @State private var showsShortcuts = false
 
     private var minimumSpan: Double { min(model.duration, 2) }
 
-    private func show(span: Double, around time: Double) {
-        let length = min(model.duration, max(minimumSpan, span))
-        let start = min(max(0, time - length / 2), model.duration - length)
-        window = length < model.duration ? AnalysisRange(start: start, end: start + length) : nil
-    }
-
-    private func zoomSlider(visible: AnalysisRange, at anchor: Double) -> some View {
+    private func zoomSlider(visible: AnalysisRange) -> some View {
         let length = model.duration
         let ratio = length > minimumSpan && minimumSpan > 0 ? length / minimumSpan : 1
-        let zoom = ratio > 1 && visible.duration > 0
+        let zoomFraction = ratio > 1 && visible.duration > 0
             ? min(1, max(0, log(length / visible.duration) / log(ratio))) : 0
         return HStack(spacing: 4) {
-            Button { show(span: visible.duration * 2, around: anchor) } label: {
-                Image(systemName: "minus.magnifyingglass")
-            }
-            .accessibilityLabel("缩小时间轴")
-            .disabled(visible.duration >= length)
-            Slider(value: Binding(get: { zoom }, set: { show(span: length / pow(ratio, $0), around: anchor) }),
+            Button { perform(.zoom(2)) } label: { Image(systemName: "minus.magnifyingglass") }
+                .accessibilityLabel("缩小时间轴").help("缩小时间轴（−）")
+                .disabled(visible.duration >= length)
+            Slider(value: Binding(get: { zoomFraction }, set: { zoom(to: length / pow(ratio, $0)) }),
                    in: 0...1)
                 .frame(minWidth: 64, idealWidth: 110, maxWidth: 146)
                 .accessibilityLabel("选段时间轴缩放")
-            Button { show(span: visible.duration / 2, around: anchor) } label: {
-                Image(systemName: "plus.magnifyingglass")
-            }
-            .accessibilityLabel("放大时间轴")
-            .disabled(visible.duration <= minimumSpan)
+            Button { perform(.zoom(0.5)) } label: { Image(systemName: "plus.magnifyingglass") }
+                .accessibilityLabel("放大时间轴").help("放大时间轴（+）")
+                .disabled(visible.duration <= minimumSpan)
         }
         .foregroundStyle(steel)
         .disabled(ratio <= 1)
-        .help("滑动放大时间轴，可把几个小时缩到几秒来拖动起止点")
+        .help("拖滑块或在时间轴上捏合")
+    }
+
+    private func zoom(to span: Double) {
+        let anchor = viewport.anchor(at: model.position, duration: model.duration)
+        viewport.show(span: span, anchor: anchor, duration: model.duration)
+    }
+
+    private func pan(by seconds: Double) -> Bool {
+        guard model.playbackReady, model.operation == nil, pinchReference == nil,
+              viewport.pan(by: seconds, duration: model.duration) else { return false }
+        if model.isPlaying { model.pausePlayback() }
+        return true
+    }
+
+    private func seek(_ position: Double) {
+        viewport.followsPlayhead = true
+        model.seek(to: position)
     }
 
     var body: some View {
         let focused = model.focusedAnalysisRange
         let whole = AnalysisRange(start: 0, end: model.duration)
-        let visible = window ?? whole
-        let anchor = (visible.start...visible.end).contains(model.position) ? model.position : (visible.start + visible.end) / 2
+        let visible = viewport.visible(duration: model.duration)
         VStack(spacing: 5) {
             HStack(spacing: 6) {
                 Text(formatTime(visible.start) + " – " + formatTime(visible.end)).monospacedDigit().lineLimit(1)
                 Spacer(minLength: 8)
-                Button("定位起点") {
-                    let time = model.rangeStart ?? focused?.start ?? 0
-                    model.seek(to: time)
-                    show(span: min(visible.duration, 12), around: time)
-                }
-                Button("定位终点") {
-                    let time = focused?.end ?? model.duration
-                    model.seek(to: time)
-                    show(span: min(visible.duration, 12), around: time)
-                }
-                zoomSlider(visible: visible, at: anchor)
-                Button("全片") { window = nil }.disabled(window == nil)
+                Button("定位起点") { perform(.locate(true)) }
+                    .help("跳到起点（[）")
+                Button("定位终点") { perform(.locate(false)) }
+                    .help("跳到终点（]）")
+                zoomSlider(visible: visible)
+                Button("全片") { perform(.whole) }
+                    .disabled(viewport.window == nil).help("查看全片（0）")
+                Button { showsShortcuts.toggle() } label: { Image(systemName: "keyboard") }
+                    .accessibilityLabel("选段手势与快捷键").help("选段手势与快捷键")
+                    .popover(isPresented: $showsShortcuts) { shortcutHelp }
             }
             .font(.caption).controlSize(.small)
+            .disabled(!model.playbackReady || model.operation != nil)
             TrimTimeline(range: focused ?? whole, visible: visible, position: model.position,
                          nearby: model.analysisRanges.filter { $0.id != focused?.id },
                          pendingStart: model.rangeStart, canEdit: model.canDragRange,
                          minimumLength: AnalysisRange.minimumLength, trackHeight: trackHeight, showsRuler: true,
-                         seek: model.seek) { result in
+                         pan: { pan(by: $0) }, seek: { seek($0) }) { result in
                 model.trimRange(result, replacing: focused)
-            }.simultaneousGesture(MagnifyGesture().onChanged { gesture in
-                if pinchSpan == nil { pinchSpan = visible.duration }
-                show(span:(pinchSpan ?? visible.duration) / Double(gesture.magnification), around:anchor)
-            }.onEnded { _ in pinchSpan = nil })
+            }
+            .simultaneousGesture(
+                MagnifyGesture()
+                    .updating($pinchActive) { _, active, _ in active = true }
+                    .onChanged { gesture in
+                        guard model.playbackReady, model.operation == nil else { return }
+                        if pinchReference == nil {
+                            pinchReference = visible
+                            if model.isPlaying { model.pausePlayback() }
+                        }
+                        guard let reference = pinchReference, gesture.magnification > 0 else { return }
+                        let fraction = Double(gesture.startAnchor.x)
+                        viewport.followsPlayhead = false
+                        viewport.show(span: reference.duration / Double(gesture.magnification),
+                                      anchor: reference.start + fraction * reference.duration,
+                                      fraction: fraction, duration: model.duration)
+                    }
+            )
             HStack(spacing: 8) {
-                Label("平移", systemImage: "arrow.left.and.right").font(.caption).foregroundStyle(steel)
+                Label("双指横滑", systemImage: "arrow.left.and.right").font(.caption).foregroundStyle(steel)
+                    .help("放大后在刻度或选段条上双指左右滑动，也可以用 ⇧ 加鼠标滚轮。")
                 Slider(value: Binding(get: { visible.start }, set: { start in
-                    model.pausePlayback()
-                    show(span: visible.duration, around: start + visible.duration / 2)
+                    let current = viewport.visible(duration: model.duration).start
+                    _ = pan(by: start - current)
                 }),
                        in: 0...max(0.001, model.duration - visible.duration))
                     .accessibilityLabel("平移选段时间轴")
-                    .disabled(window == nil)
-                    .help("放大后拖动，查看录像其他位置")
+                    .disabled(viewport.window == nil || model.operation != nil)
+                    .help("拖动平移时间轴（⌥← / ⌥→）")
             }
             .controlSize(.small)
         }
-        .onChange(of: model.source) { window = nil }
-        .onChange(of: model.currentProjectHistoryID) { window = nil }
+        .onChange(of: pinchActive) { _, active in if !active { pinchReference = nil } }
+        .onChange(of: model.isPlaying) { _, playing in
+            guard playing else { return }
+            viewport.followsPlayhead = true
+            viewport.follow(model.position, duration: model.duration)
+        }
         .onChange(of: model.position) { _, position in
-            guard let window, !(window.start...window.end).contains(position) else { return }
-            show(span: window.duration, around: position)
+            viewport.follow(position, duration: model.duration)
         }
         .onChange(of: focused) { previous, current in
-            guard let previous, let current, let window else { return }
+            guard let previous, let current, let window = viewport.window else { return }
             let endpoint = previous.start != current.start ? current.start : current.end
             if !(window.start...window.end).contains(endpoint) {
-                show(span: window.duration, around: endpoint)
+                viewport.show(span: window.duration, anchor: endpoint, duration: model.duration)
             }
+        }
+    }
+
+    private var shortcutHelp: some View {
+        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+            shortcut("平移时间轴", "双指横滑 · ⇧滚轮 · ⌥← / ⌥→")
+            shortcut("缩放时间轴", "捏合 · + / −")
+            shortcut("定位起点 / 终点", "[ / ]")
+            shortcut("查看全片", "0")
+            Divider()
+            shortcut("逐帧 / 跳一秒", "← → / ⇧← ⇧→")
+            shortcut("设置起点 / 终点", "I / O")
+            shortcut("播放 / 暂停", "空格")
+        }
+        .font(.caption).padding(12)
+    }
+
+    private func shortcut(_ action: String, _ keys: String) -> some View {
+        GridRow {
+            Text(action)
+            Text(keys).fontWeight(.semibold).foregroundStyle(accent)
         }
     }
 }
@@ -6880,6 +7043,7 @@ private struct TrimTimeline: View {
     let minimumLength: Double
     let trackHeight: CGFloat
     var showsRuler = false
+    var pan: ((Double) -> Bool)?
     let seek: (Double) -> Void
     let commit: (AnalysisRange) -> Void
     @State private var drag: TrimDrag?
@@ -6947,6 +7111,17 @@ private struct TrimTimeline: View {
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
             .accessibilityHidden(true)
+        }
+        .background {
+            if let pan {
+                GeometryReader { geometry in
+                    TimelineScrollMonitor { delta in
+                        guard drag == nil else { return false }
+                        let width = max(1, geometry.size.width - 2 * handleWidth)
+                        return pan(Double(delta / width) * visible.duration)
+                    }
+                }
+            }
         }
     }
 
