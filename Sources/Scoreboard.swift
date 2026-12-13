@@ -9,17 +9,29 @@ enum MatchFormat: String, CaseIterable, Codable, Sendable {
 
     case bestOfFive = "五局三胜"
     case bestOfSeven = "七局四胜"
+    case raceTo60 = "60 分大战"
+    case raceTo100 = "100 分大战"
+
+    var pointTarget: Int? {
+        switch self {
+        case .raceTo60: 60
+        case .raceTo100: 100
+        default: nil
+        }
+    }
+
+    var unit: String { pointTarget == nil ? "局" : "段" }
 
     var winsRequired: Int {
         switch self {
-        case .singleGame: 1
+        case .singleGame, .raceTo60, .raceTo100: 1
         case .bestOfThree: 2
         case .bestOfFive: 3
         case .bestOfSeven: 4
         }
     }
 
-    var showsGames: Bool { self != .singleGame }
+    var showsGames: Bool { self != .singleGame && pointTarget == nil }
 }
 
 struct MatchScore: Equatable, Codable, Sendable {
@@ -29,6 +41,11 @@ struct MatchScore: Equatable, Codable, Sendable {
     var rightGames = 0
 
     func matchWinner(in format: MatchFormat) -> MatchSide? {
+        if let target = format.pointTarget {
+            if left >= target, left > right { return .left }
+            if right >= target, right > left { return .right }
+            return nil
+        }
         guard format.showsGames else { return nil }
         if leftGames >= format.winsRequired { return .left }
         if rightGames >= format.winsRequired { return .right }
@@ -68,7 +85,7 @@ struct MatchScore: Equatable, Codable, Sendable {
     }
 
     mutating func resetPoints(format: MatchFormat) {
-        guard !format.showsGames || matchWinner(in: format) == nil else { return }
+        guard format.pointTarget == nil, !format.showsGames || matchWinner(in: format) == nil else { return }
         left = 0
         right = 0
     }
@@ -337,12 +354,61 @@ struct CoverageFinding: Identifiable, Equatable, Codable, Sendable {
     }
 }
 
+enum MatchKind: String, CaseIterable, Codable, Sendable {
+    case singles = "单打", doubles = "双打", team = "三人团体"
+
+    var rosterSize: Int { self == .team ? 3 : 2 }
+}
+
+enum RaceService: Int, CaseIterable, Codable, Sendable {
+    case manual = 0, eachPoint = 1, everyTwo = 2, everyFive = 5
+
+    var label: String { self == .manual ? "按画面或手动" : "每 \(rawValue) 分换发" }
+}
+
+struct MatchRoster: Equatable, Codable, Sendable {
+    var left: [String]
+    var right: [String]
+    var leftTeam: String?
+    var rightTeam: String?
+
+    func name(at index: Int, side: MatchSide) -> String {
+        let names = side == .left ? left : right
+        guard names.indices.contains(index), !names[index].isEmpty else {
+            return (0..<3).contains(index) ? ["A", "B", "C"][index] : "—"
+        }
+        return names[index]
+    }
+
+    func label(_ side: MatchSide, slots: [Int]) -> String {
+        slots.map { name(at: $0, side: side) }.joined(separator: " / ")
+    }
+}
+
+struct GameLineup: Equatable, Codable, Sendable {
+    let left: [Int]
+    let right: [Int]
+
+    var isDoubles: Bool { left.count == 2 }
+
+    init?(left: [Int], right: [Int]) {
+        guard left.count == right.count, (1...2).contains(left.count),
+              left.allSatisfy((0..<3).contains), right.allSatisfy((0..<3).contains),
+              Set(left).count == left.count, Set(right).count == right.count else { return nil }
+        self.left = left.sorted()
+        self.right = right.sorted()
+    }
+}
+
 struct GameMark: Identifiable, Equatable, Codable, Sendable {
     let start: Double
     var expected: GamePoints?
     var openingServeTime: Double?
     var openingServer: MatchSide?
     var reviewedCoverage: [CoverageFinding]?
+    var lineup: GameLineup?
+    var resumePoints: GamePoints?
+    var leftEndOverride: MatchSide?
     var id: Double { start }
 }
 
@@ -420,6 +486,29 @@ struct Scoreboard: Equatable, Codable, Sendable {
     var leftProfile: PlayerProfile?
     var rightProfile: PlayerProfile?
     var format: MatchFormat = .singleGame
+    var matchKind: MatchKind?
+    var roster: MatchRoster?
+    var raceService: RaceService?
+    var kind: MatchKind { matchKind ?? .singles }
+    var unit: String { format.unit }
+    var canMarkMultiple: Bool { format != .singleGame || kind == .team || games.count > 1 }
+
+    func name(_ side: MatchSide) -> String { side == .left ? leftName : rightName }
+
+    func lineupName(_ side: MatchSide, in game: GameMark) -> String {
+        guard kind == .team, let roster, let lineup = game.lineup else { return name(side) }
+        return roster.label(side, slots: side == .left ? lineup.left : lineup.right)
+    }
+
+    func matchup(in game: GameMark) -> String? {
+        guard kind == .team, let lineup = game.lineup else { return nil }
+        return (lineup.isDoubles ? "双打" : "单打") + " · " +
+            lineupName(.left, in: game) + " 对 " + lineupName(.right, in: game)
+    }
+
+    func startsNewMatchup(_ game: GameMark, after previous: GameMark) -> Bool {
+        kind == .team && (format == .singleGame || game.lineup == nil || previous.lineup != game.lineup)
+    }
     var openingScore = MatchScore()
     var position: ScoreboardPosition = .defaultPosition
     static let defaultSize: CGFloat = 0.80
@@ -441,7 +530,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
     }
 
     func inferredGameStarts(in rallies: [Rally]) -> [Double] {
-        guard games.count == 1, format.showsGames, openingScore == MatchScore(),
+        guard kind != .team, games.count == 1, format.showsGames, openingScore == MatchScore(),
               manualEntries.isEmpty, !awards.isEmpty, awards.allSatisfy({ !$0.automatic }) else { return [] }
         let points = awards.sorted { $0.time < $1.time }
         let scored = rallies.filter { !isNonPoint($0) && !$0.excludedAsDuplicate }.sorted { $0.start < $1.start }
@@ -464,6 +553,10 @@ struct Scoreboard: Equatable, Codable, Sendable {
     }
 
     func swapsEnds(at time: Double, score: MatchScore) -> Bool {
+        if let end = games.last(where: { $0.start <= time })?.leftEndOverride,
+           kind == .team || format.pointTarget != nil { return end == .right }
+        if kind == .team || format.pointTarget != nil { return firstGameLeftPlayer == .right }
+
         let gameIndex: Int
         if games.count > 1 {
             gameIndex = openingScore.leftGames + openingScore.rightGames + games.prefix { $0.start <= time }.count - 1
@@ -484,8 +577,13 @@ struct Scoreboard: Equatable, Codable, Sendable {
     // Work on a single game's rallies, using the score BEFORE each point.
     func serviceTurns(in rallies: [Rally]) -> [UUID: ServiceTurn] {
         var turns: [UUID: ServiceTurn] = [:]
-        guard let first = rallies.first else { return turns }
-        let markedOpener = games.last { $0.start <= first.pointTime }?.openingServer
+        guard let first = rallies.first(where: { !$0.excludedAsDuplicate && !isNoServeSegment($0) })
+        else { return turns }
+        let mark = games.last { $0.start <= first.pointTime }
+        let markedOpener = mark?.openingServer
+        let raceTurns = format.pointTarget.map { _ in raceService ?? .manual }
+        let opening = raceTurns.flatMap { _ in mark.map { self.score(at: $0.start) } } ?? initialScore
+        let openingTotal = opening.left + opening.right
         var score = score(at: first.start)
         var reliableCount = true
         var parity: [UUID: Bool] = [:]
@@ -495,20 +593,26 @@ struct Scoreboard: Equatable, Codable, Sendable {
             if rally.excludedAsDuplicate || isNoServeSegment(rally) { continue }
             if includingManualScores { score = self.score(at: rally.start) }
             let total = score.left + score.right
-            let reversed = (score.left >= 10 && score.right >= 10 ? total - 20 : total / 2) % 2 == 1
+            let canInfer = raceTurns != .manual
+            let reversed: Bool
+            if let raceTurns {
+                reversed = (max(0, total - openingTotal) / max(1, raceTurns.rawValue)) % 2 == 1
+            } else {
+                reversed = (score.left >= 10 && score.right >= 10 ? total - 20 : total / 2) % 2 == 1
+            }
             let swapped = swapsEnds(at: rally.start, score: score)
             let observed = rally.observedServeSide ?? rally.reviewSuggestion?.observedServer
             let direct = rally.serverOverride ?? observed.map { swapped ? $0.opposite : $0 }
-            if let opener = markedOpener, reliableCount {
+            if let opener = markedOpener, reliableCount, canInfer || rally.id == first.id {
                 let expected = reversed ? opener.opposite : opener
                 turns[rally.id] = ServiceTurn(player: rally.serverOverride ?? expected,
-                                              source: rally.serverOverride == nil ? "按首发和比分推算" : "手动确认",
+                                              source: rally.serverOverride != nil ? "手动确认" : (canInfer ? "按首发和比分推算" : "本段首发"),
                                               conflictsWithOpeningOrder: direct.map { $0 != expected } ?? false)
             } else if let direct {
                 turns[rally.id] = ServiceTurn(player: direct, source: rally.serverOverride != nil ? "手动确认" : (rally.serveFramesReviewed == true ? "画面核对" : "画面识别"))
-                if reliableCount { anchors.insert(reversed ? direct.opposite : direct) }
+                if reliableCount && canInfer { anchors.insert(reversed ? direct.opposite : direct) }
             }
-            if reliableCount { parity[rally.id] = reversed }
+            if reliableCount && canInfer { parity[rally.id] = reversed }
             if isNonPoint(rally) { continue }
             if let award = award(for: rally), !award.automatic {
                 if award.winner == .left { score.left += 1 } else { score.right += 1 }
@@ -722,7 +826,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         awards[index] = PointAward(id: old.id, time: time, winner: old.winner, automatic: false, strokeReviews: old.strokeReviews, winningPlay: old.winningPlay, timingEdited: true)
     }
 
-    private var initialScore: MatchScore {
+    var initialScore: MatchScore {
         format.showsGames ? openingScore : MatchScore(left: openingScore.left, right: openingScore.right)
     }
 
@@ -733,35 +837,54 @@ struct Scoreboard: Equatable, Codable, Sendable {
         buildTimeline(confirmedRallies: rallies).all
     }
 
+    func openingScore(for game: GameMark, confirmed: [ScoreCue]) -> MatchScore {
+        guard game.start > 0 else { return initialScore }
+        return confirmed.first { $0.time == game.start }?.score ?? MatchScore()
+    }
+
     private func buildTimeline(confirmedRallies: Set<UUID>? = nil) -> (all: [ScoreCue], manual: [ScoreCue]) {
-        // Reports tally within the marked game boundaries without inferring unmarked games.
-        let format = confirmedRallies == nil ? self.format : .singleGame
+        let target = format.pointTarget
+        // Reports use marked boundaries, even when normal playback can infer games.
+        let scoringFormat = confirmedRallies == nil || target != nil ? format : .singleGame
         var points = awards.filter { award in
             if let confirmedRallies { return !award.automatic && confirmedRallies.contains(award.id) }
             return !onlyConfirmedPoints || !award.automatic
         }.sorted { $0.time < $1.time }[...]
         var changes = manualEntries[...]
-        var games = gameStarts[...]
-        let markedGames = !games.isEmpty
+        var upcoming = games.dropFirst()
+        var current = games.first ?? GameMark(start: 0)
+        let markedGames = !upcoming.isEmpty
         var score = initialScore
         var all: [ScoreCue] = []
         var manual: [ScoreCue] = []
-        while !points.isEmpty || !changes.isEmpty || !games.isEmpty {
+        while !points.isEmpty || !changes.isEmpty || !upcoming.isEmpty {
             let pointTime = points.first?.time ?? .infinity
             let changeTime = changes.first?.time ?? .infinity
-            if let gameTime = games.first, gameTime <= min(pointTime, changeTime) {
-                games.removeFirst()
-                score.left = 0
-                score.right = 0
-                all.append(ScoreCue(time: gameTime, score: score))
+            if let game = upcoming.first, game.start <= min(pointTime, changeTime) {
+                upcoming.removeFirst()
+                if target != nil {
+                    if let resume = game.resumePoints ?? current.expected {
+                        score.left = resume.left
+                        score.right = resume.right
+                    }
+                } else {
+                    score.left = 0
+                    score.right = 0
+                    if startsNewMatchup(game, after: current) {
+                        score.leftGames = 0
+                        score.rightGames = 0
+                    }
+                }
+                current = game
+                all.append(ScoreCue(time: game.start, score: score))
             } else if pointTime <= changeTime, let point = points.popFirst() {
                 let before = score
-                score.adjustPoint(for: point.winner, by: 1, format: format, markedGames: markedGames)
+                score.adjustPoint(for: point.winner, by: 1, format: scoringFormat, markedGames: markedGames)
                 if score != before {
                     all.append(ScoreCue(time: point.time, score: score))
                 }
             } else if let change = changes.popFirst() {
-                for action in change.changes { action.apply(to: &score, format: format, markedGames: markedGames) }
+                for action in change.changes { action.apply(to: &score, format: scoringFormat, markedGames: markedGames) }
                 let cue = ScoreCue(time: change.time, score: score)
                 manual.append(cue)
                 all.append(cue)

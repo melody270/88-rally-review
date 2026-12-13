@@ -46,9 +46,9 @@ enum SourceScoreReader {
             let numbers = text.string.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
             if numbers.isEmpty { continue }
             let plain = text.string.trimmingCharacters(in:.whitespacesAndNewlines)
-            let cleanPair = plain.range(of: #"^[0-9]{1,2}\s*[:：–-]\s*[0-9]{1,2}$"#, options:.regularExpression) != nil
+            let cleanPair = plain.range(of: #"^[0-9]{1,3}\s*[:：–-]\s*[0-9]{1,3}$"#, options:.regularExpression) != nil
             let onlyScores = plain.range(of: #"^[0-9\s:：–-]+$"#,options:.regularExpression) != nil
-            guard onlyScores, text.confidence >= (cleanPair ? 0.50 : 0.65), numbers.allSatisfy({ (0...99).contains($0) }) else { return nil }
+            guard onlyScores, text.confidence >= (cleanPair ? 0.50 : 0.65), numbers.allSatisfy({ (0...999).contains($0) }) else { return nil }
             blocks.append((item.boundingBox,numbers))
         }
         if blocks.count == 2 {
@@ -109,7 +109,12 @@ enum SourceScoreReader {
                     let before = try await sample([start,(start+preEnd)/2,preEnd])
                     let after = try await sample([max(postStart,last-0.65),max(postStart,last-0.28),last])
                     var first = region.first
-                    if region.followsEnds == true, let before {
+                    if region.followsEnds == true, board.kind == .team || board.format.pointTarget != nil {
+                        let boardStartSwapped = board.firstGameLeftPlayer == .right
+                        if board.swapsEnds(at: r.pointTime, score: MatchScore()) != boardStartSwapped {
+                            first = first.opposite
+                        }
+                    } else if region.followsEnds == true, let before {
                         let index = max(0,board.games.prefix { $0.start <= r.pointTime }.count-1)
                         let deciding = index == 2*(board.format.winsRequired-1) && board.format.showsGames
                         if !index.isMultiple(of:2) { first = first.opposite }

@@ -723,7 +723,7 @@ final class StudioModel: ObservableObject {
         }
     }
     var canMarkGame: Bool {
-        operation == nil && navigationOffset(at:position) >= 0.5 && navigationOffset(at:position) <= navigationDuration - 0.5 &&
+        scoreboard.canMarkMultiple && operation == nil && navigationOffset(at:position) >= 0.5 && navigationOffset(at:position) <= navigationDuration - 0.5 &&
             (!scopedGameSetup || analysisRanges.contains { $0.start <= position && position < $0.end }) &&
             !scoreboard.games.contains { abs($0.start - position) < 0.5 }
     }
@@ -1008,6 +1008,92 @@ final class StudioModel: ObservableObject {
         recordEdit { scoreboard.games[index].openingServer = server }
     }
 
+    func setMatchKind(_ kind: MatchKind) {
+        guard operation == nil, scoreboard.kind != kind else { return }
+        commitPlayerNames()
+        let board = scoreboard
+        let original = MatchRoster(
+            left: [board.leftName == defaultPlayerName(.left) ? "" : board.leftName],
+            right: [board.rightName == defaultPlayerName(.right) ? "" : board.rightName]
+        )
+        var existing = board.roster ?? original
+        if board.kind == .singles {
+            existing.left = original.left + existing.left.dropFirst()
+            existing.right = original.right + existing.right.dropFirst()
+        }
+        recordEdit {
+            scoreboard.matchKind = kind == .singles ? nil : kind
+            switch kind {
+            case .singles:
+                scoreboard.leftName = cleanPlayerName(existing.left.first ?? "", side: .left)
+                scoreboard.rightName = cleanPlayerName(existing.right.first ?? "", side: .right)
+            case .doubles:
+                scoreboard.roster = existing
+                scoreboard.leftName = doublesName(existing.left, side: .left)
+                scoreboard.rightName = doublesName(existing.right, side: .right)
+            case .team:
+                scoreboard.roster = existing
+                scoreboard.leftName = existing.leftTeam ?? "A 队"
+                scoreboard.rightName = existing.rightTeam ?? "B 队"
+            }
+        }
+    }
+
+    func setRoster(_ roster: MatchRoster, leftTeam: String, rightTeam: String) {
+        guard operation == nil, scoreboard.kind != .singles else { return }
+        func cleaned(_ names: [String]) -> [String] {
+            names.prefix(3).map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(12)) }
+        }
+        var roster = MatchRoster(left: cleaned(roster.left), right: cleaned(roster.right),
+                                 leftTeam: scoreboard.roster?.leftTeam, rightTeam: scoreboard.roster?.rightTeam)
+        if scoreboard.kind == .team {
+            let left = leftTeam.trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = rightTeam.trimmingCharacters(in: .whitespacesAndNewlines)
+            roster.leftTeam = cleanPlayerName(left.isEmpty ? "A 队" : left, side: .left)
+            roster.rightTeam = cleanPlayerName(right.isEmpty ? "B 队" : right, side: .right)
+        }
+        recordEdit {
+            scoreboard.roster = roster
+            scoreboard.leftName = scoreboard.kind == .team
+                ? (roster.leftTeam ?? "A 队") : doublesName(roster.left, side: .left)
+            scoreboard.rightName = scoreboard.kind == .team
+                ? (roster.rightTeam ?? "B 队") : doublesName(roster.right, side: .right)
+        }
+    }
+
+    private func doublesName(_ names: [String], side: MatchSide) -> String {
+        let names = names.prefix(2).filter { !$0.isEmpty }
+        return names.isEmpty ? (side == .left ? "A 组" : "B 组") : names.joined(separator: " / ")
+    }
+
+    func setGameLineup(_ lineup: GameLineup?, for game: GameMark) {
+        guard operation == nil, scoreboard.kind == .team,
+              let index = scoreboard.games.firstIndex(where: { $0.id == game.id }) else { return }
+        recordEdit { scoreboard.games[index].lineup = lineup }
+    }
+
+    func setGameLeftEnd(_ side: MatchSide?, for game: GameMark) {
+        guard operation == nil,
+              let index = scoreboard.games.firstIndex(where: { $0.id == game.id }) else { return }
+        recordEdit { scoreboard.games[index].leftEndOverride = side }
+    }
+
+    func setRaceService(_ service: RaceService) {
+        guard operation == nil else { return }
+        recordEdit { scoreboard.raceService = service }
+    }
+
+    func setRaceOpening(_ points: GamePoints?, for game: GameMark) {
+        guard operation == nil, scoreboard.format.pointTarget != nil,
+              let index = scoreboard.games.firstIndex(where: { $0.id == game.id }) else { return }
+        let bounded = points.map { GamePoints(left: min(999, max(0, $0.left)), right: min(999, max(0, $0.right))) }
+        if game.start == 0 {
+            setOpeningScore(left: bounded?.left ?? 0, right: bounded?.right ?? 0)
+        } else {
+            recordEdit { scoreboard.games[index].resumePoints = bounded }
+        }
+    }
+
     func setOpeningServeTime(_ time: Double?, for game: GameMark) {
         guard page == .markGames, operation == nil,
               let index = scoreboard.games.firstIndex(where: { $0.id == game.id }) else { return }
@@ -1168,7 +1254,7 @@ final class StudioModel: ObservableObject {
             scoreboard.games.sort { $0.start < $1.start }
             for rally in rallies { scoreboard.updateReviewTime(for: rally) }
         }
-        status = "已标记第 \(gameNumber(at: start)) 局起点。"
+        status = "已标记第 \(selectedGameNumber(at: start)) \(scoreboard.unit)起点。"
     }
 
     func removeGameMark(_ game: GameMark) {
@@ -1337,9 +1423,16 @@ final class StudioModel: ObservableObject {
         let pendingBoundaries = active.filter { !$0.isBoundaryConfirmed }
         var confirmed = game.start == 0 ? GamePoints(left: scoreboard.openingScore.left,
                                                      right: scoreboard.openingScore.right) : GamePoints()
-        for clip in active {
-            guard let award = scoreboard.award(for: clip), !award.automatic else { continue }
-            if award.winner == .left { confirmed.left += 1 } else { confirmed.right += 1 }
+        if scoreboard.format.pointTarget != nil {
+            let all = Set(rallies.filter { !$0.excludedAsDuplicate && !scoreboard.isNonPoint($0) }.map(\.id))
+            let scores = scoreboard.confirmedGameScores(for: all)
+            let last = scores.last { $0.time < range.end }?.score ?? scoreboard.initialScore
+            confirmed = GamePoints(left: last.left, right: last.right)
+        } else {
+            for clip in active {
+                guard let award = scoreboard.award(for: clip), !award.automatic else { continue }
+                if award.winner == .left { confirmed.left += 1 } else { confirmed.right += 1 }
+            }
         }
         var repeated: Set<UUID> = []
         for index in active.indices {

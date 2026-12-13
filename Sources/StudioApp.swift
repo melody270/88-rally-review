@@ -1081,7 +1081,8 @@ private struct StudioView: View {
     private func timeline(trackHeight: CGFloat) -> some View {
         let length = max(0.001, model.navigationDuration)
         let next = model.selectedGameNumber(at:model.position) + 1
-        let singleGame = model.scoreboard.format == .singleGame
+        let unit = model.scoreboard.unit
+        let singleGame = !model.scoreboard.canMarkMultiple
         let marked = model.scoreboard.games.first { game in
             guard let start = model.selectedSpans(for:game).first?.start else { return false }
             return abs(start - model.position) < 0.5
@@ -1089,7 +1090,7 @@ private struct StudioView: View {
         let markedNumber = marked.map { model.selectedGameNumber(at: $0.start) }
         return VStack(alignment:.leading,spacing:6) {
             HStack {
-                Text("分局时间轴").font(.callout.weight(.semibold))
+                Text(unit == "段" ? "分段时间轴" : "分局时间轴").font(.callout.weight(.semibold))
                 Spacer()
                 Text("原片 " + formatTime(model.position)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
@@ -1128,14 +1129,14 @@ private struct StudioView: View {
                     Label("单局直接在右侧选择谁先发", systemImage: "person.fill")
                 } else if let markedNumber, markedNumber > 1, !model.canMarkGame {
                     VStack(alignment: .leading, spacing: 2) {
-                        Label("第 \(markedNumber) 局起点已标记", systemImage: "checkmark.circle.fill")
+                        Label("第 \(markedNumber) \(unit)起点已标记", systemImage: "checkmark.circle.fill")
                             .fontWeight(.semibold).foregroundStyle(accent)
-                        Text("在右侧选谁先发，或拖黄线继续分下一局。")
+                        Text("在右侧选谁先发，或拖黄线继续标下一\(unit)。")
                             .foregroundStyle(.secondary)
                     }
                 } else {
                     Label {
-                        Text("拖黄线到第 \(next) 局第一球抛球前")
+                        Text("拖黄线到第 \(next) \(unit)第一球抛球前")
                             .fontWeight(.semibold)
                             .fixedSize(horizontal: false, vertical: true)
                     } icon: {
@@ -1149,13 +1150,13 @@ private struct StudioView: View {
                 if !singleGame {
                     Spacer(minLength: 2)
                     Button { model.addGameMark() } label: {
-                        Label("从这里开始第 \(next) 局", systemImage: "flag.fill")
+                        Label("从这里开始第 \(next) \(unit)", systemImage: "flag.fill")
                             .font(.callout.bold()).padding(.horizontal, 10).padding(.vertical, 5)
                             .foregroundStyle(model.canMarkGame ? .white : .secondary)
                             .background(model.canMarkGame ? accent : canvas, in: RoundedRectangle(cornerRadius: 6))
                     }
                     .buttonStyle(.plain).fixedSize().disabled(!model.canMarkGame)
-                    .accessibilityHint("以黄线所在位置作为这一局的起点")
+                    .accessibilityHint("以黄线所在位置作为这一\(unit)的起点")
                 }
             }.font(.caption)
         }
@@ -1433,49 +1434,44 @@ private struct StudioView: View {
     }
 
     private var gameMarkerSidebar: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("标记分局").font(.title3.weight(.semibold))
-            let games = Array(model.selectedGames.enumerated())
-            gameStep(1,"填选手姓名")
-            PlayerNamesEditor(model: model)
+        let board = model.scoreboard
+        let games = Array(model.selectedGames.enumerated())
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(board.unit == "段" ? "标记比赛分段" : "标记分局").font(.title3.weight(.semibold))
+            gameStep(1, "赛制和选手")
+            MatchSetupControls(model: model)
                 .disabled(model.operation != nil)
             Divider()
-            gameStep(2,"选赛制")
-            Picker("赛制", selection: Binding(
-                get: { model.scoreboard.format }, set: { model.setMatchFormat($0) }
-            )) {
-                ForEach(MatchFormat.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            HStack {
+                gameStep(2, board.canMarkMultiple ? "标起点，选首发" : "选首发")
+                Spacer(minLength: 4)
+                if board.canMarkMultiple {
+                    Label("拖左侧黄线", systemImage: "arrow.left.and.right")
+                        .font(.caption).foregroundStyle(stepInk)
+                }
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            Divider()
-            gameStep(3,"划分比赛局次")
-            Text(model.scoreboard.format == .singleGame
-                 ? "单局比赛直接确认首发。"
-                 : "第 1 局从所选片段开头开始。后面的局用左侧时间轴来分。")
-                .font(.caption).foregroundStyle(.secondary)
-            Divider()
-            gameStep(4,"确认每局首发")
             ScrollView {
-                VStack(spacing: 7) {
+                VStack(spacing: 6) {
                     ForEach(games, id: \.element.id) { index, game in
                         openingGameCard(game, number: index + 1)
                     }
                 }
             }
             Button { model.enterEditor() } label: {
-                Label("确认 \(games.count) 局，进入剪辑",systemImage:"arrow.right")
-                    .font(.callout.bold()).padding(8).frame(maxWidth:.infinity)
-                    .foregroundStyle(.white).background(accent,in:RoundedRectangle(cornerRadius:7))
+                Label("确认 \(games.count) \(board.unit)，进入剪辑", systemImage: "arrow.right")
+                    .font(.callout.bold()).padding(8).frame(maxWidth: .infinity)
+                    .foregroundStyle(.white).background(accent, in: RoundedRectangle(cornerRadius: 7))
             }
-                .buttonStyle(.plain)
-                .disabled(!model.canEnterEditor)
+            .buttonStyle(.plain)
+            .disabled(!model.canEnterEditor)
         }
         .padding(14)
         .modifier(PanelStyle())
     }
 
     private func openingGameCard(_ game: GameMark, number: Int) -> some View {
+        let board = model.scoreboard
+        let unit = board.unit
         let spans = model.selectedSpans(for: game)
         let active = spans.contains { $0.start <= model.position && model.position < $0.end }
         let rangeLabel = spans.map { span in
@@ -1489,10 +1485,10 @@ private struct StudioView: View {
                     }
                     model.seek(to: firstBall ?? spans.first?.start ?? game.start)
                 } label: {
-                    Text("第 \(number) 局").font(.callout.weight(.semibold))
+                    Text("第 \(number) \(unit)").font(.callout.weight(.semibold))
                 }
                 .buttonStyle(.plain)
-                .help("定位第 \(number) 局开头")
+                .help("定位第 \(number) \(unit)开头")
                 openingServerMenu(game)
                 Spacer(minLength: 2)
                 if active || game.openingServeTime != nil {
@@ -1512,11 +1508,17 @@ private struct StudioView: View {
                 if game.start > 0 {
                     Button { model.removeGameMark(game) } label: { Image(systemName: "xmark.circle") }
                         .buttonStyle(.borderless)
-                        .accessibilityLabel("移除第 \(number) 局起点")
+                        .accessibilityLabel("移除第 \(number) \(unit)起点")
                 }
             }
-            Text(rangeLabel).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                .lineLimit(1).help(rangeLabel)
+            HStack(spacing: 6) {
+                Text(rangeLabel).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .lineLimit(1).help(rangeLabel)
+                Spacer(minLength: 0)
+                if board.kind == .team || board.format.pointTarget != nil {
+                    GameSetupExtras(model: model, game: game)
+                }
+            }
         }
         .controlSize(.small)
         .padding(8)
@@ -1526,11 +1528,11 @@ private struct StudioView: View {
 
     private func openingServerMenu(_ game: GameMark) -> some View {
         let board = model.scoreboard
-        let confirmed = game.openingServer.map { $0 == .left ? board.leftName : board.rightName }
+        let confirmed = game.openingServer.map { board.lineupName($0, in: game) }
         let title = confirmed.map { $0 + "先发" } ?? "谁先发"
         return Menu {
             ForEach([MatchSide.left, .right], id: \.self) { side in
-                let name = (side == .left ? board.leftName : board.rightName) + "先发"
+                let name = board.lineupName(side, in: game) + "先发"
                 Button { model.setOpeningServer(side, for: game) } label: {
                     if game.openingServer == side { Label(name, systemImage: "checkmark") }
                     else { Text(name) }
@@ -1538,7 +1540,7 @@ private struct StudioView: View {
             }
             if confirmed != nil {
                 Divider()
-                Button("清除本局首发") { model.setOpeningServer(nil, for: game) }
+                Button("清除首发") { model.setOpeningServer(nil, for: game) }
             }
         } label: {
             HStack(spacing: 3) {
@@ -1561,8 +1563,8 @@ private struct StudioView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .accessibilityLabel("第 \(model.selectedGameNumber(at: game.start)) 局，\(title)")
-        .help(confirmed == nil ? "选择本局先发的选手" : title + "，点此更改")
+        .accessibilityLabel("第 \(model.selectedGameNumber(at: game.start)) \(board.unit)，\(title)")
+        .help(confirmed == nil ? "选择本局或本段先发的一方" : title + "，点此更改")
     }
 
     private var editorSidebar: some View {
@@ -1828,7 +1830,7 @@ private struct StudioView: View {
             Button {
                 if !active { model.showReviewGame(game.id) }
             } label: {
-                Text("第\(model.selectedGameNumber(at: game.start))局")
+                Text("第\(model.selectedGameNumber(at: game.start))\(model.scoreboard.unit)")
                     .font(.caption.weight(.semibold))
                     .frame(minWidth: 46, minHeight: 23)
                     .foregroundStyle(active ? gold : accent)
@@ -1891,6 +1893,9 @@ private struct StudioView: View {
                             HStack(spacing: 4) { gameButtons }
                         }
                         Text("\(review.confirmed.left):\(review.confirmed.right)").monospacedDigit()
+                        if model.scoreboard.format.pointTarget != nil {
+                            Text("累计").font(.caption2).foregroundStyle(steel)
+                        }
                     } else { Text("回合").font(.headline) }
                     Spacer()
                     let clips = model.visibleRallies
@@ -1919,6 +1924,10 @@ private struct StudioView: View {
                                 rallyDetectionSettings
                             }.padding(14).frame(width: 310)
                         }
+                }
+                if review != nil, let matchup = model.scoreboard.matchup(in: model.reviewGame) {
+                    Label(matchup, systemImage: "person.2").font(.caption).foregroundStyle(steel).lineLimit(1)
+                        .help(matchup)
                 }
                 if review != nil, model.selectedGames.count > 2 {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 4)], alignment: .leading, spacing: 4) {
@@ -3530,7 +3539,7 @@ private struct ExportClipsPicker: View {
                 .font(.caption).foregroundStyle(.secondary)
             List {
                 ForEach(Array(sections.enumerated()), id: \.element.game.id) { index, section in
-                    Section("第 \(index + 1) 局") {
+                    Section("第 \(index + 1) \(model.scoreboard.unit)") {
                         if section.rows.isEmpty {
                             Text(section.clips.isEmpty ? "本局还没有片段" : "本局没有符合筛选条件的片段")
                                 .font(.caption).foregroundStyle(.secondary)
@@ -4802,7 +4811,7 @@ private struct MatchReviewPanel: View {
     private func gameCard(_ report: MatchReviewGame) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("第 \(model.selectedGameNumber(at: report.game.start)) 局").font(.subheadline.weight(.semibold)).foregroundStyle(accent)
+                Text("第 \(model.selectedGameNumber(at: report.game.start)) \(model.scoreboard.unit)").font(.subheadline.weight(.semibold)).foregroundStyle(accent)
                 Text("\(report.candidates) 个回合候选").font(.caption).foregroundStyle(steel)
                 Spacer(minLength: 4)
                 Text("已确认比分 \(report.checkedScore.left):\(report.checkedScore.right)").font(.caption.monospacedDigit())
@@ -4812,7 +4821,9 @@ private struct MatchReviewPanel: View {
                 Label(label, systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(amberInk)
             }
             if let expected = report.game.expected {
-                let opening = report.game.id == 0 ? model.scoreboard.openingScore : MatchScore()
+                let board = model.scoreboard
+                let confirmed = board.format.pointTarget == nil ? [] : board.confirmedGameScores(for: Set(model.rallies.map(\.id)))
+                let opening = board.openingScore(for: report.game, confirmed: confirmed)
                 let shortfall = expected.left + expected.right - opening.left - opening.right - report.candidates
                 if shortfall > 0 {
                     Label("按现场比分，至少还有 \(shortfall) 球待补查", systemImage: "magnifyingglass")
@@ -4955,7 +4966,7 @@ private struct CoverageReviewPane: View {
                 Label("先核对疑点", systemImage: "viewfinder").font(.headline)
                 Spacer(minLength: 3)
                 if let item = session.current, !session.summary {
-                    Text("第 \(model.selectedGameNumber(at: item.game.start)) 局").font(.caption.weight(.semibold))
+                    Text("第 \(model.selectedGameNumber(at: item.game.start)) \(model.scoreboard.unit)").font(.caption.weight(.semibold))
                 }
                 Button { close(false) } label: {
                     Image(systemName: "xmark").accessibilityLabel("退出疑点核对，放弃暂存")
@@ -5157,7 +5168,7 @@ private struct GameAuditPanel: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("第 \(model.selectedGameNumber(at: game.start)) 局待核对").font(.headline)
+                    Text("第 \(model.selectedGameNumber(at: game.start)) \(model.scoreboard.unit)待核对").font(.headline)
                     Spacer()
                     Button {
                         seen = []
@@ -6184,12 +6195,12 @@ private struct RallyEditTimeline: View {
 
     private var gameControl: some View {
         let games = model.selectedGames
-        let title = "第\(model.selectedGameNumber(at: model.reviewGame.start))局"
+        let title = "第\(model.selectedGameNumber(at: model.reviewGame.start))\(model.scoreboard.unit)"
         return Group {
             if games.count > 1 {
                 Menu {
                     ForEach(Array(games.enumerated()), id: \.element.id) { index, game in
-                        let name = "第\(index + 1)局"
+                        let name = "第\(index + 1)\(model.scoreboard.unit)"
                         Button { selectedRange = nil; model.showReviewGame(game.id) } label: {
                             if game.id == model.reviewGame.id {
                                 Label(name, systemImage: "checkmark")
@@ -7056,6 +7067,273 @@ private struct PlayerNamesEditor: View {
     }
 }
 
+private struct MatchSetupControls: View {
+    @ObservedObject var model: StudioModel
+    @State private var showingRoster = false
+
+    var body: some View {
+        let board = model.scoreboard
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Picker("参赛形式", selection: Binding(
+                    get: { model.scoreboard.kind }, set: { model.setMatchKind($0) }
+                )) {
+                    ForEach(MatchKind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden().pickerStyle(.segmented)
+                Picker("计分", selection: Binding(
+                    get: { model.scoreboard.format }, set: { model.setMatchFormat($0) }
+                )) {
+                    ForEach(MatchFormat.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden().fixedSize()
+            }
+            if board.kind == .singles {
+                PlayerNamesEditor(model: model)
+            } else {
+                HStack(spacing: 6) {
+                    Label(board.leftName + " 对 " + board.rightName, systemImage: "person.2")
+                        .font(.caption.weight(.medium)).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button(board.kind == .team ? "填队员" : "填选手") { showingRoster.toggle() }
+                        .popover(isPresented: $showingRoster) {
+                            MatchRosterEditor(board: board) { roster, left, right in
+                                model.setRoster(roster, leftTeam: left, rightTeam: right)
+                                showingRoster = false
+                            }
+                        }
+                }
+            }
+            if let target = board.format.pointTarget {
+                HStack {
+                    Text("比分接续 · 先到 \(target) 分").font(.caption).foregroundStyle(steel)
+                    Spacer(minLength: 4)
+                    Picker("换发", selection: Binding(
+                        get: { model.scoreboard.raceService ?? .manual }, set: { model.setRaceService($0) }
+                    )) {
+                        ForEach(RaceService.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    .labelsHidden().fixedSize().accessibilityLabel("分段内换发规则")
+                }
+            }
+        }
+        .controlSize(.small)
+    }
+}
+
+private struct MatchRosterEditor: View {
+    let kind: MatchKind
+    let save: (MatchRoster, String, String) -> Void
+    @State private var leftTeam: String
+    @State private var rightTeam: String
+    @State private var left: [String]
+    @State private var right: [String]
+
+    init(board: Scoreboard, save: @escaping (MatchRoster, String, String) -> Void) {
+        kind = board.kind
+        self.save = save
+        _leftTeam = State(initialValue: board.leftName)
+        _rightTeam = State(initialValue: board.rightName)
+        func fields(_ names: [String]) -> [String] {
+            (0..<3).map { names.indices.contains($0) ? names[$0] : "" }
+        }
+        _left = State(initialValue: fields(board.roster?.left ?? []))
+        _right = State(initialValue: fields(board.roster?.right ?? []))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(kind == .team ? "双方名单" : "双打选手").font(.headline)
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 5) {
+                GridRow {
+                    if kind == .team {
+                        TextField("A 队", text: $leftTeam).accessibilityLabel("A 队队名")
+                        TextField("B 队", text: $rightTeam).accessibilityLabel("B 队队名")
+                    } else {
+                        Text("A 组").font(.callout.bold())
+                        Text("B 组").font(.callout.bold())
+                    }
+                }
+                ForEach(0..<kind.rosterSize, id: \.self) { index in
+                    let slot = ["A", "B", "C"][index]
+                    GridRow {
+                        TextField(slot, text: $left[index]).accessibilityLabel("第一方队员 " + slot)
+                        TextField(slot, text: $right[index]).accessibilityLabel("第二方队员 " + slot)
+                    }
+                }
+            }
+            Button("保存名单") { save(MatchRoster(left: left, right: right), leftTeam, rightTeam) }
+                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+        }
+        .controlSize(.small)
+        .padding(12).frame(width: 270)
+    }
+}
+
+private struct GameSetupExtras: View {
+    @ObservedObject var model: StudioModel
+    let game: GameMark
+    @State private var showingLineup = false
+    @State private var showingScore = false
+
+    var body: some View {
+        let board = model.scoreboard
+        if board.kind == .team {
+            let matchup = board.matchup(in: game)
+            Button {
+                showingLineup.toggle()
+            } label: {
+                Text(matchup ?? "选出场").lineLimit(1).truncationMode(.tail)
+            }
+            .popover(isPresented: $showingLineup) {
+                GameLineupEditor(board: board, game: game) { lineup in
+                    model.setGameLineup(lineup, for: game)
+                    showingLineup = false
+                }
+            }
+            .help(matchup ?? "选择本局或本段出场的单打、双打队员")
+        }
+        if board.format.pointTarget != nil {
+            let score = game.start == 0 ? GamePoints(left: board.openingScore.left, right: board.openingScore.right) : game.resumePoints
+            Button(score.map { "起分 \($0.left):\($0.right)" } ?? "接续比分") {
+                showingScore.toggle()
+            }
+            .fixedSize()
+            .popover(isPresented: $showingScore) {
+                RaceOpeningEditor(board: board, game: game) { points in
+                    model.setRaceOpening(points, for: game)
+                    showingScore = false
+                }
+            }
+        }
+        Menu {
+            Button("沿用首局设置") { model.setGameLeftEnd(nil, for: game) }
+            ForEach([MatchSide.left, .right], id: \.self) { side in
+                Button(board.name(side) + " 在画面左侧") { model.setGameLeftEnd(side, for: game) }
+            }
+        } label: {
+            Image(systemName: "arrow.left.and.right")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("画面左侧")
+        .help(game.leftEndOverride.map { board.name($0) + " 在画面左侧" } ?? "设置本段画面左侧")
+    }
+}
+
+private struct GameLineupEditor: View {
+    let board: Scoreboard
+    let save: (GameLineup?) -> Void
+    @State private var doubles: Bool
+    @State private var left: Set<Int>
+    @State private var right: Set<Int>
+
+    init(board: Scoreboard, game: GameMark, save: @escaping (GameLineup?) -> Void) {
+        self.board = board
+        self.save = save
+        _doubles = State(initialValue: game.lineup?.isDoubles ?? false)
+        _left = State(initialValue: Set(game.lineup?.left ?? []))
+        _right = State(initialValue: Set(game.lineup?.right ?? []))
+    }
+
+    var body: some View {
+        let count = doubles ? 2 : 1
+        let lineup = left.count == count && right.count == count
+            ? GameLineup(left: Array(left), right: Array(right)) : nil
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("出场形式", selection: $doubles) {
+                Text("单打").tag(false)
+                Text("双打").tag(true)
+            }
+            .labelsHidden().pickerStyle(.segmented)
+            .onChange(of: doubles) { _, value in
+                if !value && left.count > 1 { left.removeAll() }
+                if !value && right.count > 1 { right.removeAll() }
+            }
+            choices(.left, selection: $left)
+            choices(.right, selection: $right)
+            HStack {
+                Button("清除") { save(nil) }
+                Spacer()
+                Button("保存出场") { if let lineup { save(lineup) } }
+                    .buttonStyle(.borderedProminent).disabled(lineup == nil)
+            }
+        }
+        .controlSize(.small)
+        .padding(12).frame(width: 280)
+    }
+
+    private func choices(_ side: MatchSide, selection: Binding<Set<Int>>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(board.name(side)).font(.caption.bold()).lineLimit(1)
+            HStack(spacing: 5) {
+                ForEach(0..<3, id: \.self) { index in
+                    let label = board.roster?.name(at: index, side: side) ?? ["A", "B", "C"][index]
+                    let chosen = selection.wrappedValue.contains(index)
+                    Button {
+                        var slots = selection.wrappedValue
+                        if chosen { slots.remove(index) }
+                        else if !doubles { slots = [index] }
+                        else if slots.count < 2 { slots.insert(index) }
+                        selection.wrappedValue = slots
+                    } label: {
+                        Text(label).lineLimit(1).padding(5).frame(maxWidth: .infinity)
+                            .foregroundStyle(chosen ? gold : accent)
+                            .background(chosen ? accent : canvas, in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(chosen ? .isSelected : [])
+                }
+            }
+        }
+    }
+}
+
+private struct RaceOpeningEditor: View {
+    let first: Bool
+    let save: (GamePoints?) -> Void
+    @State private var left: Int
+    @State private var right: Int
+    let leftName: String
+    let rightName: String
+
+    init(board: Scoreboard, game: GameMark, save: @escaping (GamePoints?) -> Void) {
+        first = game.start == 0
+        self.save = save
+        leftName = board.leftName
+        rightName = board.rightName
+        let opening = game.start == 0 ? board.initialScore : board.score(at: game.start)
+        _left = State(initialValue: opening.left)
+        _right = State(initialValue: opening.right)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("本段起始比分").font(.headline)
+            HStack(spacing: 8) {
+                side(leftName, points: $left)
+                side(rightName, points: $right)
+            }
+            HStack {
+                Button(first ? "从 0:0 开始" : "接续上段") { save(nil) }
+                Spacer(minLength: 4)
+                Button("保存比分") { save(GamePoints(left: left, right: right)) }
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            }
+        }
+        .controlSize(.small)
+        .padding(12).frame(width: 230)
+    }
+
+    private func side(_ name: String, points: Binding<Int>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(name).lineLimit(1).font(.caption)
+            TextField(name, value: points, format: .number).accessibilityLabel(name + "起始比分")
+        }
+    }
+}
+
 private struct ScoreboardPane: View {
     @ObservedObject var model: StudioModel
     @State private var openingLeft = 0
@@ -7080,10 +7358,7 @@ private struct ScoreboardPane: View {
     private func scorePanel(score: MatchScore, format: MatchFormat, manualScores: [ScoreCue]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 11) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("选手姓名").font(.callout.bold())
-                    PlayerNamesEditor(model: model)
-                }
+                MatchSetupControls(model: model)
                 let showOverlay = Binding(
                     get: { model.scoreboard.enabled }, set: { model.showScoreboard($0) }
                 )
@@ -7101,14 +7376,6 @@ private struct ScoreboardPane: View {
                     Toggle("在预览和成片中显示记分牌", isOn: showOverlay)
                         .font(.subheadline.weight(.semibold))
                 }
-                Picker("赛制", selection: Binding(
-                    get: { model.scoreboard.format }, set: { model.setMatchFormat($0) }
-                )) {
-                    ForEach(MatchFormat.allCases, id: \.self) { format in
-                        Text(format.rawValue).tag(format)
-                    }
-                }
-                .pickerStyle(.segmented)
                 if model.scoreboard.enabled || model.scoreboard.sourceRegion != nil {
                     Picker("画面位置", selection: Binding(
                         get: { model.scoreboard.position }, set: { placement in model.setScoreboardPosition(placement) }
@@ -7187,8 +7454,10 @@ private struct ScoreboardPane: View {
                 HStack {
                     Text("当前时间 \(formatTime(model.navigationOffset(at:model.position)))").monospacedDigit().foregroundStyle(.secondary)
                     Spacer()
-                    Button(format.showsGames ? "本局分归零" : "比分归零") { model.resetScore() }
-                        .disabled(score.matchWinner(in: format) != nil || (score.left == 0 && score.right == 0))
+                    if format.pointTarget == nil {
+                        Button(format.showsGames ? "本局分归零" : "比分归零") { model.resetScore() }
+                            .disabled(score.matchWinner(in: format) != nil || (score.left == 0 && score.right == 0))
+                    }
                 }
                 .font(.caption)
             }
