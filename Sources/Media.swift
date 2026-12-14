@@ -1317,6 +1317,7 @@ enum ClipExporter {
         preserveSourceScore: Bool = true,
         caption: ClipCaption? = nil,
         shareScoreboard: Bool? = nil,
+        studioLogo: Bool = false,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -1405,9 +1406,10 @@ enum ClipExporter {
                 rendered = geometry.composition(trackID: videoTrack.trackID, renderSize: output, spans: spans)
             }
             let drawScoreboard = shareScoreboard.map { $0 && (scoreboard.enabled || scoreboard.sourceRegion == nil) }
-            if (drawScoreboard ?? (scoreboard.enabled || highQualityBoard)) || !analysisCards.isEmpty {
+            if (drawScoreboard ?? (scoreboard.enabled || highQualityBoard)) || !analysisCards.isEmpty || studioLogo {
                 ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies),
-                                               duration: gameplayEnd, analysisCards: analysisCards, showScoreboard: drawScoreboard, to: rendered)
+                                               duration: gameplayEnd, analysisCards: analysisCards, showScoreboard: drawScoreboard ?? (scoreboard.enabled || highQualityBoard),
+                                               studioLogo: studioLogo, to: rendered)
             } else if let caption, hasCaption {
                 guard let image = caption.image(at: rendered.renderSize) else { throw MediaError.cannotExport }
                 let parent = CALayer()

@@ -72,12 +72,17 @@ enum ClipMode: String, Hashable, Codable {
 enum ExportMode: Equatable {
     case combined, separate, original, highQualityBoard, analysisVideo
     case sourceRanges
-    case share(scoreboard: Bool, analysis: Bool)
+    case share(scoreboard: Bool, analysis: Bool, game: Double? = nil)
 
     static let checkedShare = Self.share(scoreboard: true, analysis: true)
 
+    var gameID: Double? {
+        if case .share(_, _, let game) = self { return game }
+        return nil
+    }
+
     var includesAnalysis: Bool {
-        if case .share(_, let analysis) = self { return analysis }
+        if case .share(_, let analysis, _) = self { return analysis }
         return self == .analysisVideo
     }
 }
@@ -906,8 +911,12 @@ final class StudioModel: ObservableObject {
     var shareResolution: CGSize {
         ShareVideo.renderSize(cropSize, aspect: crop.preservingScore(leveledSourceScore).aspect)
     }
-    var analysisTailDuration: Double {
-        let report = MatchAnalysis(board: scoreboard, rallies: rallies, games: selectedGames)
+    func exportReport(game: Double?) -> MatchAnalysis {
+        MatchAnalysis(board: scoreboard, rallies: rallies, games: selectedGames, game: game)
+    }
+
+    func analysisTailDuration(game: Double?) -> Double {
+        let report = exportReport(game: game)
         return Double(report.videoCardCount(board: scoreboard)) * ShareVideo.cardSeconds
     }
 
@@ -4599,6 +4608,23 @@ final class StudioModel: ObservableObject {
         showingEditor && playbackReady && operation == nil && rangeStart == nil && !analysisRanges.isEmpty
     }
 
+    func gameExportClips(_ id: Double) -> [Rally] {
+        guard let mark = selectedGames.first(where: { $0.id == id }) else { return [] }
+        let span = gameRange(mark)
+        return rallies(in: mark).compactMap { clip in
+            guard canExportRally(clip), !scoreboard.isNoServeSegment(clip) else { return nil }
+            var copy = clip
+            copy.start = max(span.start, clip.start)
+            copy.end = min(span.end, clip.end)
+            copy.included = true
+            return copy.end > copy.start ? copy : nil
+        }
+    }
+
+    func requestGameExport(_ id: Double, analysis: Bool) {
+        requestExport(.share(scoreboard: true, analysis: analysis, game: id))
+    }
+
     func requestExport(_ mode: ExportMode, ids: Set<UUID>? = nil) {
         if mode == .sourceRanges {
             guard canExportSourceRanges else { return }
@@ -4606,8 +4632,12 @@ final class StudioModel: ObservableObject {
             chooseExportDestination(mode, selection: clips)
             return
         }
-        let selection = exportClips(ids: ids)
-        guard showingEditor, operation == nil, !selection.isEmpty else { return }
+        guard showingEditor, operation == nil else { return }
+        let selection = mode.gameID.map(gameExportClips) ?? exportClips(ids: ids)
+        guard !selection.isEmpty else {
+            if mode.gameID != nil { errorMessage = "本" + scoreboard.unit + "没有可导出的回合，请先核对剪点。" }
+            return
+        }
         if mode != .original, let notice = exportReviewNotice(for: selection) {
             pendingExportReview = ScoreExportReview(mode: mode, clips: selection, notice: notice)
         } else {
@@ -4740,12 +4770,15 @@ final class StudioModel: ObservableObject {
         case .highQualityBoard: format = "-高清记分牌.mp4"; shareScoreboard = nil
         case .analysisVideo: format = "-赛后分析.mp4"; shareScoreboard = nil
         case .sourceRanges: format = "-原片选段.mp4"; shareScoreboard = false
-        case let .share(board, analysis):
+        case let .share(board, analysis, _):
             format = analysis ? "-赛后分析.mp4" : "-高清分享.mp4"
             shareScoreboard = board
         default: format = ".mp4"; shareScoreboard = nil
         }
-        let filename = preserveOrder ? "\(title)-得失分集锦.mp4" : "\(title)-\(suffix)\(format)"
+        let gameLabel = exportMode.gameID.flatMap { id in
+            selectedGames.firstIndex { $0.id == id }.map { "第\($0 + 1)\(scoreboard.unit)-" }
+        } ?? ""
+        let filename = preserveOrder ? "\(title)-得失分集锦.mp4" : "\(title)-\(gameLabel)\(suffix)\(format)"
         let projectID = currentProjectHistoryID
         panel.canCreateDirectories = true
         panel.begin(suggesting: filename) { [weak self] response in
@@ -4755,7 +4788,8 @@ final class StudioModel: ObservableObject {
                 self?.export(selection, to: destination, separate: false, original: exportMode == .original,
                              highQualityBoard: exportMode == .highQualityBoard || exportMode == .analysisVideo,
                              analysis: exportMode.includesAnalysis, preserveOrder: preserveOrder,
-                             shareScoreboard: shareScoreboard)
+                             shareScoreboard: shareScoreboard, game: exportMode.gameID,
+                             branded: (shareScoreboard != nil && exportMode != .sourceRanges) || exportMode == .analysisVideo)
             }
         }
     }
@@ -4808,7 +4842,7 @@ final class StudioModel: ObservableObject {
 
     private func export(_ selection: [Rally], to destination: URL, separate: Bool, original: Bool = false,
                         highQualityBoard: Bool = false, analysis: Bool = false, preserveOrder: Bool = false,
-                        shareScoreboard: Bool? = nil) {
+                        shareScoreboard: Bool? = nil, game: Double? = nil, branded: Bool = false) {
         let selection = selection.filter(includesRally)
         guard let source, operation == nil, !selection.isEmpty else { return }
         guard destination.standardizedFileURL.resolvingSymlinksInPath() !=
@@ -4817,7 +4851,9 @@ final class StudioModel: ObservableObject {
             return
         }
         let board = scoreboard
-        let cards = analysis ? MatchAnalysis(board: board, rallies: rallies, games: selectedGames).videoCards(board: board) : []
+        if let game, !selectedGames.contains(where: { $0.id == game }) { return }
+        let logo = branded && (UserDefaults.standard.object(forKey: "shareStudioLogo") as? Bool ?? true)
+        let cards = analysis ? exportReport(game: game).videoCards(board: board, studioLogo: logo) : []
         if analysis && cards.isEmpty { errorMessage = "生成分析片尾失败"; return }
         let turns = board.serviceSpans(for: rallies)
         let crop = crop
@@ -4841,7 +4877,7 @@ final class StudioModel: ObservableObject {
                     try await ClipExporter.export(
                         selection, source: source, to: destination, scoreboard: board, crop: crop, service: turns,
                         original: original, highQualityBoard: highQualityBoard, analysisCards: cards,
-                        preserveOrder: preserveOrder, shareScoreboard: shareScoreboard, progress: progress
+                        preserveOrder: preserveOrder, shareScoreboard: shareScoreboard, studioLogo: logo, progress: progress
                     )
                     result = destination
                 }

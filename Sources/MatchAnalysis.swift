@@ -1345,6 +1345,8 @@ struct MatchAnalysisPane: View {
     let play: ([UUID]) -> Void
     let compare: (Set<UUID>) -> Void
     let saveGroup: (String, [UUID]) -> Void
+    let exportGame: (Double, Bool) -> Void
+    @AppStorage("shareStudioLogo") private var studioLogo = true
     @State private var game: Double?
     @State private var footage: AnalysisFootage?
 
@@ -1362,11 +1364,18 @@ struct MatchAnalysisPane: View {
                         }
                     }.labelsHidden().fixedSize()
                     Menu {
-                        Button("分享长图 PNG…") { saveReport(report, format: .png) }
-                        Button("长图 PDF…") { saveReport(report, format: .pdf) }
-                        Button("HTML 网页…") { saveReport(report, format: .html) }
+                        if let game {
+                            Button("本" + board.unit + "回合视频…") { exportGame(game, false) }.disabled(!canPlay)
+                            Button("本" + board.unit + "视频＋分析片尾…") { exportGame(game, true) }
+                                .disabled(!canPlay || !report.hasScores)
+                            Toggle("视频显示 88studio", isOn: $studioLogo)
+                            Divider()
+                        }
+                        Button("分享长图 PNG…") { saveReport(report, format: .png) }.disabled(!report.hasScores)
+                        Button("长图 PDF…") { saveReport(report, format: .pdf) }.disabled(!report.hasScores)
+                        Button("HTML 网页…") { saveReport(report, format: .html) }.disabled(!report.hasScores)
                     } label: { Label("导出", systemImage: "square.and.arrow.up") }
-                        .controlSize(.small).disabled(!report.hasScores)
+                        .controlSize(.small).disabled(!report.hasScores && game == nil)
                         .help("导出当前范围的图表报告")
                 }
                 MatchAnalysisContent(report: report, board: board, openFootage: { footage = $0 })
@@ -2368,7 +2377,7 @@ extension MatchAnalysis {
         return pages
     }
 
-    @MainActor func videoCards(board: Scoreboard) -> [CGImage] {
+    @MainActor func videoCards(board: Scoreboard, studioLogo: Bool = false) -> [CGImage] {
         let navy = Color(red:0.06,green:0.15,blue:0.25), yellow = Color(red:1,green:0.82,blue:0.43)
         let palette = AnalysisPlayers(board: board, result: result)
         let side = board.markedPlayer ?? .right
@@ -2381,6 +2390,7 @@ extension MatchAnalysis {
             let view = VStack(alignment:.leading,spacing:14) {
                 HStack {
                     ReportBrand.heading(iconSize: 28)
+                    if studioLogo { Text("88studio").font(.system(size: 20, weight: .bold, design: .rounded)) }
                     Spacer()
                     Text(palette.name(side) + " ／ 赛后复盘")
                 }.font(.system(size:22,weight:.bold)).foregroundStyle(yellow)

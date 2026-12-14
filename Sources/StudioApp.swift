@@ -831,6 +831,13 @@ private struct StudioView: View {
                         .disabled(model.includedCount == 0 || model.operation != nil)
                         .help("一键导出已勾选片段，附记分牌和整场分析片尾")
                     Menu {
+                        let current = model.reviewGame.id
+                        let title = "第\(model.selectedGameNumber(at: current))\(model.scoreboard.unit)"
+                        Button(title + "回合视频…") { model.requestGameExport(current, analysis: false) }
+                        Button(title + "视频＋本" + model.scoreboard.unit + "分析片尾…") {
+                            model.requestGameExport(current, analysis: true)
+                        }
+                        Divider()
                         Button("导出原片选段…") { model.requestExport(.sourceRanges) }
                             .disabled(!model.canExportSourceRanges)
                         Button("裁剪当前片段…") { model.cropSelectedClip() }
@@ -1846,7 +1853,8 @@ private struct StudioView: View {
                                   canPlay: model.playbackReady && model.operation == nil,
                                   play: { model.previewReportRallies($0) },
                                   compare: { openServeStudy(selected: $0) },
-                                  saveGroup: { model.saveServeReviewGroup($0, ids: $1) })
+                                  saveGroup: { model.saveServeReviewGroup($0, ids: $1) },
+                                  exportGame: { model.requestGameExport($0, analysis: $1) })
             }
         }
     }
@@ -3676,6 +3684,7 @@ private struct RangeTimeFields: View {
 private struct ShareExportPane: View {
     private enum Scope: String, CaseIterable {
         case current = "当前片段"
+        case game = "本局"
         case checked = "已勾选"
         case all = "整场回合"
     }
@@ -3684,11 +3693,13 @@ private struct ShareExportPane: View {
     let export: (ExportMode, Set<UUID>?) -> Void
     @Environment(\.dismiss) private var dismiss
     @AppStorage("shareVideoScoreboard") private var scoreboard = true
+    @AppStorage("shareStudioLogo") private var studioLogo = true
     @AppStorage("shareVideoAnalysis") private var analysis = true
     @State private var scope = Scope.checked
 
     private var ids: Set<UUID>? {
         switch scope {
+        case .game: return nil
         case .current: return Set([model.selection?.id].compactMap { $0 })
         case .checked: return nil
         case .all: return Set(model.rallies.map(\.id))
@@ -3696,9 +3707,10 @@ private struct ShareExportPane: View {
     }
 
     var body: some View {
-        let clips = model.exportClips(ids: ids)
+        let game = scope == .game ? model.reviewGame.id : nil
+        let clips = game.map(model.gameExportClips) ?? model.exportClips(ids: ids)
         let footage = model.exportDuration(for: clips)
-        let tail = analysis && !clips.isEmpty ? model.analysisTailDuration : 0
+        let tail = analysis && !clips.isEmpty ? model.analysisTailDuration(game: game) : 0
         let estimatedSize = max(1_000_000, Int64((footage + tail) * ShareVideo.bytesPerSecond))
         let size = model.shareResolution
         return VStack(alignment: .leading, spacing: 16) {
@@ -3708,7 +3720,7 @@ private struct ShareExportPane: View {
                 Text("片段范围").font(.callout.weight(.semibold))
                 Picker("片段范围", selection: $scope) {
                     ForEach(Scope.allCases, id: \.self) { option in
-                        Text(option.rawValue).tag(option)
+                        Text(option == .game ? "第\(model.selectedGameNumber(at: model.reviewGame.id))\(model.scoreboard.unit)" : option.rawValue).tag(option)
                     }
                 }.labelsHidden().pickerStyle(.segmented)
                 if clips.isEmpty {
@@ -3723,7 +3735,8 @@ private struct ShareExportPane: View {
                 } else {
                     Label("保留原片比分", systemImage: "rectangle.inset.filled")
                 }
-                Toggle("分析片尾", isOn: $analysis)
+                Toggle(game == nil ? "整场分析片尾" : "本" + model.scoreboard.unit + "分析片尾", isOn: $analysis)
+                Toggle("88studio", isOn: $studioLogo)
             }.font(.callout)
             VStack(alignment: .leading, spacing: 5) {
                 Text(size.width > 0 ? "\(Int(size.width)) × \(Int(size.height)) · HEVC MP4" : "HEVC MP4")
@@ -3741,7 +3754,7 @@ private struct ShareExportPane: View {
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("导出 MP4…") {
-                    export(.share(scoreboard: scoreboard && model.scoreboard.sourceRegion == nil, analysis: analysis), ids)
+                    export(.share(scoreboard: scoreboard && model.scoreboard.sourceRegion == nil, analysis: analysis, game: game), ids)
                 }
                 .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                 .disabled(clips.isEmpty)

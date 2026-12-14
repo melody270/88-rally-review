@@ -1185,6 +1185,23 @@ enum ScoreboardRendering {
         return (image, artworkWidth)
     }
 
+    // Render once per movie. Keep the two-tone wordmark below the analysis cards.
+    static func studioWordmark() -> CGImage? {
+        guard let context = CGContext(data: nil, width: 420, height: 116, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.scaleBy(x: 4, y: 4)
+        context.setFillColor(CGColor(red: 0.06, green: 0.15, blue: 0.25, alpha: 0.74))
+        context.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: 105, height: 29),
+                               cornerWidth: 8, cornerHeight: 8, transform: nil))
+        context.fillPath()
+        let font = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 21, nil)
+        draw("88", font: font, in: CGRect(x: 10, y: 0, width: 26, height: 29), centered: false,
+             context: context, tint: color(255, 211, 120))
+        draw("studio", font: font, in: CGRect(x: 34, y: 0, width: 65, height: 29), centered: false, context: context)
+        return context.makeImage()
+    }
+
     static func addOverlay(
         _ board: Scoreboard,
         ranges: [CMTimeRange],
@@ -1192,6 +1209,7 @@ enum ScoreboardRendering {
         duration: CMTime,
         analysisCards: [CGImage] = [],
         showScoreboard: Bool? = nil,
+        studioLogo: Bool = false,
         to composition: AVMutableVideoComposition
     ) {
         let size = composition.renderSize
@@ -1253,6 +1271,17 @@ enum ScoreboardRendering {
                 label.add(show, forKey: "reason")
                 overlay.addSublayer(label)
             }
+        }
+
+        if studioLogo, let wordmark = studioWordmark() {
+            let width = min(size.width * 0.15, size.height * 0.18)
+            let inset = min(size.width, size.height) * 0.035
+            let useLeft = (drawBadge && board.position == .bottomRight) || (board.sourceRegion?.rect.midX ?? 0) > 0.5
+            let mark = CALayer()
+            mark.frame = CGRect(x: useLeft ? inset : size.width - inset - width, y: inset,
+                                width: width, height: width * 29 / 105)
+            mark.contents = wordmark
+            overlay.addSublayer(mark)
         }
 
         for (index, analysisCard) in analysisCards.enumerated() {
