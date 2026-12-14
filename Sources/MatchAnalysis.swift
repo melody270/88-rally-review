@@ -226,17 +226,44 @@ struct MatchAnalysis {
         var longest: Run?
         var missingContext = 0
 
-        static func keyDefinition(target: Int?) -> String {
-            if let target {
-                return "按领先方累计分划分。达到 \(target / 3) 分进入中段，达到 \(target * 2 / 3) 分进入收尾。"
-            }
-            return "中段从第 7 个得分球打到一方先拿满 8 分。收尾时分差不超过 2 分的球也记入胶着分。"
+    }
+
+    // A race segment has no fixed winning score. Use its confirmed points in
+    // chronological order, keeping the cumulative race score for match points.
+    struct SegmentPhases {
+        let count: Int
+        private var first: Int { max(1, (count + 1) / 3) }
+        private var second: Int { max(first, count - first) }
+
+        func phase(at ordinal: Int) -> Phase {
+            ordinal <= first ? .opening : ordinal <= second ? .middle : .late
         }
 
-        static func phaseDetails(target: Int?) -> [String] {
-            guard let target else { return ["前6分", "打到8分", "8分后"] }
-            return ["低于 \(target / 3) 分", "\(target / 3)–\(target * 2 / 3 - 1) 分", "\(target * 2 / 3) 分起"]
+        var details: [String] {
+            func label(_ start: Int, _ end: Int) -> String {
+                guard start <= end, start <= count else { return "—" }
+                return start == end ? "第\(start)分" : "\(start)–\(end)分"
+            }
+            return [label(1, first), label(first + 1, second), label(second + 1, count)]
         }
+    }
+
+    let segmentPhases: SegmentPhases?
+
+    func phaseDetails(target: Int?) -> [String] {
+        if let segmentPhases { return segmentPhases.details }
+        guard let target else { return ["前6分", "打到8分", "8分后"] }
+        return ["低于 \(target / 3) 分", "\(target / 3)–\(target * 2 / 3 - 1) 分", "\(target * 2 / 3) 分起"]
+    }
+
+    func keyDefinition(target: Int?) -> String {
+        if segmentPhases != nil {
+            return "按本段已确认得分顺序分三段。收尾时，开球前本段分差不超过 2 分的球计入胶着分。"
+        }
+        if let target {
+            return "按领先方累计分划分。达到 \(target / 3) 分进入中段，达到 \(target * 2 / 3) 分进入收尾。"
+        }
+        return "中段从第 7 个得分球打到一方先拿满 8 分。收尾时分差不超过 2 分的球也记入胶着分。"
     }
 
     struct FlowRow: Identifiable {
@@ -748,6 +775,12 @@ struct MatchAnalysis {
         unit = board.unit
         result = ResultSummary(board: board, games: games, rallies: scoreContext ?? rallies, selectedGame: game)
         let groups = Dictionary(grouping: rallies.filter { !$0.excludedAsDuplicate }) { board.gameID(at: $0.pointTime) }
+        if let game, result.scoped, result.cumulative {
+            let count = (groups[game] ?? []).count { !board.isNonPoint($0) && board.award(for: $0)?.automatic == false }
+            segmentPhases = SegmentPhases(count: count)
+        } else {
+            segmentPhases = nil
+        }
         let context = scoreContext.map {
             Dictionary(grouping: $0.filter { !$0.excludedAsDuplicate }) { board.gameID(at: $0.pointTime) }
         } ?? groups
@@ -761,7 +794,7 @@ struct MatchAnalysis {
             let turns = board.serviceTurns(in: (context[id] ?? group).sorted { $0.start < $1.start })
             let start = board.openingScore(for: mark, confirmed: confirmed)
             let opening = GamePoints(left: start.left, right: start.right)
-            gameFlows[id] = Self.flow(in: context[id] ?? group, board: board, opening: opening,
+            gameFlows[id] = Self.flow(in: context[id] ?? group, board: board, opening: opening, segment: segmentPhases,
                                       corrections: corrections[id] ?? [], included: Set(group.map(\.id)))
             for rally in ordered where !board.isNonPoint(rally) {
                 guard let award = board.award(for: rally), !award.automatic else { pending += 1; continue }
@@ -830,18 +863,20 @@ struct MatchAnalysis {
 }
 
 extension MatchAnalysis {
-    private static func flow(in context: [Rally], board: Scoreboard, opening: GamePoints,
+    private static func flow(in context: [Rally], board: Scoreboard, opening: GamePoints, segment: SegmentPhases?,
                              corrections: [ScoreCue], included: Set<UUID>) -> GameFlow {
         var result = GameFlow()
         let target = board.format.pointTarget
-        var score = opening
+        let offset = segment == nil ? GamePoints() : opening
+        var score = GamePoints(left: opening.left - offset.left, right: opening.right - offset.right)
+        var ordinal = 0
         var reconciled = true
         var run: GameFlow.Run?
         var deepestDeficits: [MatchSide: GamePoints] = [:]
         var cues = corrections[...]
         for rally in context.sorted(by: { $0.pointTime < $1.pointTime }) where !board.isNonPoint(rally) {
             while let cue = cues.first, cue.time < rally.pointTime {
-                score = GamePoints(left: cue.score.left, right: cue.score.right)
+                score = GamePoints(left: cue.score.left - offset.left, right: cue.score.right - offset.right)
                 reconciled = true
                 run = nil
                 deepestDeficits.removeAll()
@@ -854,8 +889,13 @@ extension MatchAnalysis {
                 continue
             }
             let includedPoint = included.contains(rally.id)
+            // A pending score hides the margin but not the order of confirmed points.
+            if includedPoint, let segment {
+                ordinal += 1
+                result.phases[segment.phase(at: ordinal), default: Rate()].add(award.winner == .left)
+            }
             guard reconciled else {
-                if includedPoint { result.missingContext += 1 }
+                if includedPoint && segment == nil { result.missingContext += 1 }
                 continue
             }
             let before = score
@@ -885,16 +925,21 @@ extension MatchAnalysis {
                 }
                 if score.left == score.right { deepestDeficits.removeAll() }
             }
-            let phase: Phase = if let target {
-                lead < target / 3 ? .opening : (lead < 2 * target / 3 ? .middle : .late)
+            if let segment {
+                if segment.phase(at: ordinal) == .late && margin <= 2 { result.close.add(winner == .left) }
             } else {
-                before.left + before.right < 6 ? .opening : (lead < 8 ? .middle : .late)
+                let phase: Phase = if let target {
+                    lead < target / 3 ? .opening : (lead < 2 * target / 3 ? .middle : .late)
+                } else {
+                    before.left + before.right < 6 ? .opening : (lead < 8 ? .middle : .late)
+                }
+                result.phases[phase, default: Rate()].add(winner == .left)
+                if lead >= (target.map { $0 - 3 } ?? 8), margin <= 2 { result.close.add(winner == .left) }
             }
-            result.phases[phase, default: Rate()].add(winner == .left)
-            if lead >= (target.map { $0 - 3 } ?? 8), margin <= 2 { result.close.add(winner == .left) }
-            let isPointToWin = target.map { lead == $0 - 1 } ?? (lead >= 10 && (lead == 10 || margin == 1))
-            if margin > 0 && isPointToWin {
-                let holder: MatchSide = before.left > before.right ? .left : .right
+            let left = before.left + offset.left, right = before.right + offset.right
+            let isPointToWin = target.map { max(left, right) == $0 - 1 } ?? (lead >= 10 && (lead == 10 || margin == 1))
+            if left != right && isPointToWin {
+                let holder: MatchSide = left > right ? .left : .right
                 result.conversions[holder, default: Rate()].add(winner == holder)
             }
             if var current = run, current.player == winner {
@@ -1074,8 +1119,9 @@ private struct GameFlowTable: View {
     let rows: [MatchAnalysis.FlowRow]
     let players: AnalysisPlayers
 
+    let details: [String]
+
     var body: some View {
-        let details = MatchAnalysis.GameFlow.phaseDetails(target: players.board.format.pointTarget)
         Grid(horizontalSpacing: 8, verticalSpacing: 7) {
             GridRow {
                 Text("比赛\(players.board.unit)").gridColumnAlignment(.leading)
@@ -1183,7 +1229,7 @@ private struct MatchFlowSection: View {
         VStack(alignment: .leading, spacing: 8) {
             if let shift = report.openingShift(board: players.board) { Text(shift).fontWeight(.semibold) }
             players.legend
-            GameFlowTable(rows: rows, players: players)
+            GameFlowTable(rows: rows, players: players, details: report.phaseDetails(target: players.board.format.pointTarget))
             if printDetails {
                 GameFlowDetailsTable(rows: rows, players: players)
             } else {
@@ -1191,7 +1237,7 @@ private struct MatchFlowSection: View {
                     GameFlowDetailsTable(rows: rows, players: players).padding(.top, 5)
                 }
             }
-            Text(MatchAnalysis.GameFlow.keyDefinition(target: players.board.format.pointTarget)).foregroundStyle(.secondary)
+            Text(report.keyDefinition(target: players.board.format.pointTarget)).foregroundStyle(.secondary)
             let pendingContext = rows.reduce(0) { $0 + $1.flow.missingContext }
             if pendingContext > 0 {
                 Text("\(pendingContext) 球因比分待核对，暂未分段。").foregroundStyle(.secondary)
@@ -1875,7 +1921,7 @@ extension MatchAnalysis {
             let points = Self.gamePointEvents(row.flow, race: result.cumulative).map { "\(playerTag($0.side)) \($0.detail)" }.joined(separator: "<br>")
             return "<tr><th scope='row'>第 \(row.id) \(unit)</th>\(scores)<td>\(score(row.flow.close))</td><td>\(run)</td><td>\(points.isEmpty ? "—" : points)</td></tr>"
         }.joined()
-        let phaseDetails = GameFlow.phaseDetails(target: board.format.pointTarget)
+        let phaseDetails = self.phaseDetails(target: board.format.pointTarget)
         let pointLabel = result.cumulative ? "赛点结果" : "局点结果"
         let flowTable = "<article style='overflow-x:auto'><table style='width:100%;text-align:left;border-spacing:12px 8px'><thead><tr><th>比赛\(unit)</th><th>开局<br><small>\(phaseDetails[0])</small></th><th>中段<br><small>\(phaseDetails[1])</small></th><th>收尾<br><small>\(phaseDetails[2])</small></th><th>胶着分<br><small>分差≤2</small></th><th>最长连得</th><th>\(pointLabel)</th></tr></thead><tbody>\(tableRows)</tbody></table></article>"
         func row(_ name: String, _ value: Int, _ maxValue: Int, _ label: String, gold: Bool) -> String {
@@ -1985,7 +2031,7 @@ extension MatchAnalysis {
         }
         let body = """
         \(resultHeader)
-        <h2>追分走势</h2><div class="grid chase-grid">\(chaseRows)</div><small>\(GameFlow.keyDefinition(target: board.format.pointTarget))</small>
+        <h2>追分走势</h2><div class="grid chase-grid">\(chaseRows)</div><small>\(keyDefinition(target: board.format.pointTarget))</small>
         <p><b>\(escape(openingShift(board: board) ?? ""))</b></p>\(flowTable)
         <div class="grid">\(trends)</div>
         <h2>双方对比</h2><small>已确认 \(points) 分 · 待判 \(pending) 球 · 正反手位只统计已标位置</small>
@@ -2400,7 +2446,7 @@ extension MatchAnalysis {
                     }
                     let numbers = Set(rounds.map(\.number))
                     let rows = flowRows.filter { numbers.contains($0.id) }
-                    GameFlowTable(rows: rows, players: palette).font(.system(size: 30, weight: .medium))
+                    GameFlowTable(rows: rows, players: palette, details: phaseDetails(target: board.format.pointTarget)).font(.system(size: 30, weight: .medium))
                     GameFlowDetailsTable(rows: rows, players: palette, includeRunScore: false).font(.system(size: 21, weight: .medium))
                 case .stages(let rounds,let stages):
                     Text("关键得失分").font(.system(size:56,weight:.heavy))
