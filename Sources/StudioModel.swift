@@ -3094,15 +3094,36 @@ final class StudioModel: ObservableObject {
         }
     }
 
+    // Use the playback position even when seeking has left a stale row selected.
+    var rallyUnderPlayhead: Rally? {
+        rallies.first { !$0.excludedAsDuplicate && $0.start <= position && position < $0.end }
+    }
+
+    var quickRallyRange: AnalysisRange? {
+        guard showingEditor, editorPane != .scope, source != nil, operation == nil,
+              let game = scoreboard.games.last(where: { $0.start <= position }),
+              let span = selectedSpans(for: game).first(where: { $0.start <= position && position < $0.end }) else { return nil }
+        let start = rallyUnderPlayhead?.end ?? position
+        let next = rallies.first { !$0.excludedAsDuplicate && $0.start >= start }
+        let range = AnalysisRange(start: start, end: min(start + 6, span.end, next?.start ?? span.end))
+        return canInsertRally(in: range) ? range : nil
+    }
+
+    func canInsertRally(in range: AnalysisRange) -> Bool {
+        guard canUseTimelineRange(range),
+              let game = scoreboard.games.last(where: { $0.start <= range.start }),
+              selectedSpans(for: game).contains(where: { $0.start <= range.start && range.end <= $0.end }) else { return false }
+        return !rallies.contains { !$0.excludedAsDuplicate && $0.start < range.end && range.start < $0.end }
+    }
+
     @discardableResult
     func addManual() -> Bool {
-        guard showingEditor, source != nil, operation == nil else { return false }
-        let game = scoreboard.games.last { $0.start <= position } ?? scoreboard.games[0]
-        guard let span = selectedSpans(for: game).first(where: { $0.start <= position && position < $0.end }),
-              addManual(in: AnalysisRange(start: position, end: min(span.end, position + 6))) else {
-            status = "播放点后需要留出一点时间。可以往前移，或拖动时间轴选段。"
+        guard let range = quickRallyRange else {
+            status = "这里没有足够的空档。请在回合行空白处拖选，或拆分已有回合。"
             return false
         }
+        insertManual(in: range)
+        status = "已补入回合。拖动两端微调，或按 C 确认完整。"
         return true
     }
 
@@ -3130,8 +3151,8 @@ final class StudioModel: ObservableObject {
 
     @discardableResult
     func addManual(in range: AnalysisRange) -> Bool {
-        guard canUseTimelineRange(range) else { return false }
-        insertManual(in: range)
+        guard canInsertRally(in: range) else { return false }
+        insertManual(in: range, confirmed: true)
         status = "已添加回合，播放线已定位到入点。"
         return true
     }
@@ -3143,12 +3164,12 @@ final class StudioModel: ObservableObject {
 
     var gapForMissingRally: AnalysisRange? {
         guard showingEditor, operation == nil else { return nil }
-        let anchor = selection?.pointTime ?? position
+        let anchor = position
         let game = scoreboard.games.last { $0.start <= anchor } ?? scoreboard.games[0]
-        let bounds = gameRange(game)
-        let clips = rallies(in: game).filter { !$0.excludedAsDuplicate }
+        guard let bounds = selectedSpans(for: game).first(where: { $0.start <= position && position < $0.end }) else { return nil }
+        let clips = rallies(in: game).filter { !$0.excludedAsDuplicate && $0.start < bounds.end && $0.end > bounds.start }
         let nextIndex: Int
-        if let selection {
+        if let selection = rallyUnderPlayhead {
             guard let index = clips.firstIndex(where: { $0.id == selection.id }), index + 1 < clips.count else { return nil }
             nextIndex = index + 1
         } else {
@@ -3158,7 +3179,7 @@ final class StudioModel: ObservableObject {
         guard let previousEnd = clips[..<nextIndex].map(\.end).max() else { return nil }
         let start = max(bounds.start, previousEnd)
         let end = min(bounds.end, clips[nextIndex].start)
-        guard end - start >= Rally.minimumLength, selection != nil || position >= start else { return nil }
+        guard end - start >= Rally.minimumLength, rallyUnderPlayhead != nil || position >= start else { return nil }
         return AnalysisRange(start: start, end: end)
     }
 
@@ -3169,8 +3190,10 @@ final class StudioModel: ObservableObject {
         status = "已补入片段。拖动剪点即可确认，也可直接点「确认完整」。"
     }
 
-    private func insertManual(in bounds: AnalysisRange) {
-        let rally = Rally(start: bounds.start, end: bounds.end, score: 0, impulseCount: 0)
+    private func insertManual(in bounds: AnalysisRange, confirmed: Bool = false) {
+        setFoldedRallyTimeline(false)
+        let rally = Rally(start: bounds.start, end: bounds.end, score: 0, impulseCount: 0,
+                          boundariesConfirmed: confirmed ? true : nil)
         recordEdit {
             rallies.append(rally)
             rallies.sort { $0.start < $1.start }

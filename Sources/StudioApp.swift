@@ -591,6 +591,26 @@ private struct StudioView: View {
         }
     }
 
+    private func revealNewRally() {
+        timelineSelection = nil
+        selectedRallyIDs.removeAll()
+        rallySelectionAnchor = nil
+        selectedRallyFilter = .highlight(.all)
+    }
+
+    private func quickAddRally() {
+        let added = timelineSelection.map { model.addManual(in: $0) } ?? model.addManual()
+        if added { revealNewRally() }
+    }
+
+    private var addRallyButton: some View {
+        let title = timelineSelection != nil ? "选段加球" : (model.rallyUnderPlayhead == nil ? "加回合" : "球后补")
+        return Button(action: quickAddRally) { Label(title, systemImage: "plus") }
+            .buttonStyle(.borderedProminent).tint(accent).fixedSize()
+            .disabled(!(timelineSelection.map { model.canInsertRally(in: $0) } ?? (model.quickRallyRange != nil)))
+            .help("A 添加所选时间段，或从播放线补球。在回合内时从本球结束处补，遇到下一球或分局即停。")
+    }
+
     private func handleWorkspaceKey(_ key: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
         guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingShareExport, !showingProfiles, !showingGameAudit, !showingMatchReview, !showingClipSettings, !showingDetectionSettings, !importer,
               framingRally == nil, model.clipExportDraft == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
@@ -605,6 +625,12 @@ private struct StudioView: View {
             return true
         }
         switch key {
+        case 0, 8:
+            guard rallyTools, selectedRallyIDs.count <= 1 else { return false }
+            if key == 0 { quickAddRally() }
+            else if timelineSelection == nil, let clip = model.selection, !clip.excludedAsDuplicate,
+                    model.reviewStep(for: clip) == .boundaries { model.confirmBoundaries(for: clip) }
+            else { return false }
         case 123, 124:
             guard model.playbackReady, model.page != .importVideo else { return false }
             let interval = modifiers.contains(.shift) ? 1 : model.frameStep
@@ -1232,13 +1258,7 @@ private struct StudioView: View {
                     Text(formatTime((foldedClock != nil || model.usesSelectionClock) && showsSourceClock ? model.duration : playbackDuration))
                         .monospacedDigit().foregroundStyle(.secondary)
                     if foldedClock == nil && model.showingEditor && model.editorPane != .scope && timelineSelection == nil {
-                        Button {
-                            if model.addManual() { selectedRallyFilter = .highlight(.all) }
-                        } label: {
-                            Label("从播放点加回合", systemImage: "plus")
-                        }
-                        .disabled(model.operation != nil)
-                        .help("以播放线为入点，添加最长 6 秒的回合")
+                        addRallyButton
                     }
                 }
             }
@@ -1266,7 +1286,7 @@ private struct StudioView: View {
             resizableTrack($editTrackHeight, initial: 84, minimum: 66, availableHeight: availableHeight) { height in
                 RallyEditTimeline(model: model, trackHeight: height, selectedRange: $timelineSelection,
                                   foldedClock: foldedClock, requestDeletion: requestDeletion, requestMerge: { requestRallyMerge() }) {
-                    selectedRallyFilter = .highlight(.all)
+                    revealNewRally()
                 }.id(model.source)
             }
         } else if model.page == .markGames {
@@ -2228,6 +2248,7 @@ private struct StudioView: View {
                 Text(model.clipMode == .highlights ? "精彩片段" : "回合列表")
                     .font(.caption.weight(.semibold))
                 Spacer(minLength: 4)
+                if picked.count <= 1 { addRallyButton }
                 if picked.count > 1 {
                     Button { model.toggleRallyPreview(ids: picked) } label: {
                         Label("连播 \(picked.count) 段", systemImage: "play.fill").monospacedDigit()
@@ -2883,7 +2904,7 @@ private struct StudioView: View {
                 if model.clipMode == .allRallies, !rally.excludedAsDuplicate {
                     if step == .boundaries {
                         HStack(spacing: 5) {
-                            Text("从发球看到回合结束").font(.caption2).foregroundStyle(steel)
+                            addRallyButton
                             Spacer(minLength: 3)
                             Button { model.confirmBoundaries(for: rally) } label: {
                                 Label("确认完整", systemImage: "1.circle.fill")
@@ -3424,7 +3445,7 @@ private struct StudioKeyboard: NSViewRepresentable {
                 } else if arrow {
                     guard modifiers.isEmpty || modifiers == .shift else { return event }
                 } else {
-                    guard modifiers.isEmpty, [1, 31, 34, 49, 51, 117].contains(event.keyCode) else { return event }
+                    guard modifiers.isEmpty, [0, 1, 8, 31, 34, 49, 51, 117].contains(event.keyCode) else { return event }
                     if event.isARepeat { return nil }
                 }
                 return self.handle?(event.keyCode, modifiers) == true ? nil : event
@@ -6539,7 +6560,7 @@ private struct RallyEditTimeline: View {
                     Button { model.previewTimelineRange(selectedRange) } label: {
                         Label("预览", systemImage: "play.fill")
                     }
-                    Button("添加为回合") { addSelection(selectedRange) }.buttonStyle(.borderedProminent)
+                    Button("添加为回合") { addSelection(selectedRange) }.disabled(!model.canInsertRally(in: selectedRange)).help("A 添加选段并确认剪点，不能跨局或覆盖已有回合").buttonStyle(.borderedProminent)
                     Menu("导出") { exportButtons(for: selectedRange) }
                     removeEnclosedButton(selectedRange)
                     Button { self.selectedRange = nil } label: { Image(systemName: "xmark") }
@@ -6549,7 +6570,7 @@ private struct RallyEditTimeline: View {
                 } else if let marker = focusedMarker {
                     scoreTools(marker)
                 } else {
-                    Text("拖刻度定位 · 拖回合行空白选段 · ← → 逐帧")
+                    Text("拖回合行选段 · A 补球 · C 确认 · ← → 逐帧")
                         .foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
                 }
@@ -6596,6 +6617,10 @@ private struct RallyEditTimeline: View {
 
     private var editTools: some View {
         HStack(spacing: 4) {
+            if let clip = model.selection, !clip.excludedAsDuplicate, model.reviewStep(for: clip) == .boundaries {
+                Button("确认完整") { model.confirmBoundaries(for: clip) }
+                    .buttonStyle(.borderedProminent).tint(accent).help("确认本球剪点（C）")
+            }
             Button("设入点") { model.setRallyEdgeAtPlayhead(start: true) }
                 .help("把播放线设为入点（I）")
                 .disabled(!model.canSetRallyEdgeAtPlayhead(start: true))
@@ -6668,7 +6693,7 @@ private struct RallyEditTimeline: View {
         let next = index.flatMap { $0 + 1 < local.count ? local[$0 + 1] : nil }
             ?? (index == nil ? local.first { $0.time >= model.position } : nil)
         return Group {
-            Text(activeEvent.map(eventDescription) ?? "拖刻度定位 · 拖回合行空白选段 · ← → 逐帧")
+            Text(activeEvent.map(eventDescription) ?? "拖回合行选段 · A 补球 · C 确认 · ← → 逐帧")
                 .foregroundStyle(activeEvent == nil ? .secondary : .primary).monospacedDigit().lineLimit(1)
             if let activeEvent {
                 Button("判断依据") { showingEvidence = true }
@@ -6974,7 +6999,7 @@ private struct RallyEditTimeline: View {
 
     @ViewBuilder private func timelineMenu(clip: Rally? = nil) -> some View {
         if let selectedRange {
-            Button("添加为回合") { addSelection(selectedRange) }
+            Button("添加为回合") { addSelection(selectedRange) }.disabled(!model.canInsertRally(in: selectedRange)).help("A 添加选段并确认剪点，不能跨局或覆盖已有回合")
             Button("预览所选时间段") { model.previewTimelineRange(selectedRange) }
             Divider()
             exportButtons(for: selectedRange)
@@ -6982,6 +7007,10 @@ private struct RallyEditTimeline: View {
             removeEnclosedButton(selectedRange)
             Button("清除时间段") { self.selectedRange = nil }
         } else if let clip {
+            if !clip.excludedAsDuplicate, model.reviewStep(for: clip) == .boundaries {
+                Button("确认完整") { model.confirmBoundaries(for: clip) }
+                Divider()
+            }
             Button("导出 GIF…") {
                 if let draft = model.rallyClipDraft(for: clip) { model.saveCroppedClip(draft, as: .gif) }
             }
