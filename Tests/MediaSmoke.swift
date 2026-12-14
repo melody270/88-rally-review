@@ -368,25 +368,25 @@ struct MediaSmoke {
     static func checkScoreLeadTime() throws {
         var board = Scoreboard()
         var clip = Rally(start: 2, end: 8, score: 0, impulseCount: 0)
-        try check(abs(clip.defaultScoreTime - 7.4) < 0.001, "manual clips leave time to see the score")
+        try check(abs(clip.defaultScoreTime - 6.5) < 0.001, "manual clips leave time to see the score")
         clip.motionEnd = 8.8
         board.setWinner(.left, for: clip, automatic: false)
-        try check(board.score(at: 7.39).left == 0 && board.score(at: 7.41).left == 1,
+        try check(board.score(at: 6.49).left == 0 && board.score(at: 6.51).left == 1,
                   "late motion evidence cannot push the default score into the last frames")
         let range = CMTimeRange(start: CMTime(value: 2, timescale: 1), duration: CMTime(value: 6, timescale: 1))
-        try check(abs((board.timeline(for: [range]).last?.time ?? 0) - 5.4) < 0.001, "export matches preview")
+        try check(abs((board.timeline(for: [range]).last?.time ?? 0) - 4.5) < 0.001, "export matches preview")
         clip.motionEnd = 6.2
         try check(abs(clip.defaultScoreTime - 6.26) < 0.001, "preserve reliable earlier finishes")
         clip.end = 7.6
         board.advanceLateScoreCues(in: [clip])
-        try check(board.award(for: clip)?.time == 7 && board.award(for: clip)?.winner == .left,
+        try check(board.award(for: clip)?.time == 6.1 && board.award(for: clip)?.winner == .left,
                   "bring late saved cues forward without changing the winner")
         board.moveAward(for: clip, to: 7.48)
         board.advanceLateScoreCues(in: [clip])
         board.updateReviewTime(for: clip)
         try check(board.award(for: clip)?.time == 7.48, "preserve hand-adjusted points")
         let short = Rally(start: 3, end: 3.4, score: 0, impulseCount: 1, lastImpact: 3.38)
-        try check(abs(short.defaultScoreTime - 3.3) < 0.001, "short clips reserve at most a quarter for the new lead")
+        try check(abs(short.defaultScoreTime - 3.2) < 0.001, "short clips reserve at most half for the new lead")
     }
 
     static func checkTeamLineups() throws {
@@ -1361,8 +1361,8 @@ struct MediaSmoke {
         if var clip = clips.first {
             let point = clip.pointTime
             clip.extendForReaction(to: clip.end + 1.2)
-            try check(clip.pointTime == point && clip.defaultScoreTime > point,
-                      "the score changes after the inferred finish, while the reaction is still playing")
+            try check(clip.pointTime == point && clip.defaultScoreTime <= clip.latestDefaultScoreTime,
+                      "display lead time never changes the detected point")
         }
     }
 

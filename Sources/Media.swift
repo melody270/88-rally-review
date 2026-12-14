@@ -46,7 +46,7 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
         max(start, min(endWithoutReaction, visualEnd ?? motionEnd ?? lastImpact.map { $0 + 0.18 } ?? endWithoutReaction - 0.18))
     }
     // Reserve reading time for automatic cues, without forcing short clips to score near the start.
-    var latestDefaultScoreTime: Double { end - min(0.60, max(0, duration / 4)) }
+    var latestDefaultScoreTime: Double { end - min(1.5, max(0, duration / 2)) }
 
     var defaultScoreTime: Double {
         if let motionEnd { return min(latestDefaultScoreTime, scoreTime(withinClip: motionEnd + 0.06)) }
