@@ -1040,11 +1040,11 @@ private struct StudioView: View {
                                           showControls: foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
                                 .overlay {
                                     if model.showingEditor && model.showsBallTrail && model.hasBallTracks {
-                                        BallTrailOverlay(points: model.previewBallTrail, videoSize: model.cropSize)
+                                        BallPlayback(model: model).allowsHitTesting(false)
                                     }
                                 }
                             if model.showingEditor && model.hasBallTracks && showingBallViews {
-                                BallViews(replay: model.visibleFlights) { model.seek(to: $0) }
+                                BallViews(model: model, replay: model.visibleFlights) { model.seek(to: $0) }
                                     .frame(width: min(geo.size.width * 0.40, max(205, geo.size.height * 1.20)))
                             }
                         }
@@ -8387,42 +8387,6 @@ private struct TableCalibrationSheet: View {
         case .ballReview: "追踪白球与落台"
         case .contactAll, .contactRally: "识别挥拍与球声"
         }
-    }
-}
-
-// AVPlayerView 的视频图层在暂停恢复时可能晚于 contentOverlayView 就绪。
-// 按编辑器实际输出比例独立布局，首帧和窗口缩放都不依赖播放器回调。
-private struct BallTrailOverlay: View {
-    let points: [CGPoint]
-    let videoSize: CGSize
-
-    var body: some View {
-        Canvas { context, size in
-            guard !points.isEmpty, videoSize.width > 0, videoSize.height > 0 else { return }
-            let scale = min(size.width / videoSize.width, size.height / videoSize.height)
-            let width = videoSize.width * scale, height = videoSize.height * scale
-            let rect = CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2,
-                              width: width, height: height)
-            context.clip(to: Path(rect))
-            let path = points.map { CGPoint(x: rect.minX + $0.x * width, y: rect.minY + $0.y * height) }
-            let radius = max(4, width / 190)
-            let style = StrokeStyle(lineWidth: radius * 0.72, lineCap: .round)
-            let yellow = Color(red: 1, green: 0.89, blue: 0.12)
-            for i in 1..<path.count {
-                var line = Path()
-                line.move(to: path[i - 1])
-                line.addLine(to: path[i])
-                context.stroke(line, with: .color(yellow.opacity(Double(i) / Double(path.count))), style: style)
-            }
-            if let head = path.last {
-                let ring = Path(ellipseIn: CGRect(x: head.x - radius, y: head.y - radius,
-                                                  width: 2 * radius, height: 2 * radius))
-                context.stroke(ring, with: .color(.black.opacity(0.6)), lineWidth: 3)
-                context.stroke(ring, with: .color(yellow), lineWidth: 1.8)
-            }
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
     }
 }
 

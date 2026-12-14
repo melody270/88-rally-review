@@ -121,11 +121,13 @@ struct BallFlight: Sendable {
                 for sample in track {
                     let i = anchors.firstIndex(atOrAfter: sample.time, by: \.time)
                     let nearby = anchors[max(0,i-2)..<min(anchors.count,i+2)]
-                    let before = nearby.last { $0.time <= sample.time && sample.time - $0.time <= 0.8 }
-                    let after = nearby.first { $0.time >= sample.time && $0.time - sample.time <= 0.8 }
-                    guard let anchor = before ?? after else { finish(); continue }
+                    let before = nearby.last { $0.time <= sample.time }
+                    let after = nearby.first { $0.time >= sample.time }
+                    guard let anchor = nearby.min(by: { abs($0.time - sample.time) < abs($1.time - sample.time) }),
+                          abs(anchor.time - sample.time) <= 0.8 else { finish(); continue }
                     let lateral: Double
-                    if let before, let after, after.time > before.time {
+                    // 两个支撑窗口相交时整段使用同一对锚点。避免跨过 0.8 秒阈值时横向跳变。
+                    if let before, let after, after.time > before.time, after.time - before.time <= 1.6 {
                         let fraction = (sample.time - before.time) / (after.time - before.time)
                         lateral = before.contact.y + fraction * (after.contact.y - before.contact.y)
                     } else {

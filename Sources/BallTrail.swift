@@ -2,17 +2,54 @@ import Foundation
 import CoreGraphics
 
 enum BallTrail {
-    // Times are source PTS, including when previewing folds or disjoint selections.
-    static func visible(in tracks: [[BallSample]], at time: Double) -> [CGPoint] {
+    // 球心时间来自原片 PTS。相邻帧有观测时直接用实测坐标；仅插补同段内的短缺口。
+    static func visible(in tracks: [[BallSample]], at time: Double, frameStep: Double = 1.0/30) -> [CGPoint] {
         guard let track = tracks.last(where: { ($0.first?.time ?? .infinity) <= time + 0.0001 }) else { return [] }
         let end = track.firstIndex(atOrAfter: time + 0.0001, by: \.time)
-        guard end > 0, time - track[end - 1].time < 0.075 else { return [] }
+        guard end > 0 else { return [] }
+        let last = track[end - 1]
+        let age = time - last.time
         var first = end - 1
-        while first > 0, time - track[first - 1].time <= 0.20,
-              track[first].time - track[first - 1].time < 0.075 {
+        while first > 0, time - track[first - 1].time <= 0.20, connected(track[first - 1], track[first]) {
             first -= 1
         }
-        return track[first..<end].map(\.point)
+        var points = track[first..<end].map(\.point)
+        if age + 0.0005 >= frameStep {
+            guard end < track.count, connected(last, track[end]) else { return [] }
+            let delta = track[end].time - last.time
+            let t = age / delta
+            points.append(CGPoint(x: last.point.x + t * (track[end].point.x - last.point.x),
+                                  y: last.point.y + t * (track[end].point.y - last.point.y)))
+        }
+        return points
+    }
+
+    private static func connected(_ a: BallSample, _ b: BallSample) -> Bool {
+        let dt = b.time - a.time
+        return dt > 0 && dt <= 0.15 && hypot(a.point.x-b.point.x, a.point.y-b.point.y) <= min(0.28, 4.0*dt + 0.02)
+    }
+
+    // 时间轴只补充未被观测覆盖的刷新时刻，不将可变帧率录像量化为整数帧号。
+    static func ticks(in tracks: [[BallSample]], start: Double, end: Double, step: Double) -> [Double] {
+        guard start < end, step.isFinite, step > 0 else { return [] }
+        var result = [start]
+        for track in tracks {
+            guard let last = track.last, last.time + step >= start, let first = track.first, first.time < end else { continue }
+            let lower = max(0, track.firstIndex(atOrAfter: start, by: \.time) - 1)
+            for i in lower..<track.count {
+                let t = track[i].time
+                if t >= end { break }
+                if t > result.last! + 0.0001 { result.append(t) }
+                let limit = min(end, i + 1 < track.count ? track[i+1].time : t + step * 1.5)
+                var tick = t + step
+                while tick < limit - 0.0001 {
+                    if tick > result.last! + 0.0001 { result.append(tick) }
+                    if tick - t >= 0.46 { break }
+                    tick += step
+                }
+            }
+        }
+        return result
     }
 
     // Apply the same leveling and crop as the AVVideoComposition after the detector's rotation.

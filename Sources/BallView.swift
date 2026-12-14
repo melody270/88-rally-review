@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct BallViews: View {
+    let model: StudioModel
     let replay: BallFlight.Window
     private var shots: [BallFlight] { replay.contacts }
     let seek: (Double) -> Void
@@ -42,8 +43,9 @@ struct BallViews: View {
             let camera = CourtCamera(size: geo.size, top: top, yaw: yaw + rotation.width / 100,
                                      tilt: tilt(rotation.height))
             Canvas { ctx, _ in
-                camera.draw(in: &ctx, replay: replay)
+                camera.drawTable(in: &ctx)
             }
+            .overlay { BallPlayback(model: model, camera: camera).allowsHitTesting(false) }
             .background(LinearGradient(colors: [Color(red: 0.065, green: 0.13, blue: 0.17),
                                                 Color(red: 0.09, green: 0.19, blue: 0.23)],
                                        startPoint: .top, endPoint: .bottom))
@@ -72,13 +74,12 @@ struct BallViews: View {
     }
 }
 
-private struct CourtCamera {
+struct CourtCamera: Equatable {
     typealias Point = BallFlight.Point
     let top: Bool
     let yaw, elevation: Double
     let scale: Double
     let center: CGPoint
-    let yellow = Color(red: 1, green: 0.88, blue: 0.16)
 
     init(size: CGSize, top: Bool, yaw: Double, tilt: Double) {
         self.top = top
@@ -99,17 +100,12 @@ private struct CourtCamera {
         return CGPoint(x: center.x + along * k, y: center.y + (depth * sin(elevation) - p.z * cos(elevation)) * k)
     }
 
-    func draw(in ctx: inout GraphicsContext, replay: BallFlight.Window) {
-        let time = replay.time, shots = replay.contacts
+    func drawTable(in ctx: inout GraphicsContext) {
         func path(_ points: [Point], close: Bool = false) -> Path {
             Path { result in
                 result.addLines(points.map(project))
                 if close { result.closeSubpath() }
             }
-        }
-        func circle(_ p: Point, _ radius: CGFloat) -> Path {
-            let c = project(p)
-            return Path(ellipseIn: CGRect(x: c.x - radius, y: c.y - radius, width: radius * 2, height: radius * 2))
         }
         let x = 1.37, y = 0.7625, h = 0.1525
         let corners: [Point] = [[-x,-y,0],[x,-y,0],[x,y,0],[-x,y,0]]
@@ -131,44 +127,39 @@ private struct CourtCamera {
         }
         ctx.stroke(path([[0,-n,h],[0,n,h]]), with: .color(.white), lineWidth: 1.6)
 
-        let active = shots.min { abs($0.time-time) < abs($1.time-time) }
-        let ball = replay.ball
-        for samples in replay.paths where samples.count >= 2 {
-            var passed = samples.prefix { $0.time <= time }.map(\.point)
-            var future = samples.suffix(from: passed.count).map(\.point)
-            if let ball, !passed.isEmpty, !future.isEmpty {
-                passed.append(ball)
-                future.insert(ball, at: 0)
-            }
-            if future.count > 1 {
-                ctx.stroke(path(future), with: .color(.white.opacity(0.7)), style: StrokeStyle(lineWidth: 1.4, dash: [3,3]))
-            }
-            if passed.count > 1 {
-                let dash: [CGFloat] = samples[0].estimated ? [3,4] : []
-                ctx.stroke(path(passed), with: .color(yellow), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round, dash: dash))
-            }
+    }
+
+    func paths(for replay: BallFlight.Window) -> [CGPath] {
+        let paths = BallPlayback.Ink.court.map { _ in CGMutablePath() }
+        func dot(_ index: Int, _ p: Point, _ r: CGFloat) {
+            let c = project(p)
+            paths[index].addEllipse(in: CGRect(x: c.x-r, y: c.y-r, width: 2*r, height: 2*r))
         }
-        for shot in shots {
-            let current = shot.time == active?.time
-            let color = shot.uncertain ? Color.orange : yellow
-            let dot = circle(shot.contact, current ? 3.6 : 2.8)
-            if !shot.uncertain { ctx.fill(dot, with: .color(color)) }
-            ctx.stroke(dot, with: .color(color), lineWidth: 1.5)
-            if abs(shot.time - time) < 0.12 {
-                ctx.stroke(circle(shot.contact, 6), with: .color(color.opacity(0.8)), lineWidth: 1)
+        let ball = replay.ball
+        var estimated = false
+        for samples in replay.paths where samples.count > 1 {
+            let split = samples.firstIndex(atOrAfter: replay.time, by: \.time)
+            var before = samples[..<split].map { project($0.point) }
+            var after = samples[split...].map { project($0.point) }
+            if let ball, samples[0].time <= replay.time && replay.time <= samples[samples.count-1].time {
+                estimated = samples[0].estimated
+                before.append(project(ball))
+                after.insert(project(ball),at: 0)
             }
+            if before.count > 1 { paths[samples[0].estimated ? 2 : 1].addLines(between: before) }
+            if after.count > 1 { paths[0].addLines(between: after) }
+        }
+        for shot in replay.contacts {
+            dot(shot.uncertain ? 4 : 3, shot.contact, 3)
+            if abs(shot.time - replay.time) < 0.12 { dot(5, shot.contact, 6) }
         }
         if let ball {
             if !top {
-                let shadow = Point(ball.x,ball.y,0)
-                ctx.fill(circle(shadow, 2.6), with: .color(.black.opacity(0.35)))
-                ctx.stroke(path([shadow,ball]), with: .color(.white.opacity(0.6)), style: StrokeStyle(lineWidth: 1, dash: [2,2]))
+                paths[6].move(to: project(Point(ball.x,ball.y,0)))
+                paths[6].addLine(to: project(ball))
             }
-            let interpolated = replay.paths.contains { samples in
-                samples.first?.estimated == true && samples[0].time <= time && time <= samples[samples.count-1].time
-            }
-            if !interpolated { ctx.fill(circle(ball, 3.7), with: .color(yellow)) }
-            ctx.stroke(circle(ball, 3.7), with: .color(.white), lineWidth: 1.2)
+            dot(estimated ? 8 : 7, ball, 3.7)
         }
+        return paths
     }
 }

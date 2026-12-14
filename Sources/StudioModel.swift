@@ -318,7 +318,9 @@ final class StudioModel: ObservableObject {
     var hasContactReview: Bool { currentScan?.contacts != nil }
     private var ballReplay = BallFlight.Replay()
 
-    var visibleFlights: BallFlight.Window {
+    var visibleFlights: BallFlight.Window { flights(at: position) }
+
+    func flights(at position: Double) -> BallFlight.Window {
         let empty = BallFlight.Window(contacts: [], paths: [], time: position)
         guard let scan = currentScan, scan.ballTracks != nil, !ballReplay.contacts.isEmpty else { return empty }
         let clip = rally(at: position)
@@ -1238,6 +1240,7 @@ final class StudioModel: ObservableObject {
     }
 
     private func rebuildEvents() {
+        playbackRevision &+= 1
         ballReplay = BallFlight.Replay()
         guard let scan = currentScan else { reconstruction = RallyReconstruction(); return }
         let scopes = analysisScopes(duration: duration, ranges: analysisRanges, gameStarts: scoreboard.gameStarts)
@@ -1295,9 +1298,18 @@ final class StudioModel: ObservableObject {
 
     var hasBallTracks: Bool { currentScan?.ballTracks != nil }
 
-    var previewBallTrail: [CGPoint] {
+    // 时间只用于查表，不驱动逐帧的 SwiftUI 全编辑器重绘。
+    private(set) var playbackRevision = 0
+
+    func playbackTicks(from start: Double, to end: Double) -> [Double] {
+        BallTrail.ticks(in: currentScan?.ballTracks ?? [], start: start, end: end, step: frameStep)
+    }
+
+    var previewBallTrail: [CGPoint] { ballTrail(at: position) }
+
+    func ballTrail(at position: Double) -> [CGPoint] {
         guard showingEditor, showsBallTrail, let tracks = currentScan?.ballTracks, let videoInfo else { return [] }
-        let points = BallTrail.visible(in: tracks, at: position)
+        let points = BallTrail.visible(in: tracks, at: position, frameStep: frameStep)
         guard !points.isEmpty else { return [] }
         let span = previewSpans.first { $0.range.containsTime(time(position)) }
         return BallTrail.project(points, geometry: videoInfo.geometry.rotated(scoreboard.turns),
@@ -2328,6 +2340,7 @@ final class StudioModel: ObservableObject {
         guard let item = player.currentItem, let videoInfo else { return }
         var leveling = scoreboard.leveling
         if let previewAngle { leveling.degrees = previewAngle }
+        playbackRevision &+= 1
         previewLeveling = leveling
         previewSpans = []
         let presentation = videoInfo.geometry.rotated(scoreboard.turns).leveled(leveling)
