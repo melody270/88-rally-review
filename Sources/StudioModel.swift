@@ -3128,7 +3128,7 @@ final class StudioModel: ObservableObject {
         guard let gap = gapForMissingRally else { return }
         insertManual(in: gap)
         timelineWindow = AnalysisRange(start: max(0, gap.start - 0.75), end: min(duration, gap.end + 0.75))
-        status = "已在两球之间补入片段。调整剪点后，再确认这一球。"
+        status = "已补入片段。拖动剪点即可确认，也可直接点「确认完整」。"
     }
 
     private func insertManual(in bounds: AnalysisRange) {
@@ -3154,7 +3154,8 @@ final class StudioModel: ObservableObject {
         let start = min(rally.start, max(sourceLimit.start, previous))
         let end = max(rally.end, min(sourceLimit.end, next))
         return RallyTrimLimits(original: AnalysisRange(start: rally.start, end: rally.end),
-                               available: AnalysisRange(start: start, end: end))
+                               available: AnalysisRange(start: start, end: end),
+                               scoreTime: scoreboard.award(for: rally)?.time)
     }
 
     func canEditRallyBoundary(start: Bool, to time: Double) -> Bool {
@@ -3167,6 +3168,9 @@ final class StudioModel: ObservableObject {
         guard let id = id ?? selectedID, let rally = rallies.first(where: { $0.id == id }),
               let limits = rallyTrimLimits(for: rally) else { return nil }
         let range = limits.moving(start: start, to: time)
+        if let cue = limits.scoreTime, start ? time > cue : time <= cue {
+            status = "已保留原记分点。如需剪过这里，请先移动记分点。"
+        }
         guard range != limits.original else { return nil }
         pausePlayback()
         trimRally(rally.id, to: range)
@@ -3231,15 +3235,18 @@ final class StudioModel: ObservableObject {
         recordEdit {
             rallies[index].extendForReaction(to: newEnd)
             rallies[index].timingEdited = true
+            rallies[index].boundariesConfirmed = true
         }
         status = String(format: "已保留回合后 %.2f 秒画面和原声。", newEnd - oldEnd)
     }
 
     func trimRally(_ id: UUID, to requested: AnalysisRange) {
-        var bounds = requested
-        if usesSelectionClock, let clip = rallies.first(where: { $0.id == id }),
+        guard let clip = rallies.first(where: { $0.id == id }),
+              let limits = rallyTrimLimits(for: clip) else { return }
+        var bounds = limits.keepingScore(in: requested)
+        if usesSelectionClock,
            let scope = analysisRanges.first(where: { $0.start < clip.end && clip.start < $0.end }) {
-            bounds = AnalysisRange(start:max(scope.start,requested.start),end:min(scope.end,requested.end))
+            bounds = AnalysisRange(start:max(scope.start,bounds.start),end:min(scope.end,bounds.end))
         }
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == id }),
               bounds.start >= 0, bounds.end <= duration,
@@ -3249,10 +3256,11 @@ final class StudioModel: ObservableObject {
             rallies[index].start = bounds.start
             rallies[index].end = bounds.end
             rallies[index].timingEdited = true
-            rallies[index].boundariesConfirmed = nil
+            // A committed manual cut is the boundary review. Stay on this rally.
+            rallies[index].boundariesConfirmed = true
             rallies[index].suggestedLossStage = nil
             rallies[index].reviewSuggestion = nil
-            scoreboard.updateReviewTime(for: rallies[index])
+            if scoreboard.isNonPoint(rallies[index]) { scoreboard.updateReviewTime(for: rallies[index]) }
             if id == selectedID { reviewGameStart = scoreboard.gameID(at: rallies[index].pointTime) }
             rallies.sort { $0.start < $1.start }
         }

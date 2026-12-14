@@ -245,9 +245,11 @@ struct StudioSmoke {
         guard let reviewed = model.selection, model.reviewStep(for: reviewed) == .complete else {
             throw StateError("an explicitly unclear stroke completes the review")
         }
+        let savedReview = model.scoreboard.award(for: reviewed)
         model.trimRally(reviewed.id, to: AnalysisRange(start: reviewed.start, end: reviewed.end - 0.15))
-        guard let trimmedReview = model.selection, model.reviewStep(for: trimmedReview) == .boundaries,
-              trimmedReview.lossStage == .unclear else { throw StateError("editing requires reconfirmation and keeps the saved label") }
+        guard let trimmedReview = model.selection, model.reviewStep(for: trimmedReview) == .complete,
+              model.scoreboard.award(for: trimmedReview) == savedReview,
+              trimmedReview.lossStage == .unclear else { throw StateError("editing preserves confirmation, score timing and the saved label") }
 
         let coverageModel = StudioModel()
         coverageModel.requestImport(directory.appendingPathComponent("short-match.mp4"))

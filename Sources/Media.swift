@@ -205,14 +205,21 @@ struct AnalysisRange: Identifiable, Equatable, Codable, Sendable {
 struct RallyTrimLimits {
     let original: AnalysisRange
     let available: AnalysisRange
+    var scoreTime: Double?
+
+    // Limit the trim, never move a recorded point to make it fit the cut.
+    func keepingScore(in range: AnalysisRange) -> AnalysisRange {
+        guard let cue = scoreTime, original.start <= cue, cue < original.end else { return range }
+        return AnalysisRange(start: min(range.start, cue), end: max(range.end, min(original.end, cue + 0.09)))
+    }
 
     func moving(start: Bool, to time: Double) -> AnalysisRange {
         guard time.isFinite else { return original }
         let minimum = min(Rally.minimumLength, original.duration)
         if start {
-            return AnalysisRange(start: max(available.start, min(time, original.end - minimum)), end: original.end)
+            return keepingScore(in: AnalysisRange(start: max(available.start, min(time, original.end - minimum)), end: original.end))
         }
-        return AnalysisRange(start: original.start, end: min(available.end, max(time, original.start + minimum)))
+        return keepingScore(in: AnalysisRange(start: original.start, end: min(available.end, max(time, original.start + minimum))))
     }
 }
 
