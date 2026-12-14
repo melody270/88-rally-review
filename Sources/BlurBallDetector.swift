@@ -16,6 +16,7 @@ enum BlurBallDetector {
 
     static func scan(
         _ source: URL, modelURL: URL, scopes: [AnalysisRange], table: TableLayout, turns: Int,
+        crop: CGRect? = nil,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [[BallSample]] {
         try Task.checkCancellation()
@@ -67,8 +68,20 @@ enum BlurBallDetector {
                 try autoreleasepool {
                     guard let pixels = CMSampleBufferGetImageBuffer(sample) else { window.removeAll(); return }
                     let ci = CIImage(cvPixelBuffer: pixels).transformed(by: upright)
-                    guard let image = context.createCGImage(ci, from: ci.extent) else { throw MediaError.cannotTrackVideo }
-                    window.append(try Frame(image, time: time))
+                    // 局部重看仅缩小模型输入范围。跟踪器及台角始终使用旋转后的整帧坐标。
+                    let extent = ci.extent
+                    var region = extent
+                    if let crop {
+                        region = CGRect(x: extent.minX + crop.minX * extent.width,
+                                        y: extent.maxY - crop.maxY * extent.height,
+                                        width: crop.width * extent.width, height: crop.height * extent.height)
+                            .integral.intersection(extent)
+                    }
+                    guard !region.isEmpty, let image = context.createCGImage(ci, from: region) else {
+                        throw MediaError.cannotTrackVideo
+                    }
+                    let origin = SIMD2(region.minX - extent.minX, extent.maxY - region.maxY)
+                    window.append(try Frame(image, time: time, origin: origin))
                     guard window.count == 3 else { return }
                     let buffer = input.dataPointer.assumingMemoryBound(to: Float.self)
                     for (index, frame) in window.enumerated() {
@@ -104,10 +117,11 @@ enum BlurBallDetector {
     private struct Frame {
         let time: Double
         let values: [Float]
-        let offset, scale, size: SIMD2<Double>
+        let offset, scale, size, origin: SIMD2<Double>
 
-        init(_ image: CGImage, time: Double) throws {
+        init(_ image: CGImage, time: Double, origin: SIMD2<Double>) throws {
             self.time = time
+            self.origin = origin
             let w = Double(image.width), h = Double(image.height)
             let ratio = min(Double(width) / w, Double(height) / h)
             let nw = max(1, Int((w * ratio).rounded())), nh = max(1, Int((h * ratio).rounded()))
@@ -170,7 +184,7 @@ enum BlurBallDetector {
                 }
                 let pixel = (sum / mass - offset + 0.5) / scale - 0.5
                 if peak <= 1, pixel.x >= 0, pixel.x < size.x, pixel.y >= 0, pixel.y < size.y {
-                    result.append(Candidate(pixel: pixel, score: peak + 0.04 * log1p(mass)))
+                    result.append(Candidate(pixel: pixel + origin, score: peak + 0.04 * log1p(mass)))
                 }
             }
             return result

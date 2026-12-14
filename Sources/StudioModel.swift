@@ -200,7 +200,7 @@ struct TechniqueMontageCandidate: Identifiable {
 }
 
 enum CalibrationAction {
-    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies, reviewCoverage, indexFullHighlights, matchReview, timelineEvents, ballReview, contactRally, contactAll
+    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies, reviewCoverage, indexFullHighlights, matchReview, timelineEvents, ballReview, contactRally, contactAll, selectedScores
 }
 
 enum StudioPage: Int, CaseIterable, Codable {
@@ -272,6 +272,7 @@ final class StudioModel: ObservableObject {
         var events: [TimelineEvent]
         var ballTracks: [[BallSample]]?
         var contacts: [ContactReview]?
+        var scorePassID: UUID?
         var cutEvents: [TimelineEvent] {
             guard ballTracks != nil else { return events }
             return events.filter { $0.supplementalLanding != true || decisions[$0.id] == .retain }
@@ -913,7 +914,7 @@ final class StudioModel: ObservableObject {
         let stages = selection.count { reviewStep(for: $0) == .lossStage }
         if boundaries > 0 { notes.append("\(boundaries) 段剪点待确认") }
         if scores > 0 { notes.append("\(scores) 段得分待确认") }
-        if (scoreboard.enabled || scoreboard.sourceRegion != nil) && stages > 0 { notes.append("\(stages) 段得失分原因待确认") }
+        if currentScan?.scorePassID == nil && (scoreboard.enabled || scoreboard.sourceRegion != nil) && stages > 0 { notes.append("\(stages) 段得失分原因待确认") }
         if clipMode == .allRallies {
             let games = Set(selection.map { scoreboard.gameID(at: $0.pointTime) })
             let ids = Set(selection.map(\.id))
@@ -1349,6 +1350,7 @@ final class StudioModel: ObservableObject {
     func reviewEvent(_ event: TimelineEvent, decision: RallyReconstruction.Decision?) {
         guard operation == nil, canReviewEvent(event) else { return }
         timelineEventScan?.decisions[event.reviewKey] = decision
+        timelineEventScan?.scorePassID = nil
         rebuildEvents()
         scheduleRecovery()
         status = event.kind.contactCue ? "已更新挥拍与球声复核，原剪点和比分不变。" : "事件和推断已更新。点「自动剪辑」可按新证据更新回合。"
@@ -2347,6 +2349,7 @@ final class StudioModel: ObservableObject {
                 foldsRallyTimeline = false
                 timelineWindow = nil
                 timelineEventScan = nil
+                scorePassFinished = nil
                 ballReplay = BallFlight.Replay()
                 reconstruction = RallyReconstruction()
                 reviewGameStart = 0
@@ -3695,6 +3698,8 @@ final class StudioModel: ObservableObject {
             checkOpenings(table: table)
         case .scorePoints:
             detectWinners(table: table)
+        case .selectedScores:
+            scoreSelectedRallies(table: table)
         case .reviewRallies:
             reviewConfirmedRallies(table: table)
         case .reviewCoverage:
@@ -3765,7 +3770,9 @@ final class StudioModel: ObservableObject {
     }
 
     func suggestedRallyWinner(_ rally: Rally) -> MatchSide? {
-        guard !scoreboard.isConfirmed(rally), !hasConflictingWinnerSuggestion(for: rally) else { return nil }
+        guard !scoreboard.isConfirmed(rally) else { return nil }
+        if let hint = scoreAdvice(for: rally) { return hint.winner(for: rally,board: scoreboard) }
+        guard !hasConflictingWinnerSuggestion(for: rally) else { return nil }
         if let visual = visualWinnerSuggestion(for: rally) { return visual }
         if pointSequence(for: rally)?.conflict == true || hasUnresolvedReturn(rally) { return nil }
         if let suggestion = rally.reviewSuggestion { return suggestion.sourceWinner }
@@ -4239,10 +4246,13 @@ final class StudioModel: ObservableObject {
     func markWinner(_ winner: MatchSide, for rally: Rally) {
         guard operation == nil, let rally = rallies.first(where: { $0.id == rally.id }), rally.isBoundaryConfirmed else { return }
         let wasPending = needsReview(rally)
+        let feedback = scoreAdvice(for: rally).map {
+            ScoreFeedback(clip: rally, winner: winner, board: scoreboard, advice: $0)
+        }
         recordEdit {
             restoreDuplicate(rally)
             if scoreboard.sourceRegion == nil { scoreboard.enabled = true }
-            scoreboard.setWinner(winner, for: rally, automatic: false)
+            scoreboard.setWinner(winner, for: rally, automatic: false, feedback: feedback)
         }
         if wasPending, clipMode == .highlights { advanceIfReviewed(rally) }
     }
@@ -4306,6 +4316,179 @@ final class StudioModel: ObservableObject {
                 self.endOperation()
             } catch { self?.endOperation(error) }
         }
+    }
+
+    // 勾选后的判分事务只使用当前片段，不启动自动剪辑，也不改写人工比分。
+    static let scoringOperation = "自动判分"
+    @Published private(set) var scorePassFinished: UUID?
+    var scoringQueue: ScoringQueue { ScoringQueue(clips: rallies, board: scoreboard) }
+
+    func scoreAdvice(for clip: Rally) -> ScoreAdvice? {
+        guard let hint = clip.scoreAdvice, currentScan?.scorePassID == hint.scanID,
+              hint.gap == rallyGap, hint.region == scoreboard.sourceRegion,
+              hint.start == clip.start && hint.end == clip.end else { return nil }
+        return hint
+    }
+
+    var canStartSelectedScoring: Bool {
+        showingEditor && clipMode == .allRallies && operation == nil && playbackReady && rangeStart == nil &&
+        !scoringQueue.pending.isEmpty
+    }
+
+    func scoreSelectedRallies() {
+        guard canStartSelectedScoring else { return }
+        pausePlayback()
+        if let table = scoringTable ?? currentScan?.table {
+            scoreSelectedRallies(table: table)
+        } else {
+            calibrationAction = .selectedScores
+            calibrationRequest = UUID()
+        }
+    }
+
+    private func scoreSelectedRallies(table: TableCorners) {
+        guard canStartSelectedScoring, let source, let layout = table.rotated(scoreboard.turns).layout else { return }
+        let queue = scoringQueue
+        let candidates = queue.pending
+        let board = scoreboard, original = rallies, gap = rallyGap
+        let lets = original.filter(board.isServiceLet).map { AnalysisRange(start: $0.start,end: $0.end) }
+        let plan = sequencePlan(source, table: table)
+        let id = UUID()
+        operation = Self.scoringOperation
+        progress = 0
+        status = ""
+        job = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                var scan = try await plan.prepare { [weak self] p in await self?.setProgress(p * 0.40) }
+                let scopes = analysisScopes(duration: plan.duration, ranges: plan.ranges, gameStarts: plan.gameStarts)
+                let sequence = scan.sequence(scopes: scopes, gap: gap, lets: lets)
+                let classic = try await PointDetector.scan(source, duration: plan.duration, rallies: candidates,
+                    table: table, turns: plan.turns, ranges: plan.ranges) { [weak self] p in await self?.setProgress(0.40+p*0.10) }
+                let tracks = scan.ballTracks ?? []
+                let refined = try await EndTrackRefiner.refine(source, modelURL: Self.ballModelURL, clips: candidates,
+                    tracks: tracks, table: layout, turns: plan.turns) { [weak self] p in await self?.setProgress(0.50+p*0.43) }
+                var readings: [UUID: MatchSide] = [:]
+                if board.sourceRegion != nil {
+                    do {
+                        readings = try await SourceScoreReader.scan(source, board: board, rallies: original, duration: plan.duration,
+                            ranges: plan.ranges, only: Set(candidates.map(\.id))) { [weak self] p in await self?.setProgress(0.93+p*0.06) }
+                    } catch is CancellationError { throw CancellationError() }
+                    catch { try Task.checkCancellation() }
+                }
+                let base = RallyReconstruction.evaluate(scan.events, scopes: scopes, gap: gap, decisions: scan.decisions, lets: lets)
+                var results: [UUID:ScoreAdvice] = [:]
+                for clip in candidates {
+                    try Task.checkCancellation()
+                    let last = base.events.last {
+                        clip.start <= $0.time && $0.time <= clip.end && $0.status == .observed &&
+                            [.tableExit,.net,.long].contains($0.kind)
+                    }
+                    let full = FinalStrokeDetector.detect(tracks: tracks, table: layout, clip: clip)
+                    let crop = refined[clip.id] ?? []
+                    let local = FinalStrokeDetector.detect(tracks: crop, table: layout, clip: clip, context: tracks)
+                    // 全画幅看见裁切区外的后续回击时，旧版末段建议也不能绕过否决。
+                    let croppedReturn = local == nil && FinalStrokeDetector.detect(tracks: crop, table: layout, clip: clip) != nil
+                    results[clip.id] = ScoreAdvice.resolve(id: id, clip: clip, review: sequence.review(clip), classic: classic[clip.id],
+                        original: full, detail: local, source: readings[clip.id],
+                        conflict: croppedReturn || last?.followedByReturn == true, gap: gap, region: board.sourceRegion)
+                }
+                try Task.checkCancellation()
+                scan.scorePassID = id
+                await self?.finishSelectedScoring(scan, results: results, original: original, board: board)
+            } catch { await self?.endOperation(error) }
+        }
+    }
+
+    private func finishSelectedScoring(_ scan: TimelineEventScan, results: [UUID:ScoreAdvice],
+                                       original: [Rally], board: Scoreboard) {
+        guard !Task.isCancelled, original == rallies, board == scoreboard else {
+            endOperation(CancellationError())
+            return
+        }
+        scoringTable = scan.table
+        timelineEventScan = scan
+        recordEdit {
+            for index in rallies.indices {
+                let clip = rallies[index]
+                guard let hint = results[clip.id], !scoreboard.isConfirmed(clip) else { continue }
+                rallies[index].boundariesConfirmed = true
+                rallies[index].scoreAdvice = hint
+                if scoreboard.award(for: clip)?.automatic == true { scoreboard.removeAward(clip.id) }
+            }
+            if scoreboard.sourceRegion == nil { scoreboard.enabled = true }
+            editorPane = .rallies
+        }
+        rebuildEvents()
+        let count = scoringQueue.pending.count { suggestedRallyWinner($0) != nil }
+        status = "判分完成 · 有建议 \(count) 球 · 需人工判断 \(results.count-count) 球"
+        endOperation()
+        scorePassFinished = scan.scorePassID
+        scheduleRecovery()
+    }
+
+    var eligibleScoreSuggestions: [Rally] {
+        var blocked = Set<UUID>()
+        for game in selectedGames {
+            let report = audit(for: game)
+            blocked.formUnion((report.duplicates + report.crossingBoundary).map(\.id))
+            for (id, turn) in scoreboard.serviceTurns(in: rallies(in: game)) where turn.conflictsWithOpeningOrder {
+                blocked.insert(id)
+            }
+        }
+        return scoringQueue.pending.filter { clip in
+            clip.isBoundaryConfirmed && !blocked.contains(clip.id) &&
+            scoreAdvice(for: clip)?.corroborated == true && suggestedRallyWinner(clip) != nil
+        }
+    }
+
+    func acceptScoreSuggestions(_ ids: Set<UUID>) {
+        guard operation == nil, !ids.isEmpty else { return }
+        let pending = eligibleScoreSuggestions.filter { ids.contains($0.id) }
+        // 批量确认中若比分变化引发换边，不能悄悄将弹窗中展示的选手改成另一方。
+        let before = scoreboard
+        var applied = 0
+        recordEdit {
+            for clip in pending {
+                guard let hint = scoreAdvice(for: clip),
+                      let winner = hint.winner(for: clip, board: before),
+                      winner == hint.winner(for: clip, board: scoreboard) else { continue }
+                scoreboard.setWinner(winner, for: clip, automatic: false)
+                applied += 1
+            }
+        }
+        status = "已确认 \(applied) 球，可一次撤销。"
+    }
+
+    var reviewedScoreLabels: [ScoreFeedback] {
+        scoringQueue.confirmed.compactMap { ScoreFeedback.confirmed($0, board: scoreboard) }
+    }
+
+    func saveScoreSamples(to url: URL) throws {
+        let labels = reviewedScoreLabels
+        guard let source, let scan = currentScan, !labels.isEmpty else { throw ProjectError.invalid }
+        let samples = try ScoreSamples(source: source, table: scan.table.rotated(scan.turns), labels: labels,
+                                       tracks: scan.ballTracks ?? [], events: reconstruction.events)
+        try JSONEncoder().encode(samples).write(to: url, options: .atomic)
+        status = "已导出 \(samples.rows.count) 条逐球标注，未包含原片和选手姓名。"
+    }
+
+    func exportScoreSamples() {
+        guard operation == nil, !reviewedScoreLabels.isEmpty, currentScan != nil else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.begin(suggesting: "逐球标注.json") { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                do { try self.saveScoreSamples(to: url) } catch { self.finish(error) }
+            }
+        }
+    }
+
+    func previewEnding(_ rally: Rally) {
+        let moment = scoreAdvice(for: rally)?.moment ?? pointSequence(for: rally)?.shots.last?.last ?? rally.pointTime
+        select(rally, at: max(rally.start,moment-1.35))
+        playPreview(from: max(rally.start,moment-1.35), to: min(rally.end,moment+0.75))
     }
 
     func detectWinners(table: TableCorners) {

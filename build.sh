@@ -14,6 +14,8 @@ swiftc -swift-version 6 -target arm64-apple-macosx15.0 -whole-module-optimizatio
     "$project_dir/Sources/Scoreboard.swift" "$project_dir/Sources/PointDetector.swift" \
     "$project_dir/Sources/BlurBallDetector.swift" "$project_dir/Sources/TT3DSegmentation.swift" \
     "$project_dir/Sources/BallPlayback.swift" "$project_dir/Sources/BallFlight.swift" "$project_dir/Sources/BallView.swift" \
+    "$project_dir/Sources/EndTrackRefiner.swift" "$project_dir/Sources/FinalStrokeDetector.swift" \
+    "$project_dir/Sources/ScoreSamples.swift" "$project_dir/Sources/ScoringQueue.swift" "$project_dir/Sources/ScoringPane.swift" \
     "$project_dir/Sources/PointSequence.swift" \
     "$project_dir/Sources/BallLanding.swift" "$project_dir/Sources/BallTrail.swift" \
     "$project_dir/Sources/SwingDetector.swift" "$project_dir/Sources/ContactAudio.swift" "$project_dir/Sources/ContactReview.swift" \

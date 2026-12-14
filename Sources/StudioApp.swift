@@ -143,6 +143,7 @@ private struct StudioView: View {
     @State private var showingSequence = false
     @State private var showingPointReasons = false
     @State private var showingMatchReview = false
+    @State private var showingScoring = false
     @State private var coverageReview: CoverageReviewSession?
     @State private var showMatchReviewAfterCoverage = false
     @State private var choosingSourceScore = false
@@ -302,7 +303,16 @@ private struct StudioView: View {
             if id == nil { showingSequence = false }
         }
         .onChange(of: model.coverageReviewReady) { _, value in
-            if value != nil { beginCoverageReview(for: model.selectedGames) }
+            if value != nil {
+                showingScoring = !beginCoverageReview(for: model.selectedGames) && model.clipMode == .allRallies && model.includedCount > 0
+            }
+        }
+        .onChange(of: model.scorePassFinished) { _, value in
+            if value != nil { openScoring() }
+        }
+        .onChange(of: model.clipMode) { if model.clipMode != .allRallies { showingScoring = false } }
+        .onChange(of: model.editorPane) {
+            if model.editorPane != .rallies { showingScoring = false }
         }
         .onChange(of: model.matchReviewFinished) { _, value in
             guard value != nil else { return }
@@ -310,7 +320,11 @@ private struct StudioView: View {
             showingMatchReview = !showMatchReviewAfterCoverage
         }
         .sheet(isPresented: $showingMatchReview) {
-            MatchReviewPanel(model: model, reviewCuts: { report in
+            MatchReviewPanel(model: model, scoreSelected: {
+                showingMatchReview = false
+                openScoring()
+            }, reviewCuts: { report in
+                showingScoring = false
                 showingMatchReview = false
                 selectedRallyFilter = .highlight(.all)
                 model.editorPane = .rallies
@@ -322,6 +336,7 @@ private struct StudioView: View {
                 }
             }, reviewPoints: { report in
                 guard let clip = report.pendingPoints.first else { return }
+                showingScoring = false
                 showingMatchReview = false
                 selectedRallyFilter = .highlight(.all)
                 coverageReview = nil
@@ -329,7 +344,9 @@ private struct StudioView: View {
                 model.select(clip)
             }, close: { showingMatchReview = false })
         }
-        .onChange(of: model.currentProjectHistoryID) {
+        .onChange(of: model.currentProjectHistoryID, initial: true) {
+            showingScoring = model.clipMode == .allRallies && model.editorPane == .rallies &&
+                model.rallies.contains { model.scoreAdvice(for: $0) != nil }
             trimViewport = TrimViewport()
             timelineSelection = nil
             resetCoverageReview()
@@ -489,7 +506,7 @@ private struct StudioView: View {
               framingRally == nil, model.clipExportDraft == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
               projectRename == nil, montageRequest == nil, mergeConfirmation == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
               model.pendingScoreExport == nil, model.operation == nil else { return false }
-        let rallyTools = model.showingEditor && model.editorPane == .rallies && coverageReview == nil && !showingSequence
+        let rallyTools = model.showingEditor && model.editorPane == .rallies && coverageReview == nil && !showingSequence && !showingScoring
         if let command = TrimShortcut(key, modifiers: modifiers) {
             guard model.playbackReady else { return false }
             if usesTrimTimeline { applyTrimShortcut(command) }
@@ -519,7 +536,7 @@ private struct StudioView: View {
             if timelineSelection != nil {
                 timelineSelection = nil
             } else {
-                guard !showingSequence, coverageReview == nil, model.showingEditor, model.editorPane != .scope,
+                guard !showingSequence, !showingScoring, coverageReview == nil, model.showingEditor, model.editorPane != .scope,
                       model.selection != nil else { return false }
                 model.deleteSelection()
             }
@@ -1689,6 +1706,14 @@ private struct StudioView: View {
         .help(confirmed == nil ? "选择本局或本段先发的一方" : title + "，点此更改")
     }
 
+    private func openScoring() {
+        model.pausePlayback()
+        model.editorPane = .rallies
+        model.setFoldedRallyTimeline(false)
+        showingSequence = false
+        showingScoring = true
+    }
+
     private var editorSidebar: some View {
         VStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 5) {
@@ -1713,12 +1738,23 @@ private struct StudioView: View {
             }
             .padding(10)
             .modifier(PanelStyle())
-            Picker("剪辑工具", selection: Binding(get: { model.editorPane == .analysis ? EditorPane.analysis : .rallies }, set: { model.editorPane = $0 })) {
-                Text("回合").tag(EditorPane.rallies)
-                Text("比赛分析").tag(EditorPane.analysis)
+            Picker("剪辑工具", selection: Binding(get: {
+                model.editorPane == .analysis ? 2 : (showingScoring && coverageReview == nil && model.clipMode == .allRallies ? 1 : 0)
+            }, set: { tab in
+                if tab == 1 { openScoring() }
+                else {
+                    if showingScoring { model.pausePlayback() }
+                    showingScoring = false
+                    model.editorPane = tab == 2 ? .analysis : .rallies
+                }
+            })) {
+                Text("回合").tag(0)
+                if model.clipMode == .allRallies { Text("判分").tag(1) }
+                Text("比赛分析").tag(2)
             }
             .labelsHidden()
             .pickerStyle(.segmented)
+            .disabled(model.operation != nil || coverageReview != nil)
 
             switch model.editorPane {
             case .scope:
@@ -1732,7 +1768,9 @@ private struct StudioView: View {
                         model.pausePlayback()
                         let openReport = showMatchReviewAfterCoverage
                         resetCoverageReview()
-                        if openReport {
+                        if continueReview && model.clipMode == .allRallies && model.includedCount > 0 {
+                            openScoring()
+                        } else if openReport {
                             showingMatchReview = true
                         } else if continueReview {
                             if let game = review.startGame { model.showReviewGame(game) }
@@ -1740,6 +1778,17 @@ private struct StudioView: View {
                         }
                     }
                     .id(review.id)
+                } else if showingScoring && model.clipMode == .allRallies {
+                    ScoringPane(model: model, back: {
+                        model.pausePlayback()
+                        showingScoring = false
+                    }, analyze: {
+                        model.pausePlayback()
+                        model.editorPane = .analysis
+                    }, export: {
+                        model.pausePlayback()
+                        showingShareExport = true
+                    })
                 } else {
                     sidebar
                 }
@@ -2021,7 +2070,12 @@ private struct StudioView: View {
                     } else { Text("回合").font(.headline) }
                     Spacer()
                     let clips = model.visibleRallies
-                    Text("已核对 \(clips.count { !model.needsReview($0) })/\(clips.count)").font(.caption)
+                    if model.clipMode == .allRallies {
+                        Text("已判 \(clips.count { model.scoreboard.isConfirmed($0) })/\(clips.count)").font(.caption)
+                            .help("本局已确认比分或不计分的片段，技术标注可稍后补")
+                    } else {
+                        Text("已核对 \(clips.count { !model.needsReview($0) })/\(clips.count)").font(.caption)
+                    }
                     Button { showingDetectionSettings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
                         .buttonStyle(.borderless).accessibilityLabel("回合设置")
                         .popover(isPresented: $showingDetectionSettings) {
@@ -2226,7 +2280,10 @@ private struct StudioView: View {
     private func reviewToolbar(hasGame: Bool, showsLegend: Bool) -> some View {
         HStack(spacing: 5) {
             if hasGame { openingServerMenu(model.reviewGame) }
-            Button("开始核对") {
+            if model.clipMode == .allRallies && model.includedCount > 0 {
+                Button("去判分", action: openScoring).buttonStyle(.borderedProminent)
+            }
+            Button(model.clipMode == .allRallies ? "逐球核对" : "开始核对") {
                 if rallyFilter.requiresConfirmedScore { selectedRallyFilter = .highlight(.all) }
                 if !hasGame || !beginCoverageReview(for: [model.reviewGame]) { model.startRallyReview() }
             }
@@ -2966,6 +3023,8 @@ private struct StudioView: View {
                     .padding(.horizontal, 3)
                 }
                 .buttonStyle(RallyReviewButtonStyle(guidance: true))
+            } else if (step == .complete || step == .nonPoint) && model.clipMode == .allRallies && model.includedCount > 0 {
+                Button("查看判分汇总", action: openScoring)
             }
         }
         .font(.caption)
@@ -3210,7 +3269,7 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation.hasPrefix(MatchVideoReview.title) || operation.hasPrefix("导出") || operation == StudioModel.timelineEventOperation || operation == StudioModel.contactOperation || operation == StudioModel.ballReviewOperation || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == StudioModel.highlightSearchOperation || operation == StudioModel.highlightIndexOperation
+        operation == StudioModel.scoringOperation || operation.hasPrefix(MatchVideoReview.title) || operation.hasPrefix("导出") || operation == StudioModel.timelineEventOperation || operation == StudioModel.contactOperation || operation == StudioModel.ballReviewOperation || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == StudioModel.highlightSearchOperation || operation == StudioModel.highlightIndexOperation
     }
 
     private func highlightScanScope(for operation: String) -> String? {
@@ -4915,6 +4974,7 @@ private struct RallyNonPointOptions: View {
 
 private struct MatchReviewPanel: View {
     @ObservedObject var model: StudioModel
+    let scoreSelected: () -> Void
     let reviewCuts: (MatchReviewGame) -> Void
     let reviewPoints: (MatchReviewGame) -> Void
     let close: () -> Void
@@ -4926,6 +4986,9 @@ private struct MatchReviewPanel: View {
             HStack {
                 Text("复盘结果").font(.title3.weight(.semibold))
                 Spacer()
+                if model.clipMode == .allRallies && model.includedCount > 0 {
+                    Button("进入勾选回合判分", action: scoreSelected).buttonStyle(.borderedProminent)
+                }
                 Button("完成", action: close).keyboardShortcut(.cancelAction)
             }
             if reports.isEmpty {
@@ -5251,7 +5314,7 @@ private struct CoverageReviewPane: View {
                     model.applyCoverageRepairs(session.staged)
                     close(true)
                 } label: {
-                    Label("应用并继续", systemImage: "arrow.right").frame(maxWidth: .infinity, alignment: .leading)
+                    Label(model.clipMode == .allRallies ? "应用并进入判分" : "应用并继续", systemImage: "arrow.right").frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(RallyReviewButtonStyle(emphasized: true))
                 .disabled(model.operation != nil)
@@ -5263,7 +5326,7 @@ private struct CoverageReviewPane: View {
                     Button("回到最后一处") { session.index = session.items.count - 1 }
                 }
                 Spacer(minLength: 3)
-                Button(session.staged.isEmpty ? "继续逐球核对" : "放弃暂存") { close(session.staged.isEmpty) }
+                Button(session.staged.isEmpty ? (model.clipMode == .allRallies ? "进入判分" : "继续逐球核对") : "放弃暂存") { close(session.staged.isEmpty) }
             }
         }
         .controlSize(.small)
@@ -8386,6 +8449,7 @@ private struct TableCalibrationSheet: View {
         case .quickHighlights: "快速找精彩"
         case .supplementOpening: "开始补查"
         case .scorePoints: "开始判分"
+        case .selectedScores: "确认并自动判分"
         case .reviewRallies: "生成复盘建议"
         case .reviewCoverage: "开始补查本局"
         case .indexFullHighlights: "开始预扫"

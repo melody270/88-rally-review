@@ -324,6 +324,7 @@ struct PointAward: Equatable, Identifiable, Codable, Sendable {
     let automatic: Bool
     var strokeReviews: [String: StrokeReview]?
     var winningPlay: WinningPlay?
+    var feedback: ScoreFeedback?
     var fromSourceScore: Bool?
     var initiative: InitiativeReview?
     var timingEdited = false
@@ -757,7 +758,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         if sourceUnclear?.isEmpty == true { sourceUnclear = nil }
     }
 
-    mutating func setWinner(_ winner: MatchSide, for rally: Rally, automatic: Bool) {
+    mutating func setWinner(_ winner: MatchSide, for rally: Rally, automatic: Bool, feedback: ScoreFeedback? = nil) {
         if automatic && isNonPoint(rally) { return }
         setNonPoint(rally, ignored: false)
         let old = award(for: rally)
@@ -765,7 +766,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         removeAward(rally.id)
         let editedTime = old.flatMap { $0.timingEdited ? $0.time : nil }
         let time = awardTime(for: rally, near: editedTime ?? rally.defaultScoreTime)
-        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, strokeReviews: old?.winner == winner ? old?.strokeReviews : nil, winningPlay: old?.winner == winner ? old?.winningPlay : nil, initiative: old?.initiative, timingEdited: editedTime != nil))
+        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, strokeReviews: old?.winner == winner ? old?.strokeReviews : nil, winningPlay: old?.winner == winner ? old?.winningPlay : nil, feedback: feedback, initiative: old?.initiative, timingEdited: editedTime != nil))
     }
 
     mutating func applySourceReadings(_ readings: [UUID:MatchSide], candidates: [Rally]) {
@@ -853,7 +854,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         let old = awards[index]
         let time = awardTime(for: rally, near: time)
         guard old.time != time else { return }
-        awards[index] = PointAward(id: old.id, time: time, winner: old.winner, automatic: false, strokeReviews: old.strokeReviews, winningPlay: old.winningPlay, initiative: old.initiative, timingEdited: true)
+        awards[index] = PointAward(id: old.id, time: time, winner: old.winner, automatic: false, strokeReviews: old.strokeReviews, winningPlay: old.winningPlay, feedback: old.feedback, initiative: old.initiative, timingEdited: true)
     }
 
     var initialScore: MatchScore {

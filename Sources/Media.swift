@@ -28,6 +28,7 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var serverOverride: MatchSide?
     var suggestedLossStage: LossStage?
     var reviewSuggestion: RallyReviewSuggestion?
+    var scoreAdvice: ScoreAdvice?
     var serveReceiveNote: ServeReceiveNote?
     var lossStage: LossStage?
     var boundariesConfirmed: Bool?
