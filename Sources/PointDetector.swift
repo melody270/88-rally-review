@@ -2662,9 +2662,88 @@ enum PointDetector {
             }
             checked.append(clip)
         }
+        checked.sort { $0.start < $1.start }
+        let sortedFlights = baselineFlights.sorted { $0.start < $1.start }
+        let sortedEvidence = visual.sorted { $0.time < $1.time }
+        for i in checked.indices {
+            let cut = checked[i]
+            guard let scope = scopes.first(where: { $0.start <= cut.start && cut.end <= $0.end }),
+                  !protected.contains(where: { $0.start < cut.end && cut.start < $0.end }) else { continue }
+            let next = i + 1 < checked.count ? checked[i + 1].start : scope.end
+            let fixed = protected.filter { $0.start >= cut.end }.map(\.start).min() ?? scope.end
+            let limit = min(scope.end, next, fixed, cut.reconstruction?.reactionEndLimit ?? next)
+            guard !reviewedGaps.contains(where: { $0.start < min(limit, cut.end + 2) && cut.start < $0.end }) else { continue }
+            refineExchangeEnd(&checked[i], limit: limit, evidence: sortedEvidence, flights: sortedFlights, retained: retainedEvents)
+        }
         await progress(1)
-        return checked.sorted { $0.start < $1.start }
+        return checked
     }
+
+    // Reconcile the last crossing with the actual burst of alternating flights.
+    // A weak single crossing may be followed by a return hidden by the net.
+    // Conversely, isolated overlapping traces after a long rally can be retrieval.
+    static func refineExchangeEnd(_ clip: inout Rally, limit: Double, evidence: [TimelineEvent],
+                                  flights: [EndingFlight], retained: Set<TimelineEvent.Key>) {
+        guard !clip.keepsTimingOnAnalysis, !clip.visualVerified, var proof = clip.reconstruction,
+              proof.endingReview == nil, proof.qualification != nil,
+              proof.hasExchange == false && clip.duration < 3 || proof.hasExchange == true && clip.duration >= 9
+        else { return }
+        let stop = min(limit, clip.end + 2)
+        guard !retained.contains(where: { clip.start <= $0.time && $0.time <= stop }) else { return }
+        let index = flights.firstIndex(atOrAfter: clip.start, by: \.start)
+        let local = flights[index...].prefix { $0.start < stop }.filter { $0.end <= stop && $0.end - $0.start >= 0.13 }
+        guard local.count >= 3 else { return }
+        let first = evidence.firstIndex(atOrAfter: clip.start, by: \.time)
+        let cues = evidence[first...].prefix { $0.time < stop }
+        let finish: Double
+        let note: String
+        let source: TimelineEvent
+        if proof.hasExchange == false {
+            let a = local[0], b = local[1], c = local[2]
+            guard proof.qualification?.sources.first?.kind == .toss,
+                  a.from == proof.qualification?.sources.first?.side,
+                  a.start <= clip.pointTime, a.end >= clip.pointTime - 0.15,
+                  a.from != b.from, b.from != c.from,
+                  (-0.08...0.7).contains(b.start - a.end), (-0.08...0.7).contains(c.start - b.end),
+                  c.end > clip.pointTime + 0.45,
+                  let pause = cues.first(where: { $0.kind == .pause && (0...0.65).contains($0.time - c.end) }),
+                  cues.contains(where: { $0.kind == .strike && $0.side == c.from.opposite &&
+                      c.end <= $0.time && $0.time <= pause.time }),
+                  !cues.contains(where: { [.pause, .serve, .serviceLet].contains($0.kind) &&
+                      a.start < $0.time && $0.time < c.end }) else { return }
+            finish = pause.time
+            source = pause
+            note = "首次过网后仍有两段反向球路和接球动作，保留至双方停拍。"
+            proof.hasExchange = true
+        } else {
+            let chain = local.prefix { $0.start <= clip.pointTime }
+            guard chain.count >= 8, let split = zip(chain, chain.dropFirst()).first(where: {
+                $1.start - $0.end >= 1.8
+            }), split.0.end - clip.start >= 6, clip.pointTime - split.0.end > 2,
+            let hit = cues.last(where: { $0.kind == .impact && abs($0.time - split.0.end) < 0.5 }),
+            !cues.contains(where: { $0.time > split.0.end + 0.5 && $0.time <= clip.end &&
+                [.impact, .bounce, .serve, .net, .tableExit].contains($0.kind) }) else { return }
+            let run = chain.prefix { $0.start < split.1.start }
+            let tail = chain.dropFirst(run.count)
+            guard zip(run, run.dropFirst()).count(where: { $0.from != $1.from }) >= 6,
+                  tail.count >= 2, tail.allSatisfy({ $0.end - $0.start < 0.3 }),
+                  zip(tail, tail.dropFirst()).contains(where: { $0.from != $1.from && $1.start < $0.end - 0.06 }),
+                  !zip(tail, tail.dropFirst()).contains(where: { $0.from != $1.from && $1.start >= $0.end }) else { return }
+            finish = split.0.end + 0.25
+            source = hit
+            note = "连续对拉结束后球路中断，后续短轨迹同时反向重叠，未见新的落台或强击球声。"
+        }
+        let decision = RallyDecision(time: finish, title: "复查收尾", detail: note, sources: [source.id])
+        proof.endingReview = [decision]
+        proof.end = note
+        proof.last = finish
+        proof.cutNotes = (proof.cutNotes ?? []) + [note]
+        clip.reconstruction = proof
+        clip.motionEnd = finish
+        clip.reactionStart = finish
+        clip.end = finish
+    }
+
 
     // Reconciliation clips weak detections at protected boundaries. A leftover
     // sound or pickup after the cut is not evidence of a second service.

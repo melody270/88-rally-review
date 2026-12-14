@@ -713,6 +713,7 @@ struct MediaSmoke {
         try checkObstructedAudioFallback()
         try checkAlternatingFlightRecovery()
         try checkActivityRecovery()
+        try checkExchangeEnds()
         try checkShortExchangeRecovery()
         typealias E = TimelineEvent
         let scope = AnalysisRange(start: 0, end: 20)
@@ -1089,6 +1090,39 @@ struct MediaSmoke {
                   obstructions: [], events: events) != nil &&
                   PointDetector.verifyShortExchange(sparse, detail: flights, movement: movement,
                   obstructions: [], events: [contact]) == nil, "a missing return needs new visual evidence of a serve")
+    }
+
+    static func checkExchangeEnds() throws {
+        let toss = TimelineEvent(time: 1, kind: .toss, side: .right)
+        let serve = RallyDecision(time: 1, title: "", detail: "", sources: [toss.id])
+        let short = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [],
+            first: 1, last: 1.5, qualification: serve, hasExchange: false)
+        let original = Rally(start: 0, end: 2.4, score: 3, impulseCount: 0, motionEnd: 1.5, reconstruction: short)
+        let paths = [EndingFlight(start: 1.1, end: 1.6, from: .right), .init(start: 1.6, end: 1.8, from: .left),
+                     .init(start: 2.2, end: 2.5, from: .right)]
+        let cues = [toss, .init(time: 2.6, kind: .strike, side: .left), .init(time: 2.8, kind: .pause)]
+        var cut = original
+        PointDetector.refineExchangeEnd(&cut, limit: 2.7, evidence: cues, flights: paths, retained: [])
+        try check(cut == original, "cannot extend through a protected boundary")
+        PointDetector.refineExchangeEnd(&cut, limit: 4, evidence: cues, flights: paths, retained: [])
+        try check(cut.end == 2.8 && cut.pointTime == 2.8, "keep the return and third shot through the pause")
+        var long = short
+        long.hasExchange = true
+        let rally = Rally(start: 0, end: 13, score: 8, impulseCount: 3, motionEnd: 11.5, reconstruction: long)
+        var sequence: [EndingFlight] = []
+        for i in 1...8 {
+            sequence.append(.init(start: Double(i), end: Double(i) + 0.25, from: i.isMultiple(of: 2) ? .right : .left))
+        }
+        sequence += [.init(start: 10.6, end: 10.85, from: .right), .init(start: 10.7, end: 10.9, from: .left)]
+        let hit = TimelineEvent(time: 8.1, kind: .impact)
+        let bounce = TimelineEvent(time: 10.8, kind: .bounce)
+        var merged = rally
+        PointDetector.refineExchangeEnd(&merged, limit: 16, evidence: [hit, bounce], flights: sequence, retained: [])
+        try check(merged == rally, "a real bounce after the gap protects a continuation")
+        PointDetector.refineExchangeEnd(&merged, limit: 16, evidence: [hit], flights: sequence, retained: [bounce.id])
+        try check(merged == rally, "never discard retained evidence")
+        PointDetector.refineExchangeEnd(&merged, limit: 16, evidence: [hit], flights: sequence, retained: [])
+        try check(merged.end == 8.5 && merged.pointTime == 8.5, "contradictory overlapping traces after retrieval cannot prolong a rally")
     }
 
     static func checkActivityRecovery() throws {
