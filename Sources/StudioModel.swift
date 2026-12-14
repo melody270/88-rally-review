@@ -374,7 +374,43 @@ final class StudioModel: ObservableObject {
         let date: Date
     }
     @Published private(set) var recentProjects: [RecentProject] = []
+    @Published var presentingImporter = false
     private var libraryID: UUID? = UUID()
+
+    // Reserve the destination before awaiting video metadata. Two different
+    // projects may use the same recording, so never lock the video itself.
+    private static let windows = NSHashTable<StudioModel>.weakObjects()
+    private(set) weak var projectWindow: NSWindow?
+    private var pendingFiles = Set<URL>()
+    private var closed = false
+
+    func attachProjectWindow(_ window: NSWindow) {
+        projectWindow = window
+        closed = false
+        Self.windows.add(self)
+    }
+
+    func closeProjectWindow() {
+        saveRecovery()
+        closed = true
+        Self.windows.remove(self)
+        autosaveTask?.cancel()
+        autosaveTask = nil
+        pausePlayback()
+        job?.cancel()
+    }
+
+    private func owner(of files: Set<URL>) -> StudioModel? {
+        guard projectWindow != nil else { return nil }
+        return Self.windows.allObjects.first { other in
+            guard other !== self, other.projectWindow != nil else { return false }
+            let current = [other.projectURL, other.currentProjectHistoryID].compactMap { $0?.resolvingSymlinksInPath() }
+            return !files.isDisjoint(with: other.pendingFiles) || !files.isDisjoint(with: current)
+        }
+    }
+
+    private var writesLastProject: Bool { projectWindow?.isMainWindow ?? true }
+
     private var historyFolder: URL { recoveryURL.deletingPathExtension().appendingPathExtension("history").resolvingSymlinksInPath() }
 
     var projectTitle: String? {
@@ -2013,6 +2049,7 @@ final class StudioModel: ObservableObject {
         progress = 0
         status = ""
         job = Task {
+            defer { pendingFiles.removeAll() }
             do {
                 let info = try await VideoInfo.load(url)
                 try Task.checkCancellation()
@@ -4102,12 +4139,13 @@ final class StudioModel: ObservableObject {
     }
 
     private enum ProjectError: LocalizedError {
-        case invalid, missingVideo(String), emptyTitle, savedProjectChanged
+        case invalid, missingVideo(String), emptyTitle, savedProjectChanged, openElsewhere
         var errorDescription: String? {
             switch self {
             case .invalid: "项目格式不兼容，或里面的剪点已超出原录像范围。"
             case .missingVideo(let name): "找不到原录像「\(name)」。把录像放回原位置，再打开项目。"
             case .emptyTitle: "请输入项目名称。"
+            case .openElsewhere: "这个项目已在其他窗口打开，请在原窗口操作。"
             case .savedProjectChanged: "这个路径上的项目已更换。请打开对应项目后再重命名。"
             }
         }
@@ -4198,6 +4236,7 @@ final class StudioModel: ObservableObject {
             throw ProjectError.invalid
         }
         let files = FileManager.default
+        guard owner(of: [historyID.resolvingSymlinksInPath()]) == nil else { throw ProjectError.openElsewhere }
         let current = historyID.resolvingSymlinksInPath() == currentProjectHistoryID?.resolvingSymlinksInPath()
         var project = try current ? projectSnapshot(savedFile: projectURL) : readProject(at: historyID)
         project.title = title
@@ -4205,7 +4244,7 @@ final class StudioModel: ObservableObject {
         var updates: [(url: URL, data: Data)] = [(historyID, snapshot)]
         if current {
             try files.createDirectory(at: historyFolder, withIntermediateDirectories: true)
-            updates.append((recoveryURL, snapshot))
+            if writesLastProject { updates.append((recoveryURL, snapshot)) }
             if let projectURL { updates.append((projectURL, snapshot)) }
         } else {
             if var recovery = try? readProject(at: recoveryURL),
@@ -4259,6 +4298,7 @@ final class StudioModel: ObservableObject {
     }
 
     func saveProject(to file: URL) throws {
+        guard owner(of: [file.resolvingSymlinksInPath()]) == nil else { throw ProjectError.openElsewhere }
         commitPlayerNames()
         try projectSnapshot(savedFile: file).encoded().write(to: file, options: .atomic)
         projectURL = file
@@ -4295,15 +4335,25 @@ final class StudioModel: ObservableObject {
 
     func openProject(_ file: URL, recovering: Bool = false) {
         guard operation == nil else { return }
-        if !recovering, source != nil, projectURL?.standardizedFileURL == file.standardizedFileURL {
-            continueEditing()
-            return
-        }
         do {
+            let path = file.resolvingSymlinksInPath()
             let project = try readProject(at: file)
+            let isHistory = recovering || path.deletingLastPathComponent().path == historyFolder.path
+            let destination = isHistory ? project.savedFile : file
+            let history = historyURL(source: project.source, saved: destination, id: project.libraryID)
+            let files = Set([path, history, destination].compactMap { $0?.resolvingSymlinksInPath() })
+            if let other = owner(of: files) {
+                other.continueEditing()
+                other.projectWindow?.makeKeyAndOrderFront(nil)
+                return
+            }
+            if let currentProjectHistoryID, files.contains(currentProjectHistoryID.resolvingSymlinksInPath()) {
+                continueEditing()
+                return
+            }
             let source = try project.locateSource()
-            if self.source != nil { saveRecovery() }
-            importVideo(source, project: project, file: recovering ? project.savedFile : file)
+            pendingFiles = files
+            importVideo(source, project: project, file: destination)
         } catch { finish(error) }
     }
 
@@ -4315,7 +4365,7 @@ final class StudioModel: ObservableObject {
     }
 
     func scheduleRecovery() {
-        guard source != nil, autosaveTask == nil else { return }
+        guard !closed, source != nil, autosaveTask == nil else { return }
         autosaveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled, let self else { return }
@@ -4325,7 +4375,7 @@ final class StudioModel: ObservableObject {
     }
 
     func saveRecovery() {
-        guard source != nil, operation != "读取录像" else { return }
+        guard !closed, source != nil, operation != "读取录像" else { return }
         do {
             let data = try projectSnapshot(savedFile: projectURL).encoded()
             guard data != lastSavedProject else { return }
@@ -4335,7 +4385,7 @@ final class StudioModel: ObservableObject {
             let file = historyURL(source: source, saved: projectURL, id: libraryID)
             try FileManager.default.createDirectory(at: historyFolder, withIntermediateDirectories: true)
             try data.write(to: file, options: .atomic)
-            try data.write(to: recovery, options: .atomic)
+            if writesLastProject { try data.write(to: recovery, options: .atomic) }
             if let projectURL { try data.write(to: projectURL, options: .atomic) }
             lastSavedProject = data
         } catch {

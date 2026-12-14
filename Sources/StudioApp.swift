@@ -76,62 +76,124 @@ private extension ReviewStroke {
 
 @main
 struct RallyStudioApp: App {
-    @StateObject private var model = StudioModel()
-    @State private var importer = false
-
     var body: some Scene {
-        WindowGroup("88复盘台", id: "studio") {
-            StudioView(model: model, importer: $importer)
-                .frame(minWidth: 900, minHeight: 600)
-                .preferredColorScheme(.light)
-                .onOpenURL { url in
-                    if url.pathExtension.lowercased() == "rallyproject" {
-                        model.openProject(url)
-                    } else {
-                        model.requestImport(url)
-                    }
-                }
-
-                .onReceive(model.objectWillChange) { _ in model.scheduleRecovery() }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                    model.saveRecovery()
-                }
-                .onDisappear { model.saveRecovery() }
+        WindowGroup("88复盘台", id: "studio", for: URL.self) { $file in
+            StudioWindow(file: $file)
         }
         .defaultSize(width: 1120, height: 720)
-        .commands {
-            CommandGroup(replacing: .newItem) {
-                Button("导入录像…") { importer = true }
-                    .keyboardShortcut("o", modifiers: [.command, .shift])
-                    .disabled(model.operation != nil)
-                Button("打开项目…") { model.chooseProjectToOpen() }
-                    .keyboardShortcut("o")
-                    .disabled(model.operation != nil)
-                Button("保存项目…") { model.chooseProjectDestination() }
-                    .keyboardShortcut("s")
-                    .disabled(model.source == nil || model.operation != nil)
-                Button("项目另存为…") { model.chooseProjectDestination(saveAs: true) }
-                    .keyboardShortcut("s", modifiers: [.command, .shift])
-                    .disabled(model.source == nil || model.operation != nil)
-                Button("裁剪并导出所选片段…") { model.cropSelectedClip() }
-                    .keyboardShortcut("g", modifiers: [.option, .command])
-                    .disabled(!model.canCropSelectedClip)
-                Button("返回导入页") { model.returnToImport() }
-                    .disabled(model.page == .importVideo || model.operation != nil)
+        .commands { StudioCommands() }
+    }
+}
+
+// A window owns the entire editing session, including its player and analysis job.
+private struct StudioWindow: View {
+    @StateObject private var model = StudioModel()
+    @Binding var file: URL?
+    @Environment(\.openWindow) private var openWindow
+
+    private var title: String {
+        let name = model.projectTitle ?? "88复盘台"
+        guard let operation = model.operation else { return name }
+        return "\(name) · \(operation) \(Int(model.progress * 100))%"
+    }
+
+    private func open(_ url: URL) {
+        if model.operation != nil {
+            openWindow(id: "studio", value: url)
+        } else if url.pathExtension.lowercased() == "rallyproject" {
+            model.openProject(url)
+        } else {
+            model.requestImport(url)
+        }
+    }
+
+    var body: some View {
+        StudioView(model: model, importer: $model.presentingImporter)
+            .frame(minWidth: 900, minHeight: 600)
+            .preferredColorScheme(.light)
+            .navigationTitle(title)
+            .background(StudioWindowReader(model: model))
+            .focusedSceneObject(model)
+            .onOpenURL(perform: open)
+            .onChange(of: file, initial: true) {
+                guard let url = file else { return }
+                file = nil
+                open(url)
             }
-            CommandGroup(replacing: .undoRedo) {
-                Button("撤销") { model.undoEdit() }
-                    .keyboardShortcut("z")
-                    .disabled(!model.canUndo)
-                Button("重做") { model.redoEdit() }
-                    .keyboardShortcut("z", modifiers: [.command, .shift])
-                    .disabled(!model.canRedo)
+            .onReceive(model.objectWillChange) { _ in model.scheduleRecovery() }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeMainNotification)) { note in
+                guard let window = note.object as? NSWindow, window === model.projectWindow else { return }
+                model.loadProjectHistory()
             }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                model.saveRecovery()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+                guard let window = note.object as? NSWindow, window === model.projectWindow else { return }
+                model.closeProjectWindow()
+            }
+    }
+}
+
+private struct StudioWindowReader: NSViewRepresentable {
+    let model: StudioModel
+
+    final class Reader: NSView {
+        weak var model: StudioModel?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { model?.attachProjectWindow(window) }
+        }
+    }
+
+    func makeNSView(context: Context) -> Reader {
+        let view = Reader()
+        view.model = model
+        return view
+    }
+
+    func updateNSView(_ view: Reader, context: Context) {}
+}
+
+private struct StudioCommands: Commands {
+    @FocusedObject private var model: StudioModel?
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("新建项目窗口") { openWindow(id: "studio") }
+                .keyboardShortcut("n")
+            Button("导入录像…") { model?.presentingImporter = true }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+                .disabled(model == nil || model?.operation != nil)
+            Button("打开项目…") { model?.chooseProjectToOpen() }
+                .keyboardShortcut("o")
+                .disabled(model == nil || model?.operation != nil)
+            Button("保存项目…") { model?.chooseProjectDestination() }
+                .keyboardShortcut("s")
+                .disabled(model?.source == nil || model?.operation != nil)
+            Button("项目另存为…") { model?.chooseProjectDestination(saveAs: true) }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(model?.source == nil || model?.operation != nil)
+            Button("裁剪并导出所选片段…") { model?.cropSelectedClip() }
+                .keyboardShortcut("g", modifiers: [.option, .command])
+                .disabled(model?.canCropSelectedClip != true)
+            Button("返回导入页") { model?.returnToImport() }
+                .disabled(model == nil || model?.page == .importVideo || model?.operation != nil)
+        }
+        CommandGroup(replacing: .undoRedo) {
+            Button("撤销") { model?.undoEdit() }
+                .keyboardShortcut("z")
+                .disabled(model?.canUndo != true)
+            Button("重做") { model?.redoEdit() }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(model?.canRedo != true)
         }
     }
 }
 
 private struct StudioView: View {
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var model: StudioModel
     @Binding var importer: Bool
     @State private var confirmReanalysis = false
@@ -595,6 +657,7 @@ private struct StudioView: View {
             }
             Spacer()
             Menu {
+                Button("新建项目窗口") { openWindow(id: "studio") }
                 if model.page != .importVideo {
                     Button("返回项目首页") { model.returnToImport() }
                         .keyboardShortcut("h", modifiers: [.command, .shift])
@@ -3935,6 +3998,7 @@ private struct RallyTableFrame: View {
 }
 
 private struct RallyLoadingView: View {
+    @Environment(\.openWindow) private var openWindow
     let title: String
     let subtitle: String?
     let progress: Double
@@ -3954,6 +4018,18 @@ private struct RallyLoadingView: View {
             }
             ProgressView(value: progress).frame(width: 182)
             Text("\(Int(progress * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            Button { openWindow(id: "studio") } label: {
+                Label("新窗口打开其他项目", systemImage: "macwindow.badge.plus")
+                    .font(.callout.weight(.semibold))
+                    .frame(width: 182, height: 32)
+                    .foregroundStyle(accent)
+                    .background(gold, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("在新窗口选择另一个项目（⌘N）")
+            Text("保留此窗口，任务会继续运行")
+                .font(.caption).foregroundStyle(.secondary)
         }
         .padding(20)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
