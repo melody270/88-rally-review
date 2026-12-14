@@ -2640,6 +2640,28 @@ enum PointDetector {
                 }
             }
         }
+        let unavailable = (checked + protected).map { AnalysisRange(start: $0.start, end: $0.end) } + rejectedRanges + reviewedGaps
+        let free = uncoveredRanges(in: scopes, subtracting: unavailable)
+        let probes = activityProbes(gaps: free, events: visual, flights: baselineFlights)
+        for probe in probes {
+            try Task.checkCancellation()
+            let window = probe.window
+            guard !checked.contains(where: { $0.start < window.end && window.start < $0.end }) else { continue }
+            let detail = try readVideo(asset, track: video, start: window.start, end: window.end,
+                search: table.searchBounds, transform: transform, players: table.playerBounds,
+                sampleSize: 1100, recoveryTable: table)
+            let paths = endingFlights(detail.transients, table: table, obstructions: detail.obstructions)
+            guard let clip = verifyActivity(probe, flights: EndingFlight.coalesced(paths),
+                details: detail.traces.flatMap { timelineEvents(in: $0, table: table) },
+                obstructions: detail.obstructions) else { continue }
+            if let preceding = checked.filter({ $0.end <= window.start }).max(by: { $0.end < $1.end }),
+               scopes.contains(where: { $0.start <= preceding.start && window.end <= $0.end }),
+               !protected.contains(where: { $0.start < window.start && preceding.start < $0.end }),
+               isSetupPass(preceding, before: probe, events: visual, flights: baselineFlights, retained: retainedEvents) {
+                checked.removeAll { $0.id == preceding.id }
+            }
+            checked.append(clip)
+        }
         await progress(1)
         return checked.sorted { $0.start < $1.start }
     }
@@ -2790,6 +2812,116 @@ enum PointDetector {
             }
             if scope.end - cursor >= 3.4 { gaps.append(.init(start: cursor, end: scope.end)) }
             return gaps
+        }
+    }
+
+    // A diagonal camera often loses the white ball against a player's shirt.
+    // Look only inside uncovered activity bouts. A second, higher-resolution
+    // decode must reproduce the flight and provide independent contact evidence.
+    struct ActivityProbe {
+        let activity: TimelineEvent
+        let window: AnalysisRange
+        let anchor: EndingFlight
+        let cues: [TimelineEvent]
+    }
+
+    static func activityProbes(gaps: [AnalysisRange], events: [TimelineEvent], flights: [EndingFlight]) -> [ActivityProbe] {
+        let ordered = events.filter { $0.status == .observed }.sorted { $0.time < $1.time }
+        let paths = flights.sorted { $0.start < $1.start }
+        var probes: [ActivityProbe] = []
+        var seen = Set<Double>()
+        for event in ordered where event.kind == .activity {
+            guard let bout = event.continuity, (2.4...8).contains(bout.upperBound - bout.lowerBound),
+                  let gap = gaps.first(where: { $0.start <= bout.lowerBound && bout.upperBound <= $0.end }),
+                  seen.insert(bout.lowerBound).inserted else { continue }
+            let first = paths.firstIndex(atOrAfter: bout.lowerBound - 0.1, by: \.start)
+            guard first < paths.count else { continue }
+            let path = paths[first]
+            guard path.start <= bout.lowerBound + 3, path.end < bout.upperBound,
+                  path.end - path.start >= 0.14 else { continue }
+            let window = AnalysisRange(start: max(gap.start, bout.lowerBound - 1.5),
+                                       end: min(gap.end, bout.upperBound + 0.5))
+            let index = ordered.firstIndex(atOrAfter: window.start, by: \.time)
+            let cues = ordered[index...].prefix { $0.time < window.end }
+            guard cues.contains(where: { [.serve, .toss, .strike, .bounce].contains($0.kind) &&
+                abs($0.time - path.start) < 2.5 }) else { continue }
+            probes.append(ActivityProbe(activity: event, window: window, anchor: path, cues: Array(cues)))
+        }
+        return probes
+    }
+
+    static func verifyActivity(_ probe: ActivityProbe, flights: [EndingFlight], details: [TimelineEvent],
+                               obstructions: [Double]) -> Rally? {
+        let path = probe.anchor, time = path.start
+        guard let bout = probe.activity.continuity,
+              let match = flights.first(where: { $0.from == path.from && abs($0.start - time) <= 0.18 &&
+                  min($0.end, path.end) - max($0.start, time) >= 0.07 }),
+              obstructions.count(where: { abs($0 - time) <= 0.45 }) < 2 else { return nil }
+        let cues = probe.cues
+        let response = flights.first { $0.from != path.from && (-0.05...1.05).contains($0.start - match.end) }
+        let toss = cues.last { [.toss, .serve].contains($0.kind) && $0.side == path.from &&
+            (0.12...2.45).contains(time - $0.time) }
+        let contact = cues.first { [.strike, .bounce].contains($0.kind) && $0.side == path.from.opposite &&
+            (0.05...1.3).contains($0.time - time) }
+        let crossing = cues.first { $0.kind == .crossing && $0.side == path.from &&
+            (-0.15...0.65).contains($0.time - time) }
+        let detailed = details.filter { $0.status == .observed }
+        let receivingEnd = detailed.contains { $0.side == path.from.opposite && [.strike, .bounce].contains($0.kind)
+            && (0.18...1.4).contains($0.time - time) }
+        let repeatToss = toss.map { cue in detailed.contains { $0.kind == .toss && $0.side == cue.side &&
+            abs($0.time - cue.time) <= 0.18 } } ?? false
+        let heldFlight = flights.contains { $0.from == path.from && (0.22...0.5).contains($0.start - time)
+            && $0.start > match.end && $0.end - $0.start >= 0.14 }
+        let impact = cues.first { [.softImpact, .impact].contains($0.kind) &&
+            (0.15...1.35).contains($0.time - time) }
+        let detail: String
+        if response != nil, toss != nil, (toss?.time ?? time) >= bout.lowerBound - 0.8 {
+            detail = "抛球后，原画复查找到反向回球。"
+        } else if crossing != nil, contact != nil, receivingEnd,
+                  cues.contains(where: { $0.kind == .strike && $0.side == path.from && abs($0.time - time) < 0.4 }) {
+            detail = "两次采样都找到了过网附近的球路和接球端动作。"
+        } else if heldFlight, receivingEnd, impact != nil, contact?.kind == .bounce {
+            detail = "原画复查补齐同向球路，接球端有落台和声响。"
+        } else if repeatToss, let toss, (1.55...2.45).contains(time - toss.time),
+                  bout.upperBound - match.end < 0.9,
+                  cues.contains(where: { [.softImpact, .impact].contains($0.kind) &&
+                      (0...0.65).contains($0.time - toss.time) }) {
+            detail = "两次采样均看到了抛球与同侧后续球路，中间轨迹中断，需核对。"
+        } else { return nil }
+        let endOfPlay = min(bout.upperBound, max(match.end + 1.1, (response?.end ?? match.end) + 1.65))
+        let range = AnalysisRange(start: probe.window.start, end: min(probe.window.end, endOfPlay + 0.85))
+        let sources = [probe.activity, toss, contact, crossing, impact].compactMap { $0?.id }
+        let decision = RallyDecision(time: time, title: "空档复查 · 局部球路", detail: detail, sources: sources)
+        let explanation = RallyExplanation(existence: decision.title, start: "双方活动前的准备",
+            end: "末段球路附近，待核对", outcome: "待判分", transitions: [detail], first: toss?.time ?? time,
+            last: endOfPlay, requiresReview: true, decisions: [decision], qualification: decision,
+            proposedRange: range, hasExchange: response != nil)
+        return Rally(start: range.start, end: range.end, score: 0, impulseCount: 0, isHighlightCandidate: false,
+                     included: false, motionEnd: endOfPlay, reconstruction: explanation)
+    }
+
+    // The player handing the ball over can look like a one-shot serve.
+    // Only displace a bare toss/crossing when the receiver subsequently
+    // serves in a separate verified bout. Never infer deletion from silence.
+    static func isSetupPass(_ clip: Rally, before probe: ActivityProbe, events: [TimelineEvent],
+                            flights: [EndingFlight], retained: Set<TimelineEvent.Key>) -> Bool {
+        guard !clip.keepsTimingOnAnalysis, !clip.visualVerified, clip.impulseCount == 0,
+              clip.duration < 3, clip.reconstruction?.hasExchange == false,
+              let keys = clip.reconstruction?.qualification?.sources, keys.count == 2,
+              keys[0].kind == .toss, keys[1].kind == .crossing,
+              let side = keys[0].side, keys[1].side == side,
+              (0.15...0.55).contains(keys[1].time - keys[0].time),
+              !retained.contains(where: { clip.start <= $0.time && $0.time <= clip.end }),
+              !flights.contains(where: { $0.start < clip.end && $0.end > clip.start }),
+              probe.anchor.from == side.opposite, probe.window.start >= clip.end,
+              let serve = probe.cues.first(where: { [.toss, .serve].contains($0.kind) &&
+                  $0.side == side.opposite && $0.time < probe.anchor.start }),
+              (1...6).contains(serve.time - clip.end) else { return false }
+        return !events.contains {
+            clip.start <= $0.time && $0.time <= clip.end && $0.status == .observed &&
+                ([.strike, .bounce, .serve, .net, .tableExit].contains($0.kind) ||
+                 ($0.kind == .crossing && $0.side == side.opposite) ||
+                 ($0.kind == .impact && abs($0.time - keys[1].time) < 0.50))
         }
     }
 

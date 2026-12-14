@@ -712,6 +712,7 @@ struct MediaSmoke {
         try checkPoseBasedRallyRecheck()
         try checkObstructedAudioFallback()
         try checkAlternatingFlightRecovery()
+        try checkActivityRecovery()
         try checkShortExchangeRecovery()
         typealias E = TimelineEvent
         let scope = AnalysisRange(start: 0, end: 20)
@@ -1088,6 +1089,49 @@ struct MediaSmoke {
                   obstructions: [], events: events) != nil &&
                   PointDetector.verifyShortExchange(sparse, detail: flights, movement: movement,
                   obstructions: [], events: [contact]) == nil, "a missing return needs new visual evidence of a serve")
+    }
+
+    static func checkActivityRecovery() throws {
+        let gap = AnalysisRange(start: 9, end: 16)
+        let activity = TimelineEvent(time: 10, kind: .activity, continuity: 10...14)
+        let toss = TimelineEvent(time: 10.2, kind: .toss, side: .right)
+        let weak = TimelineEvent(time: 10.45, kind: .softImpact)
+        let path = EndingFlight(start: 12.2, end: 12.4, from: .right)
+        let events = [weak, toss, activity, activity]
+        let probes = PointDetector.activityProbes(gaps: [gap], events: events, flights: [path])
+        try check(probes.count == 1 && probes.first?.window.start == gap.start &&
+            PointDetector.activityProbes(gaps: [.init(start: 10.5, end: 15)], events: events, flights: [path]).isEmpty &&
+            PointDetector.activityProbes(gaps: [gap], events: [activity, weak], flights: [path]).isEmpty,
+            "limit repeat scans to uncovered activity with a contact cue")
+        let probe = probes[0]
+        func recover(_ paths: [EndingFlight], _ details: [TimelineEvent], _ blocked: [Double] = []) -> Rally? {
+            PointDetector.verifyActivity(probe, flights: paths, details: details, obstructions: blocked)
+        }
+        let later = EndingFlight(start: 12.6, end: 12.9, from: .left)
+        let candidate = recover([path, later], [toss])
+        try check(candidate?.reconstruction?.hasExchange == true && candidate?.included == false &&
+            candidate?.reconstruction?.requiresReview == true && recover([path], []) == nil &&
+            recover([later], [toss]) == nil && recover([path, later], [toss], [12.1,12.2]) == nil,
+            "only a reproduced and unobstructed exchange qualifies for review")
+        let short = TimelineEvent(time: 10, kind: .activity, continuity: 10...13)
+        let interrupted = PointDetector.activityProbes(gaps: [gap], events: [toss, weak, short], flights: [path])[0]
+        try check(PointDetector.verifyActivity(interrupted, flights: [path], details: [toss], obstructions: []) != nil &&
+            PointDetector.verifyActivity(interrupted, flights: [path], details: [], obstructions: []) == nil,
+            "a broken path without a reverse flight needs a separately observed toss and sound")
+        let send = TimelineEvent(time: 4.5, kind: .toss, side: .left)
+        let pass = TimelineEvent(time: 4.8, kind: .crossing, side: .left)
+        let basis = RallyDecision(time: 4.8, title: "", detail: "", sources: [send.id, pass.id])
+        let proof = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [],
+            first: 4.5, last: 4.8, qualification: basis, hasExchange: false)
+        var clip = Rally(start: 4, end: 6, score: 3, impulseCount: 0, motionEnd: 4.8, reconstruction: proof)
+        func setup(_ extra: [TimelineEvent] = [], paths: [EndingFlight] = [], keep: Set<TimelineEvent.Key> = []) -> Bool {
+            PointDetector.isSetupPass(clip, before: probe, events: [send, pass] + extra, flights: paths, retained: keep)
+        }
+        try check(setup() && !setup(keep: [pass.id]) && !setup([.init(time: 5, kind: .bounce)]) &&
+            !setup(paths: [.init(start: 4.6, end: 4.95, from: .left)]),
+            "a separate opposite serve can displace a bare transfer but never a retained or supported point")
+        clip.boundariesConfirmed = true
+        try check(!setup(), "a hand-confirmed short clip is protected")
     }
 
     static func checkAlternatingFlightRecovery() throws {
