@@ -1027,6 +1027,11 @@ private struct StudioView: View {
                                   scoreboard: model.showingEditor && model.scoreboard.enabled ? model.scoreboard : nil,
                                   score: model.liveScore, sourceTime: model.position, rallies: model.rallies,
                                   showControls: foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
+                        .overlay {
+                            if model.showingEditor && model.showsBallTrail && model.hasBallTracks {
+                                BallTrailOverlay(points: model.previewBallTrail, videoSize: model.cropSize)
+                            }
+                        }
                 }
                 if let reason = model.playbackFailure {
                     ContentUnavailableView(
@@ -3179,11 +3184,13 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation.hasPrefix(MatchVideoReview.title) || operation.hasPrefix("导出") || operation == StudioModel.timelineEventOperation || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == StudioModel.highlightSearchOperation || operation == StudioModel.highlightIndexOperation
+        operation.hasPrefix(MatchVideoReview.title) || operation.hasPrefix("导出") || operation == StudioModel.timelineEventOperation || operation == StudioModel.ballReviewOperation || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == StudioModel.highlightSearchOperation || operation == StudioModel.highlightIndexOperation
     }
 
     private func highlightScanScope(for operation: String) -> String? {
         switch operation {
+        case StudioModel.ballReviewOperation:
+            return model.frameSelectionLabel + " · " + formatTime(model.analysisDuration) + " · 保留现有剪点和比分"
         case StudioModel.highlightSearchOperation:
             return model.analysisRanges.isEmpty ? "全片 · \(formatTime(model.duration))" : "已选片段 · \(formatTime(model.analysisDuration))"
         case StudioModel.highlightIndexOperation:
@@ -6279,11 +6286,11 @@ private struct RallyEditTimeline: View {
             activeEvent = nil
         }
         .onChange(of: eventFilter) { _, _ in
-            activeEvent = nil
+            if let activeEvent, !filteredEvents.contains(activeEvent) { self.activeEvent = nil }
             openEventGroup = nil
         }
         .onChange(of: statusFilter) { _, _ in
-            activeEvent = nil
+            if let activeEvent, !filteredEvents.contains(activeEvent) { self.activeEvent = nil }
             openEventGroup = nil
         }
         .onChange(of: window) { _, _ in openEventGroup = nil }
@@ -6336,9 +6343,33 @@ private struct RallyEditTimeline: View {
 
     private var eventMenu: some View {
         Menu("关键事件") {
-            Button(model.timelineEvents == nil ? "标记关键事件" : "重新扫描关键事件") {
+            Button(model.hasBallTracks ? "重新追踪白球与落台…" : "追踪白球与落台…") {
                 activeEvent = nil
                 showsEventTrack = true
+                eventFilter = .bounce
+                statusFilter = nil
+                model.requestTimelineEvents(trackingBall: true)
+            }
+            .disabled(model.rangeStart != nil || model.operation != nil)
+            if model.hasBallTracks {
+                Toggle("显示白球轨迹", isOn: $model.showsBallTrail)
+                Button("核对存疑落台") {
+                    showsEventTrack = true
+                    eventFilter = .bounce
+                    statusFilter = .uncertain
+                    let game = model.gameRange(model.reviewGame)
+                    let local = (model.timelineEvents ?? []).filter {
+                        $0.kind == .bounce && $0.status == .uncertain && game.start <= $0.time && $0.time < game.end
+                    }
+                    if let next = local.first(where: { $0.time >= model.position }) ?? local.first { focus(next) }
+                }
+            }
+            Divider()
+            Button(model.hasBallTracks ? "普通扫描（替换白球结果）" : "普通扫描关键事件") {
+                activeEvent = nil
+                showsEventTrack = true
+                eventFilter = nil
+                statusFilter = nil
                 model.requestTimelineEvents()
             }
             .disabled(model.rangeStart != nil)
@@ -6417,6 +6448,11 @@ private struct RallyEditTimeline: View {
     private func decide(_ event: TimelineEvent, _ decision: RallyReconstruction.Decision?) {
         showingEvidence = false
         model.reviewEvent(event, decision: decision)
+        if eventFilter == .bounce, statusFilter == .uncertain, decision != nil {
+            let game = model.gameRange(model.reviewGame)
+            let remaining = filteredEvents.filter { game.start <= $0.time && $0.time < game.end && $0.id != event.id }
+            if let next = remaining.first(where: { $0.time > event.time }) ?? remaining.last { focus(next) }
+        }
     }
 
     private func focus(_ event: TimelineEvent) {
@@ -8271,7 +8307,44 @@ private struct TableCalibrationSheet: View {
         case .indexFullHighlights: "开始预扫"
         case .matchReview: "开始\(MatchVideoReview.title)"
         case .timelineEvents: "标记关键事件"
+        case .ballReview: "追踪白球与落台"
         }
+    }
+}
+
+// AVPlayerView 的视频图层在暂停恢复时可能晚于 contentOverlayView 就绪。
+// 按编辑器实际输出比例独立布局，首帧和窗口缩放都不依赖播放器回调。
+private struct BallTrailOverlay: View {
+    let points: [CGPoint]
+    let videoSize: CGSize
+
+    var body: some View {
+        Canvas { context, size in
+            guard !points.isEmpty, videoSize.width > 0, videoSize.height > 0 else { return }
+            let scale = min(size.width / videoSize.width, size.height / videoSize.height)
+            let width = videoSize.width * scale, height = videoSize.height * scale
+            let rect = CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2,
+                              width: width, height: height)
+            context.clip(to: Path(rect))
+            let path = points.map { CGPoint(x: rect.minX + $0.x * width, y: rect.minY + $0.y * height) }
+            let radius = max(4, width / 190)
+            let style = StrokeStyle(lineWidth: radius * 0.72, lineCap: .round)
+            let yellow = Color(red: 1, green: 0.89, blue: 0.12)
+            for i in 1..<path.count {
+                var line = Path()
+                line.move(to: path[i - 1])
+                line.addLine(to: path[i])
+                context.stroke(line, with: .color(yellow.opacity(Double(i) / Double(path.count))), style: style)
+            }
+            if let head = path.last {
+                let ring = Path(ellipseIn: CGRect(x: head.x - radius, y: head.y - radius,
+                                                  width: 2 * radius, height: 2 * radius))
+                context.stroke(ring, with: .color(.black.opacity(0.6)), lineWidth: 3)
+                context.stroke(ring, with: .color(yellow), lineWidth: 1.8)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

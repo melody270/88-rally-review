@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 enum FileDrop {
     static let type = UTType.fileURL.identifier
 
-    static func resolve(_ provider: NSItemProvider) async throws -> URL {
+    @MainActor static func resolve(_ provider: NSItemProvider) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
             provider.loadItem(forTypeIdentifier: type, options: nil) { value, error in
                 if let error {

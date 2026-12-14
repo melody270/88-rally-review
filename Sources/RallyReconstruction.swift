@@ -340,7 +340,7 @@ struct RallyReconstruction: Sendable {
                 [.crossing, .strike, .serve, .toss, .pause].contains($0.kind) }
             guard b.previousLanding == a.time, continuation?.kind != .crossing, continuation?.kind != .strike else {
                 if let i = observations.firstIndex(where: { $0.id == b.id }) {
-                    observations[i].reason = b.previousLanding != a.time
+                    observations[i].reason += b.previousLanding != a.time
                         ? "两次同侧落台缺少连续同向轨迹，暂不判二跳。"
                         : "后续仍有交手线索，暂不判二跳。"
                 }

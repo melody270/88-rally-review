@@ -246,7 +246,7 @@ struct TableLayout: Sendable {
     }
 }
 
-struct BallSample: Sendable {
+struct BallSample: Codable, Sendable {
     let time: Double
     let point: CGPoint
 }
@@ -299,6 +299,8 @@ struct TimelineEvent: Identifiable, Hashable, Codable, Sendable {
     var followedByReturn: Bool?
     // Direct track provenance and wider player motion are supporting evidence only.
     var transientFlight: Bool?
+    // 仅增强扫描新发现的落台。未经人工保留时不参与自动剪辑和漏球检查。
+    var supplementalLanding: Bool?
     var previousLanding: Double?
     var continuity: ClosedRange<Double>?
     var id: Key { Key(time: time, kind: kind, side: side, inferred: status == .inferred) }

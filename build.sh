@@ -3,14 +3,17 @@ set -euo pipefail
 
 project_dir="$(cd "$(dirname "$0")" && pwd)"
 build_dir="$project_dir/.build"
-app="$project_dir/../outputs/88复盘台.app"
-archive="$project_dir/../outputs/88复盘台-Mac.zip"
+output_dir="${OUTPUT_DIR:-$project_dir/../outputs}"
+app="$output_dir/88复盘台.app"
+archive="$output_dir/88复盘台-Mac.zip"
 
 mkdir -p "$build_dir/module-cache" "$app/Contents/MacOS"
 swiftc -swift-version 6 -target arm64-apple-macosx15.0 -whole-module-optimization -O -parse-as-library \
     -module-cache-path "$build_dir/module-cache" \
     "$project_dir/Sources/SourceScore.swift" "$project_dir/Sources/FileDrop.swift" "$project_dir/Sources/Media.swift" \
     "$project_dir/Sources/Scoreboard.swift" "$project_dir/Sources/PointDetector.swift" \
+    "$project_dir/Sources/BlurBallDetector.swift" "$project_dir/Sources/TT3DSegmentation.swift" \
+    "$project_dir/Sources/BallLanding.swift" "$project_dir/Sources/BallTrail.swift" \
     "$project_dir/Sources/ServeActivityDetector.swift" \
     "$project_dir/Sources/RallyReconstruction.swift" \
     "$project_dir/Sources/RallySequenceView.swift" \
