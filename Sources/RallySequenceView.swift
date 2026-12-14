@@ -190,6 +190,7 @@ struct RallySequenceView: View {
             ScrollViewReader { reader in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        if let review = model.pointSequence(for: rally) { strokeOverview(review) }
                         overview(summary, matches: matches)
                         if model.timelineEvents == nil {
                             Text("扫描当前分析范围后，可以对照原片查看逐项依据。")
@@ -269,6 +270,62 @@ struct RallySequenceView: View {
             .map { Row(id: .event($0.id), time: $0.time, event: $0) }
         rows += decisions.enumerated().map { Row(id: .decision($0.offset), time: $0.element.time, decision: $0.element) }
         return rows.sorted { $0.time < $1.time }
+    }
+
+    private func strokeOverview(_ review: PointSequence.Review) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("逐板还原").font(.headline)
+                Spacer()
+                if model.scoreboard.isConfirmed(rally) {
+                    Text("保留人工结果").foregroundStyle(.secondary)
+                } else if let winner = model.suggestedRallyWinner(rally) {
+                    Text("建议 " + (winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName) + " 得分")
+                        .foregroundStyle(teal).bold()
+                } else {
+                    Text("待核对").foregroundStyle(amber)
+                }
+            }
+            if !review.shots.isEmpty {
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 5) {
+                    GridRow { Text("板次"); Text("击球"); Text("过网"); Text("落台") }
+                        .foregroundStyle(.secondary)
+                    ForEach(Array(review.shots.enumerated()), id: \.offset) { index, shot in
+                        GridRow {
+                            Text("\(index + 1) · " + (shot.side == .left ? "左" : "右"))
+                            stamp(shot.hit)
+                            if let block = shot.block {
+                                Button("网区折返") { model.seek(to: block) }.buttonStyle(.link)
+                            } else { stamp(shot.crossing) }
+                            stamp(shot.landing)
+                        }
+                    }
+                }.monospacedDigit()
+                Text("按画面左右标注 · 点击时间回看 · — 表示缺少观测").foregroundStyle(.secondary)
+            }
+            if model.hasConflictingWinnerSuggestion(for: rally) {
+                Text("判分依据存在冲突，需核对。").foregroundStyle(amber)
+            } else if let ending = review.ending, let prior = rally.reviewSuggestion?.winnerEnd, prior != ending.winner {
+                Text("末段和逐板判断冲突，需核对。").foregroundStyle(amber)
+            } else {
+                Text(review.reason).fixedSize(horizontal: false, vertical: true)
+            }
+            if let ending = review.ending {
+                Button("回看末板 · " + sequenceTime(ending.time)) {
+                    model.previewTimelineRange(.init(start: max(rally.start,ending.time-1.2),
+                                                     end: min(rally.end,ending.time+0.65)))
+                }
+            }
+        }.font(.caption).frame(maxWidth: .infinity,alignment: .leading)
+            .padding(10).background(teal.opacity(0.07),in: RoundedRectangle(cornerRadius:6))
+    }
+
+    @ViewBuilder private func stamp(_ time: Double?) -> some View {
+        if let time {
+            Button(sequenceTime(time)) { model.seek(to: time) }.buttonStyle(.link).fixedSize()
+        } else {
+            Text("—").foregroundStyle(.secondary)
+        }
     }
 
     @ViewBuilder private func overview(_ summary: RallyExplanation?, matches: [RallyExplanation]) -> some View {

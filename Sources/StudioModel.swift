@@ -269,7 +269,7 @@ final class StudioModel: ObservableObject {
         let gameStarts: [Double]
         let turns: Int
         let sensitivity: Double
-        let events: [TimelineEvent]
+        var events: [TimelineEvent]
         var ballTracks: [[BallSample]]?
         var contacts: [ContactReview]?
         var cutEvents: [TimelineEvent] {
@@ -277,8 +277,72 @@ final class StudioModel: ObservableObject {
             return events.filter { $0.supplementalLanding != true || decisions[$0.id] == .retain }
         }
         var endingFlights: [EndingFlight]?
+        func sequence(scopes: [AnalysisRange], gap: Double, lets: [AnalysisRange], forCuts: Bool = false) -> PointSequence.Analysis {
+            guard let layout = table.rotated(turns).layout else { return PointSequence.Analysis([], gap: gap) }
+            let evidence = PointSequence.collect(table: layout, scopes: scopes, raw: forCuts ? cutEvents : events, tracks: ballTracks ?? [],
+                contacts: contacts ?? [], decisions: decisions, lets: lets)
+            return PointSequence.Analysis(evidence, gap: gap)
+        }
         var isolatedImpacts: Set<TimelineEvent.Key>?
         var decisions: [TimelineEvent.Key: RallyReconstruction.Decision] = [:]
+    }
+
+    private struct SequencePlan: Sendable {
+        let source: URL
+        let duration: Double
+        let ranges: [AnalysisRange]
+        let gameStarts: [Double]
+        let turns: Int
+        let sensitivity: Double
+        let table: TableCorners
+        let cached: TimelineEventScan?
+
+        func prepare(progress: @escaping @Sendable (Double) async -> Void) async throws -> TimelineEventScan {
+            guard let layout = table.rotated(turns).layout else { throw MediaError.cannotTrackVideo }
+            let scopes = analysisScopes(duration: duration, ranges: ranges, gameStarts: gameStarts)
+            var base: TimelineEventScan
+            if let cached, cached.detectorVersion == TimelineEventScan.currentVersion {
+                base = cached
+            } else {
+                let video = try await PointDetector.scanTimelineEvents(source, duration: duration, ranges: ranges,
+                    gameStarts: gameStarts, table: layout, turns: turns) { await progress($0 * 0.12) }
+                let audio: RallyDetector.AudioEvidence
+                do {
+                    audio = try await RallyDetector.analyzeEvidence(source, duration: duration, sensitivity: sensitivity,
+                        ranges: ranges, gameStarts: gameStarts) { await progress(0.12 + $0 * 0.03) }
+                } catch MediaError.noAudio { audio = .init() }
+                base = TimelineEventScan(table: table, ranges: ranges, gameStarts: gameStarts, turns: turns,
+                    sensitivity: sensitivity, events: (video.events + TimelineEvent.audioMarkers(audio)).sorted(by: TimelineEvent.chronological),
+                    contacts: cached?.contacts, endingFlights: video.flights, decisions: cached?.decisions ?? [:])
+            }
+            try Task.checkCancellation()
+            if base.ballTracks == nil && FileManager.default.fileExists(atPath: StudioModel.ballModelURL.path) {
+                let tracks = try await BlurBallDetector.scan(source, modelURL: StudioModel.ballModelURL,
+                    scopes: scopes, table: layout, turns: turns) { await progress(0.15 + $0 * 0.6) }
+                base.events = try BallLanding.fuse(base.events, tracks: tracks, table: layout)
+                base.ballTracks = tracks
+            }
+            try Task.checkCancellation()
+            let previous = base.contacts ?? []
+            let missing = scopes.filter { scope in
+                !previous.contains { $0.range.start <= scope.start && $0.range.end >= scope.end }
+            }
+            if !missing.isEmpty {
+                let contacts = try await ContactReview.scan(source, scopes: missing, table: layout, turns: turns) {
+                    await progress(0.75 + $0 * 0.25)
+                }
+                base.contacts = ContactReview.replacing(previous, with: contacts, gameStarts: gameStarts)
+            }
+            try Task.checkCancellation()
+            await progress(1)
+            return base
+        }
+    }
+
+    private func sequencePlan(_ source: URL, table: TableCorners) -> SequencePlan {
+        SequencePlan(source: source, duration: duration, ranges: analysisRanges, gameStarts: scoreboard.gameStarts,
+                     turns: scoreboard.turns, sensitivity: sensitivity, table: table,
+                     cached: currentScan.flatMap { $0.table == table ? $0 : nil })
     }
 
     @Published private(set) var source: URL?
@@ -317,6 +381,12 @@ final class StudioModel: ObservableObject {
     @Published private(set) var contactReviewFinished: UUID?
     var hasContactReview: Bool { currentScan?.contacts != nil }
     private var ballReplay = BallFlight.Replay()
+    private var sequenceResults: [UUID: PointSequence.Review] = [:]
+
+    func pointSequence(for clip: Rally) -> PointSequence.Review? {
+        guard currentScan != nil, !clip.excludedAsDuplicate, !scoreboard.isNonPoint(clip) else { return nil }
+        return sequenceResults[clip.id]
+    }
 
     var visibleFlights: BallFlight.Window { flights(at: position) }
 
@@ -1234,13 +1304,15 @@ final class StudioModel: ObservableObject {
 
     private var protectedRallies: [Rally] {
         rallies.filter {
-            $0.keepsTimingOnAnalysis || $0.highlightReview != nil || $0.starRating != nil || $0.labelColor != nil || $0.framing != nil ||
+            $0.keepsTimingOnAnalysis || $0.serverOverride != nil || $0.serveReceiveNote != nil ||
+                $0.serveFramesReviewed == true || $0.highlightReview != nil || $0.starRating != nil || $0.labelColor != nil || $0.framing != nil ||
                 scoreboard.isConfirmed($0) || scoreboard.isNonPoint($0)
         }
     }
 
     private func rebuildEvents() {
         playbackRevision &+= 1
+        sequenceResults = [:]
         ballReplay = BallFlight.Replay()
         guard let scan = currentScan else { reconstruction = RallyReconstruction(); return }
         let scopes = analysisScopes(duration: duration, ranges: analysisRanges, gameStarts: scoreboard.gameStarts)
@@ -1261,6 +1333,10 @@ final class StudioModel: ObservableObject {
                                                 rallies: rallies, gap: rallyGap)
             reconstruction.events += hints
             reconstruction.events.sort(by: TimelineEvent.chronological)
+        }
+        if scan.ballTracks != nil || scan.contacts != nil {
+            let sequence = scan.sequence(scopes: scopes, gap: rallyGap, lets: lets)
+            for clip in rallies { sequenceResults[clip.id] = sequence.review(clip) }
         }
         if let ignored = scan.isolatedImpacts {
             for index in reconstruction.events.indices where ignored.contains(reconstruction.events[index].id) {
@@ -2087,20 +2163,35 @@ final class StudioModel: ObservableObject {
         let ranges = detectionRanges(leadIn: 0.85)
         guard !ranges.isEmpty else { return }
         let games = selectedGames
-        let plan = MatchVideoReview.Plan(source: source, duration: duration, table: table, ranges: ranges,
-                                        board: scoreboard, rallies: rallies)
+        let input = sequencePlan(source, table: table)
+        let board = scoreboard, clips = rallies
+        let fixed = protectedRallies + clips.filter { $0.excludedAsDuplicate || board.award(for: $0) != nil }
+        let lets = clips.filter(board.isServiceLet).map { AnalysisRange(start: $0.start, end: $0.end) }
+        let blocked = reviewedGapRanges + rejectedRallies.map { AnalysisRange(start: $0.start, end: $0.end) }
+        let gap = rallyGap, tail = reactionSeconds
         pausePlayback()
-        operation = "\(MatchVideoReview.title) · 核对剪点和判分"
+        operation = "\(MatchVideoReview.title) · 逐板分析"
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
+                let observed = try await input.prepare { [weak self] fraction in
+                    await self?.setMatchReviewProgress(phase: "汇集逐板证据", fraction: fraction * 0.72)
+                }
+                let sequence = observed.sequence(scopes: ranges, gap: gap, lets: lets, forCuts: true)
+                let updated = PointSequence.cuts(clips, exchanges: sequence.groups, locked: fixed,
+                                                 reviewed: blocked, gap: gap, tail: tail)
+                let plan = MatchVideoReview.Plan(source: source, duration: input.duration, table: table,
+                                                  ranges: ranges, board: board, rallies: updated)
                 let result = try await MatchVideoReview.run(plan) { [weak self] phase, fraction in
-                    await self?.setMatchReviewProgress(phase: phase, fraction: fraction)
+                    await self?.setMatchReviewProgress(phase: phase, fraction: 0.72 + fraction * 0.28)
                 }
                 try Task.checkCancellation()
+                let ids = Set(clips.map(\.id))
+                let newIDs = updated.map(\.id).filter { !ids.contains($0) }
                 await self?.finishMatchReview(result, games: games.map(\.id), ranges: plan.ranges,
-                                              usedSourceScore: plan.board.sourceRegion != nil, added: added)
+                                              usedSourceScore: plan.board.sourceRegion != nil, added: added + newIDs,
+                                              clips: updated, scan: observed)
             } catch { await self?.endOperation(error) }
         }
     }
@@ -2112,8 +2203,11 @@ final class StudioModel: ObservableObject {
     }
 
     private func finishMatchReview(_ result: MatchVideoReview.Result, games: [Double], ranges: [AnalysisRange],
-                                   usedSourceScore: Bool, added: [UUID]) {
+                                   usedSourceScore: Bool, added: [UUID], clips: [Rally], scan: TimelineEventScan) {
+        guard !Task.isCancelled else { endOperation(CancellationError()); return }
+        timelineEventScan = scan
         recordEdit {
+            rallies = clips
             for index in rallies.indices {
                 let clip = rallies[index]
                 guard var review = result.reviews[clip.id] else { continue }
@@ -2132,6 +2226,7 @@ final class StudioModel: ObservableObject {
                                              ranges: ranges, checked: result.reviews.keys.sorted { $0.uuidString < $1.uuidString })
             editorPane = .rallies
         }
+        rebuildEvents()
         status = "\(MatchVideoReview.title)完成 · \(games.count) 局 · 已检查 \(result.reviews.count) 段"
         endOperation()
         matchReviewFinished = UUID()
@@ -2140,6 +2235,7 @@ final class StudioModel: ObservableObject {
 
     func matchPointEvidence(for rally: Rally) -> MatchPointEvidence {
         let source = scoreboard.sourceRegion == nil ? nil : rally.reviewSuggestion?.sourceWinner
+        if hasConflictingWinnerSuggestion(for: rally) { return .conflict }
         return MatchPointEvidence(visual: visualWinnerSuggestion(for: rally), source: source)
     }
 
@@ -2660,6 +2756,12 @@ final class StudioModel: ObservableObject {
         runAnalysis(ranges: audio, visualRanges: windows, table: table, checkingOpenings: true)
     }
 
+    private var reviewedGapRanges: [AnalysisRange] {
+        scoreboard.games.flatMap { $0.reviewedCoverage ?? [] }.filter {
+            [.opening, .gap, .recovered].contains($0.kind)
+        }.map(\.range)
+    }
+
     private func runAnalysis(ranges: [AnalysisRange], visualRanges: [AnalysisRange], table: TableCorners?,
                              checkingOpenings: Bool = false, reviewAfterCut: TableCorners? = nil) {
         guard let source, !ranges.isEmpty, table == nil || !visualRanges.isEmpty else { return }
@@ -2677,9 +2779,10 @@ final class StudioModel: ObservableObject {
         let fixed = protectedRallies
         let recheckedCuts = fixed.filter { $0.reconstruction?.serviceStartRepair != nil && !scoreboard.isNonPoint($0) }
         let serviceLets = rallies.filter(scoreboard.isServiceLet).map { AnalysisRange(start: $0.start, end: $0.end) }
-        let reviewedGaps = scoreboard.games.flatMap { $0.reviewedCoverage ?? [] }.filter {
-            [.opening, .gap, .recovered].contains($0.kind)
-        }.map(\.range)
+        let reviewedGaps = reviewedGapRanges
+        let excluded = rejectedRallies.map { AnalysisRange(start: $0.start, end: $0.end) }
+        let tail = reactionSeconds
+        let excludedClips = rallies.filter(\.excludedAsDuplicate)
         if reviewAfterCut != nil {
             operation = "\(MatchVideoReview.title) · 查找回合"
         } else {
@@ -2760,8 +2863,16 @@ final class StudioModel: ObservableObject {
                         candidates = try await PointDetector.recheckRallyCuts(source, cuts: reconciled, scopes: visualRanges,
                             protected: fixed, evidence: evidence, baselineFlights: flights, retainedEvents: retained,
                             reviewedGaps: reviewedGaps, recheckedServes: recheckedServes, table: layout, turns: turns) { [weak self] fraction in
-                            await self?.setProgress(0.91 + fraction * 0.09)
+                            await self?.setProgress(0.91 + fraction * 0.03)
                         }
+                        let input = SequencePlan(source: source, duration: length, ranges: selectedRanges, gameStarts: gameStarts,
+                            turns: turns, sensitivity: setting, table: table, cached: observed)
+                        observed = try await input.prepare { [weak self] fraction in
+                            await self?.setProgress(0.94 + fraction * 0.06)
+                        }
+                        let sequence = observed.sequence(scopes: visualRanges, gap: gap, lets: serviceLets, forCuts: true)
+                        candidates = PointSequence.cuts(candidates, exchanges: sequence.groups, locked: fixed + excludedClips,
+                            reviewed: reviewedGaps + excluded, gap: gap, tail: tail)
                         observed.isolatedImpacts = ignored.isEmpty ? nil : ignored
                         scan = observed
                     }
@@ -3634,21 +3745,30 @@ final class StudioModel: ObservableObject {
     }
 
     func visualWinnerSuggestion(for rally: Rally) -> MatchSide? {
-        guard !hasUnresolvedReturn(rally), let side = rally.reviewSuggestion?.winnerEnd else { return nil }
+        guard !hasUnresolvedReturn(rally) else { return nil }
+        let prior = rally.reviewSuggestion?.winnerEnd
+        let resolved: MatchSide?
+        if let review = pointSequence(for: rally) { resolved = review.resolving(prior) }
+        else { resolved = prior }
+        guard let side = resolved else { return nil }
         return scoreboard.swapsEnds(at: rally.start, score: scoreboard.score(at: rally.start)) ? side.opposite : side
     }
 
     func hasConflictingWinnerSuggestion(for rally: Rally) -> Bool {
+        if let review = pointSequence(for: rally) {
+            if review.conflict && (rally.reviewSuggestion?.sourceWinner != nil || rally.reviewSuggestion?.winnerEnd != nil) { return true }
+            if let ending = review.ending, let legacy = rally.reviewSuggestion?.winnerEnd, legacy != ending.winner { return true }
+        }
         guard let fromVideo = visualWinnerSuggestion(for: rally),
               let fromScore = rally.reviewSuggestion?.sourceWinner else { return false }
         return fromVideo != fromScore
     }
 
     func suggestedRallyWinner(_ rally: Rally) -> MatchSide? {
-        guard !hasConflictingWinnerSuggestion(for: rally) else { return nil }
-        if let suggestion = rally.reviewSuggestion {
-            return visualWinnerSuggestion(for: rally) ?? suggestion.sourceWinner
-        }
+        guard !scoreboard.isConfirmed(rally), !hasConflictingWinnerSuggestion(for: rally) else { return nil }
+        if let visual = visualWinnerSuggestion(for: rally) { return visual }
+        if pointSequence(for: rally)?.conflict == true || hasUnresolvedReturn(rally) { return nil }
+        if let suggestion = rally.reviewSuggestion { return suggestion.sourceWinner }
         let award = scoreboard.award(for: rally)
         return award?.automatic == true ? award?.winner : nil
     }
@@ -4209,23 +4329,35 @@ final class StudioModel: ObservableObject {
         scoringTable = table
         let turns = scoreboard.turns
         let ranges = analysisRanges
+        let input = sequencePlan(source, table: table)
+        let lets = rallies.filter(scoreboard.isServiceLet).map { AnalysisRange(start: $0.start,end: $0.end) }
+        let gap = rallyGap
         operation = "追踪回合末尾的球"
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let points = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, turns: turns, ranges: ranges) {
-                    [weak self] fraction in await self?.setProgress(fraction)
+                let scan = try await input.prepare { [weak self] fraction in await self?.setProgress(fraction * 0.85) }
+                let sequence = scan.sequence(scopes: analysisScopes(duration: length, ranges: ranges, gameStarts: input.gameStarts),
+                                             gap: gap, lets: lets)
+                var points = try await PointDetector.scan(source, duration: length, rallies: candidates, table: table, turns: turns, ranges: ranges) {
+                    [weak self] fraction in await self?.setProgress(0.85 + fraction * 0.15)
+                }
+                for clip in candidates {
+                    points[clip.id] = sequence.review(clip).resolving(points[clip.id])
                 }
                 try Task.checkCancellation()
-                await self?.applyDetectedWinners(points, candidates: candidates)
+                await self?.applyDetectedWinners(points, candidates: candidates, scan: scan)
             } catch {
                 await self?.endOperation(error)
             }
         }
     }
 
-    private func applyDetectedWinners(_ points: [UUID: MatchSide], candidates: [Rally]) {
+    private func applyDetectedWinners(_ points: [UUID: MatchSide], candidates: [Rally], scan: TimelineEventScan) {
+        guard !Task.isCancelled else { endOperation(CancellationError()); return }
+        timelineEventScan = scan
+        rebuildEvents()
         let blocked = Set(candidates.filter(hasUnresolvedReturn).map(\.id))
         let points = points.filter { !blocked.contains($0.key) }
         recordEdit {
@@ -4592,7 +4724,7 @@ final class StudioModel: ObservableObject {
                 before.matchReview != after.matchReview else { return }
         undoStack.append(before)
         if before.scoreboard != after.scoreboard || before.ranges != after.ranges ||
-            (before.rallies != after.rallies && (hasContactReview || rallies.contains(where: scoreboard.isServiceLet))) {
+            (before.rallies != after.rallies && (hasBallTracks || hasContactReview || rallies.contains(where: scoreboard.isServiceLet))) {
             rebuildEvents()
         }
         if undoStack.count > 60 { undoStack.removeFirst() }

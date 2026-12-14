@@ -677,7 +677,7 @@ private struct StudioView: View {
                         .opacity(canClip ? 1 : 0.5)
                         .help("按已选片段找出候选回合，生成可调整的剪点")
                         Button { model.requestMatchReview() } label: {
-                            analysisToolbarLabel(MatchVideoReview.title, detail: "查漏球、建议判分", symbol: "viewfinder")
+                            analysisToolbarLabel(MatchVideoReview.title, detail: "逐板划分、建议判分", symbol: "viewfinder")
                         }
                         .buttonStyle(.plain)
                         .disabled(!model.canRunMatchReview)
@@ -2727,6 +2727,13 @@ private struct StudioView: View {
                 Button { showingSequence = true } label: {
                     HStack(spacing: 8) {
                         Label("查看事件顺序图", systemImage: "arrow.left.arrow.right")
+                        if let review = model.pointSequence(for: rally), !review.shots.isEmpty {
+                            Text("逐板 · \(review.shots.count) 板").font(.caption)
+                            if let winner = model.suggestedRallyWinner(rally) {
+                                Text((winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName) + " 得分建议")
+                                    .font(.caption.bold()).lineLimit(1)
+                            }
+                        }
                         if rally.reconstruction?.trajectoryGaps?.isEmpty == false {
                             Text("中间球路待核对")
                                 .font(.caption)
@@ -2815,7 +2822,7 @@ private struct StudioView: View {
         .buttonStyle(RallyReviewButtonStyle())
         if award?.automatic != false {
             if model.hasConflictingWinnerSuggestion(for: rally) {
-                Text("画面与原片比分不一致 · 待核对").font(.caption2).foregroundStyle(amberInk)
+                Text("判分依据有冲突 · 待核对").font(.caption2).foregroundStyle(amberInk)
             } else if let player = model.visualWinnerSuggestion(for: rally) ?? suggestion.sourceWinner {
                 let name = player == .left ? model.scoreboard.leftName : model.scoreboard.rightName
                 let evidence = suggestion.winnerEnd == nil ? "原片比分建议" : "画面建议"
