@@ -2571,7 +2571,7 @@ enum PointDetector {
         let exchanges = alternatingFlightCandidates(in: gaps, events: evidence, flights: baselineFlights)
         for (index, candidate) in exchanges.enumerated() {
             try Task.checkCancellation()
-            await progress(0.96 + 0.04 * Double(index) / Double(exchanges.count))
+            await progress(0.96 + 0.02 * Double(index) / Double(exchanges.count))
             let window = candidate.window
             guard !checked.contains(where: { $0.start < window.end && window.start < $0.end }) else { continue }
             let detail = try readVideo(asset, track: video, start: window.start, end: window.end, search: table.searchBounds,
@@ -2592,8 +2592,149 @@ enum PointDetector {
             checked.append(Rally(start: range.start, end: range.end, score: 0, impulseCount: 0,
                 isHighlightCandidate: false, included: false, motionEnd: point, reconstruction: review))
         }
+        if table.exchangeBounds.isEmpty {
+            checked.removeAll {
+                isClippedFallbackTail($0, protected: protected, flights: baselineFlights, retained: retainedEvents)
+            }
+            let blocked = rejectedRanges + reviewedGaps + protected.map { AnalysisRange(start: $0.start, end: $0.end) }
+            let short = shortExchanges(in: scopes, cuts: checked, blocked: blocked, events: evidence,
+                                       flights: baselineFlights, retained: retainedEvents)
+            for (index, candidate) in short.enumerated() {
+                try Task.checkCancellation()
+                await progress(0.98 + 0.02 * Double(index) / Double(short.count))
+                let window = candidate.range
+                guard !checked.contains(where: {
+                    $0.id != candidate.replacing && $0.start < window.end && window.start < $0.end
+                }) else { continue }
+                let detail = try readVideo(asset, track: video, start: window.start, end: window.end,
+                    search: table.searchBounds, transform: transform, players: table.playerBounds,
+                    sampleSize: 1100, recoveryTable: table)
+                let flights = endingFlights(detail.transients, table: table, obstructions: detail.obstructions)
+                if let clip = verifyShortExchange(candidate, detail: EndingFlight.coalesced(flights),
+                    movement: detail.movement, obstructions: detail.obstructions,
+                    events: detail.traces.flatMap({ timelineEvents(in: $0, table: table) })) {
+                    checked.removeAll { $0.id == candidate.replacing }
+                    checked.append(clip)
+                }
+            }
+        }
         await progress(1)
         return checked.sorted { $0.start < $1.start }
+    }
+
+    // Reconciliation clips weak detections at protected boundaries. A leftover
+    // sound or pickup after the cut is not evidence of a second service.
+    static func isClippedFallbackTail(_ clip: Rally, protected: [Rally], flights: [EndingFlight],
+                                      retained: Set<TimelineEvent.Key>) -> Bool {
+        guard clip.softAudioRecovery == true, !clip.visualVerified, clip.reconstruction?.qualification == nil,
+              !flights.isEmpty, let original = clip.reconstruction?.first, original <= clip.start - 0.75,
+              protected.contains(where: { $0.end == clip.start && $0.start <= clip.start - 0.75 }),
+              !retained.contains(where: { clip.start <= $0.time && $0.time < clip.end }) else { return false }
+        return !flights.contains { $0.start >= clip.start && $0.end <= clip.end && $0.end > clip.start + 0.4 }
+    }
+
+    // On an oblique table the two exchange regions may overlap. The wider
+    // player regions still work, but are only useful alongside directed flights.
+    struct ShortExchange {
+        let outbound: EndingFlight
+        let lead: TimelineEvent
+        let contact: TimelineEvent
+        let returns: [EndingFlight]
+        let range: AnalysisRange
+        let replacing: UUID?
+    }
+
+    static func shortExchanges(in scopes: [AnalysisRange], cuts: [Rally], blocked: [AnalysisRange],
+                               events: [TimelineEvent], flights: [EndingFlight],
+                               retained: Set<TimelineEvent.Key>) -> [ShortExchange] {
+        let ordered = flights.sorted { $0.start < $1.start }
+        let cues = events.filter { $0.status == .observed }.sorted { $0.time < $1.time }
+        var result: [ShortExchange] = []
+        for (index, flight) in ordered.enumerated() {
+            let t = flight.start
+            guard (0.16...0.75).contains(flight.end - t),
+                  let scope = scopes.first(where: { $0.start <= t && flight.end < $0.end }) else { continue }
+            let nearby = cues[cues.firstIndex(atOrAfter: max(scope.start, t - 1.4), by: \.time)...]
+                .prefix { $0.time < min(t + 1.55, scope.end) }
+            let replies = ordered.dropFirst(index + 1).prefix { $0.start <= t + 1.55 }.filter {
+                $0.from != flight.from && $0.start >= flight.end - 0.05 && $0.end < scope.end
+            }
+            let toss = nearby.last {
+                $0.side == flight.from && [.serve, .toss].contains($0.kind) && $0.time <= t - 0.10
+            }
+            let hit = nearby.first {
+                $0.side == flight.from && $0.kind == .strike && (-0.45...0.12).contains($0.time - t)
+            }
+            // A sound can locate the serve only when multiple return traces already exist.
+            let impact = replies.count >= 2 && flight.end - t >= 0.35 ? nearby.last {
+                $0.kind == .impact && (-0.65...0).contains($0.time - t)
+            } : nil
+            guard let lead = toss ?? hit ?? impact,
+                  let contact = nearby.first(where: {
+                      $0.side != nil && $0.side != flight.from && [.strike, .bounce].contains($0.kind) &&
+                          (0.18...1.5).contains($0.time - t)
+                  }),
+                  !replies.isEmpty || (hit != nil && nearby.contains {
+                      $0.kind == .strike && $0.side == flight.from && $0.time > contact.time + 0.22
+                  }) else { continue }
+
+            let overlap = cuts.filter { $0.start <= t && t < $0.end }
+            guard overlap.count <= 1 else { continue }
+            if let cut = overlap.first {
+                guard !cut.keepsTimingOnAnalysis, !cut.visualVerified, cut.reconstruction?.hasExchange != true,
+                      cut.softAudioRecovery == true || cut.reconstruction?.requiresReview == true,
+                      !retained.contains(where: { cut.start <= $0.time && $0.time < cut.end }),
+                      !ordered.dropFirst(index + 1).prefix(while: { $0.start < cut.endWithoutReaction })
+                        .contains(where: { $0.start > t + 2.2 }) else { continue }
+            }
+            let other = cuts.filter { $0.id != overlap.first?.id }
+            let lower = max(scope.start, other.filter { $0.end <= t }.map(\.end).max() ?? scope.start)
+            let upper = min(scope.end, other.filter { $0.start > t }.map(\.start).min() ?? scope.end)
+            let range = AnalysisRange(start: max(lower, min(t - 1.45, lead.time - 0.5)), end: min(upper, t + 2.85))
+            guard range.start <= lead.time, t - range.start >= 0.7, range.end >= contact.time + 0.4,
+                  !blocked.contains(where: { $0.start < range.end && range.start < $0.end }) else { continue }
+            result.append(ShortExchange(outbound: flight, lead: lead, contact: contact, returns: replies,
+                                        range: range, replacing: overlap.first?.id))
+        }
+        return result
+    }
+
+    static func verifyShortExchange(_ candidate: ShortExchange, detail: [EndingFlight], movement: [PlayerMotion],
+                                    obstructions: [Double], events: [TimelineEvent]) -> Rally? {
+        let flight = candidate.outbound, t = flight.start
+        let interval = (t - 0.3)...(t + 1.4)
+        guard obstructions.count(where: interval.contains) < 2,
+              movement.count(where: { interval.contains($0.time) && $0.near >= 0.025 && $0.far >= 0.04 }) >= 5,
+              let outward = detail.first(where: {
+                  $0.from == flight.from && abs($0.start - t) <= 0.18 &&
+                      min($0.end, flight.end) - max($0.start, t) >= 0.10
+              }),
+              let reply = detail.first(where: {
+                  $0.from != flight.from && (0.32...1.45).contains($0.start - t) &&
+                      $0.start >= outward.end - 0.05 && $0.end - $0.start >= 0.13 &&
+                      abs($0.start - candidate.contact.time) <= 0.75
+              }) else { return nil }
+        let matchingReturn = candidate.returns.contains {
+            abs($0.start - reply.start) < 0.32 && min($0.end, reply.end) - max($0.start, reply.start) > 0.035
+        }
+        // If only the second pass sees the return, require an independent
+        // visual service cue and receiver stroke, not just adjacent sounds.
+        guard matchingReturn || (candidate.returns.isEmpty &&
+            events.contains { $0.kind == .toss && $0.side == flight.from && (0.08...0.9).contains(t - $0.time) } &&
+            events.contains { $0.kind == .strike && $0.side == reply.from && abs($0.time - reply.start) <= 0.5 })
+        else { return nil }
+        let last = detail.filter { $0.start >= reply.start && $0.end <= t + 2.1 }.map(\.end).max() ?? reply.end
+        let point = min(candidate.range.end - 0.18, last + 0.43)
+        guard point >= reply.end, point >= candidate.contact.time else { return nil }
+        let reason = "主桌出球经两次采样核实，接球一侧有触球线索，随后球路折返，双方都有动作。"
+        let decision = RallyDecision(time: t, title: "原画补回 · 短回合往返", detail: reason,
+                                     sources: [candidate.lead.id, candidate.contact.id])
+        let range = AnalysisRange(start: candidate.range.start, end: min(candidate.range.end, point + 0.35))
+        let review = RallyExplanation(existence: decision.title, start: "从出球前的准备开始",
+            end: "保留回击后的收拍动作", outcome: "待判分", transitions: [reason], first: t, last: point,
+            requiresReview: false, decisions: [decision], qualification: decision, proposedRange: range, hasExchange: true)
+        return Rally(start: range.start, end: range.end, score: 0, impulseCount: 0, isHighlightCandidate: false,
+                     motionEnd: point, reconstruction: review)
     }
 
     static func isSupersededServiceClip(_ clip: Rally, starts: [TimelineEvent.Key: Double], scope: AnalysisRange) -> Bool {

@@ -590,6 +590,7 @@ struct MediaSmoke {
         try checkPoseBasedRallyRecheck()
         try checkObstructedAudioFallback()
         try checkAlternatingFlightRecovery()
+        try checkShortExchangeRecovery()
         typealias E = TimelineEvent
         let scope = AnalysisRange(start: 0, end: 20)
         let incoming = E(time: 3, kind: .crossing, side: .right)
@@ -917,6 +918,54 @@ struct MediaSmoke {
                   !PointDetector.obstructedVisualFallback(visual, evidence: noisy, stable: [soloPass],
                                                           flights: [flight], obstructions: blockers),
                   "a clear return or an independently corroborated flight protects a real point")
+    }
+
+    static func checkShortExchangeRecovery() throws {
+        let scope = AnalysisRange(start: 0, end: 8)
+        let toss = TimelineEvent(time: 1.7, kind: .toss, side: .right)
+        let contact = TimelineEvent(time: 2.55, kind: .strike, side: .left)
+        let flight = EndingFlight(start: 2, end: 2.2, from: .right)
+        let reply = EndingFlight(start: 2.8, end: 3.05, from: .left)
+        let movement = (0..<9).map { PlayerMotion(time: 2 + Double($0) * 0.1, near: 0.04, far: 0.06) }
+        let events = [toss, contact]
+        let flights = [flight, reply]
+        func candidates(_ evidence: [TimelineEvent], _ paths: [EndingFlight], _ cuts: [Rally] = [],
+                        _ blocked: [AnalysisRange] = []) -> [PointDetector.ShortExchange] {
+            PointDetector.shortExchanges(in: [scope], cuts: cuts, blocked: blocked, events: evidence,
+                                         flights: paths, retained: [])
+        }
+        guard let cue = candidates(events, flights).first else {
+            throw TestFailure("opposing flights should trigger a local recheck without activity or net events")
+        }
+        func verify(_ detail: [EndingFlight], _ active: [PlayerMotion], _ obstructions: [Double]) -> Rally? {
+            PointDetector.verifyShortExchange(cue, detail: detail, movement: active, obstructions: obstructions, events: [])
+        }
+        let result = verify(flights, movement, [])
+        try check((result?.start ?? 9) < toss.time && (result?.pointTime ?? 0) > reply.end &&
+                  result?.reconstruction?.hasExchange == true, "preserve preparation and the return")
+        try check(verify([flight], movement, []) == nil && verify(flights, [], []) == nil &&
+                  verify(flights, movement, [2.1, 2.2]) == nil, "do not recover a handoff, idle players or an obstruction")
+        try check(candidates([contact], flights).isEmpty && candidates(events, [flight]).isEmpty &&
+                  candidates(events, flights, [], [scope]).isEmpty, "respect reviewed gaps and require service evidence")
+        let fixed = Rally(start: 1, end: 4, score: 0, impulseCount: 0, timingEdited: true)
+        try check(candidates(events, flights, [fixed]).isEmpty, "never change an edited cut")
+        let tail = Rally(start: 4, end: 6, score: 0, impulseCount: 2, softAudioRecovery: true,
+                         reconstruction: RallyExplanation(existence: "", start: "", end: "", outcome: "",
+                                                          transitions: [], first: 1, last: 5.5))
+        let next = EndingFlight(start: 5, end: 5.4, from: .right)
+        try check(PointDetector.isClippedFallbackTail(tail, protected: [fixed], flights: flights, retained: []) &&
+                  !PointDetector.isClippedFallbackTail(tail, protected: [fixed], flights: flights + [next], retained: []),
+                  "cutting off a confirmed point must not turn trailing audio into a rally or suppress a new flight")
+        let hit = TimelineEvent(time: 1.7, kind: .strike, side: .right)
+        let following = TimelineEvent(time: 3.3, kind: .strike, side: .right)
+        let strokes = [hit, contact, following]
+        guard let sparse = candidates(strokes, [flight]).first else {
+            throw TestFailure("alternating strokes permit a second look at a broken track")
+        }
+        try check(PointDetector.verifyShortExchange(sparse, detail: flights, movement: movement,
+                  obstructions: [], events: events) != nil &&
+                  PointDetector.verifyShortExchange(sparse, detail: flights, movement: movement,
+                  obstructions: [], events: [contact]) == nil, "a missing return needs new visual evidence of a serve")
     }
 
     static func checkAlternatingFlightRecovery() throws {
