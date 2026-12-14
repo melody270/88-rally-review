@@ -525,6 +525,7 @@ struct MediaSmoke {
         try checkTransferBetweenPoints()
         try checkExchangeWithMissingFlight()
         try checkObservedPlayReview()
+        try checkTrackedReceive()
         try checkPoseBasedRallyRecheck()
         try checkObstructedAudioFallback()
         try checkAlternatingFlightRecovery()
@@ -695,6 +696,35 @@ struct MediaSmoke {
         let unsupported = RallyReconstruction.evaluate(observations, scopes: [scope], gap: 1.7)
         try check(unsupported.proposals.first?.reconstruction?.requiresReview == true,
                   "keep the review request when the missing flight lacks supporting contacts")
+    }
+
+    static func checkTrackedReceive() throws {
+        typealias E = TimelineEvent
+        let clip = Rally(start: 0, end: 5, score: 0, impulseCount: 0, motionEnd: 2)
+        let activity = E(time: 0.7, kind: .activity, continuity: 0.8...3.2)
+        let toss = E(time: 1.30, kind: .toss, side: .left)
+        let pass = E(time: 2, kind: .crossing, side: .left)
+        let receive = E(time: 2.35, kind: .strike, side: .right)
+        let cues = [activity, toss, pass, receive]
+        let incoming = EndingFlight(start: 1.55, end: 2.08, from: .left)
+        let reply = EndingFlight(start: 2.22, end: 2.76, from: .right)
+        func accepted(_ events: [E], _ flights: [EndingFlight], excluding rejected: E? = nil) -> Bool {
+            let decisions: [E.Key: RallyReconstruction.Decision] = rejected.map { [$0.id: .exclude] } ?? [:]
+            return RallyReconstruction.observedPlay(in: clip, events: events, flights: flights,
+                                                     decisions: decisions) == .exchange
+        }
+        let flights = [incoming, reply]
+        try check(accepted(cues, flights), "a tracked receive can finish beyond the estimated end without a loud hit")
+        try check(!accepted(cues, [incoming]) && !accepted([activity, pass, receive], flights) &&
+                  !accepted(cues, flights, excluding: receive) && !accepted(cues, flights, excluding: pass),
+                  "one-way handoffs, absent serves and rejected contacts stay unresolved")
+        let rejected = E(time: 2.5, kind: .crossing, side: .right, status: .uncertain)
+        let blocked = E(time: 2.5, kind: .crossing, side: .right, status: .excluded)
+        try check(!accepted(cues + [rejected], flights, excluding: rejected) &&
+                  !accepted(cues + [blocked], flights) &&
+                  !accepted(cues + [E(time: 2.70, kind: .serve, side: .right)], flights) &&
+                  !accepted(cues + [E(time: 2.50, kind: .pause)], flights),
+                  "a discarded return, a restart or a pause breaks the visual exchange")
     }
 
     static func checkObservedPlayReview() throws {

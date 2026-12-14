@@ -751,7 +751,10 @@ extension RallyReconstruction {
     static func observedPlay(in clip: Rally, events: [Event], flights: [EndingFlight],
                              decisions: [Event.Key: Decision]) -> ObservedPlay? {
         let end = min(clip.end, clip.pointTime + 0.65)
-        let local = events.filter { clip.start <= $0.time && $0.time <= end && decisions[$0.id] != .exclude }
+        // Only a return already in flight may finish beyond the estimated point window.
+        let receiveLimit = min(clip.end, end + 0.35)
+        let window = events.filter { clip.start <= $0.time && $0.time <= receiveLimit && decisions[$0.id] != .exclude }
+        let local = window.filter { $0.time <= end }
         let observed = local.filter { $0.status == .observed || decisions[$0.id] == .retain }
         let passes = observed.filter { $0.kind == .crossing }
         let hits = observed.filter { $0.kind == .impact }.map(\.time)
@@ -771,10 +774,12 @@ extension RallyReconstruction {
         }
 
         let rejectedPasses = events.filter { $0.kind == .crossing && decisions[$0.id] == .exclude }
-        let localFlights = flights.filter { flight in
-            clip.start <= flight.start && flight.end <= end && flight.end - flight.start >= 0.12 &&
+        let tracks = flights.filter { flight in
+            clip.start <= flight.start && flight.start <= end && flight.end <= receiveLimit &&
+                flight.end - flight.start >= 0.12 &&
                 !rejectedPasses.contains { supports(flight, pass: $0) }
         }
+        let localFlights = tracks.filter { $0.end <= end }
         // A quiet serve can produce just one crossing in the recording. Require
         // the whole visible sequence around it instead of accepting a crossing alone.
         for pass in passes {
@@ -845,6 +850,34 @@ extension RallyReconstruction {
             if launch - active.time >= 0.65, let first = nextHits.first, let last = nextHits.last,
                (0.13...0.45).contains(last - first), let span = active.continuity, span.upperBound >= last + 0.35,
                !separatePlays(from: launch, to: last) { return .shortPoint }
+        }
+
+        // A receiving strike and an opposite track can corroborate the return
+        // without relying on a second clean crossing or on sound from nearby tables.
+        for incoming in localFlights where incoming.end - incoming.start >= 0.24 {
+            guard let pass = passes.first(where: { supports(incoming, pass: $0) }),
+                  let serve = observed.last(where: {
+                      [.toss, .serve].contains($0.kind) && $0.side == incoming.from &&
+                          (0.15...0.85).contains(incoming.start - $0.time)
+                  }) else { continue }
+            for reply in tracks where reply.from == incoming.from.opposite && reply.end - reply.start >= 0.20 &&
+                    (0...0.42).contains(reply.start - incoming.end) {
+                guard observed.contains(where: {
+                    $0.kind == .strike && $0.side == reply.from && abs($0.time - reply.start) <= 0.16 &&
+                        (0.15...0.68).contains($0.time - pass.time)
+                }), observed.contains(where: {
+                    $0.kind == .activity && $0.continuity.map { $0.contains(incoming.start) && $0.contains(reply.end) } == true
+                }) else { continue }
+                let interrupted = window.contains { event in
+                    guard serve.time < event.time && event.time <= reply.end else { return false }
+                    if event.kind == .crossing && event.status == .excluded && decisions[event.id] != .retain {
+                        return supports(reply, pass: event) || supports(incoming, pass: event)
+                    }
+                    return (event.status == .observed || decisions[event.id] == .retain) &&
+                        [.serve, .pause, .net, .long, .serviceLet].contains(event.kind)
+                }
+                if !interrupted { return .exchange }
+            }
         }
         return nil
     }
