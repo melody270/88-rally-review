@@ -149,6 +149,7 @@ private struct StudioView: View {
     @State private var choosingAdditionalRange = false
     @State private var levelingDraft: Double?
     @State private var showingSteps = false
+    @State private var showingBallViews = true
     @State private var showingBoardSettings = false
     @State private var previousTool: EditorPane = .rallies
     @State private var timelineSelection: AnalysisRange?
@@ -1002,6 +1003,14 @@ private struct StudioView: View {
                     .disabled(!model.playbackReady || model.selection == nil || model.selection?.excludedAsDuplicate == true ||
                               model.operation != nil)
                     .help("调整当前回合的画面")
+                    if model.hasBallTracks {
+                        Button { showingBallViews.toggle() } label: {
+                            Label("3D 球路", systemImage: showingBallViews ? "cube.fill" : "cube")
+                        }
+                        .controlSize(.small)
+                        .foregroundStyle(showingBallViews ? accent : .secondary)
+                        .help("切换透视球路与俯视落点。单机位估算，仅供复核。")
+                    }
                     Button { showingBoardSettings.toggle() } label: { Label("记分牌", systemImage: "rectangle.inset.filled") }
                         .controlSize(.small)
                         .popover(isPresented: $showingBoardSettings) {
@@ -1023,15 +1032,25 @@ private struct StudioView: View {
                     }
                     .padding(16)
                 } else {
-                    PlayerSurface(player: model.player,
-                                  scoreboard: model.showingEditor && model.scoreboard.enabled ? model.scoreboard : nil,
-                                  score: model.liveScore, sourceTime: model.position, rallies: model.rallies,
-                                  showControls: foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
-                        .overlay {
-                            if model.showingEditor && model.showsBallTrail && model.hasBallTracks {
-                                BallTrailOverlay(points: model.previewBallTrail, videoSize: model.cropSize)
+                    GeometryReader { geo in
+                        HStack(spacing: 2) {
+                            PlayerSurface(player: model.player,
+                                          scoreboard: model.showingEditor && model.scoreboard.enabled ? model.scoreboard : nil,
+                                          score: model.liveScore, sourceTime: model.position, rallies: model.rallies,
+                                          showControls: foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
+                                .overlay {
+                                    if model.showingEditor && model.showsBallTrail && model.hasBallTracks {
+                                        BallTrailOverlay(points: model.previewBallTrail, videoSize: model.cropSize)
+                                    }
+                                }
+                            if model.showingEditor && model.hasBallTracks && showingBallViews {
+                                BallViews(replay: model.visibleFlights) { model.seek(to: $0) }
+                                    .frame(width: min(geo.size.width * 0.40, max(205, geo.size.height * 1.20)))
                             }
                         }
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .background(Color.black)
+                    }
                 }
                 if let reason = model.playbackFailure {
                     ContentUnavailableView(

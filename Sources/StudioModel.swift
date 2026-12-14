@@ -312,6 +312,20 @@ final class StudioModel: ObservableObject {
     @Published private(set) var foldsRallyTimeline = false
     @Published private var timelineEventScan: TimelineEventScan?
     @Published var showsBallTrail = true
+    private var ballReplay = BallFlight.Replay()
+
+    var visibleFlights: BallFlight.Window {
+        let empty = BallFlight.Window(contacts: [], paths: [], time: position)
+        guard let scan = currentScan, scan.ballTracks != nil, !ballReplay.contacts.isEmpty else { return empty }
+        let clip = rally(at: position)
+        let range = scan.ranges.first { $0.start <= position && position <= $0.end }
+        if range == nil && !scan.ranges.isEmpty { return empty }
+        let gameStart = scan.gameStarts.last { $0 <= position } ?? 0
+        let gameEnd = scan.gameStarts.first { $0 > position } ?? duration
+        let lower = max(clip?.start ?? position - 0.65, position - 2.5, range?.start ?? 0, gameStart)
+        let upper = min(clip?.end ?? duration, position + 0.45, range?.end ?? duration, gameEnd)
+        return ballReplay.window(at: position, from: lower, to: upper)
+    }
     @Published private(set) var reconstruction = RallyReconstruction()
     @Published var autoAdvanceReview = true
     @Published private(set) var projectURL: URL?
@@ -1220,12 +1234,16 @@ final class StudioModel: ObservableObject {
     }
 
     private func rebuildEvents() {
+        ballReplay = BallFlight.Replay()
         guard let scan = currentScan else { reconstruction = RallyReconstruction(); return }
         let scopes = analysisScopes(duration: duration, ranges: analysisRanges, gameStarts: scoreboard.gameStarts)
         let lets = rallies.filter(scoreboard.isServiceLet).map { AnalysisRange(start: $0.start, end: $0.end) }
         let rechecked = rallies.filter { $0.reconstruction?.serviceStartRepair != nil && !scoreboard.isNonPoint($0) }
         reconstruction = RallyReconstruction.evaluate(scan.events, scopes: scopes, gap: rallyGap,
                                                        decisions: scan.decisions, lets: lets, recheckedCuts: rechecked)
+        if let tracks = scan.ballTracks, let table = scan.table.rotated(scan.turns).layout {
+            ballReplay = BallFlight.Replay(table: table, tracks: tracks, events: reconstruction.events, rallies: rallies)
+        }
         if let ignored = scan.isolatedImpacts {
             for index in reconstruction.events.indices where ignored.contains(reconstruction.events[index].id) {
                 let reason = reconstruction.events[index].observationReason
@@ -2096,6 +2114,7 @@ final class StudioModel: ObservableObject {
                 foldsRallyTimeline = false
                 timelineWindow = nil
                 timelineEventScan = nil
+                ballReplay = BallFlight.Replay()
                 reconstruction = RallyReconstruction()
                 reviewGameStart = 0
                 supplementsScore = false
