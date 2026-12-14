@@ -851,6 +851,17 @@ struct Scoreboard: Equatable, Codable, Sendable {
         }
     }
 
+    // Older projects can have automatic cues just a few frames before a trimmed end.
+    // Keep earlier cues, manual edits and game membership intact.
+    mutating func advanceLateScoreCues(in rallies: [Rally]) {
+        let limits = Dictionary(rallies.map { ($0.id, $0.latestDefaultScoreTime) }, uniquingKeysWith: min)
+        for index in awards.indices where !awards[index].timingEdited {
+            let point = awards[index]
+            guard let limit = limits[point.id], point.time > limit, gameID(at: point.time) == gameID(at: limit) else { continue }
+            awards[index].time = limit
+        }
+    }
+
     mutating func updateReviewTime(for rally: Rally) {
         if let index = awards.firstIndex(where: { $0.id == rally.id }) {
             let proposed = awards[index].timingEdited ? awards[index].time : rally.defaultScoreTime

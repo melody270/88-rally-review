@@ -45,12 +45,15 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var pointTime: Double {
         max(start, min(endWithoutReaction, visualEnd ?? motionEnd ?? lastImpact.map { $0 + 0.18 } ?? endWithoutReaction - 0.18))
     }
+    // Reserve reading time for automatic cues, without forcing short clips to score near the start.
+    var latestDefaultScoreTime: Double { end - min(0.60, max(0, duration / 4)) }
+
     var defaultScoreTime: Double {
-        if let motionEnd { return scoreTime(withinClip: motionEnd + 0.06) }
+        if let motionEnd { return min(latestDefaultScoreTime, scoreTime(withinClip: motionEnd + 0.06)) }
         let boundary = endWithoutReaction
         let finish = visualEnd.map { $0 + 0.06 } ?? lastImpact.map { $0 + 0.50 } ?? boundary - 0.20
         let tail = min(0.09, (boundary - start) / 3)
-        return min(boundary - tail, max(start, finish))
+        return min(latestDefaultScoreTime, boundary - tail, max(start, finish))
     }
     func scoreTime(withinClip time: Double) -> Double {
         // Leave frames after the cue so an exported clip can show its own resulting score.

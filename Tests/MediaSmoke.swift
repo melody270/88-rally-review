@@ -18,6 +18,7 @@ struct MediaSmoke {
             return
         }
         try checkTeamLineups()
+        try checkScoreLeadTime()
         if CommandLine.arguments.dropFirst().elementsEqual(["--timeline-events"]) {
             try checkHighlightMotionScope()
             try checkTimelineEvents()
@@ -362,6 +363,30 @@ struct MediaSmoke {
             try check(part.geometry.uprightBounds.size == sourceRegion.size, "each separate export applies the crop")
         }
         print("PASS: all rallies, scoreboard rendering, and cropped separate/combined exports")
+    }
+
+    static func checkScoreLeadTime() throws {
+        var board = Scoreboard()
+        var clip = Rally(start: 2, end: 8, score: 0, impulseCount: 0)
+        try check(abs(clip.defaultScoreTime - 7.4) < 0.001, "manual clips leave time to see the score")
+        clip.motionEnd = 8.8
+        board.setWinner(.left, for: clip, automatic: false)
+        try check(board.score(at: 7.39).left == 0 && board.score(at: 7.41).left == 1,
+                  "late motion evidence cannot push the default score into the last frames")
+        let range = CMTimeRange(start: CMTime(value: 2, timescale: 1), duration: CMTime(value: 6, timescale: 1))
+        try check(abs((board.timeline(for: [range]).last?.time ?? 0) - 5.4) < 0.001, "export matches preview")
+        clip.motionEnd = 6.2
+        try check(abs(clip.defaultScoreTime - 6.26) < 0.001, "preserve reliable earlier finishes")
+        clip.end = 7.6
+        board.advanceLateScoreCues(in: [clip])
+        try check(board.award(for: clip)?.time == 7 && board.award(for: clip)?.winner == .left,
+                  "bring late saved cues forward without changing the winner")
+        board.moveAward(for: clip, to: 7.48)
+        board.advanceLateScoreCues(in: [clip])
+        board.updateReviewTime(for: clip)
+        try check(board.award(for: clip)?.time == 7.48, "preserve hand-adjusted points")
+        let short = Rally(start: 3, end: 3.4, score: 0, impulseCount: 1, lastImpact: 3.38)
+        try check(abs(short.defaultScoreTime - 3.3) < 0.001, "short clips reserve at most a quarter for the new lead")
     }
 
     static func checkTeamLineups() throws {
