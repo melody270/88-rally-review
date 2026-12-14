@@ -5548,6 +5548,10 @@ private struct ClipRangeCropSheet: View {
     @State private var error: String?
     @State private var previewing = false
     @State private var player = AVPlayer()
+    @State private var liveCrop: FrameCrop?
+    @State private var enlarged = false
+    @State private var paused = false
+    @State private var speed: GIFSpeed
 
     init(clip: ClipCropDraft, limits: AnalysisRange? = nil, purpose: Purpose = .exportClip,
          exportMP4: ((ClipCropDraft) -> Void)? = nil,
@@ -5563,6 +5567,7 @@ private struct ClipRangeCropSheet: View {
         _cursor = State(initialValue: start)
         _crop = State(initialValue: purpose == .exportClip ? clip.crop : FrameCrop(rect: clip.crop.rect, aspect: .free))
         _caption = State(initialValue: clip.caption ?? ClipCaption())
+        _speed = State(initialValue: clip.gifSpeed)
     }
 
     private var span: AnalysisRange { AnalysisRange(start: 0, end: limits.duration) }
@@ -5587,79 +5592,34 @@ private struct ClipRangeCropSheet: View {
                 TrimTimeline(range: range, visible: span, position: cursor, nearby: [], canEdit: true,
                              minimumLength: AnalysisRange.minimumLength, trackHeight: 27, seek: seek) { range = $0 }
             }
-            VStack(alignment: .leading, spacing: 7) {
-                if purpose != .montage {
+            if purpose == .exportClip {
+                exportEditor
+            } else {
+                if purpose == .serveStudy {
                     HStack {
                         step(2, "裁画面", hint: "拖框或四角")
                         Spacer()
                         Button("完整画面") {
                             stopPreview()
-                            crop = purpose == .exportClip ? .full : FrameCrop(rect: FrameCrop.fullRect, aspect: .free)
+                            crop = FrameCrop(rect: FrameCrop.fullRect, aspect: .free)
                         }
-                        .disabled(frame == nil || (crop.isFullFrame && (purpose != .exportClip || crop.aspect == .original)))
-                    }
-                    if purpose == .exportClip {
-                        HStack {
-                            Text("比例预设")
-                            Spacer()
-                            Text(gifSizeLabel).monospacedDigit()
-                        }
-                        .font(.caption).foregroundStyle(steel)
-                        Picker("画面比例", selection: Binding(get: { crop.aspect }, set: { setCropAspect($0) })) {
-                            ForEach(CropAspect.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .accessibilityLabel("画面比例")
-                        .disabled(frame == nil)
+                        .disabled(frame == nil || crop.isFullFrame)
                     }
                 }
-                ZStack {
-                    Color.black
-                    if previewing {
-                        PlayerSurface(player: player, scoreboard: nil, score: MatchScore(), showControls: false)
-                        if purpose == .exportClip, !caption.isEmpty, let frame {
-                            let size = CGSize(width: CGFloat(frame.width) * crop.rect.width,
-                                              height: CGFloat(frame.height) * crop.rect.height)
-                            GeometryReader { geometry in
-                                let scale = min(geometry.size.width / size.width, geometry.size.height / size.height)
-                                ClipCaptionOverlay(caption: caption)
-                                    .frame(width: size.width * scale, height: size.height * scale)
-                                    .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
-                            }
-                            .allowsHitTesting(false)
-                        }
-                    } else if let frame {
-                        if purpose == .montage {
-                            let rect = crop.rect.applying(CGAffineTransform(scaleX: CGFloat(frame.width), y: CGFloat(frame.height)))
-                            Image(decorative: frame.cropping(to: rect.integral) ?? frame, scale: 1).resizable().scaledToFit()
-                        } else {
-                            ZStack {
-                                Image(decorative: frame, scale: 1).resizable().scaledToFit()
-                                CropGuide(source: CGSize(width: frame.width, height: frame.height), crop: crop,
-                                          drawsNewFrame: true, caption: purpose == .exportClip ? caption : nil) { crop = $0 }
-                            }
-                            .padding(10)
-                        }
-                    } else if error == nil {
-                        ProgressView().tint(.white)
-                    }
-                }
-                .padding(.vertical, 2)
-                .frame(height: purpose == .exportClip ? 278 : 310)
-                .background(.black, in: RoundedRectangle(cornerRadius: 9))
-                .clipShape(RoundedRectangle(cornerRadius: 9))
+                cropCanvas
                 if let error { Text(error).font(.caption).foregroundStyle(amberInk) }
             }
-            if purpose == .exportClip { captionControls }
             HStack(spacing: 10) {
-                Button {
-                    if previewing { stopPreview() }
-                    else { previewing = true }
-                } label: {
-                    Label(previewing ? "返回裁剪" : "播放预览", systemImage: previewing ? "crop" : "play.fill")
+                if purpose == .exportClip {
+                    Text(gifSizeLabel + " · MP4 保持原速").font(.caption).foregroundStyle(steel)
+                } else {
+                    Button {
+                        if previewing { stopPreview() } else { previewing = true }
+                    } label: {
+                        Label(previewing ? "返回裁剪" : "播放预览", systemImage: previewing ? "crop" : "play.fill")
+                    }
+                    .disabled(frame == nil)
                 }
-                .disabled(frame == nil)
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 if let exportMP4 {
@@ -5673,10 +5633,141 @@ private struct ClipRangeCropSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 620)
+        .frame(width: purpose == .exportClip ? 940 : 620)
         .task(id: frameTime) { await loadFrame(at: frameTime) }
         .task(id: previewing) { if previewing { await playPreview() } }
         .onDisappear { stopPreview() }
+    }
+
+    private var exportEditor: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 14) {
+                if !enlarged {
+                    VStack(spacing: 7) {
+                        HStack {
+                            step(2, "裁画面", hint: "拖框或四角")
+                            Spacer()
+                            Button("完整画面") { crop = .full }
+                                .disabled(frame == nil || crop == .full)
+                        }
+                        cropCanvas
+                        Picker("画面比例", selection: Binding(get: { crop.aspect }, set: { setCropAspect($0) })) {
+                            ForEach(CropAspect.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .disabled(frame == nil)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                VStack(spacing: 7) {
+                    HStack {
+                        Label("GIF 预览", systemImage: "repeat").font(.callout.bold()).foregroundStyle(accent)
+                        Text("\(range.duration / speed.rawValue, specifier: "%.2f") 秒").monospacedDigit()
+                            .foregroundStyle(steel)
+                        Spacer()
+                        Button {
+                            enlarged.toggle()
+                        } label: {
+                            Label(enlarged ? "返回裁剪" : "放大预览",
+                                  systemImage: enlarged ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                        }
+                    }
+                    previewCanvas
+                    HStack(spacing: 8) {
+                        Button {
+                            if previewing {
+                                paused.toggle()
+                                if paused { player.pause() } else { resumePreview() }
+                            } else {
+                                previewing = true
+                            }
+                        } label: {
+                            Label(previewing ? (paused ? "继续" : "暂停") : "播放",
+                                  systemImage: previewing && !paused ? "pause.fill" : "play.fill")
+                        }
+                        .buttonStyle(.borderedProminent).tint(accent)
+                        Button { restartPreview() } label: { Image(systemName: "arrow.counterclockwise") }
+                            .help("从选段起点重播").accessibilityLabel("重播")
+                        Picker("GIF 倍速", selection: $speed) {
+                            ForEach(GIFSpeed.allCases, id: \.self) { Text($0.label).tag($0) }
+                        }
+                        .labelsHidden().pickerStyle(.segmented)
+                        .onChange(of: speed) { if previewing && !paused { resumePreview() } }
+                    }
+                    .disabled(frame == nil)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .onChange(of: crop) { stopPreview() }
+            .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification)) { note in
+                guard previewing, !paused, let item = note.object as? AVPlayerItem,
+                      item === player.currentItem else { return }
+                restartPreview()
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(amberInk) }
+            Divider()
+            captionControls
+        }
+    }
+
+    private var previewCanvas: some View {
+        GeometryReader { proxy in
+            ZStack {
+                Color.black
+                if let frame {
+                    let current = liveCrop ?? crop
+                    let rect = current.rect.applying(CGAffineTransform(scaleX: CGFloat(frame.width),
+                                                                       y: CGFloat(frame.height)))
+                    let scale = min(proxy.size.width / rect.width, proxy.size.height / rect.height)
+                    ZStack {
+                        if previewing {
+                            PlayerSurface(player: player, scoreboard: nil, score: MatchScore(), showControls: false)
+                                .allowsHitTesting(false)
+                        } else if let area = frame.cropping(to: rect.integral) {
+                            Image(decorative: area, scale: 1).resizable()
+                        }
+                        if !caption.isEmpty { ClipCaptionOverlay(caption: caption) }
+                    }
+                    .frame(width: rect.width * scale, height: rect.height * scale)
+                    .clipped()
+                } else if error == nil {
+                    ProgressView().tint(.white)
+                }
+            }
+        }
+        .frame(height: enlarged ? 360 : 266)
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+    }
+
+    private var cropCanvas: some View {
+        ZStack {
+            Color.black
+            if previewing && purpose != .exportClip {
+                PlayerSurface(player: player, scoreboard: nil, score: MatchScore(), showControls: false)
+            } else if let frame {
+                if purpose == .montage {
+                    let rect = crop.rect.applying(CGAffineTransform(scaleX: CGFloat(frame.width), y: CGFloat(frame.height)))
+                    Image(decorative: frame.cropping(to: rect.integral) ?? frame, scale: 1).resizable().scaledToFit()
+                } else {
+                    ZStack {
+                        Image(decorative: frame, scale: 1).resizable().scaledToFit()
+                        CropGuide(source: CGSize(width: frame.width, height: frame.height), crop: crop,
+                                  drawsNewFrame: true, onDraft: { draft in
+                            if purpose == .exportClip {
+                                if previewing { stopPreview() }
+                                liveCrop = draft
+                            }
+                        }) { crop = $0 }
+                    }
+                    .padding(10)
+                }
+            } else if error == nil {
+                ProgressView().tint(.white)
+            }
+        }
+        .frame(height: purpose == .exportClip ? 266 : 310)
+        .clipShape(RoundedRectangle(cornerRadius: 9))
     }
 
     private var captionControls: some View {
@@ -5728,6 +5819,7 @@ private struct ClipRangeCropSheet: View {
         if purpose == .exportClip {
             edited.caption = caption.isEmpty ? nil : caption
             edited.exportLimits = limits
+            edited.gifSpeed = speed
         }
         action(edited)
         dismiss()
@@ -5749,14 +5841,34 @@ private struct ClipRangeCropSheet: View {
 
     private func stopPreview() {
         player.pause()
+        player.replaceCurrentItem(with: nil)
         previewing = false
+        paused = false
+    }
+
+    private func resumePreview() {
+        guard previewing, !paused, let item = player.currentItem else { return }
+        if item.currentTime() >= item.forwardPlaybackEndTime {
+            restartPreview()
+        } else {
+            player.playImmediately(atRate: Float(speed.rawValue))
+        }
+    }
+
+    private func restartPreview() {
+        paused = false
+        guard previewing, player.currentItem != nil else { previewing = true; return }
+        let start = CMTime(seconds: sourceRange.start, preferredTimescale: 60_000)
+        player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
+        player.playImmediately(atRate: Float(speed.rawValue))
     }
 
     private func loadFrame(at seconds: Double) async {
         do {
             if frame != nil { try await Task.sleep(for: .milliseconds(70)) }
+            let limit: CGFloat = purpose == .exportClip ? 1920 : 960
             let image = try await SourceScoreReader.preview(clip.source, turns: clip.turns, at: seconds,
-                                                            maximumSize: CGSize(width: 960, height: 960),
+                                                            maximumSize: CGSize(width: limit, height: limit),
                                                             leveling: clip.leveling)
             try Task.checkCancellation()
             frame = image
@@ -5781,7 +5893,9 @@ private struct ClipRangeCropSheet: View {
             player.isMuted = true
             let ready = await player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
             try Task.checkCancellation()
-            if ready { player.play() }
+            if ready && previewing {
+                if purpose == .exportClip { resumePreview() } else { player.play() }
+            }
         } catch {
             if !Task.isCancelled {
                 stopPreview()
@@ -5813,7 +5927,7 @@ private struct CropGuide: View {
     var lockedRatio: CGFloat? = nil
     var drawsNewFrame = false
     var showsLevelGuide = false
-    var caption: ClipCaption? = nil
+    var onDraft: ((FrameCrop?) -> Void)? = nil
     let commit: (FrameCrop) -> Void
 
     @State private var draft: FrameCrop?
@@ -5859,12 +5973,6 @@ private struct CropGuide: View {
                     .stroke(Color.white.opacity(0.45), lineWidth: 1)
                     .allowsHitTesting(false)
 
-                    if let caption, !caption.isEmpty {
-                        ClipCaptionOverlay(caption: caption)
-                            .frame(width: box.width, height: box.height)
-                            .position(x: box.midX, y: box.midY)
-                    }
-
                     if showsLevelGuide {
                         Path { path in
                             path.move(to: CGPoint(x: box.minX, y: box.midY))
@@ -5899,6 +6007,7 @@ private struct CropGuide: View {
                 .coordinateSpace(name: "cropImage")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .coordinateSpace(name: "cropPreview")
+                .onChange(of: draft) { onDraft?(draft) }
             }
         }
     }

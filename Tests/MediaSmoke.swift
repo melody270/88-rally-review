@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import ImageIO
 
 @main
 struct MediaSmoke {
@@ -12,6 +13,10 @@ struct MediaSmoke {
                   ShareVideo.renderSize(CGSize(width: 2880, height: 2160), aspect: .fourThree) == CGSize(width: 1440, height: 1080) &&
                   ShareVideo.renderSize(CGSize(width: 720, height: 1280), aspect: .portrait) == CGSize(width: 720, height: 1280),
                   "share resolution fits Full HD without stretching the selected aspect or upscaling")
+        if CommandLine.arguments.dropFirst().elementsEqual(["--gif"]) {
+            try await checkGIFSpeed()
+            return
+        }
         if CommandLine.arguments.dropFirst().elementsEqual(["--timeline-events"]) {
             try checkHighlightMotionScope()
             try checkTimelineEvents()
@@ -1377,6 +1382,33 @@ struct MediaSmoke {
                   "recover quiet timed impacts with players moving and exclude the isolated sound during a pause")
         try check(!candidates[0].visualVerified && !candidates[0].isBoundaryConfirmed,
                   "player movement does not confirm the ball trajectory or score")
+    }
+
+    static func checkGIFSpeed() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("source.mov")
+        try await makeVideo(source)
+        let range = AnalysisRange(start: 1, end: 2.5)
+        let crop = FrameCrop(rect: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), aspect: .free)
+        for speed in GIFSpeed.allCases {
+            let file = dir.appendingPathComponent("clip-\(speed.rawValue).gif")
+            try await ClipExporter.exportGIF(range, source: source, to: file, crop: crop, turns: 0,
+                                             speed: speed) { _ in }
+            guard let gif = CGImageSourceCreateWithURL(file as CFURL, nil),
+                  let first = CGImageSourceCreateImageAtIndex(gif, 0, nil) else { throw TestFailure("GIF readback") }
+            try check(first.width == 160 && first.height == 96, "GIF keeps crop size")
+            let count = CGImageSourceGetCount(gif)
+            var duration = 0.0
+            for index in 0..<count {
+                let properties = CGImageSourceCopyPropertiesAtIndex(gif, index, nil) as? [String: Any]
+                let times = properties?[kCGImagePropertyGIFDictionary as String] as? [String: Any]
+                duration += times?[kCGImagePropertyGIFUnclampedDelayTime as String] as? Double ?? 0
+            }
+            try check(abs(duration - range.duration / speed.rawValue) < 0.011, "GIF duration follows preview speed")
+            print("GIF \(speed.label) · \(first.width)×\(first.height) · \(count) frames · \(duration) s")
+        }
     }
 
     static func makeVideo(_ url: URL, trackable: Bool = false, rotated: Bool = false,

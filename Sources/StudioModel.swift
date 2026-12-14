@@ -91,6 +91,7 @@ struct ClipCropDraft: Identifiable, Equatable, Sendable {
     var leveling = VideoLeveling()
     var caption: ClipCaption?
     var exportLimits: AnalysisRange?
+    var gifSpeed: GIFSpeed = .normal
 }
 
 struct HighlightLibraryClip: Identifiable {
@@ -4641,7 +4642,7 @@ final class StudioModel: ObservableObject {
                 case .gif:
                     try await ClipExporter.exportGIF(clip.range, source: source, to: destination, crop: clip.crop,
                                                      turns: clip.turns, leveling: clip.leveling, caption: clip.caption,
-                                                     progress: progress)
+                                                     speed: clip.gifSpeed, progress: progress)
                 case .mp4:
                     try await ClipExporter.exportCroppedMP4(clip.range, source: source, to: destination, crop: clip.crop,
                                                             turns: clip.turns, leveling: clip.leveling, caption: clip.caption,

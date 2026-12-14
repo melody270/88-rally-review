@@ -1003,6 +1003,12 @@ enum ShareVideo {
     }
 }
 
+enum GIFSpeed: Double, CaseIterable, Sendable {
+    case quarter = 0.25, half = 0.5, normal = 1, brisk = 1.5, double = 2
+
+    var label: String { String(format: "%g×", rawValue) }
+}
+
 enum ClipExporter {
     static func exportHighlightLibrary(
         _ clips: [ClipCropDraft], to destination: URL,
@@ -1120,6 +1126,7 @@ enum ClipExporter {
         _ clip: AnalysisRange, source: URL, to destination: URL, crop: FrameCrop, turns: Int,
         leveling: VideoLeveling = VideoLeveling(),
         caption: ClipCaption? = nil,
+        speed: GIFSpeed = .normal,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -1142,8 +1149,12 @@ enum ClipExporter {
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
 
-        let frames = max(2, Int(min(240, (seconds * 12).rounded())))
-        let delay = seconds / Double(frames)
+        // Sample the entire source interval even when the output clock changes.
+        let playbackSeconds = seconds / speed.rawValue
+        let frames = max(2, Int(min(240, (playbackSeconds * 12).rounded())))
+        let sourceStep = seconds / Double(frames)
+        // GIF stores centiseconds. Round cumulative boundaries to avoid drift across the loop.
+        let ticks = max(frames * 2, Int((playbackSeconds * 100).rounded()))
         let staging = destination.deletingLastPathComponent()
             .appendingPathComponent(".rally-gif-\(UUID().uuidString).gif")
         let files = FileManager.default
@@ -1151,14 +1162,11 @@ enum ClipExporter {
         guard let output = CGImageDestinationCreateWithURL(staging as CFURL, UTType.gif.identifier as CFString, frames, nil)
         else { throw MediaError.cannotExport }
         let settings = [kCGImagePropertyGIFDictionary as String: [kCGImagePropertyGIFLoopCount as String: 0]] as CFDictionary
-        let timing = [kCGImagePropertyGIFDictionary as String: [
-            kCGImagePropertyGIFUnclampedDelayTime as String: delay, kCGImagePropertyGIFDelayTime as String: delay,
-        ]] as CFDictionary
         CGImageDestinationSetProperties(output, settings)
         var overlay: CGImage?
         for index in 0..<frames {
             try Task.checkCancellation()
-            let offset = (Double(index) + 0.5) * delay
+            let offset = (Double(index) + 0.5) * sourceStep
             let time = range.start + CMTime(seconds: offset, preferredTimescale: 60_000)
             let image = try await generator.image(at: time).image
             var annotated = image
@@ -1174,6 +1182,10 @@ enum ClipExporter {
                 guard let combined = context.makeImage() else { throw MediaError.cannotExport }
                 annotated = combined
             }
+            let delay = Double((index + 1) * ticks / frames - index * ticks / frames) / 100
+            let timing = [kCGImagePropertyGIFDictionary as String: [
+                kCGImagePropertyGIFUnclampedDelayTime as String: delay, kCGImagePropertyGIFDelayTime as String: delay,
+            ]] as CFDictionary
             CGImageDestinationAddImage(output, annotated, timing)
             if index.isMultiple(of: 4) { await progress(Double(index + 1) / Double(frames)) }
         }
