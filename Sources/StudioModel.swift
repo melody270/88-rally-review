@@ -4355,6 +4355,63 @@ final class StudioModel: ObservableObject {
         }
     }
 
+    func chooseReviewedCopy() {
+        guard showingEditor, operation == nil else { return }
+        pausePlayback()
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.rallyProject]
+        panel.message = "从同一项目的副本补入本局已确认的发球、得分和无发球片段。保留已有记分和剪点，可撤销。"
+        panel.prompt = "补入本局"
+        let game = reviewGame.id
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                guard let self, self.reviewGame.id == game else { return }
+                do { try self.fillFromReviewedCopy(url) }
+                catch { self.finish(error) }
+            }
+        }
+    }
+
+    func fillFromReviewedCopy(_ file: URL) throws {
+        guard showingEditor, operation == nil else { return }
+        let copy = try readProject(at: file)
+        let board = copy.edit.scoreboard
+        let game = reviewGame
+        guard let libraryID, libraryID == copy.libraryID, copy.isValid(duration: duration),
+              source?.standardizedFileURL == copy.source.standardizedFileURL,
+              let mark = board.games.first(where: { $0.id == game.id }),
+              board.kind == scoreboard.kind, board.format == scoreboard.format,
+              [MatchSide.left, .right].allSatisfy({
+                  board.name($0) == scoreboard.name($0) &&
+                  board.lineupName($0, in: mark) == scoreboard.lineupName($0, in: game)
+              }) else {
+            status = "副本与当前项目、分局或选手不匹配，未补入。"
+            return
+        }
+        let matches = Dictionary(uniqueKeysWithValues: copy.edit.rallies
+            .filter { board.gameID(at: $0.pointTime) == game.id }.map { ($0.id, $0) })
+        var clips = rallies
+        var updated = scoreboard
+        var serves = 0, skips = 0
+        for i in clips.indices where scoreboard.gameID(at: clips[i].pointTime) == game.id {
+            guard let other = matches[clips[i].id] else { continue }
+            updated.fillReviewedPoint(for: &clips[i], from: other, board: board)
+            if clips[i].serverOverride != rallies[i].serverOverride { serves += 1 }
+            if updated.isNoServeSegment(clips[i]) && !scoreboard.isNoServeSegment(clips[i]) { skips += 1 }
+        }
+        let points = updated.awards.count - scoreboard.awards.count
+        guard serves + points + skips > 0 else {
+            status = "本局没有可补入的新记录。已有记分和剪点已保留。"
+            return
+        }
+        recordEdit {
+            rallies = clips
+            scoreboard = updated
+        }
+        status = "本局补入发球 \(serves) 条、得分 \(points) 条、无发球 \(skips) 段。⌘Z 可撤销。"
+    }
+
     func chooseProjectToOpen() {
         guard operation == nil else { return }
         let panel = NSOpenPanel()

@@ -20,6 +20,7 @@ struct MediaSmoke {
         try checkTeamLineups()
         try checkScoreLeadTime()
         try checkServiceRotation()
+        try checkReviewedCopy()
         if CommandLine.arguments.dropFirst().elementsEqual(["--timeline-events"]) {
             try checkHighlightMotionScope()
             try checkTimelineEvents()
@@ -364,6 +365,38 @@ struct MediaSmoke {
             try check(part.geometry.uprightBounds.size == sourceRegion.size, "each separate export applies the crop")
         }
         print("PASS: all rallies, scoreboard rendering, and cropped separate/combined exports")
+    }
+
+    static func checkReviewedCopy() throws {
+        var original = Rally(start: 9, end: 15, score: 0, impulseCount: 0)
+        var reviewed = original
+        reviewed.serverOverride = .right
+        reviewed.boundariesConfirmed = true
+        var board = Scoreboard(), copy = Scoreboard()
+        copy.setWinner(.left, for: reviewed, automatic: true)
+        board.fillReviewedPoint(for: &original, from: reviewed, board: copy)
+        try check(original.serverOverride == .right && board.awards.isEmpty && !original.isBoundaryConfirmed,
+                  "pending score transfers only an explicit server")
+        copy.setWinner(.right, for: reviewed, automatic: false)
+        copy.moveAward(for: reviewed, to: 12.345)
+        var trimmed = original
+        trimmed.end -= 0.5
+        board.fillReviewedPoint(for: &trimmed, from: reviewed, board: copy)
+        try check(board.awards.isEmpty, "do not transfer scores onto different cuts")
+        board.fillReviewedPoint(for: &original, from: reviewed, board: copy)
+        try check(board.award(for: original)?.time == 12.345 && original.isBoundaryConfirmed,
+                  "transfer a confirmed point at the reviewed instant")
+        let before = board
+        reviewed.serverOverride = .left
+        copy.setWinner(.left, for: reviewed, automatic: false)
+        board.fillReviewedPoint(for: &original, from: reviewed, board: copy)
+        try check(board == before && original.serverOverride == .right, "never overwrite explicit decisions")
+        var idle = Rally(start: 16, end: 18, score: 0, impulseCount: 0)
+        let idleCopy = idle
+        copy.setNonPoint(idleCopy, ignored: true, noServe: true)
+        board.fillReviewedPoint(for: &idle, from: idleCopy, board: copy)
+        try check(board.isNoServeSegment(idle) && board.isNonPoint(idle) && idle == idleCopy,
+                  "a verified break has no server or point and retains its cut")
     }
 
     static func checkServiceRotation() throws {

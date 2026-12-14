@@ -726,6 +726,10 @@ private struct StudioView: View {
                 Button("打开项目…") { model.chooseProjectToOpen() }
                 Button("保存项目…") { model.chooseProjectDestination() }
                     .disabled(model.source == nil)
+                if model.showingEditor {
+                    Button("从副本补入本局发球和得分…") { model.chooseReviewedCopy() }
+                        .disabled(model.operation != nil)
+                }
                 Button("重命名项目…") {
                     if let id = model.currentProjectHistoryID, let title = model.projectTitle {
                         model.pausePlayback()

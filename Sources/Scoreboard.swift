@@ -808,6 +808,29 @@ struct Scoreboard: Equatable, Codable, Sendable {
         awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, strokeReviews: old?.winner == winner ? old?.strokeReviews : nil, winningPlay: old?.winner == winner ? old?.winningPlay : nil, initiative: old?.initiative, timingEdited: editedTime != nil))
     }
 
+    // Only transfer explicit decisions from the same cut. Inferred service order
+    // and visual winner suggestions are not confirmations.
+    mutating func fillReviewedPoint(for clip: inout Rally, from other: Rally, board: Scoreboard) {
+        guard clip.id == other.id, clip.start == other.start, clip.end == other.end,
+              !clip.excludedAsDuplicate, !other.excludedAsDuplicate, !isNonPoint(clip),
+              !manualEntries.contains(where: { clip.start <= $0.time && $0.time < clip.end }) else { return }
+        let server = clip.serverOverride ?? clip.serveReceiveNote?.server
+        if board.isNonPoint(other) {
+            if board.isNoServeSegment(other), server == nil, award(for: clip) == nil {
+                setNonPoint(clip, ignored: true, noServe: true)
+            }
+            return
+        }
+        if server == nil { clip.serverOverride = other.serverOverride }
+        guard award(for: clip) == nil, other.isBoundaryConfirmed,
+              let point = board.award(for: other), !point.automatic, point.fromSourceScore != true,
+              point.time.isFinite, awardTime(for: clip, near: point.time) == point.time else { return }
+        clip.boundariesConfirmed = true
+        awards.append(PointAward(id: clip.id, time: point.time, winner: point.winner,
+                                 automatic: false, timingEdited: true))
+        sourceUnclear?.remove(clip.id)
+    }
+
     mutating func applySourceReadings(_ readings: [UUID:MatchSide], candidates: [Rally]) {
         if sourceUnclear == nil { sourceUnclear = [] }
         for clip in candidates where !isNonPoint(clip) && !clip.excludedAsDuplicate {
