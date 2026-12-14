@@ -758,7 +758,7 @@ struct MatchAnalysis {
             let id = mark.id
             guard let group = groups[id] else { continue }
             let ordered = group.sorted { $0.start < $1.start }
-            let turns = board.serviceTurns(in: ordered)
+            let turns = board.serviceTurns(in: (context[id] ?? group).sorted { $0.start < $1.start })
             let start = board.openingScore(for: mark, confirmed: confirmed)
             let opening = GamePoints(left: start.left, right: start.right)
             gameFlows[id] = Self.flow(in: context[id] ?? group, board: board, opening: opening,

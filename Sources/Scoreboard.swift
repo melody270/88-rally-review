@@ -430,6 +430,7 @@ struct GameMark: Identifiable, Equatable, Codable, Sendable {
     var expected: GamePoints?
     var openingServeTime: Double?
     var openingServer: MatchSide?
+    var serviceRule: RaceService?
     var reviewedCoverage: [CoverageFinding]?
     var lineup: GameLineup?
     var resumePoints: GamePoints?
@@ -610,49 +611,77 @@ struct Scoreboard: Equatable, Codable, Sendable {
         var conflictsWithOpeningOrder = false
     }
 
-    // Work on a single game's rallies, using the score BEFORE each point.
+    func serviceRule(for game: GameMark) -> RaceService {
+        game.serviceRule ?? (format.pointTarget == nil ? .everyTwo : raceService ?? .everyTwo)
+    }
+
+    // Carry a known first server across games of the same match only.
+    // Never persist an inferred opener over a user's selection.
+    func opener(for game: GameMark) -> MatchSide? {
+        if let side = game.openingServer { return side }
+        guard format.showsGames, serviceRule(for: game) != .manual,
+              var index = games.firstIndex(where: { $0.id == game.id }) else { return nil }
+        var flip = false
+        while index > 0 {
+            let previous = games[index - 1]
+            guard !startsNewMatchup(games[index], after: previous) else { return nil }
+            flip.toggle()
+            if let side = previous.openingServer { return flip ? side.opposite : side }
+            index -= 1
+        }
+        return nil
+    }
+
+    // Work on a single game's rallies. Pending points advance only the projected
+    // service order, never the score, awards or their timestamps.
     func serviceTurns(in rallies: [Rally]) -> [UUID: ServiceTurn] {
         var turns: [UUID: ServiceTurn] = [:]
-        guard let first = rallies.first(where: { !$0.excludedAsDuplicate && !isNoServeSegment($0) })
-        else { return turns }
-        let mark = games.last { $0.start <= first.pointTime }
-        let markedOpener = mark?.openingServer
-        let raceTurns = format.pointTarget.map { _ in raceService ?? .manual }
-        let opening = raceTurns.flatMap { _ in mark.map { self.score(at: $0.start) } } ?? initialScore
-        let openingTotal = opening.left + opening.right
-        var score = score(at: first.start)
-        var reliableCount = true
+        guard let first = rallies.first(where: { !$0.excludedAsDuplicate && !isNoServeSegment($0) }),
+              let mark = games.last(where: { $0.start <= first.pointTime }) else { return turns }
+        let markedOpener = opener(for: mark)
+        let rule = serviceRule(for: mark)
+        let canInfer = rule != .manual
+        let changes = allChanges
+        let opening = openingScore(for: mark, confirmed: changes)
+        let openingTotal = format.pointTarget == nil ? 0 : opening.left + opening.right
+        var score = changes.last { $0.time >= mark.start && $0.time < first.start }?.score ?? opening
+        var manual = manualEntries.drop { $0.time < max(mark.start, first.start) }
+        var pending = 0
         var parity: [UUID: Bool] = [:]
         var anchors = Set<MatchSide>()
-        let includingManualScores = !manualEntries.isEmpty
         for rally in rallies {
             if rally.excludedAsDuplicate || isNoServeSegment(rally) { continue }
-            if includingManualScores { score = self.score(at: rally.start) }
-            let total = score.left + score.right
-            let canInfer = raceTurns != .manual
-            let reversed: Bool
-            if let raceTurns {
-                reversed = (max(0, total - openingTotal) / max(1, raceTurns.rawValue)) % 2 == 1
-            } else {
-                reversed = (score.left >= 10 && score.right >= 10 ? total - 20 : total / 2) % 2 == 1
+            while let entry = manual.first, entry.time <= rally.start {
+                for change in entry.changes {
+                    if case .resetPoints = change { pending = 0 }
+                    change.apply(to: &score, format: format, markedGames: games.count > 1)
+                }
+                manual.removeFirst()
             }
+            let total = score.left + score.right + pending
+            let deuce = format.pointTarget == nil && rule == .everyTwo &&
+                ((score.left >= 10 && score.right >= 10) || (pending > 0 && total >= 20))
+            let turn = deuce ? total - 20 : max(0, total - openingTotal) / max(1, rule.rawValue)
+            let reversed = !turn.isMultiple(of: 2)
             let swapped = swapsEnds(at: rally.start, score: score)
             let observed = rally.observedServeSide ?? rally.reviewSuggestion?.observedServer
-            let direct = rally.serverOverride ?? observed.map { swapped ? $0.opposite : $0 }
-            if let opener = markedOpener, reliableCount, canInfer || rally.id == first.id {
+            let explicit = rally.serverOverride ?? rally.serveReceiveNote?.server
+            let direct = explicit ?? observed.map { swapped ? $0.opposite : $0 }
+            if let opener = markedOpener, canInfer || rally.id == first.id {
                 let expected = reversed ? opener.opposite : opener
-                turns[rally.id] = ServiceTurn(player: rally.serverOverride ?? expected,
-                                              source: rally.serverOverride != nil ? "手动确认" : (canInfer ? "按首发和比分推算" : "本段首发"),
+                let source = !canInfer ? "本段首发" : pending > 0 ? "按本局轮次预排" : "按首发和比分推算"
+                turns[rally.id] = ServiceTurn(player: explicit ?? expected,
+                                              source: explicit != nil ? "手动确认" : source,
                                               conflictsWithOpeningOrder: direct.map { $0 != expected } ?? false)
             } else if let direct {
-                turns[rally.id] = ServiceTurn(player: direct, source: rally.serverOverride != nil ? "手动确认" : (rally.serveFramesReviewed == true ? "画面核对" : "画面识别"))
-                if reliableCount && canInfer { anchors.insert(reversed ? direct.opposite : direct) }
+                turns[rally.id] = ServiceTurn(player: direct, source: explicit != nil ? "手动确认" : (rally.serveFramesReviewed == true ? "画面核对" : "画面识别"))
+                if pending == 0 && canInfer { anchors.insert(reversed ? direct.opposite : direct) }
             }
-            if reliableCount && canInfer { parity[rally.id] = reversed }
+            if pending == 0 && canInfer { parity[rally.id] = reversed }
             if isNonPoint(rally) { continue }
             if let award = award(for: rally), !award.automatic {
                 if award.winner == .left { score.left += 1 } else { score.right += 1 }
-            } else { reliableCount = false }
+            } else { pending += 1 }
         }
         if markedOpener == nil, anchors.count == 1, let opener = anchors.first {
             for (id, reversed) in parity where turns[id] == nil {

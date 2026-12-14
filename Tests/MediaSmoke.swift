@@ -19,6 +19,7 @@ struct MediaSmoke {
         }
         try checkTeamLineups()
         try checkScoreLeadTime()
+        try checkServiceRotation()
         if CommandLine.arguments.dropFirst().elementsEqual(["--timeline-events"]) {
             try checkHighlightMotionScope()
             try checkTimelineEvents()
@@ -363,6 +364,55 @@ struct MediaSmoke {
             try check(part.geometry.uprightBounds.size == sourceRegion.size, "each separate export applies the crop")
         }
         print("PASS: all rallies, scoreboard rendering, and cropped separate/combined exports")
+    }
+
+    static func checkServiceRotation() throws {
+        var board = Scoreboard(format: .bestOfFive)
+        board.games = [GameMark(start: 0, openingServer: .left), GameMark(start: 20), GameMark(start: 40)]
+        var clips = (0..<7).map { index in
+            Rally(start: Double(index * 2), end: Double(index * 2 + 1), score: 0, impulseCount: 0)
+        }
+        func servers() -> [MatchSide?] {
+            let turns = board.serviceTurns(in: clips)
+            return clips.map { turns[$0.id]?.player }
+        }
+        try check(servers() == [.left, .left, .right, .right, .left, .left, .right],
+                  "pending points rotate in pairs without writing scores")
+        try check(board.awards.isEmpty && board.games[1].openingServer == nil &&
+                  board.opener(for: board.games[1]) == .right && board.opener(for: board.games[2]) == .left,
+                  "same match alternates openers without storing guesses")
+        board.markServiceLet(clips[0])
+        board.setNonPoint(clips[2], ignored: true, noServe: true)
+        board.setWinner(.right, for: clips[1], automatic: false)
+        board.moveAward(for: clips[1], to: 2.5)
+        let before = board.awards
+        try check(servers() == [.left, .left, nil, .left, .right, .right, .left], "replay and non-serving clips do not consume turns")
+        clips[4].serverOverride = .left
+        clips[6].serveReceiveNote = ServeReceiveNote(server: .right)
+        try check(servers()[6] == .right, "preserve explicit serve notes")
+        clips[6].serveReceiveNote = nil
+        clips[3].excludedAsDuplicate = true
+        try check(servers()[3] == nil && servers()[5] == .right, "duplicates never take a turn")
+        clips[3].excludedAsDuplicate = false
+        board.games[1].serviceRule = .eachPoint
+        try check(servers()[4] == .left && servers()[5] == .right && board.awards == before, "one correction leaves later turns and score timing intact")
+        let second = clips.prefix(3).map { Rally(start: $0.start + 20, end: $0.end + 20, score: 0, impulseCount: 0) }
+        let decoded = try JSONDecoder().decode(Scoreboard.self, from: JSONEncoder().encode(board))
+        try check(decoded.serviceSpans(for: second).map(\.player) == [.right, .left, .right] && decoded.awards == before,
+                  "export uses saved game-specific rules")
+        board.matchKind = .team
+        board.games[0].lineup = GameLineup(left: [0], right: [0])
+        board.games[1].lineup = GameLineup(left: [1,2], right: [1,2])
+        try check(board.opener(for: board.games[1]) == nil, "new team pairing starts afresh")
+        board = Scoreboard(format: .bestOfThree)
+        board.games[0].openingServer = .right
+        board.openingScore = MatchScore(left: 10, right: 10)
+        try check(Array(servers().prefix(4)) == [.right, .left, .right, .left], "deuce changes server every point")
+        board.format = .raceTo60
+        board.raceService = .everyFive
+        try check(servers()[3] == .right && servers()[5] == .left, "honor existing race setting")
+        board.games[0].serviceRule = .manual
+        try check(servers()[0] == .right && servers()[1] == nil && servers()[4] == .left, "manual mode retains corrections")
     }
 
     static func checkScoreLeadTime() throws {

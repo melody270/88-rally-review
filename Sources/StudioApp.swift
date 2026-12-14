@@ -1739,19 +1739,22 @@ private struct StudioView: View {
 
     private func openingServerMenu(_ game: GameMark) -> some View {
         let board = model.scoreboard
-        let confirmed = game.openingServer.map { board.lineupName($0, in: game) }
+        let confirmed = board.opener(for: game).map { board.lineupName($0, in: game) }
         let title = confirmed.map { $0 + "先发" } ?? "谁先发"
         return Menu {
             ForEach([MatchSide.left, .right], id: \.self) { side in
                 let name = board.lineupName(side, in: game) + "先发"
                 Button { model.setOpeningServer(side, for: game) } label: {
-                    if game.openingServer == side { Label(name, systemImage: "checkmark") }
+                    if board.opener(for: game) == side { Label(name, systemImage: "checkmark") }
                     else { Text(name) }
                 }
             }
-            if confirmed != nil {
-                Divider()
-                Button("清除首发") { model.setOpeningServer(nil, for: game) }
+            if game.openingServer != nil {
+                Button("恢复自动首发") { model.setOpeningServer(nil, for: game) }
+            }
+            Divider()
+            Menu(board.serviceRule(for: game).label) {
+                ServiceRuleOptions(model: model, game: game)
             }
         } label: {
             HStack(spacing: 3) {
@@ -1775,7 +1778,7 @@ private struct StudioView: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel("第 \(model.selectedGameNumber(at: game.start)) \(board.unit)，\(title)")
-        .help(confirmed == nil ? "选择本局或本段先发的一方" : title + "，点此更改")
+        .help(confirmed == nil ? "选一次首发，按本局规则自动换发" : title + " · " + board.serviceRule(for: game).label + "，点此更改")
     }
 
     private var editorSidebar: some View {
@@ -2273,7 +2276,7 @@ private struct StudioView: View {
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                     if rallyFilter.filtersByServer, !model.visibleRallies.isEmpty, turns.isEmpty {
-                        Text("可在本局选择谁先发，或逐球确认发球方。")
+                        Text("在记分牌点一次「谁先发」，本局自动换发。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                     if rallyFilter == .highlight(.all), model.source != nil {
@@ -2986,14 +2989,27 @@ private struct StudioView: View {
                 HStack(spacing: 5) {
                     servicePaddle
                     Menu {
-                        Button("改为" + model.scoreboard.leftName + "发球") { model.setServer(.left, for: rally) }
-                        Button("改为" + model.scoreboard.rightName + "发球") { model.setServer(.right, for: rally) }
+                        if model.scoreboard.opener(for: game) == nil && model.scoreboard.serviceRule(for: game) != .manual {
+                            Section("选一次，自动换发") {
+                                ForEach([MatchSide.left, .right], id: \.self) { side in
+                                    Button(model.scoreboard.lineupName(side, in: game) + "先发") {
+                                        model.setOpeningServer(side, for: game)
+                                    }
+                                }
+                            }
+                        }
+                        ForEach([MatchSide.left, .right], id: \.self) { side in
+                            Button("仅本球改为" + model.scoreboard.lineupName(side, in: game) + "发球") {
+                                model.setServer(side, for: rally)
+                            }
+                        }
                         if rally.serverOverride != nil { Button("取消本球更正") { model.setServer(nil, for: rally) } }
                         Divider()
                         Button("从画面识别本局发球方") { model.identifyServers() }
                             .disabled(model.scoringTable == nil || model.operation != nil)
                     } label: {
-                        Text(turn.map { ($0.player == .left ? model.scoreboard.leftName : model.scoreboard.rightName) + "发球" } ?? "发球方待定")
+                        Text(turn.map { model.scoreboard.lineupName($0.player, in: game) + "发球" } ??
+                             (model.scoreboard.serviceRule(for: game) == .manual ? "本球发球方" : "选本局首发")).lineLimit(1)
                     }.menuStyle(.borderlessButton).help(turn?.source ?? "可在本局上方确认首发，或更正这一球的发球方")
                     if rally.isBoundaryConfirmed && !rally.excludedAsDuplicate {
                         Spacer(minLength: 2)
@@ -5508,7 +5524,7 @@ private struct GameAuditPanel: View {
                         findingRow(finding, game: game)
                     }
                 }
-                if game.openingServer != nil {
+                if model.scoreboard.opener(for: game) != nil {
                     let conflicts = clips.filter { !model.scoreboard.isNonPoint($0) && turns[$0.id]?.conflictsWithOpeningOrder == true }
                     if !conflicts.isEmpty {
                         Divider()
@@ -7822,6 +7838,7 @@ private struct PlayerNamesEditor: View {
 
 private struct MatchSetupControls: View {
     @ObservedObject var model: StudioModel
+    var showRaceDefault = true
     @State private var showingRoster = false
 
     var body: some View {
@@ -7857,12 +7874,12 @@ private struct MatchSetupControls: View {
                         }
                 }
             }
-            if let target = board.format.pointTarget {
+            if showRaceDefault, let target = board.format.pointTarget {
                 HStack {
                     Text("比分接续 · 先到 \(target) 分").font(.caption).foregroundStyle(steel)
                     Spacer(minLength: 4)
                     Picker("换发", selection: Binding(
-                        get: { model.scoreboard.raceService ?? .manual }, set: { model.setRaceService($0) }
+                        get: { model.scoreboard.raceService ?? .everyTwo }, set: { model.setRaceService($0) }
                     )) {
                         ForEach(RaceService.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
@@ -7975,7 +7992,25 @@ private struct GameSetupExtras: View {
     }
 }
 
-private struct ScoreboardLineupControl: View {
+private struct ServiceRuleOptions: View {
+    @ObservedObject var model: StudioModel
+    let game: GameMark
+
+    var body: some View {
+        ForEach([RaceService.everyTwo, .eachPoint, .everyFive, .manual], id: \.self) { rule in
+            Button { model.setServiceRule(rule, for: game) } label: {
+                if model.scoreboard.serviceRule(for: game) == rule {
+                    Label(rule.label, systemImage: "checkmark")
+                } else { Text(rule.label) }
+            }
+        }
+        if game.serviceRule != nil {
+            Button("恢复默认换发") { model.setServiceRule(nil, for: game) }
+        }
+    }
+}
+
+private struct ScoreboardGameControls: View {
     @ObservedObject var model: StudioModel
     @State private var selectedID: Double?
     @State private var editing = false
@@ -7988,12 +8023,21 @@ private struct ScoreboardLineupControl: View {
             let matchup = board.matchup(in: game)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Picker("出场", selection: Binding(get: { game.id }, set: { selectedID = $0 })) {
+                    Picker("场次", selection: Binding(get: { game.id }, set: { selectedID = $0 })) {
                         ForEach(Array(games.enumerated()), id: \.element.id) { index, item in
                             Text("第\(index + 1)\(board.unit)").tag(item.id)
                         }
                     }
-                    .fixedSize()
+                    .labelsHidden().fixedSize()
+                    let rule = board.serviceRule(for: game)
+                    Menu(rule.label) { ServiceRuleOptions(model: model, game: game) }
+                        .fixedSize().accessibilityLabel("本" + board.unit + "换发规则")
+                    if board.format.pointTarget == nil && rule == .everyTwo {
+                        Text("10 平后每分换发").font(.caption2).foregroundStyle(steel)
+                    }
+                }
+                .controlSize(.small)
+                if board.kind == .team {
                     Button {
                         selectedID = game.id
                         editing.toggle()
@@ -8019,7 +8063,30 @@ private struct ScoreboardLineupControl: View {
                     .buttonStyle(.plain)
                     .help(matchup ?? "选择本场出场队员")
                 }
-                if editing {
+                HStack(spacing: 5) {
+                    let opener = board.opener(for: game)
+                    Text(game.openingServer == nil && opener != nil ? "自动首发" : "谁先发")
+                        .font(.caption.weight(.semibold)).foregroundStyle(steel)
+                    ForEach([MatchSide.left, .right], id: \.self) { side in
+                        let name = board.lineupName(side, in: game)
+                        Button {
+                            model.setOpeningServer(game.openingServer == side ? nil : side, for: game)
+                        } label: {
+                            HStack(spacing: 3) {
+                                if opener == side { Image(systemName: "checkmark").foregroundStyle(gold) }
+                                Text(name).lineLimit(1).minimumScaleFactor(0.8)
+                            }
+                            .font(.caption.bold())
+                            .frame(maxWidth: .infinity, minHeight: 24)
+                            .foregroundStyle(opener == side ? Color.white : accent)
+                            .background(opener == side ? accent : canvas, in: RoundedRectangle(cornerRadius: 5))
+                        }
+                        .buttonStyle(.plain)
+                        .help(game.openingServer == side ? "再次点击恢复自动首发" : name + "先发")
+                        .accessibilityAddTraits(opener == side ? .isSelected : [])
+                    }
+                }
+                if editing && board.kind == .team {
                     GameLineupEditor(board: board, game: game) { lineup in
                         model.setGameLineup(lineup, for: game)
                         editing = false
@@ -8173,10 +8240,8 @@ private struct ScoreboardPane: View {
     private func scorePanel(score: MatchScore, format: MatchFormat, manualScores: [ScoreCue]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 11) {
-                MatchSetupControls(model: model)
-                if model.scoreboard.kind == .team {
-                    ScoreboardLineupControl(model: model)
-                }
+                MatchSetupControls(model: model, showRaceDefault: false)
+                ScoreboardGameControls(model: model)
                 let showOverlay = Binding(
                     get: { model.scoreboard.enabled }, set: { model.showScoreboard($0) }
                 )

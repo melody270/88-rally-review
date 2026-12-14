@@ -668,7 +668,7 @@ final class StudioModel: ObservableObject {
             let review = winner.flatMap { award?.strokeReviews?[$0.opposite.rawValue] }
             let popup = review?.stroke == .receive && review?.scenario.map(ReviewStroke.canonicalScenario) == ReviewStroke.receivePopup
             let turn = turns[rally.id]
-            let explicit = rally.serveReceiveNote?.server ?? rally.serverOverride
+            let explicit = rally.serverOverride ?? rally.serveReceiveNote?.server
             let annotated = serverFromTechnique(award, rally: rally)
             let preferredTurn = turn?.source == "按比分推算" ? nil : turn
             let server = explicit ?? preferredTurn?.player ?? annotated ?? turn?.player
@@ -1168,6 +1168,13 @@ final class StudioModel: ObservableObject {
         guard operation == nil,
               let index = scoreboard.games.firstIndex(where: { $0.id == game.id }) else { return }
         recordEdit { scoreboard.games[index].leftEndOverride = side }
+    }
+
+    func setServiceRule(_ rule: RaceService?, for game: GameMark) {
+        guard page == .markGames || showingEditor, operation == nil,
+              let index = scoreboard.games.firstIndex(where: { $0.id == game.id }),
+              scoreboard.games[index].serviceRule != rule else { return }
+        recordEdit { scoreboard.games[index].serviceRule = rule }
     }
 
     func setRaceService(_ service: RaceService) {
