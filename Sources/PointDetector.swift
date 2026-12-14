@@ -690,7 +690,7 @@ enum PointDetector {
 
     static func reviewConfirmedRallies(
         _ url: URL, rallies: [Rally], table: TableCorners, turns: Int,
-        refinePointReasons: Bool = false,
+        refinePointReasons: Bool = false, automaticReview: Bool = false,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [UUID: RallyReviewSuggestion] {
         guard let layout = table.rotated(turns).layout, !rallies.isEmpty else { return [:] }
@@ -705,11 +705,16 @@ enum PointDetector {
         var results: [UUID: RallyReviewSuggestion] = [:]
         for rally in rallies {
             try Task.checkCancellation()
-            let regions = layout.exchangeBounds.isEmpty ? layout.playerBounds : layout.exchangeBounds
+            let initial = layout
+            let net = automaticReview ? NetReview(corners: table.rotated(turns), layout: initial,
+                                                   transform: transform, start: rally.pointTime - 2.5) : nil
+            let regions = initial.exchangeBounds.isEmpty ? initial.playerBounds : initial.exchangeBounds
             let video = try readVideo(asset, track: track, start: rally.start, end: rally.end,
-                                      search: layout.searchBounds, transform: transform,
-                                      exchangePlayers: regions)
-            let signals = combinedSignals(traces: video.traces, flights: video.flights, table: layout)
+                                      search: initial.searchBounds, transform: transform,
+                                      exchangePlayers: regions, sampleSize: automaticReview ? 1100 : 680, netReview: net)
+            let layout = net?.layout ?? initial
+            let traced = video.traces.flatMap { rallySignals(in: $0, table: layout) }
+            let signals = (traced + additionalCrossings(in: video.flights, table: layout, existing: traced))
                 .filter { $0.time <= rally.endWithoutReaction }
                 .sorted { $0.time < $1.time }
             let expected = rally.visualVerified || rally.motionEnd != nil || rally.lastImpact != nil ? rally.pointTime : nil
@@ -745,7 +750,11 @@ enum PointDetector {
                 }
             }
             let restart = suspectedRestart(in: rally, signals: signals, movement: video.exchangeMotion)
-            let serves = Set(signals.filter { $0.kind == .serve && $0.time <= rally.start + 3.3 }.compactMap(\.fromSide))
+            let serves = Set(signals.filter { signal in
+                // A later return can also resemble a launch. Only use early, uncontested serves.
+                signal.kind == .serve && signal.time <= rally.start + (automaticReview ? 2.4 : 3.3) &&
+                    (!automaticReview || !signals.contains { $0.kind == .crossing && $0.time < signal.time - 0.15 })
+            }.compactMap(\.fromSide))
             var ending = restart == nil ? rallyEnding(in: video.traces, table: layout, rally: rally, signals: signals) : nil
             if refinePointReasons, restart == nil, ending?.strokes == nil, max(size.width, size.height) > 840 {
                 let start = max(rally.start, rally.pointTime - 2.65)
@@ -769,10 +778,23 @@ enum PointDetector {
                 }
             }
             try Task.checkCancellation()
-            results[rally.id] = RallyReviewSuggestion(exchange: exchange, finish: finish?.time,
-                                                       winnerEnd: finish?.winner, lastCrossing: stroke,
+            var verified: RallyEndingEvidence?
+            if restart == nil, let contact = net?.finish(near: rally.pointTime),
+               contact.time > rally.start + 0.65,
+               // In an oblique view crossing the image centre does not mean clearing
+               // the net. Require a trace through the actual net before the reaction.
+               !traced.contains(where: { $0.kind == .crossing && $0.time > contact.time + 0.22 &&
+                   $0.time <= rally.endWithoutReaction }),
+               !finishes.contains(where: { $0.time >= contact.time - 0.15 && $0.winner != contact.winner }),
+               ending.map({ $0.time < contact.time - 0.15 || $0.winner == contact.winner }) ?? true {
+                verified = contact
+                ending = contact
+            }
+            results[rally.id] = RallyReviewSuggestion(exchange: exchange, finish: verified?.time ?? finish?.time,
+                                                       winnerEnd: verified?.winner ?? finish?.winner, lastCrossing: verified == nil ? stroke : nil,
                                                        restart: restart, fastPasses: fastPasses, deepReturn: deepReturn,
-                                                       ending: ending, observedServer: serves.count == 1 ? serves.first : nil)
+                                                       ending: ending, observedServer: serves.count == 1 ? serves.first : nil,
+                                                       verifiedNet: verified == nil ? nil : true)
             completed += rally.duration
             await progress(completed / total)
         }
@@ -3604,7 +3626,7 @@ enum PointDetector {
         _ asset: AVURLAsset, track: AVAssetTrack, start: Double, end: Double,
         search: CGRect, transform: DisplayTransform, players: [CGRect] = [],
         exchangePlayers: [CGRect] = [], fartherExchangePlayers: [CGRect] = [], trackBall: Bool = true,
-        motionInterval: Double = PlayerMotion.interval, sampleSize: Int = 680, recoveryTable: TableLayout? = nil
+        motionInterval: Double = PlayerMotion.interval, sampleSize: Int = 680, recoveryTable: TableLayout? = nil, netReview: NetReview? = nil
     ) throws -> (traces: [[BallSample]], flights: [[BallSample]], movement: [PlayerMotion], exchangeMotion: [PlayerMotion],
                  fartherExchangeMotion: [PlayerMotion], transients: [[BallSample]], obstructions: [Double]) {
         let reader = try AVAssetReader(asset: asset)
@@ -3663,6 +3685,7 @@ enum PointDetector {
             let tick = Int((time / motionInterval).rounded())
             guard trackBall || tick != motionTick,
                   let pixelBuffer = frame.imageBuffer, let gray = GrayFrame(pixelBuffer, maxDimension: sampleSize) else { continue }
+            netReview?.sample(gray, time: time)
             if trackBall, let previous, gray.width == previous.width, gray.height == previous.height {
                 let spots = gray.movingDots(comparedWith: previous, transform: transform, search: search,
                                            sourceBounds: sourceBounds)
@@ -3737,6 +3760,148 @@ private struct DisplayTransform {
         return CGRect(x: raw.minX / source.width, y: raw.minY / source.height,
                       width: raw.width / source.width, height: raw.height / source.height)
             .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+    }
+}
+
+// A foreshortened table can have apparently longer end lines than sidelines.
+// Look for the bright tape above a darker mesh, parallel to the projected net.
+// No geometry is written back to the user's calibration.
+private final class NetReview {
+    private let transform: DisplayTransform
+    private let options: [TableLayout]
+    private var votes: [[Double]] = []
+    private var previous: (GrayFrame, Double)?
+    private var older: GrayFrame?
+    private var frames: [(Double, [CGPoint])] = []
+    private let start: Double
+    private let bounds: CGRect
+
+    init(corners: TableCorners, layout: TableLayout, transform: DisplayTransform, start: Double) {
+        self.transform = transform
+        self.start = start
+        var other = corners
+        other.ends = layout.ends.other
+        options = corners.ends == nil ? [layout, other.layout ?? layout] : [layout]
+        let box = layout.points.reduce(CGRect.null) { $0.union(CGRect(origin: $1, size: .zero)) }
+        bounds = transform.sourceBounds(for: box.insetBy(dx: -box.width * 0.20, dy: -box.height * 0.65))
+    }
+
+    private func tape(_ frame: GrayFrame, _ layout: TableLayout) -> Double {
+        let (a,b) = layout.net
+        let span = abs(b.x-a.x) * layout.frameAspect
+        guard span >= 0.12, abs(b.y-a.y) < span * 0.60 else { return 0 }
+        func light(_ x: CGFloat, _ y: CGFloat) -> Int {
+            let p = transform.sourceBounds(for: CGRect(x: x, y: y, width: 0.00001, height: 0.00001))
+            guard !p.isNull, !p.isEmpty else { return 0 }
+            let i = min(frame.width-1, Int(p.minX * Double(frame.width)))
+            let j = min(frame.height-1, Int(p.minY * Double(frame.height)))
+            return Int(frame.luma[j * frame.width + i])
+        }
+        var best = 0.0
+        for level in 5...14 {
+            var hits = 0
+            for k in 1...15 {
+                let t = CGFloat(k) / 16
+                let x = a.x + t * (b.x-a.x)
+                let y = a.y + t * (b.y-a.y) - span * Double(level) / 100
+                let white = max(light(x,y), light(x,y + span * 0.009), light(x,y - span * 0.009))
+                if white >= 155 && white - light(x,y + span * 0.044) >= 43 { hits += 1 }
+            }
+            best = max(best, Double(hits))
+        }
+        return best
+    }
+
+    func sample(_ frame: GrayFrame, time: Double) {
+        if votes.count < 5 { votes.append(options.map { tape(frame, $0) }) }
+        guard time >= start else { return }
+        if let previous, let older {
+            let dots = previous.0.transientDots(before: older, after: frame, transform: transform, sourceBounds: bounds)
+            frames.append((previous.1, dots))
+        }
+        older = previous?.0
+        previous = (frame, time)
+    }
+
+    var layout: TableLayout? {
+        guard votes.count == 5 else { return nil }
+        let scores = options.indices.map { i in votes.map { $0[i] }.sorted()[2] }
+        let i = scores.count == 2 && scores[1] > scores[0] ? 1 : 0
+        guard scores[i] >= 9, scores.count == 1 || scores[i] >= scores[1-i] + 4 else { return nil }
+        return options[i]
+    }
+
+    func finish(near time: Double) -> RallyEndingEvidence? {
+        guard let layout else { return nil }
+        return Self.contact(frames, layout: layout, near: time)
+    }
+
+    static func contact(_ frames: [(Double, [CGPoint])], layout: TableLayout, near time: Double) -> RallyEndingEvidence? {
+        let (a,b) = layout.net
+        let span = abs(b.x-a.x)
+        guard span > 0.05 else { return nil }
+        let height = span * layout.frameAspect * 0.10
+        let centre = CGPoint(x: (a.x+b.x)/2, y: (a.y+b.y)/2)
+        let nearSide = layout.side(at: CGPoint(x: centre.x, y: centre.y + height))
+        // Coordinates along the tape and down from the net's base, in net heights.
+        struct Dot { let x, y: Double }
+        let spots: [[Dot]] = frames.map { _, points -> [Dot] in
+            points.map { p -> Dot in
+                let x = (p.x-a.x)/(b.x-a.x)
+                return Dot(x: Double(x), y: Double((p.y-a.y-x*(b.y-a.y))/height))
+            }.filter { (-0.17...1.17).contains($0.x) && (-3.6...3.2).contains($0.y) }
+        }
+        let shakes = frames.indices.filter { i in
+            let band = spots[i].filter { (-1.23 ... -0.61).contains($0.y) }.map(\.x)
+            return band.count >= 4 && (band.max() ?? 0) - (band.min() ?? 0) > 0.36
+        }
+        var hits: [RallyEndingEvidence] = []
+        for i in frames.indices where (time-1.55...time+0.36).contains(frames[i].0) {
+            let t = frames[i].0
+            let before = frames.indices.filter { (0.025...0.20).contains(t-frames[$0].0) }
+            let after = frames.indices.filter { (0.025...0.22).contains(frames[$0].0-t) }
+            guard before.count >= 3, after.count >= 3 else { continue }
+            for p in spots[i].prefix(3) where (-1.32...1.05).contains(p.y) {
+                func offsets(_ indices: [Int], width: Double) -> [Double] {
+                    indices.compactMap { k in
+                        spots[k].prefix(4).first { abs($0.x-p.x) <= width && abs($0.y-p.y) < 3.2 }.map { $0.y-p.y }
+                    }
+                }
+                let prior = offsets(before, width: 0.26)
+                let tail = offsets(after, width: 0.18)
+                // Impact followed by recoil and a pulse along the tape. A serve
+                // touching the net and continuing through is not a lost point.
+                if shakes.contains(where: { abs(frames[$0].0-t) <= 0.17 }),
+                   (-0.04...1.04).contains(p.x), prior.count >= 3, tail.count >= 2 {
+                    for sign in [1.0, -1.0] {
+                        let toward = prior.map { $0 * sign }
+                        let back = tail.map { $0 * sign }
+                        guard sign > 0 ? p.y < -0.55 : p.y > -0.70 && p.y < 0,
+                              toward.suffix(3).contains(where: { $0 > 1.4 }), toward.suffix(3).allSatisfy({ $0 > -0.16 }),
+                              toward.filter({ $0 > 0.45 }).count >= 2,
+                              back.prefix(3).allSatisfy({ $0 > -0.15 }),
+                              back.prefix(4).contains(where: { $0 > 0.48 }) else { continue }
+                        let hitter = sign > 0 ? nearSide : nearSide.opposite
+                        hits.append(.init(kind: .net, time: t, hitter: hitter))
+                    }
+                }
+                // A softer return can die against the mesh without shaking it.
+                // Require a near-side approach and two low, decaying bounces.
+                guard (0.35...1.05).contains(p.y), abs(p.x-0.5) < 0.67,
+                      prior.count >= 2, prior.suffix(2).allSatisfy({ $0 < -0.18 }), tail.count >= 4,
+                      tail.prefix(3).allSatisfy({ $0 < -0.18 }) else { continue }
+                let arc = frames.indices.filter { (0.05...0.60).contains(frames[$0].0-t) }.compactMap { k in
+                    spots[k].prefix(3).first { abs($0.x-p.x) < 0.25 && (-0.98...0.34).contains($0.y) }
+                }
+                guard arc.count >= 10, let low = arc.indices.dropFirst(3).dropLast(3).max(by: { arc[$0].y < arc[$1].y }),
+                      arc[low].y > -0.2, arc[..<low].contains(where: { $0.y < -0.46 }),
+                      arc[(low+1)...].contains(where: { $0.y < -0.46 }),
+                      zip(arc,arc.dropFirst()).allSatisfy({ abs($0.x-$1.x) < 0.065 && abs($0.y-$1.y) < 0.52 }) else { continue }
+                hits.append(.init(kind: .net, time: t, hitter: nearSide))
+            }
+        }
+        guard let hit = hits.last, hits.allSatisfy({ $0.hitter == hit.hitter && hit.time-$0.time < 0.25 }) else { return nil }
+        return hit
     }
 }
 

@@ -124,12 +124,31 @@ struct ReviewRegression {
             print("  Flagged for review  \(restarts) possible combined, \(preparation) possible preparation")
             if oneClick { reportPoints(in: game, model: model, expected: expected, board: reference.edit.scoreboard) }
         }
+        let filled = Set(oneClick ? model.matchReview?.filled ?? [] : [])
+        var restored = model.scoreboard
+        for id in filled {
+            guard let clip = model.rallies.first(where: { $0.id == id }),
+                  !scoreboard.isReviewed(clip), let award = restored.award(for: clip),
+                  !award.automatic, let review = clip.reviewSuggestion,
+                  award.time == (review.ending?.time ?? review.finish),
+                  award.winner == model.visualWinnerSuggestion(for: clip) else {
+                throw Failure("Review inserted an inconsistent or duplicate point.")
+            }
+            restored.removeAward(id)
+            if scoreboard.sourceUnclear?.contains(id) == true { restored.sourceUnclear?.insert(id) }
+        }
         let unchanged = protected.allSatisfy { previous in
             guard var current = model.rallies.first(where: { $0.id == previous.id }) else { return false }
-            if oneClick { current.reviewSuggestion = previous.reviewSuggestion }
+            if oneClick && !scoreboard.isConfirmed(previous) {
+                if previous.observedServeSide == nil && current.observedServeSide == current.reviewSuggestion?.observedServer {
+                    current.observedServeSide = nil
+                }
+                if filled.contains(current.id) { current.boundariesConfirmed = previous.boundariesConfirmed }
+                current.reviewSuggestion = previous.reviewSuggestion
+            }
             return current == previous
         }
-        guard scoreboard == model.scoreboard, unchanged else {
+        guard scoreboard == restored, unchanged else {
             throw Failure("A protected score or cut changed during coverage review.")
         }
         if oneClick, original.edit.lastAnalysisUsedVideo != nil, !originalRallies.isEmpty {
@@ -147,12 +166,14 @@ struct ReviewRegression {
         var wrong = 0
         var right = 0
         var noSuggestion = 0
-        for clip in model.rallies(in: game) where model.scoreboard.award(for: clip)?.automatic != false {
+        let filled = Set(model.matchReview?.filled ?? [])
+        for clip in model.rallies(in: game) where filled.contains(clip.id) || model.scoreboard.award(for: clip)?.automatic != false {
             let overlap: (Rally) -> Double = { min(clip.end, $0.end) - max(clip.start, $0.start) }
             guard let truth = expected.filter({ overlap($0) >= $0.duration * 0.55 && !graded.contains($0.id) })
                 .max(by: { overlap($0) < overlap($1) }), let award = board.award(for: truth), !award.automatic else { continue }
             graded.insert(truth.id)
-            if let proposal = model.suggestedRallyWinner(clip) {
+            let proposal = filled.contains(clip.id) ? model.scoreboard.award(for: clip)?.winner : model.suggestedRallyWinner(clip)
+            if let proposal {
                 if proposal == award.winner { right += 1 } else { wrong += 1 }
             } else { noSuggestion += 1 }
         }

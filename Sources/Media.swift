@@ -124,6 +124,7 @@ struct RallyReviewSuggestion: Equatable, Codable, Sendable {
     var shortRally: Bool?
     var ending: RallyEndingEvidence?
     var observedServer: MatchSide?
+    var verifiedNet: Bool?
 }
 
 struct RallyEndingEvidence: Equatable, Codable, Sendable {

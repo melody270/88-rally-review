@@ -1921,7 +1921,8 @@ final class StudioModel: ObservableObject {
 
     private func runMatchReview(table: TableCorners) {
         guard canRunMatchReview, table.layout != nil else { return }
-        if rallies.isEmpty || (lastAnalysisUsedVideo == nil && matchReview != nil) {
+        if rallies.isEmpty || (lastAnalysisUsedVideo == nil && matchReview != nil &&
+            scoreboard.awards.isEmpty && !rallies.contains(where: { $0.isBoundaryConfirmed || scoreboard.isNonPoint($0) })) {
             let ranges = detectionRanges()
             guard !ranges.isEmpty else { return }
             runAnalysis(ranges: ranges, visualRanges: detectionRanges(leadIn: 0.65),
@@ -1962,10 +1963,11 @@ final class StudioModel: ObservableObject {
 
     private func finishMatchReview(_ result: MatchVideoReview.Result, games: [Double], ranges: [AnalysisRange],
                                    usedSourceScore: Bool, added: [UUID]) {
+        var filled: [UUID] = []
         recordEdit {
             for index in rallies.indices {
                 let clip = rallies[index]
-                guard var review = result.reviews[clip.id] else { continue }
+                guard !scoreboard.isConfirmed(clip), var review = result.reviews[clip.id] else { continue }
                 if let ending = review.ending {
                     if let visual = review.winnerEnd, visual != ending.winner { review.winnerEnd = nil }
                     else { review.winnerEnd = ending.winner }
@@ -1975,13 +1977,40 @@ final class StudioModel: ObservableObject {
                 review.reactionStrength = previous?.reactionStrength
                 rallies[index].reviewSuggestion = review
             }
+            // Evaluate each game independently. An undecided point still
+            // advances the service rotation but never increments either score.
+            for game in selectedGames where games.contains(game.id) {
+                let audit = audit(for: game)
+                let blocked = Set((audit.duplicates + audit.crossingBoundary).map(\.id))
+                let clips = rallies(in: game)
+                let turns = scoreboard.serviceTurns(in: clips)
+                for index in rallies.indices {
+                    let clip = rallies[index]
+                    guard scoreboard.gameID(at: clip.pointTime) == game.id,
+                          result.reviews[clip.id] != nil, let review = clip.reviewSuggestion,
+                          !blocked.contains(clip.id), !scoreboard.isConfirmed(clip),
+                          !clip.excludedAsDuplicate, review.restart == nil,
+                          ranges.contains(where: { $0.start <= clip.pointTime && clip.pointTime < $0.end }) else { continue }
+                    let turn = turns[clip.id]
+                    if let observed = review.observedServer, clip.serverOverride == nil,
+                       clip.serveReceiveNote == nil, clip.observedServeSide == nil,
+                       turn?.conflictsWithOpeningOrder != true {
+                        rallies[index].observedServeSide = observed
+                    }
+                    if scoreboard.acceptReviewedFinish(clip, review: review, service: turn,
+                                                        unresolvedReturn: hasUnresolvedReturn(clip)) {
+                        filled.append(clip.id)
+                        rallies[index].boundariesConfirmed = true
+                    }
+                }
+            }
             if selection == nil { selectedID = rallies.first?.id }
             matchReview = MatchReviewReceipt(games: games, added: added,
                                              usedSourceScore: usedSourceScore, sourceScoreFailed: result.sourceScoreFailed,
-                                             ranges: ranges, checked: result.reviews.keys.sorted { $0.uuidString < $1.uuidString })
+                                             ranges: ranges, checked: result.reviews.keys.sorted { $0.uuidString < $1.uuidString }, filled: filled)
             editorPane = .rallies
         }
-        status = "\(MatchVideoReview.title)完成 · \(games.count) 局 · 已检查 \(result.reviews.count) 段"
+        status = "\(MatchVideoReview.title)完成 · \(games.count) 局 · 自动记分 \(filled.count) 球"
         endOperation()
         matchReviewFinished = UUID()
         scheduleRecovery()

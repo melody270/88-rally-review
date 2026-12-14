@@ -7,6 +7,7 @@ struct MatchReviewReceipt: Codable, Equatable {
     let sourceScoreFailed: Bool
     var ranges: [AnalysisRange]?
     var checked: [UUID]?
+    var filled: [UUID]?
 }
 
 enum MatchPointEvidence: Equatable {
@@ -62,12 +63,12 @@ enum MatchVideoReview {
         let hasScore = board.sourceRegion != nil
         let stage2End = hasScore ? 0.70 : 1
         let eligible = plan.rallies.filter { clip in
-            !clip.excludedAsDuplicate && !board.isNonPoint(clip) &&
+            !clip.excludedAsDuplicate && !board.isConfirmed(clip) &&
                 plan.ranges.contains { $0.start <= clip.pointTime && clip.pointTime < $0.end }
         }
         await progress("核对回合末尾", 0)
         var reviews = try await PointDetector.reviewConfirmedRallies(plan.source, rallies: eligible,
-                                                                      table: plan.table, turns: board.turns) {
+                                                                      table: plan.table, turns: board.turns, automaticReview: true) {
             await progress("核对回合末尾", stage2End * $0)
         }
         var sourceScoreFailed = false

@@ -21,6 +21,7 @@ struct MediaSmoke {
         try checkScoreLeadTime()
         try checkServiceRotation()
         try checkReviewedCopy()
+        try checkAutoReview()
         if CommandLine.arguments.dropFirst().elementsEqual(["--timeline-events"]) {
             try checkHighlightMotionScope()
             try checkTimelineEvents()
@@ -365,6 +366,36 @@ struct MediaSmoke {
             try check(part.geometry.uprightBounds.size == sourceRegion.size, "each separate export applies the crop")
         }
         print("PASS: all rallies, scoreboard rendering, and cropped separate/combined exports")
+    }
+
+    static func checkAutoReview() throws {
+        let clip = Rally(start: 2, end: 8, score: 0, impulseCount: 0)
+        let net = RallyReviewSuggestion(winnerEnd: .right, ending: .init(kind: .net, time: 5.13, hitter: .left),
+                                        verifiedNet: true)
+        func apply(_ board: inout Scoreboard, _ review: RallyReviewSuggestion, unresolved: Bool = false) -> Bool {
+            board.acceptReviewedFinish(clip, review: review, service: nil, unresolvedReturn: unresolved)
+        }
+        var board = Scoreboard()
+        var ambiguous = net
+        ambiguous.verifiedNet = nil
+        try check(!apply(&board, ambiguous), "ordinary visual suggestions stay pending")
+        ambiguous = net
+        ambiguous.restart = 6
+        try check(!apply(&board, ambiguous) && !apply(&board, net, unresolved: true), "restarts and returns block scoring")
+        ambiguous = net
+        ambiguous.sourceWinner = .left
+        try check(!apply(&board, ambiguous), "conflicting source score stays pending")
+        board.firstGameLeftPlayer = .right
+        try check(apply(&board, net) && board.award(for: clip)?.winner == .left &&
+                  board.award(for: clip)?.time == 5.13, "map ends and score at contact")
+        board.moveAward(for: clip, to: 6.543)
+        let original = board
+        try check(!apply(&board, net) && board == original, "do not retime or duplicate existing marks")
+        board.setNonPoint(clip, ignored: true, noServe: true)
+        try check(!apply(&board, net) && board.isNoServeSegment(clip), "preserve non-points")
+        board = Scoreboard()
+        board.adjustPoint(for: .right, by: 1, at: 4)
+        try check(!apply(&board, net), "no extra point over a manual scoreboard change")
     }
 
     static func checkReviewedCopy() throws {

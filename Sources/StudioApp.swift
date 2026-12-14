@@ -793,12 +793,12 @@ private struct StudioView: View {
                         .opacity(canClip ? 1 : 0.5)
                         .help("按已选片段找出候选回合，生成可调整的剪点")
                         Button { model.requestMatchReview() } label: {
-                            analysisToolbarLabel(MatchVideoReview.title, detail: "查漏球、建议判分", symbol: "viewfinder")
+                            analysisToolbarLabel(MatchVideoReview.title, detail: "查漏球、自动判分", symbol: "viewfinder")
                         }
                         .buttonStyle(.plain)
                         .disabled(!model.canRunMatchReview)
                         .opacity(model.canRunMatchReview ? 1 : 0.5)
-                        .help("补查漏球、检查剪点并生成判分建议")
+                        .help("核对发球和得分，证据充分时自动记分。已有记分和时间保持不变。")
                         if model.matchReview != nil {
                             Button { showingMatchReview = true } label: {
                                 Label("查看复盘结果", systemImage: "list.bullet.rectangle")
@@ -5076,6 +5076,10 @@ private struct MatchReviewPanel: View {
                 Spacer()
                 Button("完成", action: close).keyboardShortcut(.cancelAction)
             }
+            if let filled = model.matchReview?.filled, !filled.isEmpty {
+                Label("自动记分 \(filled.count) 球 · 已有记分和时间未改动", systemImage: "checkmark.circle.fill")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(accent)
+            }
             if reports.isEmpty {
                 ContentUnavailableView("暂无可用复盘结果", systemImage: "viewfinder", description: Text("选好比赛片段后，点「\(MatchVideoReview.title)」。"))
             } else {
@@ -5088,7 +5092,7 @@ private struct MatchReviewPanel: View {
                 if model.matchReview?.sourceScoreFailed == true {
                     Label("原片比分读取失败，已保留画面建议。", systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(amberInk)
                 } else if model.matchReview?.usedSourceScore == false {
-                    Text("本次按画面核对，得分建议可在回合里确认。").font(.caption).foregroundStyle(steel)
+                    Text("已按画面核对。证据不足的球留在「待判分」。").font(.caption).foregroundStyle(steel)
                 }
                 if !agreed.isEmpty {
                     HStack {

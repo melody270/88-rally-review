@@ -891,6 +891,31 @@ struct Scoreboard: Equatable, Codable, Sendable {
         }
     }
 
+    /// The review never retimes an award, even a provisional one. Read the
+    /// terminal event's timestamp, not the automatic clip tail.
+    mutating func acceptReviewedFinish(_ clip: Rally, review: RallyReviewSuggestion,
+                                       service: ServiceTurn?, unresolvedReturn: Bool) -> Bool {
+        guard !clip.excludedAsDuplicate, !isReviewed(clip), !unresolvedReturn,
+              !manualEntries.contains(where: { clip.start <= $0.time && $0.time < clip.end }),
+              review.restart == nil, service?.conflictsWithOpeningOrder != true,
+              let side = review.winnerEnd,
+              let time = review.ending?.time ?? review.finish,
+              time.isFinite, time > clip.start, time < clip.end,
+              awardTime(for: clip, near: time) == time else { return false }
+        let swapped = swapsEnds(at: clip.start, score: score(at: clip.start))
+        let winner = swapped ? side.opposite : side
+        if let seen = review.observedServer, let service,
+           (swapped ? seen.opposite : seen) != service.player { return false }
+        if let ending = review.ending, ending.winner != side { return false }
+        if let source = review.sourceWinner, source != winner { return false }
+        let net = review.verifiedNet == true && review.ending?.kind == .net
+        let corroborated = clip.isBoundaryConfirmed && sourceRegion != nil && review.sourceWinner == winner
+        guard net || corroborated else { return false }
+        awards.append(PointAward(id: clip.id, time: time, winner: winner, automatic: false, timingEdited: true))
+        sourceUnclear?.remove(clip.id)
+        return true
+    }
+
     mutating func applyInferred(_ points: [UUID: MatchSide], to rallies: [Rally]) {
         let ids = Set(rallies.map(\.id))
         awards.removeAll { $0.automatic && ids.contains($0.id) }
