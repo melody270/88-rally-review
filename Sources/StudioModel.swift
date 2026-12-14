@@ -200,7 +200,7 @@ struct TechniqueMontageCandidate: Identifiable {
 }
 
 enum CalibrationAction {
-    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies, reviewCoverage, indexFullHighlights, matchReview, timelineEvents, ballReview
+    case cutRallies, quickHighlights, supplementOpening, scorePoints, reviewRallies, reviewCoverage, indexFullHighlights, matchReview, timelineEvents, ballReview, contactRally, contactAll
 }
 
 enum StudioPage: Int, CaseIterable, Codable {
@@ -254,6 +254,7 @@ struct PointReasonProposal: Identifiable {
 
 @MainActor
 final class StudioModel: ObservableObject {
+    static let contactOperation = "识别挥拍与球声"
     static let ballReviewOperation = "追踪白球与复核落台"
     static let timelineEventOperation = "扫描关键事件"
     static let highlightSearchOperation = "正在找精彩球"
@@ -270,6 +271,7 @@ final class StudioModel: ObservableObject {
         let sensitivity: Double
         let events: [TimelineEvent]
         var ballTracks: [[BallSample]]?
+        var contacts: [ContactReview]?
         var cutEvents: [TimelineEvent] {
             guard ballTracks != nil else { return events }
             return events.filter { $0.supplementalLanding != true || decisions[$0.id] == .retain }
@@ -312,6 +314,8 @@ final class StudioModel: ObservableObject {
     @Published private(set) var foldsRallyTimeline = false
     @Published private var timelineEventScan: TimelineEventScan?
     @Published var showsBallTrail = true
+    @Published private(set) var contactReviewFinished: UUID?
+    var hasContactReview: Bool { currentScan?.contacts != nil }
     private var ballReplay = BallFlight.Replay()
 
     var visibleFlights: BallFlight.Window {
@@ -1244,6 +1248,17 @@ final class StudioModel: ObservableObject {
         if let tracks = scan.ballTracks, let table = scan.table.rotated(scan.turns).layout {
             ballReplay = BallFlight.Replay(table: table, tracks: tracks, events: reconstruction.events, rallies: rallies)
         }
+        // 挥拍和球声进入复核轨，不送入剪辑、计分或下一轮重建。
+        if let contacts = scan.contacts {
+            let visual = reconstruction.events.filter { $0.kind == .strike || $0.kind == .bounce }
+            for contact in contacts {
+                reconstruction.events += contact.events(visual: visual, decisions: scan.decisions)
+            }
+            let hints = ContactBoundaries.hints(events: reconstruction.events, ranges: contacts.map(\.range),
+                                                rallies: rallies, gap: rallyGap)
+            reconstruction.events += hints
+            reconstruction.events.sort(by: TimelineEvent.chronological)
+        }
         if let ignored = scan.isolatedImpacts {
             for index in reconstruction.events.indices where ignored.contains(reconstruction.events[index].id) {
                 let reason = reconstruction.events[index].observationReason
@@ -1253,11 +1268,11 @@ final class StudioModel: ObservableObject {
     }
 
     func reviewEvent(_ event: TimelineEvent, decision: RallyReconstruction.Decision?) {
-        guard operation == nil, currentScan?.events.contains(where: { $0.id == event.id }) == true else { return }
-        timelineEventScan?.decisions[event.id] = decision
+        guard operation == nil, canReviewEvent(event) else { return }
+        timelineEventScan?.decisions[event.reviewKey] = decision
         rebuildEvents()
         scheduleRecovery()
-        status = "事件和推断已更新。点「自动剪辑」可按新证据更新回合。"
+        status = event.kind.contactCue ? "已更新挥拍与球声复核，原剪点和比分不变。" : "事件和推断已更新。点「自动剪辑」可按新证据更新回合。"
     }
 
     func matchingSequences(for clip: Rally) -> [RallyExplanation] {
@@ -1273,7 +1288,9 @@ final class StudioModel: ObservableObject {
     }
 
     func canReviewEvent(_ event: TimelineEvent) -> Bool {
-        currentScan?.events.contains { $0.id == event.id } == true
+        if event.kind == .boundaryCheck { return false }
+        if event.kind.contactCue { return timelineEvents?.contains { $0.id == event.id } == true }
+        return currentScan?.events.contains { $0.id == event.id } == true
     }
 
     var hasBallTracks: Bool { currentScan?.ballTracks != nil }
@@ -1306,7 +1323,65 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private func scanTimelineEvents(table: TableCorners, trackingBall: Bool = false) {
+    enum ContactEdit {
+        case add(AnalysisRange)
+        case split(Rally)
+        var title: String {
+            switch self {
+            case .add: "补入这段回合"
+            case .split: "在建议位置拆分"
+            }
+        }
+    }
+
+    func contactEdit(for event: TimelineEvent) -> ContactEdit? {
+        guard operation == nil, event.kind == .boundaryCheck, let times = event.interval,
+              timelineEvents?.contains(event) == true,
+              let scope = currentScan?.contacts?.first(where: {
+                  $0.range.start <= times.lowerBound && times.upperBound <= $0.range.end
+              })?.range else { return nil }
+        let overlaps = rallies.filter { $0.end >= times.lowerBound && $0.start <= times.upperBound }
+        if overlaps.isEmpty {
+            let previous = rallies.filter { $0.end <= times.lowerBound }.map(\.end).max() ?? scope.start
+            let next = rallies.filter { $0.start >= times.upperBound }.map(\.start).min() ?? scope.end
+            let range = AnalysisRange(start: max(scope.start, previous, times.lowerBound - 1.25),
+                                      end: min(scope.end, next, times.upperBound + 0.8))
+            guard canUseTimelineRange(range) else { return nil }
+            return .add(range)
+        }
+        if overlaps.count == 1, let clip = overlaps.first,
+           clip.start < times.lowerBound, clip.end > times.upperBound,
+           event.time - clip.start >= Rally.minimumLength, clip.end - event.time >= Rally.minimumLength,
+           canRepairCoverage(clip), scoreboard.award(for: clip) == nil {
+            return .split(clip)
+        }
+        return nil
+    }
+
+    func applyContactEdit(_ event: TimelineEvent) {
+        guard let edit = contactEdit(for: event) else { return }
+        pausePlayback()
+        switch edit {
+        case .add(let range): _ = addManual(in: range)
+        case .split(let clip):
+            select(clip, at: event.time)
+            splitSelection()
+        }
+    }
+
+    func requestContactReview(currentRally: Bool) {
+        guard showingEditor, source != nil, operation == nil, rangeStart == nil,
+              !currentRally || selection != nil else { return }
+        if let table = scoringTable ?? timelineEventScan?.table {
+            scanTimelineEvents(table: table, contactRally: currentRally)
+        } else {
+            pausePlayback()
+            calibrationAction = currentRally ? .contactRally : .contactAll
+            calibrationRequest = UUID()
+        }
+    }
+
+    private func scanTimelineEvents(table: TableCorners, trackingBall: Bool = false, contactRally: Bool? = nil) {
         guard let source, operation == nil, let layout = table.rotated(scoreboard.turns).layout else { return }
         pausePlayback()
         let ranges = analysisRanges
@@ -1314,47 +1389,84 @@ final class StudioModel: ObservableObject {
         let turns = scoreboard.turns
         let duration = duration
         let sensitivity = sensitivity
-        operation = trackingBall ? Self.ballReviewOperation : Self.timelineEventOperation
-        let baseFraction = trackingBall ? 0.20 : 1.0
+        let cached = currentScan.flatMap { $0.table == table ? $0 : nil }
+        let allScopes = analysisScopes(duration: duration, ranges: ranges, gameStarts: gameStarts)
+        var selected = allScopes
+        if contactRally == true {
+            guard let clip = selection else { return }
+            selected = allScopes.compactMap { scope in
+                // 保留剪点外的短时间窗口，才能发现被截掉的接续挥拍。
+                let range = AnalysisRange(start: max(scope.start, clip.start - 1), end: min(scope.end, clip.end + 1))
+                return range.duration > 0 ? range : nil
+            }
+        }
+        guard !selected.isEmpty else { return }
+        let contactScopes = selected
+        let contacts = contactRally != nil
+        let reuse = contacts && cached != nil && cached?.detectorVersion != 0
+        let partial = contactRally == true && !reuse
+        let scanRanges = partial ? contactScopes : ranges
+        operation = contacts ? Self.contactOperation : trackingBall ? Self.ballReviewOperation : Self.timelineEventOperation
+        let baseFraction = reuse ? 0.0 : trackingBall || contacts ? 0.20 : 1.0
         progress = 0
         status = ""
         job = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let audio: RallyDetector.AudioEvidence
-                do {
-                    audio = try await RallyDetector.analyzeEvidence(source, duration: duration, sensitivity: sensitivity,
-                                                                    ranges: ranges, gameStarts: gameStarts) {
-                        [weak self] fraction in await self?.setProgress(fraction * 0.20 * baseFraction)
+                var scan: TimelineEventScan
+                if reuse, let cached {
+                    scan = cached
+                } else {
+                    let audio: RallyDetector.AudioEvidence
+                    do {
+                        audio = try await RallyDetector.analyzeEvidence(source, duration: duration, sensitivity: sensitivity,
+                                                                        ranges: scanRanges, gameStarts: gameStarts) {
+                            [weak self] fraction in await self?.setProgress(fraction * 0.20 * baseFraction)
+                        }
+                    } catch MediaError.noAudio {
+                        audio = .init()
                     }
-                } catch MediaError.noAudio {
-                    audio = .init()
-                }
-                let video = try await PointDetector.scanTimelineEvents(source, duration: duration, ranges: ranges,
-                                                                       gameStarts: gameStarts, table: layout, turns: turns) {
-                    [weak self] fraction in await self?.setProgress((0.20 + fraction * 0.80) * baseFraction)
-                }
-                try Task.checkCancellation()
-                var events = (video.events + TimelineEvent.audioMarkers(audio)).sorted { $0.time < $1.time }
-                var tracks: [[BallSample]]?
-                if trackingBall {
-                    let scopes = analysisScopes(duration: duration, ranges: ranges, gameStarts: gameStarts)
-                    let detected = try await BlurBallDetector.scan(source, modelURL: Self.ballModelURL,
-                                                                  scopes: scopes, table: layout, turns: turns) {
-                        [weak self] fraction in await self?.setProgress(baseFraction + fraction * 0.78)
+                    let video = try await PointDetector.scanTimelineEvents(source, duration: duration, ranges: scanRanges,
+                                                                           gameStarts: gameStarts, table: layout, turns: turns) {
+                        [weak self] fraction in await self?.setProgress((0.20 + fraction * 0.80) * baseFraction)
                     }
                     try Task.checkCancellation()
-                    events = try BallLanding.fuse(events, tracks: detected, table: layout)
-                    tracks = detected
+                    var events = (video.events + TimelineEvent.audioMarkers(audio)).sorted { $0.time < $1.time }
+                    var tracks: [[BallSample]]?
+                    if trackingBall {
+                        let detected = try await BlurBallDetector.scan(source, modelURL: Self.ballModelURL,
+                                                                      scopes: allScopes, table: layout, turns: turns) {
+                            [weak self] fraction in await self?.setProgress(baseFraction + fraction * 0.78)
+                        }
+                        try Task.checkCancellation()
+                        events = try BallLanding.fuse(events, tracks: detected, table: layout)
+                        tracks = detected
+                    }
+                    scan = TimelineEventScan(table: table, ranges: ranges, gameStarts: gameStarts,
+                                             turns: turns, sensitivity: sensitivity, events: events,
+                                             ballTracks: tracks, contacts: cached?.contacts, endingFlights: video.flights)
+                    if partial {
+                        // 单回合缓存不能冒充全片扫描参与后续自动剪辑。
+                        let previous = (cached?.events ?? []).filter { event in
+                            !contactScopes.contains { $0.start <= event.time && event.time < $0.end }
+                        }
+                        scan = TimelineEventScan(detectorVersion: 0, table: table, ranges: ranges,
+                            gameStarts: gameStarts, turns: turns, sensitivity: sensitivity,
+                            events: (previous + events).sorted(by: TimelineEvent.chronological), contacts: cached?.contacts)
+                    }
+                }
+                if contacts {
+                    let updates = try await ContactReview.scan(source, scopes: contactScopes, table: layout, turns: turns) {
+                        [weak self] fraction in await self?.setProgress(baseFraction + (1 - baseFraction) * fraction)
+                    }
+                    scan.contacts = ContactReview.replacing(scan.contacts ?? [], with: updates, gameStarts: gameStarts)
                 }
                 try Task.checkCancellation()
-                await self?.finishTimelineEventScan(TimelineEventScan(table: table, ranges: ranges, gameStarts: gameStarts,
-                                                                      turns: turns, sensitivity: sensitivity, events: events,
-                                                                      ballTracks: tracks, endingFlights: video.flights))
+                await self?.finishTimelineEventScan(scan, contactScopes: contacts ? contactScopes : [])
             } catch { await self?.endOperation(error) }
         }
     }
 
-    private func finishTimelineEventScan(_ scan: TimelineEventScan) {
+    private func finishTimelineEventScan(_ scan: TimelineEventScan, contactScopes: [AnalysisRange]) {
         guard !Task.isCancelled else { endOperation(CancellationError()); return }
         var scan = scan
         if let old = currentScan, old.table == scan.table { scan.decisions = old.decisions }
@@ -1363,7 +1475,20 @@ final class StudioModel: ObservableObject {
         scheduleRecovery()
         let events = reconstruction.events
         status = "检测 \(events.count { $0.status == .observed }) · 推断 \(events.count { $0.status == .inferred }) · 存疑 \(events.count { $0.status == .uncertain }) · 排除 \(events.count { $0.status == .excluded })"
-        if let tracks = scan.ballTracks {
+        if !contactScopes.isEmpty {
+            let local = events.filter { e in
+                e.kind.contactCue && e.status != .excluded && contactScopes.contains { $0.start <= e.time && e.time < $0.end }
+            }
+            let swings = local.count { $0.kind == .swing }
+            let hits = local.count { $0.kind == .racketSound }
+            let bounces = local.count { $0.kind == .bounceSound }
+            let checks = local.count { $0.kind == .boundaryCheck }
+            status = "挥拍 \(swings) · 击球声 \(hits) · 落台声 \(bounces)（含存疑）· 边界待核 \(checks)"
+            if scan.table.rotated(scan.turns).layout.flatMap(SwingDetector.bounds(for:)) == nil {
+                status += " · 当前机位不支持分侧挥拍"
+            }
+            contactReviewFinished = UUID()
+        } else if let tracks = scan.ballTracks {
             showsBallTrail = true
             let count = tracks.reduce(0) { $0 + $1.count }
             let detected = events.count { $0.kind == .bounce && $0.status == .observed }
@@ -2586,7 +2711,7 @@ final class StudioModel: ObservableObject {
                             }
                             scan = TimelineEventScan(table: table, ranges: selectedRanges, gameStarts: gameStarts, turns: turns,
                                 sensitivity: setting, events: (video.events + TimelineEvent.audioMarkers(fullAudio)).sorted { $0.time < $1.time },
-                                endingFlights: video.flights)
+                                contacts: cachedScan?.table == table ? cachedScan?.contacts : nil, endingFlights: video.flights)
                             if let cachedScan, cachedScan.table == table { scan?.decisions = cachedScan.decisions }
                         }
                     }
@@ -3461,6 +3586,8 @@ final class StudioModel: ObservableObject {
             scanTimelineEvents(table: table)
         case .ballReview:
             scanTimelineEvents(table: table, trackingBall: true)
+        case .contactRally, .contactAll:
+            scanTimelineEvents(table: table, contactRally: calibrationAction == .contactRally)
         }
     }
 
@@ -4452,7 +4579,7 @@ final class StudioModel: ObservableObject {
                 before.matchReview != after.matchReview else { return }
         undoStack.append(before)
         if before.scoreboard != after.scoreboard || before.ranges != after.ranges ||
-            (before.rallies != after.rallies && rallies.contains(where: scoreboard.isServiceLet)) {
+            (before.rallies != after.rallies && (hasContactReview || rallies.contains(where: scoreboard.isServiceLet))) {
             rebuildEvents()
         }
         if undoStack.count > 60 { undoStack.removeFirst() }

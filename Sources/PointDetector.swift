@@ -266,6 +266,15 @@ struct TimelineEvent: Identifiable, Hashable, Codable, Sendable {
         case tableExit = "落台后出台候选"
         case net = "疑似下网"
         case long = "疑似直接出界"
+        case boundaryCheck = "核对回合边界"
+        case swing = "挥拍动作"
+        case racketSound = "击球声"
+        case bounceSound = "落台声"
+        case unknownSound = "未分类声响"
+
+        var classifiedSound: Bool { self == .racketSound || self == .bounceSound || self == .unknownSound }
+        var contactCue: Bool { self == .swing || classifiedSound || self == .boundaryCheck }
+
         case impact = "强声音峰值"
         case softImpact = "弱声音峰值"
         case strike = "击球"
@@ -304,6 +313,10 @@ struct TimelineEvent: Identifiable, Hashable, Codable, Sendable {
     var previousLanding: Double?
     var continuity: ClosedRange<Double>?
     var id: Key { Key(time: time, kind: kind, side: side, inferred: status == .inferred) }
+    // 复核选择跟随原始声音，即使关联的画面被排除，声音也不会换个类别重新出现。
+    var reviewKey: Key {
+        kind.classifiedSound ? Key(time: time, kind: .unknownSound, side: nil) : id
+    }
     var title: String {
         let name = status == .inferred ? kind.rawValue.replacingOccurrences(of: "疑似", with: "")
             .replacingOccurrences(of: "候选", with: "") : kind.rawValue

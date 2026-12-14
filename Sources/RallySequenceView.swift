@@ -10,13 +10,14 @@ struct TimelineEventMark: View {
     var tint: Color {
         if status == .excluded { return .secondary }
         switch kind {
-        case .toss, .serve, .serviceLet: return Color(red: 0.57, green: 0.39, blue: 0.02)
+        case .boundaryCheck, .toss, .serve, .serviceLet: return Color(red: 0.57, green: 0.39, blue: 0.02)
         case .crossing: return Color(red: 0.10, green: 0.46, blue: 0.26)
-        case .strike: return Color(red: 0.74, green: 0.15, blue: 0.22)
-        case .bounce: return Color(red: 0.11, green: 0.36, blue: 0.71)
+        case .swing: return Color(red: 0.50, green: 0.23, blue: 0.70)
+        case .racketSound, .strike: return Color(red: 0.74, green: 0.15, blue: 0.22)
+        case .bounceSound, .bounce: return Color(red: 0.11, green: 0.36, blue: 0.71)
         case .tableExit, .net, .long, .doubleBounce, .start, .end:
             return Color(red: 0.23, green: 0.28, blue: 0.34)
-        case .activity, .pause, .impact, .softImpact:
+        case .activity, .pause, .impact, .softImpact, .unknownSound:
             return Color(red: 0.39, green: 0.45, blue: 0.52)
         }
     }
@@ -39,6 +40,9 @@ struct TimelineEventMark: View {
             case nil: return "arrow.left.and.right"
             }
         case .strike: return "burst.fill"
+        case .swing: return "figure.table.tennis"
+        case .boundaryCheck: return "scissors"
+        case .racketSound, .bounceSound, .unknownSound: return "waveform"
         case .bounce: return "circle.bottomhalf.filled"
         case .tableExit, .net, .long, .doubleBounce: return "stop.fill"
         case .activity: return "circle.fill"
@@ -109,6 +113,11 @@ struct TimelineEventLegend: View {
                     item(.tableExit, "结束线索")
                     item(.start, "回合开始")
                     item(.end, "回合结束")
+                }
+                HStack(spacing: 14) {
+                    item(.swing, "挥拍")
+                    item(.racketSound, "击球声")
+                    item(.bounceSound, "落台声")
                 }
                 HStack(spacing: 14) {
                     item(.activity, "双方活动")

@@ -3203,7 +3203,7 @@ private struct StudioView: View {
     }
 
     private func showsLoadingCard(_ operation: String) -> Bool {
-        operation.hasPrefix(MatchVideoReview.title) || operation.hasPrefix("导出") || operation == StudioModel.timelineEventOperation || operation == StudioModel.ballReviewOperation || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == StudioModel.highlightSearchOperation || operation == StudioModel.highlightIndexOperation
+        operation.hasPrefix(MatchVideoReview.title) || operation.hasPrefix("导出") || operation == StudioModel.timelineEventOperation || operation == StudioModel.contactOperation || operation == StudioModel.ballReviewOperation || operation == "逐回合导出" || operation == "分析击球声" || operation == "分析画面与声音" || operation == "补查开局" || operation == "追踪回合末尾的球" || operation == "分析已确认回合" || operation == StudioModel.highlightSearchOperation || operation == StudioModel.highlightIndexOperation
     }
 
     private func highlightScanScope(for operation: String) -> String? {
@@ -6008,6 +6008,7 @@ private struct RallyEditTimeline: View {
     @State private var activeScore: ScoreMarker.ID?
     @State private var drag: EditDrag?
     @State private var showsEventTrack = true
+    @State private var contactsOnly = false
     @State private var eventFilter: TimelineEvent.Kind?
     @State private var statusFilter: TimelineEvent.Status?
     @State private var showingEvidence = false
@@ -6156,7 +6157,10 @@ private struct RallyEditTimeline: View {
     private var filteredEvents: [TimelineEvent] {
         guard hasEventTrack, let events = model.timelineEvents else { return [] }
         return events.filter { event in
-            let visible = statusFilter.map { event.status == $0 } ?? (event.status == .observed || event.status == .inferred)
+            if contactsOnly && !event.kind.contactCue { return false }
+            let reviewing = contactsOnly || eventFilter?.contactCue == true
+            let visible = statusFilter.map { event.status == $0 } ?? (reviewing ? event.status != .excluded :
+                event.status == .observed || event.status == .inferred)
             return visible && (eventFilter == nil || event.kind == eventFilter)
         }
     }
@@ -6316,6 +6320,12 @@ private struct RallyEditTimeline: View {
         .onChange(of: hasEventTrack) { _, visible in
             if !visible { openEventGroup = nil }
         }
+        .onChange(of: model.contactReviewFinished) { _, value in
+            if value != nil { showContacts() }
+        }
+        .onChange(of: model.hasContactReview) { _, available in
+            if !available { contactsOnly = false; if eventFilter?.contactCue == true { eventFilter = nil } }
+        }
         .onChange(of: model.timelineEvents) { _, events in
             openEventGroup = nil
             if let activeEvent {
@@ -6360,10 +6370,40 @@ private struct RallyEditTimeline: View {
         .disabled(drag != nil || model.selection?.excludedAsDuplicate == true)
     }
 
+    private func showContacts(boundaries: Bool = false) {
+        activeEvent = nil
+        showsEventTrack = true
+        contactsOnly = true
+        eventFilter = boundaries ? .boundaryCheck : nil
+        statusFilter = nil
+        let game = model.gameRange(model.reviewGame)
+        let local = (model.timelineEvents ?? []).filter {
+            $0.kind.contactCue && (!boundaries || $0.kind == .boundaryCheck) && $0.status != .excluded &&
+            game.start <= $0.time && $0.time < game.end
+        }
+        if let next = local.first(where: { $0.time >= model.position }) ?? local.first { focus(next) }
+    }
+
     private var eventMenu: some View {
         Menu("关键事件") {
+            Button("识别本回合挥拍与球声") { model.requestContactReview(currentRally: true) }
+                .disabled(model.selection == nil || model.rangeStart != nil || model.selection?.excludedAsDuplicate == true)
+            Button(model.analysisRanges.isEmpty ? "全片识别挥拍与球声" : "选段识别挥拍与球声") {
+                model.requestContactReview(currentRally: false)
+            }
+            .disabled(model.rangeStart != nil)
+            if model.hasContactReview {
+                Button("核对回合边界") { showContacts(boundaries: true) }
+                    .disabled(model.timelineEvents?.contains { $0.kind == .boundaryCheck } != true)
+                Toggle("只看挥拍与球声", isOn: Binding(get: { contactsOnly }, set: { enabled in
+                    if enabled { showContacts() }
+                    else { contactsOnly = false; eventFilter = nil; statusFilter = nil; activeEvent = nil }
+                }))
+            }
+            Divider()
             Button(model.hasBallTracks ? "重新追踪白球与落台…" : "追踪白球与落台…") {
                 activeEvent = nil
+                contactsOnly = false
                 showsEventTrack = true
                 eventFilter = .bounce
                 statusFilter = nil
@@ -6373,6 +6413,7 @@ private struct RallyEditTimeline: View {
             if model.hasBallTracks {
                 Toggle("显示白球轨迹", isOn: $model.showsBallTrail)
                 Button("核对存疑落台") {
+                    contactsOnly = false
                     showsEventTrack = true
                     eventFilter = .bounce
                     statusFilter = .uncertain
@@ -6386,6 +6427,7 @@ private struct RallyEditTimeline: View {
             Divider()
             Button(model.hasBallTracks ? "普通扫描（替换白球结果）" : "普通扫描关键事件") {
                 activeEvent = nil
+                contactsOnly = false
                 showsEventTrack = true
                 eventFilter = nil
                 statusFilter = nil
@@ -6395,14 +6437,14 @@ private struct RallyEditTimeline: View {
             if model.timelineEvents != nil {
                 Toggle("显示事件轨", isOn: $showsEventTrack)
                 Picker("事件状态", selection: $statusFilter) {
-                    Text("检测与推断").tag(nil as TimelineEvent.Status?)
+                    Text(contactsOnly || eventFilter?.contactCue == true ? "全部未排除" : "检测与推断").tag(nil as TimelineEvent.Status?)
                     ForEach(TimelineEvent.Status.allCases, id: \.self) { status in
                         Text(status.rawValue).tag(Optional(status))
                     }
                 }
                 Picker("显示类型", selection: $eventFilter) {
-                    Text("全部事件").tag(nil as TimelineEvent.Kind?)
-                    ForEach(TimelineEvent.Kind.allCases, id: \.self) { kind in
+                    Text(contactsOnly ? "挥拍、球声和边界" : "全部事件").tag(nil as TimelineEvent.Kind?)
+                    ForEach(TimelineEvent.Kind.allCases.filter { contactsOnly ? $0.contactCue : model.hasContactReview || !$0.contactCue }, id: \.self) { kind in
                         Text(kind.rawValue).tag(Optional(kind))
                     }
                 }
@@ -6453,7 +6495,23 @@ private struct RallyEditTimeline: View {
                     Text(eventDescription(source))
                 }.buttonStyle(.link)
             }
-            if event.status != .inferred && event.kind != .serviceLet {
+            if event.kind.contactCue {
+                Button(event.kind == .boundaryCheck ? "回看剪点前后" : "回听与回看") {
+                    showingEvidence = false
+                    let scope = model.analysisRanges.first { $0.start <= event.time && event.time < $0.end }
+                    let margin = event.kind == .boundaryCheck ? 1.2 : 0.38
+                    let start = max(scope?.start ?? 0, (event.interval?.lowerBound ?? event.time) - margin)
+                    let end = min(scope?.end ?? model.duration, (event.interval?.upperBound ?? event.time) + margin)
+                    model.previewTimelineRange(AnalysisRange(start: start, end: end))
+                }
+            }
+            if let edit = model.contactEdit(for: event) {
+                Button(edit.title) {
+                    showingEvidence = false
+                    model.applyContactEdit(event)
+                }
+            }
+            if event.status != .inferred && event.kind != .serviceLet && event.kind != .boundaryCheck {
                 Divider()
                 HStack {
                     Button("保留") { decide(event, .retain) }
@@ -6788,7 +6846,7 @@ private struct RallyEditTimeline: View {
             guard offset >= rail.range.start, rail.visible(event.time) else { continue }
             let x = rail.xOffset(offset)
             let column = min(columns - 1, max(0, Int((x - rail.margin) / width)))
-            let sound = event.kind == .impact || event.kind == .softImpact
+            let sound = event.kind == .impact || event.kind == .softImpact || event.kind.classifiedSound
             let lane = sound ? 2 : event.status == .inferred ? 1 : 0
             let key = EventGroup.ID(lane: lane, column: column)
             if let index = indices[key] {
@@ -8327,6 +8385,7 @@ private struct TableCalibrationSheet: View {
         case .matchReview: "开始\(MatchVideoReview.title)"
         case .timelineEvents: "标记关键事件"
         case .ballReview: "追踪白球与落台"
+        case .contactAll, .contactRally: "识别挥拍与球声"
         }
     }
 }

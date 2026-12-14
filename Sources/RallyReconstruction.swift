@@ -111,6 +111,9 @@ extension TimelineEvent {
         case .tableExit: return "落台后越过端线。仍需观察是否被救回。"
         case .net: return "球靠近网后折返并下降。"
         case .long: return "球过网后持续下降并越过端线，未识别到反弹。"
+        case .boundaryCheck: return "交手证据与现有回合边界不一致，需核对原片。"
+        case .swing: return "手腕或手肘相对躯干快速移动，需结合球路核对是否触球。"
+        case .racketSound, .bounceSound, .unknownSound: return "短促声响，需结合画面核对来源。"
         case .impact, .softImpact: return "录音中的短促峰值，来源可能是击球、触台或环境声。"
         case .strike: return "端线附近的球路发生反向变化。"
         case .toss: return "端线附近出现上升后下降的短轨迹，需结合后续击球核对。"
@@ -484,7 +487,7 @@ private struct RallyMachine {
                 steps.append(.init(time: event.time, title: "疑似结束", detail: "两端活动减弱，等待后续回球。", sources: [event.id]))
             }
             return
-        case .impact, .softImpact, .start, .end: return
+        case .impact, .softImpact, .swing, .racketSound, .bounceSound, .unknownSound, .boundaryCheck, .start, .end: return
         default: break
         }
 
@@ -552,7 +555,7 @@ private struct RallyMachine {
             terminal = event
             phase = .pendingEnd
             steps.append(.init(time: event.time, title: "疑似结束", detail: event.observationReason, sources: [event.id]))
-        case .activity, .pause, .impact, .softImpact, .start, .end: return
+        case .activity, .pause, .impact, .softImpact, .swing, .racketSound, .bounceSound, .unknownSound, .boundaryCheck, .start, .end: return
         }
         sequence.append(event)
     }

@@ -15,6 +15,7 @@ swiftc -swift-version 6 -target arm64-apple-macosx15.0 -whole-module-optimizatio
     "$project_dir/Sources/BlurBallDetector.swift" "$project_dir/Sources/TT3DSegmentation.swift" \
     "$project_dir/Sources/BallFlight.swift" "$project_dir/Sources/BallView.swift" \
     "$project_dir/Sources/BallLanding.swift" "$project_dir/Sources/BallTrail.swift" \
+    "$project_dir/Sources/SwingDetector.swift" "$project_dir/Sources/ContactAudio.swift" "$project_dir/Sources/ContactReview.swift" \
     "$project_dir/Sources/ServeActivityDetector.swift" \
     "$project_dir/Sources/RallyReconstruction.swift" \
     "$project_dir/Sources/RallySequenceView.swift" \
