@@ -378,11 +378,7 @@ struct MediaSmoke {
         clip.motionEnd = 6.2
         try check(abs(clip.defaultScoreTime - 6.26) < 0.001, "preserve reliable earlier finishes")
         clip.end = 7.6
-        board.advanceLateScoreCues(in: [clip])
-        try check(board.award(for: clip)?.time == 6.1 && board.award(for: clip)?.winner == .left,
-                  "bring late saved cues forward without changing the winner")
         board.moveAward(for: clip, to: 7.48)
-        board.advanceLateScoreCues(in: [clip])
         board.updateReviewTime(for: clip)
         try check(board.award(for: clip)?.time == 7.48, "preserve hand-adjusted points")
         let short = Rally(start: 3, end: 3.4, score: 0, impulseCount: 1, lastImpact: 3.38)
@@ -412,6 +408,18 @@ struct MediaSmoke {
         try check(board.matchup(in: board.games[0]) == "单打 · 乙 对 己" &&
                   board.matchup(in: board.games[1]) == "双打 · 甲 / 丙 对 戊 / 己" &&
                   board.matchup(in: board.games[2]) == nil, "show the selected players only in their own segment")
+        for (scope, left, right, heading) in [
+            (Optional(0.0), "乙", "己", "单打选手"),
+            (5.0, "甲 / 丙", "戊 / 己", "双打组合"),
+            (10.0, "蓝队", "黄队", "队伍"),
+            (nil, "蓝队", "黄队", "队伍")
+        ] {
+            let report = MatchAnalysis(board: board, rallies: [], games: board.games, game: scope)
+            try check(report.result.name(.left, board: board) == left &&
+                      report.result.name(.right, board: board) == right &&
+                      report.result.participantTitle(board: board) == heading,
+                      "analysis follows the selected lineup and falls back to the team when unassigned")
+        }
         let restored = try JSONDecoder().decode(Scoreboard.self, from: JSONEncoder().encode(board))
         try check(restored.lineup(at: 5) == doubles && restored.lineup(at: 10) == nil &&
                   restored.lineupName(.left, lineup: nil) == "蓝队", "lineups and unassigned team names survive saving")

@@ -22,8 +22,19 @@ struct MatchAnalysis {
         let games: [Game]
         let cumulative: Bool
         let scoped: Bool
+        let lineup: GameLineup?
         let wins: GamePoints
         let winner: MatchSide?
+
+        func name(_ side: MatchSide, board: Scoreboard) -> String {
+            board.lineupName(side, lineup: lineup)
+        }
+
+        func participantTitle(board: Scoreboard) -> String {
+            if let lineup { return lineup.isDoubles ? "双打组合" : "单打选手" }
+            return board.kind == .team ? "队伍" : "选手"
+        }
+
         var totalPoints: GamePoints? {
             let scores = games.compactMap(\.score)
             if cumulative { return scores.last }
@@ -50,7 +61,7 @@ struct MatchAnalysis {
         func notes(for games: [Game], board: Scoreboard) -> String {
             games.compactMap { game -> String? in
                 let round = "第\(game.id)\(board.unit)"
-                if let matchup = game.matchup { return scoped ? matchup : round + " " + matchup }
+                if let matchup = game.matchup { return scoped ? nil : round + " " + matchup }
                 if scoped || ["已结束", "累计比分"].contains(game.status) { return nil }
                 return round + game.status
             }.joined(separator: " · ")
@@ -59,7 +70,7 @@ struct MatchAnalysis {
         func status(board: Scoreboard) -> String {
             if scoped, let game = games.first {
                 if !cumulative, let winner = game.winner {
-                    return board.name(winner) + " 拿下本局"
+                    return name(winner, board: board) + " 拿下本局"
                 }
                 return game.status
             }
@@ -78,6 +89,7 @@ struct MatchAnalysis {
             let target = board.format.pointTarget
             let selectedIndex = games.firstIndex { $0.id == selectedGame }
             scoped = selectedIndex != nil
+            lineup = board.kind == .team ? selectedIndex.flatMap { games[$0].lineup } : nil
             cumulative = target != nil
             let manualGames = target == nil ? [] : Set(board.cues.map { board.gameID(at: $0.time) })
             var reliable = true
@@ -910,7 +922,7 @@ extension MatchAnalysis {
         let side: MatchSide = last.1 > first.1 ? .left : .right
         let early = side == .left ? first.1 : 6 - first.1
         let late = side == .left ? last.1 : 6 - last.1
-        return "开局前 6 分，\(Self.name(side, board: board))在第\(first.0)局拿了 \(early) 分，第\(last.0)局拿了 \(late) 分。"
+        return "开局前 6 分，\(result.name(side, board: board))在第\(first.0)局拿了 \(early) 分，第\(last.0)局拿了 \(late) 分。"
     }
 
     static func gamePointEvents(_ flow: GameFlow, race: Bool = false) -> [(side: MatchSide, detail: String)] {
@@ -922,10 +934,6 @@ extension MatchAnalysis {
             if rate.won > 0 { events.append((side, race ? "拿下比赛" : "拿下本局")) }
             return events
         }
-    }
-
-    private static func name(_ side: MatchSide, board: Scoreboard) -> String {
-        side == .left ? board.leftName : board.rightName
     }
 }
 
@@ -950,8 +958,9 @@ private enum AnalysisPlayerColor: String {
 
 private struct AnalysisPlayers {
     let board: Scoreboard
+    let result: MatchAnalysis.ResultSummary
 
-    func name(_ side: MatchSide) -> String { side == .left ? board.leftName : board.rightName }
+    func name(_ side: MatchSide) -> String { result.name(side, board: board) }
     func color(_ side: MatchSide) -> AnalysisPlayerColor {
         side == (board.markedPlayer ?? .left) ? .blue : .gold
     }
@@ -960,7 +969,7 @@ private struct AnalysisPlayers {
         let color = color(side)
         return HStack(spacing: 3) {
             Text(color.marker).font(.system(size: 7)).accessibilityHidden(true)
-            Text(name(side)).lineLimit(1)
+            Text(name(side)).lineLimit(result.lineup?.isDoubles == true ? 2 : 1).minimumScaleFactor(0.8)
             if let value { Text(value).fontWeight(.bold).monospacedDigit().fixedSize() }
         }
         .fontWeight(.semibold)
@@ -1021,7 +1030,7 @@ private struct ResultTable: View {
     private func table(_ columns: [MatchAnalysis.ResultSummary.Game]) -> some View {
         Grid(horizontalSpacing: 7, verticalSpacing: 6) {
             GridRow {
-                Text(players.board.kind == .team ? "队伍" : "选手").gridColumnAlignment(.leading)
+                Text(result.participantTitle(board: players.board)).gridColumnAlignment(.leading)
                 ForEach(columns) { game in
                     Text(result.columnTitle(game, board: players.board)).fixedSize()
                 }
@@ -1362,7 +1371,9 @@ struct MatchAnalysisPane: View {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format]
         panel.canCreateDirectories = true
-        let filename = "\(board.leftName)对\(board.rightName)-\(scope)复盘.\(format.preferredFilenameExtension ?? "html")"
+        let matchup = [MatchSide.left, .right].map { report.result.name($0, board: board) }
+            .joined(separator: "对").replacingOccurrences(of: " / ", with: "、")
+        let filename = "\(matchup)-\(scope)复盘.\(format.preferredFilenameExtension ?? "html")"
         panel.begin(suggesting: filename) { result in
             guard result == .OK, let url = panel.url else { return }
             if format != .html {
@@ -1555,7 +1566,7 @@ private struct MatchAnalysisContent: View {
     @Environment(\.colorScheme) private var scheme
     private let navy = Color(red: 0.08, green: 0.18, blue: 0.28)
     private let ochre = Color(red: 0.82, green: 0.58, blue: 0.12)
-    private var players: AnalysisPlayers { AnalysisPlayers(board: board) }
+    private var players: AnalysisPlayers { AnalysisPlayers(board: board, result: report.result) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1790,10 +1801,10 @@ extension MatchAnalysis {
         func escape(_ text: String) -> String {
             text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
         }
-        let names = [escape(board.leftName), escape(board.rightName)]
+        let names = [MatchSide.left, .right].map { escape(result.name($0, board: board)) }
         let sides: [MatchSide] = [.left, .right]
         let stats = sides.map { players[$0] ?? Player() }
-        let palette = AnalysisPlayers(board: board)
+        let palette = AnalysisPlayers(board: board, result: result)
         func playerTag(_ side: MatchSide, points: Int? = nil) -> String {
             let color = palette.color(side)
             let value = points.map { " <b>\($0)</b>" } ?? ""
@@ -1830,7 +1841,7 @@ extension MatchAnalysis {
         let scoreNotes = escape(result.notes(for: result.games, board: board))
         let resultHeader = """
         <div class="hero"><div class="report-brand">\(ReportBrand.htmlLogo)<small>\(ReportBrand.title)　／　\(escape(scope))技术报告</small></div><h1>\(result.title(board: board))</h1><b>\(escape(result.status(board: board)))</b></div>
-        <article class="results"><div class="table-scroller"><table><thead><tr><th scope='col'>\(board.kind == .team ? "队伍" : "选手")</th>\(gameHeaders)\(totalHeader)\(winsHeader)</tr></thead><tbody>\(results)</tbody></table></div><small>\(scoreNotes)</small></article>
+        <article class="results"><div class="table-scroller"><table><thead><tr><th scope='col'>\(result.participantTitle(board: board))</th>\(gameHeaders)\(totalHeader)\(winsHeader)</tr></thead><tbody>\(results)</tbody></table></div><small>\(scoreNotes)</small></article>
         """
         if points == 0 {
             return reportPage(title: names.joined(separator: " 对 "), body: resultHeader, scope: escape(scope))
@@ -2313,7 +2324,7 @@ extension MatchAnalysis {
 
     @MainActor func videoCards(board: Scoreboard) -> [CGImage] {
         let navy = Color(red:0.06,green:0.15,blue:0.25), yellow = Color(red:1,green:0.82,blue:0.43)
-        let palette = AnalysisPlayers(board: board)
+        let palette = AnalysisPlayers(board: board, result: result)
         let side = board.markedPlayer ?? .right
         let allGames = stageGames(side)
         let widestStageBar = Self.stageScale(allGames)
@@ -2325,7 +2336,7 @@ extension MatchAnalysis {
                 HStack {
                     ReportBrand.heading(iconSize: 28)
                     Spacer()
-                    Text((side == .left ? board.leftName : board.rightName) + " ／ 赛后复盘")
+                    Text(palette.name(side) + " ／ 赛后复盘")
                 }.font(.system(size:22,weight:.bold)).foregroundStyle(yellow)
                 Divider().overlay(yellow)
                 switch page {

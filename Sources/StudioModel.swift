@@ -2077,7 +2077,6 @@ final class StudioModel: ObservableObject {
                     resumePage = project.resumePage
                     reviewGameStart = project.reviewGame
                     restore(project.edit)
-                    scoreboard.advanceLateScoreCues(in: rallies + inactiveRallies)
                     if lastAnalysisUsedVideo == nil, (!project.useVideo || project.table == nil),
                        rallies.contains(where: \.isAutomatic),
                        !rallies.contains(where: { $0.visualVerified || $0.motionEnd != nil }) {
