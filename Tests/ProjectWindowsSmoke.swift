@@ -81,6 +81,24 @@ struct ProjectWindowsSmoke {
         reopened.openProject(b)
         try await ready(reopened)
         precondition(reopened.scoreboard.award(for: rally) == point)
+        precondition(reopened.addManual(in: AnalysisRange(start: 2.4, end: 3.0)))
+        precondition(reopened.addManual(in: AnalysisRange(start: 3.2, end: 4.0)))
+        precondition(reopened.addManual(in: AnalysisRange(start: 4.2, end: 5.0)))
+        let clips = reopened.rallies
+        let before = reopened.scoreboard
+        let enclosed = reopened.rallyIDs(inside: AnalysisRange(start: 1.0, end: 4.3))
+        precondition(enclosed == [clips[1].id, clips[2].id])
+        reopened.deleteRallies(enclosed)
+        precondition(reopened.rallies == [clips[0], clips[3]] && reopened.scoreboard.awards == before.awards)
+        reopened.undoEdit()
+        precondition(reopened.rallies == clips && reopened.scoreboard == before)
+        reopened.deleteRallies([clips[0].id, clips[3].id])
+        precondition(reopened.rallies == [clips[1], clips[2]] && reopened.scoreboard.awards.isEmpty)
+        reopened.undoEdit()
+        precondition(reopened.rallies == clips && reopened.scoreboard == before)
+        reopened.redoEdit()
+        precondition(reopened.rallies.count == 2 && reopened.scoreboard.awards.isEmpty)
+        print("PASS: enclosed and nonconsecutive deletion, protected edges, atomic undo and redo")
         print("PASS: background analysis, concurrent editing, undo, redo, duplicate prevention, save and reopen")
     }
 

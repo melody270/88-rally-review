@@ -3334,20 +3334,37 @@ final class StudioModel: ObservableObject {
         recordEdit { rallies[index].labelColor = color }
     }
 
+    // Touching the edge of a neighboring band must not delete that rally.
+    func rallyIDs(inside range: AnalysisRange) -> Set<UUID> {
+        Set(rallies.lazy.filter { range.start <= $0.start && $0.end <= range.end }.map(\.id))
+    }
+
     func deleteSelection() {
-        guard operation == nil, let selection else { return }
-        let next = adjacentRally(offset: 1)
-        let previous = adjacentRally(offset: -1)
+        if let selectedID { deleteRallies([selectedID]) }
+    }
+
+    func deleteRallies(_ ids: Set<UUID>) {
+        guard operation == nil, !ids.isEmpty else { return }
+        let removed = rallies.filter { ids.contains($0.id) }
+        guard removed.count == ids.count else { return }
+        let visible = visibleRallies
+        let index = visible.firstIndex { $0.id == selectedID && ids.contains($0.id) }
+        let next = index.flatMap { visible.dropFirst($0 + 1).first { !ids.contains($0.id) } }
+        let previous = index.flatMap { visible.prefix($0).last { !ids.contains($0.id) } }
+        pausePlayback()
         recordEdit {
-            if selection.isAutomatic {
-                rejectedRallies.append(RallyExclusion(start: selection.start, end: selection.endWithoutReaction,
-                                                      point: selection.pointTime))
+            for clip in removed {
+                if clip.isAutomatic {
+                    rejectedRallies.append(RallyExclusion(start: clip.start, end: clip.endWithoutReaction,
+                                                          point: clip.pointTime))
+                }
+                scoreboard.removeReview(for: clip)
             }
-            scoreboard.removeReview(for: selection)
-            rallies.removeAll { $0.id == selection.id }
-            selectedID = (next ?? previous)?.id
+            rallies.removeAll { ids.contains($0.id) }
+            if let current = selectedID, ids.contains(current) { selectedID = (next ?? previous)?.id }
         }
-        if let next { seek(to: next.start) } else { pausePlayback() }
+        if let target = next ?? previous { seek(to: target.start) }
+        status = "已删除 \(ids.count) 个回合 · ⌘Z 撤销"
     }
 
     func showScoreboard(_ enabled: Bool) {

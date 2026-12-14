@@ -215,6 +215,28 @@ private struct StudioView: View {
     @State private var previousTool: EditorPane = .rallies
     @State private var timelineSelection: AnalysisRange?
     @State private var mergeConfirmation: UUID?
+    @State private var deletion: RallyDeletion?
+
+    private struct RallyDeletion {
+        let ids: Set<UUID>
+        let confirmed: Set<UUID>
+    }
+
+    private func requestDeletion(_ ids: Set<UUID>) {
+        guard !ids.isEmpty, model.operation == nil else { return }
+        model.pausePlayback()
+        let confirmed = Set(model.scoreboard.awards.lazy.filter { !$0.automatic && ids.contains($0.id) }.map(\.id))
+        deletion = RallyDeletion(ids: ids, confirmed: confirmed)
+    }
+
+    private func deleteRallies(_ ids: Set<UUID>) {
+        model.deleteRallies(ids)
+        timelineSelection = nil
+        selectedRallyIDs = []
+        rallySelectionAnchor = nil
+        deletion = nil
+    }
+
     @State private var trimViewport = TrimViewport()
     @State private var showingClipSettings = false
     @AppStorage("showRallyTechniqueColumn") private var showRallyTechniqueColumn = false
@@ -313,6 +335,12 @@ private struct StudioView: View {
             rallySelectionAnchor = nil
             resetCoverageReview()
         }
+        .onChange(of: timelineSelection != nil) {
+            if timelineSelection != nil {
+                selectedRallyIDs = []
+                rallySelectionAnchor = nil
+            }
+        }
         .onChange(of: model.editorPane) {
             if model.editorPane == .scope { timelineSelection = nil }
         }
@@ -392,6 +420,9 @@ private struct StudioView: View {
         }
         .onChange(of: model.currentProjectHistoryID) {
             trimViewport = TrimViewport()
+            selectedRallyIDs = []
+            rallySelectionAnchor = nil
+            deletion = nil
             timelineSelection = nil
             resetCoverageReview()
         }
@@ -483,7 +514,22 @@ private struct StudioView: View {
         }
     }
 
-    var body: some View { calibratedWorkspace }
+    var body: some View {
+        calibratedWorkspace
+            .confirmationDialog("删除选中的 \(deletion?.ids.count ?? 0) 个回合？", isPresented: Binding(
+                get: { deletion != nil }, set: { if !$0 { deletion = nil } }
+            ), titleVisibility: .visible, presenting: deletion) { batch in
+                let unscored = batch.ids.subtracting(batch.confirmed)
+                if !batch.confirmed.isEmpty && !unscored.isEmpty {
+                    Button("只删除未确认比分的 \(unscored.count) 球") { deleteRallies(unscored) }
+                }
+                Button(batch.confirmed.isEmpty ? "删除 \(batch.ids.count) 个回合" : "连同 \(batch.confirmed.count) 条已确认比分一起删除",
+                       role: .destructive) { deleteRallies(batch.ids) }
+                Button("取消", role: .cancel) { deletion = nil }
+            } message: { batch in
+                Text("涉及 \(batch.confirmed.count) 条已确认比分。原录像不变，可按 ⌘Z 一次撤销。")
+            }
+    }
 
     private var workflowDialogs: some View {
         studyWorkspace
@@ -548,7 +594,7 @@ private struct StudioView: View {
     private func handleWorkspaceKey(_ key: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
         guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingShareExport, !showingProfiles, !showingGameAudit, !showingMatchReview, !showingClipSettings, !showingDetectionSettings, !importer,
               framingRally == nil, model.clipExportDraft == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
-              projectRename == nil, montageRequest == nil, mergeConfirmation == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
+              projectRename == nil, montageRequest == nil, mergeConfirmation == nil, deletion == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
               model.pendingScoreExport == nil, model.operation == nil else { return false }
         let rallyTools = model.showingEditor && model.editorPane == .rallies && coverageReview == nil && !showingSequence
         if let command = TrimShortcut(key, modifiers: modifiers) {
@@ -577,8 +623,12 @@ private struct StudioView: View {
             guard rallyTools, model.canSplitSelection else { return false }
             model.splitSelection()
         case 51, 117:
-            if timelineSelection != nil {
-                timelineSelection = nil
+            if let range = timelineSelection {
+                let ids = model.rallyIDs(inside: range)
+                if ids.isEmpty { timelineSelection = nil }
+                else { requestDeletion(ids) }
+            } else if rallyTools, selectedRallyIDs.count > 1 {
+                requestDeletion(selectedRallyIDs)
             } else {
                 guard !showingSequence, coverageReview == nil, model.showingEditor, model.editorPane != .scope,
                       model.selection != nil else { return false }
@@ -1204,7 +1254,7 @@ private struct StudioView: View {
         } else if model.showingEditor {
             resizableTrack($editTrackHeight, initial: 84, minimum: 66, availableHeight: availableHeight) { height in
                 RallyEditTimeline(model: model, trackHeight: height, selectedRange: $timelineSelection,
-                                  foldedClock: foldedClock, requestMerge: { requestRallyMerge() }) {
+                                  foldedClock: foldedClock, requestDeletion: requestDeletion, requestMerge: { requestRallyMerge() }) {
                     selectedRallyFilter = .highlight(.all)
                 }.id(model.source)
             }
@@ -2011,12 +2061,20 @@ private struct StudioView: View {
     @State private var rallySelectionAnchor: UUID?
 
     private func selectRallyRow(_ rally: Rally, in ids: [UUID]) {
+        timelineSelection = nil
         let modifiers = NSEvent.modifierFlags
         if modifiers.contains(.shift), let anchor = rallySelectionAnchor,
            let first = ids.firstIndex(of: anchor), let last = ids.firstIndex(of: rally.id) {
             selectedRallyIDs.formUnion(ids[min(first, last)...max(first, last)])
         } else if modifiers.contains(.command) {
-            if selectedRallyIDs.remove(rally.id) == nil { selectedRallyIDs.insert(rally.id) }
+            if selectedRallyIDs.remove(rally.id) != nil {
+                if let remaining = model.visibleRallies.first(where: { selectedRallyIDs.contains($0.id) }) {
+                    rallySelectionAnchor = remaining.id
+                    model.select(remaining)
+                } else { rallySelectionAnchor = nil }
+                return
+            }
+            selectedRallyIDs.insert(rally.id)
             rallySelectionAnchor = rally.id
         } else {
             selectedRallyIDs = [rally.id]
@@ -2162,6 +2220,11 @@ private struct StudioView: View {
                     .fixedSize()
                     .disabled(!canInclude || !model.playbackReady)
                     .help("播放在这个列表中多选的片段")
+                    Button(role: .destructive) { requestDeletion(picked) } label: {
+                        Image(systemName: "trash").foregroundStyle(pointRed)
+                    }
+                    .help("删除所选 \(picked.count) 个回合（Delete）")
+                    .accessibilityLabel("删除所选 \(picked.count) 个回合")
                 }
                 if model.clipMode == .allRallies, picked.count <= 1 {
                     Button("得失分建议") { showingPointReasons.toggle() }
@@ -2177,6 +2240,7 @@ private struct StudioView: View {
                                        board: model.scoreboard)
                     Divider()
                     Button("全选当前列表") {
+                        timelineSelection = nil
                         selectedRallyIDs = Set(rowIDs)
                         rallySelectionAnchor = rowIDs.first
                     }
@@ -2492,8 +2556,12 @@ private struct StudioView: View {
             }
             .help(confirmed ? "撤销精彩球确认" : "确认这段为精彩球")
             Button(role: .destructive) {
-                model.select(rally)
-                model.deleteSelection()
+                if selectedRallyIDs.count > 1, selectedRallyIDs.contains(rally.id) {
+                    requestDeletion(selectedRallyIDs)
+                } else {
+                    model.select(rally)
+                    model.deleteSelection()
+                }
             } label: {
                 Image(systemName: "trash")
             }
@@ -2587,11 +2655,15 @@ private struct StudioView: View {
             rallyMarkActions(rally)
             highlightReviewActions(rally)
             Divider()
-            Button("删除误识别片段", role: .destructive) {
-                model.select(rally)
-                model.deleteSelection()
+            if selectedRallyIDs.count > 1, selectedRallyIDs.contains(rally.id) {
+                Button("删除所选 \(selectedRallyIDs.count) 个回合…", role: .destructive) { requestDeletion(selectedRallyIDs) }
+            } else {
+                Button("删除误识别片段", role: .destructive) {
+                    model.select(rally)
+                    model.deleteSelection()
+                }
+                .disabled(model.operation != nil)
             }
-            .disabled(model.operation != nil)
             Button(rally.included ? "从成片移除" : "加入成片") { model.toggle(rally.id) }
                 .disabled(!model.canExportRally(rally))
             Button("仅导出此回合…") { model.requestExport(.combined, ids: [rally.id]) }
@@ -6161,6 +6233,7 @@ private struct RallyEditTimeline: View {
     let trackHeight: CGFloat
     @Binding var selectedRange: AnalysisRange?
     let foldedClock: VideoRangeClock?
+    let requestDeletion: (Set<UUID>) -> Void
     let requestMerge: () -> Void
     let revealAddedRally: () -> Void
     @State private var pinchStart: Double?
@@ -6431,6 +6504,7 @@ private struct RallyEditTimeline: View {
                     }
                     Button("添加为回合") { addSelection(selectedRange) }.buttonStyle(.borderedProminent)
                     Menu("导出") { exportButtons(for: selectedRange) }
+                    removeEnclosedButton(selectedRange)
                     Button { self.selectedRange = nil } label: { Image(systemName: "xmark") }
                         .accessibilityLabel("清除时间段")
                 } else if hasEventTrack, activeEvent != nil || focusedMarker == nil {
@@ -6751,7 +6825,7 @@ private struct RallyEditTimeline: View {
                 .contentShape(Rectangle())
                 .gesture(railDrag(rail, selectsRange: foldedClock == nil))
                 .contextMenu { if foldedClock == nil { timelineMenu() } }
-                .help(foldedClock == nil ? "拖回合这一行的空白处选段，可添加为回合或导出" : "拖动播放线浏览回合")
+                .help(foldedClock == nil ? "拖回合行空白处框选，按 Delete 删除框内完整回合，也可添加或导出" : "拖动播放线浏览回合")
                 .position(x: rail.width / 2, y: rail.rallyY)
                 .accessibilityHidden(true)
             if let selectedRange, rail.sourceOffset(selectedRange.end) > rail.range.start,
@@ -6852,6 +6926,15 @@ private struct RallyEditTimeline: View {
         }
     }
 
+    @ViewBuilder private func removeEnclosedButton(_ range: AnalysisRange) -> some View {
+        let ids = model.rallyIDs(inside: range)
+        if !ids.isEmpty {
+            Button(role: .destructive) { requestDeletion(ids) } label: {
+                Label("删除 \(ids.count) 球", systemImage: "trash").foregroundStyle(pointRed)
+            }.help("只删除完整框选的回合，保留边缘未选全的回合")
+        }
+    }
+
     @ViewBuilder private func timelineMenu(clip: Rally? = nil) -> some View {
         if let selectedRange {
             Button("添加为回合") { addSelection(selectedRange) }
@@ -6859,6 +6942,7 @@ private struct RallyEditTimeline: View {
             Divider()
             exportButtons(for: selectedRange)
             Divider()
+            removeEnclosedButton(selectedRange)
             Button("清除时间段") { self.selectedRange = nil }
         } else if let clip {
             Button("导出 GIF…") {
@@ -6995,14 +7079,15 @@ private struct RallyEditTimeline: View {
     private func clipBand(_ clip: Rally, number: Int?, rail: Rail) -> some View {
         let bounds = clipBounds(clip)
         let startX = rail.x(bounds.start), endX = rail.x(bounds.end)
-        let selected = model.selectedID == clip.id
+        let enclosed = selectedRange.map { $0.start <= clip.start && clip.end <= $0.end } ?? false
+        let selected = selectedRange == nil && model.selectedID == clip.id
         let step = model.reviewStep(for: clip)
         let noServe = model.scoreboard.isNoServeSegment(clip)
         let marks = clip.markDescription
         let width = max(4, endX - startX)
         let height = min(34, rail.laneHeight - 8)
         let face = RoundedRectangle(cornerRadius: 3)
-                .fill(step.tint.opacity(clip.included ? (selected ? 0.88 : 0.36) : 0.12))
+                .fill(enclosed ? gold : step.tint.opacity(clip.included ? (selected ? 0.88 : 0.36) : 0.12))
                 .overlay {
                     RoundedRectangle(cornerRadius: 3)
                         .strokeBorder(selected ? accent : step.tint.opacity(0.62),
