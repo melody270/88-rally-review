@@ -17,6 +17,7 @@ struct MediaSmoke {
             try await checkGIFSpeed()
             return
         }
+        try checkTeamLineups()
         if CommandLine.arguments.dropFirst().elementsEqual(["--timeline-events"]) {
             try checkHighlightMotionScope()
             try checkTimelineEvents()
@@ -361,6 +362,36 @@ struct MediaSmoke {
             try check(part.geometry.uprightBounds.size == sourceRegion.size, "each separate export applies the crop")
         }
         print("PASS: all rallies, scoreboard rendering, and cropped separate/combined exports")
+    }
+
+    static func checkTeamLineups() throws {
+        var board = Scoreboard(format: .raceTo60)
+        board.matchKind = .team
+        board.leftName = "蓝队"
+        board.rightName = "黄队"
+        board.roster = MatchRoster(left: ["甲", "乙", "丙"], right: ["丁", "戊", "己"])
+        let singles = GameLineup(left: [1], right: [2])
+        let doubles = GameLineup(left: [2, 0], right: [1, 2])
+        board.games = [GameMark(start: 0, lineup: singles), GameMark(start: 5, lineup: doubles), GameMark(start: 10)]
+        board.openingScore = MatchScore(left: 12, right: 8)
+        func clip(_ start: Int, _ seconds: Int) -> CMTimeRange {
+            CMTimeRange(start: CMTime(value: Int64(start), timescale: 1),
+                        duration: CMTime(value: Int64(seconds), timescale: 1))
+        }
+        let cues = board.timeline(for: [clip(2, 10)])
+        try check(cues.map(\.time) == [0, 3, 8] && cues.allSatisfy { $0.score == board.openingScore },
+                  "a lineup-only change must update the overlay without resetting the race score")
+        let reordered = board.timeline(for: [clip(6, 2), clip(1, 2), clip(11, 1)])
+        try check(reordered.map(\.lineup) == [doubles, singles, nil] && reordered.map(\.time) == [0, 2, 4],
+                  "each exported clip resolves players from its source position")
+        try check(board.matchup(in: board.games[0]) == "单打 · 乙 对 己" &&
+                  board.matchup(in: board.games[1]) == "双打 · 甲 / 丙 对 戊 / 己" &&
+                  board.matchup(in: board.games[2]) == nil, "show the selected players only in their own segment")
+        let restored = try JSONDecoder().decode(Scoreboard.self, from: JSONEncoder().encode(board))
+        try check(restored.lineup(at: 5) == doubles && restored.lineup(at: 10) == nil &&
+                  restored.lineupName(.left, lineup: nil) == "蓝队", "lineups and unassigned team names survive saving")
+        board.matchKind = .doubles
+        try check(board.timeline(for: [clip(0, 15)]).map(\.lineup) == [nil], "ignore team lineups outside team mode")
     }
 
     static func check(_ condition: Bool, _ message: String) throws {

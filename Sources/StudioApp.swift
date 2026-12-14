@@ -7814,6 +7814,67 @@ private struct GameSetupExtras: View {
     }
 }
 
+private struct ScoreboardLineupControl: View {
+    @ObservedObject var model: StudioModel
+    @State private var selectedID: Double?
+    @State private var editing = false
+
+    var body: some View {
+        let board = model.scoreboard
+        let games = model.selectedGames
+        let playingID = board.gameID(at: model.position)
+        if let game = games.first(where: { $0.id == (selectedID ?? playingID) }) ?? games.first {
+            let matchup = board.matchup(in: game)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Picker("出场", selection: Binding(get: { game.id }, set: { selectedID = $0 })) {
+                        ForEach(Array(games.enumerated()), id: \.element.id) { index, item in
+                            Text("第\(index + 1)\(board.unit)").tag(item.id)
+                        }
+                    }
+                    .fixedSize()
+                    Button {
+                        selectedID = game.id
+                        editing.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if game.lineup?.isDoubles == true {
+                                Text("双打").foregroundStyle(gold)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(board.lineupName(.left, in: game))
+                                    Text(board.lineupName(.right, in: game))
+                                }
+                                .lineLimit(1).minimumScaleFactor(0.85)
+                            } else {
+                                Text(matchup ?? "选人 · 单打 / 双打").lineLimit(2)
+                            }
+                            Spacer(minLength: 0)
+                            Image(systemName: editing ? "chevron.up" : "chevron.down").foregroundStyle(gold)
+                        }
+                        .font(.caption.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        .background(accent, in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    .buttonStyle(.plain)
+                    .help(matchup ?? "选择本场出场队员")
+                }
+                if editing {
+                    GameLineupEditor(board: board, game: game) { lineup in
+                        model.setGameLineup(lineup, for: game)
+                        editing = false
+                    }
+                    .id(game.id)
+                    .frame(maxWidth: .infinity)
+                    .background(canvas, in: RoundedRectangle(cornerRadius: 7))
+                }
+            }
+            .onChange(of: playingID) { _, _ in
+                if !editing { selectedID = nil }
+            }
+        }
+    }
+}
+
 private struct GameLineupEditor: View {
     let board: Scoreboard
     let save: (GameLineup?) -> Void
@@ -7843,10 +7904,11 @@ private struct GameLineupEditor: View {
                 if !value && left.count > 1 { left.removeAll() }
                 if !value && right.count > 1 { right.removeAll() }
             }
+            Text(doubles ? "每队选 2 人" : "每队选 1 人").font(.caption).foregroundStyle(steel)
             choices(.left, selection: $left)
             choices(.right, selection: $right)
             HStack {
-                Button("清除") { save(nil) }
+                Button("恢复队名") { save(nil) }
                 Spacer()
                 Button("保存出场") { if let lineup { save(lineup) } }
                     .buttonStyle(.borderedProminent).disabled(lineup == nil)
@@ -7951,6 +8013,9 @@ private struct ScoreboardPane: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 11) {
                 MatchSetupControls(model: model)
+                if model.scoreboard.kind == .team {
+                    ScoreboardLineupControl(model: model)
+                }
                 let showOverlay = Binding(
                     get: { model.scoreboard.enabled }, set: { model.showScoreboard($0) }
                 )
@@ -8480,7 +8545,9 @@ private final class PlaybackScoreOverlay: NSView {
         sizeFactor = board.sizeFactor
         placement = board.position
         let swapped = board.swapsEnds(at: time, score: score)
-        let next = Artwork(left: swapped ? board.rightName : board.leftName, right: swapped ? board.leftName : board.rightName,
+        let lineup = board.lineup(at: time)
+        let next = Artwork(left: board.lineupName(swapped ? .right : .left, lineup: lineup),
+                           right: board.lineupName(swapped ? .left : .right, lineup: lineup),
                            score: swapped ? MatchScore(left: score.right, right: score.left, leftGames: score.rightGames, rightGames: score.leftGames) : score,
                            format: board.format, placement: board.position, server: server)
         let artworkChanged = artwork != next
@@ -8492,7 +8559,7 @@ private final class PlaybackScoreOverlay: NSView {
             CATransaction.setDisableActions(true)
             if let layer = badge.layer {
                 layer.sublayers?.filter { $0.name == "previousDigits" }.forEach { $0.removeFromSuperlayer() }
-                layer.contents = board.badge(score: score, swapped: swapped, server: server)
+                layer.contents = board.badge(score: score, swapped: swapped, server: server, lineup: lineup)
                 if let previous, previous.score != next.score, previous.left == next.left, previous.right == next.right,
                    previous.format == next.format, previous.placement == next.placement,
                    !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {

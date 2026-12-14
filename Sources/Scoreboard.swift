@@ -103,6 +103,7 @@ struct ScoreCue: Identifiable, Equatable, Sendable {
     let score: MatchScore
     var server: MatchSide?
     var swapped = false
+    var lineup: GameLineup?
     var pointReason: String?
     var id: Double { time }
 }
@@ -521,7 +522,17 @@ struct Scoreboard: Equatable, Codable, Sendable {
     func name(_ side: MatchSide) -> String { side == .left ? leftName : rightName }
 
     func lineupName(_ side: MatchSide, in game: GameMark) -> String {
-        guard kind == .team, let roster, let lineup = game.lineup else { return name(side) }
+        lineupName(side, lineup: game.lineup)
+    }
+
+    func lineup(at time: Double) -> GameLineup? {
+        guard kind == .team else { return nil }
+        return games.last { $0.start <= time }?.lineup
+    }
+
+    func lineupName(_ side: MatchSide, lineup: GameLineup?) -> String {
+        guard kind == .team, let lineup else { return name(side) }
+        let roster = roster ?? MatchRoster(left: [], right: [])
         return roster.label(side, slots: side == .left ? lineup.left : lineup.right)
     }
 
@@ -1019,8 +1030,10 @@ struct Scoreboard: Equatable, Codable, Sendable {
             for time in times {
                 let score = changes.last { $0.time <= time }?.score ?? initialScore
                 let server = service.last { $0.start <= time && time < $0.end }?.player
-                let cue = ScoreCue(time: outputStart + (time - start), score: score, server: server, swapped: swapsEnds(at: time, score: score))
-                if result.last?.score != score || result.last?.server != server || result.last?.swapped != cue.swapped {
+                let cue = ScoreCue(time: outputStart + (time - start), score: score, server: server,
+                                   swapped: swapsEnds(at: time, score: score), lineup: lineup(at: time))
+                if result.last?.score != score || result.last?.server != server || result.last?.swapped != cue.swapped ||
+                    result.last?.lineup != cue.lineup {
                     result.append(cue)
                 }
             }
@@ -1031,9 +1044,10 @@ struct Scoreboard: Equatable, Codable, Sendable {
 }
 
 extension Scoreboard {
-    func badge(score: MatchScore, swapped: Bool, server: MatchSide? = nil, pixelScale: CGFloat = 2) -> CGImage? {
-        let left = swapped ? rightName : leftName
-        let right = swapped ? leftName : rightName
+    func badge(score: MatchScore, swapped: Bool, server: MatchSide? = nil, lineup: GameLineup? = nil,
+               pixelScale: CGFloat = 2) -> CGImage? {
+        let left = lineupName(swapped ? .right : .left, lineup: lineup)
+        let right = lineupName(swapped ? .left : .right, lineup: lineup)
         let displayed = swapped ? MatchScore(left: score.right, right: score.left, leftGames: score.rightGames, rightGames: score.leftGames) : score
         return ScoreboardRendering.image(left: left, right: right, score: displayed, format: format,
                                          pixelScale: pixelScale, strip: position == .topCenter, server: swapped ? server?.opposite : server)
@@ -1148,7 +1162,7 @@ enum ScoreboardRendering {
         for (index, cue) in cues.enumerated() {
             let score = CALayer()
             score.frame = badge.bounds
-            score.contents = board.badge(score: cue.score, swapped: cue.swapped, server: cue.server, pixelScale: pixelScale)
+            score.contents = board.badge(score: cue.score, swapped: cue.swapped, server: cue.server, lineup: cue.lineup, pixelScale: pixelScale)
             score.contentsScale = pixelScale
             if cues.count > 1 {
                 score.opacity = 0
@@ -1160,7 +1174,8 @@ enum ScoreboardRendering {
                 animation.toValue = 1
                 animation.isRemovedOnCompletion = false
                 score.add(animation, forKey: "score")
-                if index > 0, cues[index - 1].swapped == cue.swapped, cues[index - 1].score != cue.score {
+                if index > 0, cues[index - 1].swapped == cue.swapped, cues[index - 1].lineup == cue.lineup,
+                   cues[index - 1].score != cue.score {
                     fadeDigits(on: score, board: board, previous: cues[index - 1].score, swapped: cue.swapped,
                                start: animation.beginTime, duration: min(0.16, animation.duration), scale: pixelScale)
                 }
@@ -1257,7 +1272,7 @@ enum ScoreboardRendering {
             let pointsFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 31, &italic)
             for (side, name, center) in [(MatchSide.left, left, CGFloat(87.5)), (.right, right, CGFloat(432.5))] {
                 let textFrame = CGRect(x: center - 63, y: 0, width: 126, height: 56)
-                let width = draw(name, font: nameFont, in: textFrame, centered: true, context: context)
+                let width = drawPlayerName(name, font: nameFont, in: textFrame, centered: true, context: context)
                 if side == server {
                     let direction: CGFloat = side == .left ? -1 : 1
                     paddle(in: context, x: center + direction * (width / 2 + 12), y: 28)
@@ -1323,8 +1338,8 @@ enum ScoreboardRendering {
                 draw(String(games), font: gamesFont, in: gamesTile, centered: true, context: context)
             }
             if (index == 0 ? MatchSide.left : .right) == server { paddle(in: context, x: 22, y: y + 19) }
-            draw(name, font: nameFont, in: CGRect(x: 35, y: y, width: gamesX - 45, height: rowHeight),
-                 centered: false, context: context)
+            drawPlayerName(name, font: nameFont, in: CGRect(x: 35, y: y, width: gamesX - 45, height: rowHeight),
+                           centered: false, context: context)
             draw(String(points), font: digitsFont, in: tile, centered: true, context: context)
         }
         if format.showsGames {
@@ -1357,6 +1372,26 @@ enum ScoreboardRendering {
         ctx.fillEllipse(in: CGRect(x: -6, y: -2, width: 12, height: 15))
         ctx.fill(CGRect(x: -2, y: -9, width: 4, height: 9))
         ctx.restoreGState()
+    }
+
+    @discardableResult
+    private static func drawPlayerName(_ name: String, font: CTFont, in frame: CGRect,
+                                       centered: Bool, context: CGContext) -> CGFloat {
+        let text = NSAttributedString(string: name, attributes: [.init(kCTFontAttributeName as String): font])
+        let width = CGFloat(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(text), nil, nil, nil))
+        let size = CTFontGetSize(font)
+        let fitted = size * min(1, (frame.width - 1) / max(1, width))
+        let pair = name.components(separatedBy: " / ")
+        if fitted < 15, pair.count == 2 {
+            let half = frame.height / 2
+            let small = CTFontCreateCopyWithAttributes(font, min(18, half - 3), nil, nil)
+            let top = CGRect(x: frame.minX, y: frame.midY, width: frame.width, height: half)
+            let first = draw(pair[0], font: small, in: top, centered: centered, context: context)
+            let second = draw(pair[1], font: small, in: top.offsetBy(dx: 0, dy: -half), centered: centered, context: context)
+            return max(first, second)
+        }
+        let scaled = fitted < size ? CTFontCreateCopyWithAttributes(font, max(15, fitted), nil, nil) : font
+        return draw(name, font: scaled, in: frame, centered: centered, context: context)
     }
 
     @discardableResult
