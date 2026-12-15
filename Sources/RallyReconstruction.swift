@@ -43,6 +43,8 @@ struct RallyExplanation: Codable, Equatable, Sendable {
     var serviceStartRepair: ServiceStartRepair?
     var trajectoryGaps: [AnalysisRange]?
     var reactionEndLimit: Double?
+    var recoveredReturn: Bool?
+    var joinedAt: Double?
 }
 
 extension Rally {

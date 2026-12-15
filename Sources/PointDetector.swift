@@ -2604,6 +2604,28 @@ enum PointDetector {
         return result.sorted { $0.start < $1.start }
     }
 
+    // Two samplings of the same pass are still one pass. In the short
+    // reset between two reviewed points require independent play evidence.
+    static func isUncorroboratedPass(_ cue: TimelineEvent, between previous: Rally?, and next: Rally?,
+                                     events: [TimelineEvent], flights: [EndingFlight],
+                                     retained: Set<TimelineEvent.Key>) -> Bool {
+        guard let previous, let next, previous.isBoundaryConfirmed, next.isBoundaryConfirmed,
+              previous.end < cue.time, cue.time < next.start, next.start - previous.end <= 6,
+              let direction = cue.side else { return false }
+        let range = previous.end..<next.start
+        if retained.contains(where: { range.contains($0.time) }) { return false }
+        // Ignore trailing noise from the preceding rally and unrelated
+        // crossings near the next setup. Keep any explicit serve or ending.
+        if events.contains(where: { event in
+            guard range.contains(event.time), event.status == .observed else { return false }
+            if [.serve, .net, .long, .doubleBounce, .serviceLet].contains(event.kind) { return true }
+            guard abs(event.time - cue.time) <= 1.25 else { return false }
+            return [.impact, .softImpact].contains(event.kind) ||
+                (event.kind == .crossing && event.side == direction.opposite)
+        }) { return false }
+        return !flights.contains { range.contains($0.start) && $0.from == direction.opposite }
+    }
+
     static func recheckRallyCuts(
         _ url: URL, cuts: [Rally], scopes: [AnalysisRange], protected: [Rally], evidence: [TimelineEvent],
         baselineFlights: [EndingFlight], retainedEvents: Set<TimelineEvent.Key> = [], reviewedGaps: [AnalysisRange] = [],
@@ -2732,8 +2754,13 @@ enum PointDetector {
             guard let scope = scopes.first(where: { $0.start <= cue.time && cue.time < $0.end }) else { continue }
             let occupied = checked + protected
             guard !occupied.contains(where: { $0.start - 0.18 <= cue.time && cue.time <= $0.end + 0.28 }) else { continue }
-            let lower = max(scope.start, occupied.filter { $0.end < cue.time }.map(\.end).max() ?? scope.start, cue.time - 2.1)
+            guard !reviewedGaps.contains(where: { $0.start <= cue.time && cue.time < $0.end }) else { continue }
+            let previous = occupied.filter { $0.end < cue.time }.max { $0.end < $1.end }
+            let lower = max(scope.start, previous?.end ?? scope.start, cue.time - 2.1)
             let next = occupied.filter { $0.start > cue.time }.min(by: { $0.start < $1.start })
+            if let previous, let next, scope.start <= previous.start, next.end <= scope.end,
+               isUncorroboratedPass(cue, between: previous, and: next, events: visual,
+                                    flights: baselineFlights, retained: retainedEvents) { continue }
             let nextIndex = next.flatMap { neighbor in checked.firstIndex(where: { $0.id == neighbor.id }) }
             var boundary = next?.start ?? scope.end
             if let next, nextIndex != nil, let proof = next.reconstruction, proof.hasExchange == true {
@@ -3087,7 +3114,8 @@ enum PointDetector {
         let range = AnalysisRange(start: candidate.range.start, end: min(candidate.range.end, point + 0.35))
         let review = RallyExplanation(existence: decision.title, start: "从出球前的准备开始",
             end: "保留回击后的收拍动作", outcome: "待判分", transitions: [reason], first: t, last: point,
-            requiresReview: false, decisions: [decision], qualification: decision, proposedRange: range, hasExchange: true)
+            requiresReview: false, decisions: [decision], qualification: decision, proposedRange: range, hasExchange: true,
+            recoveredReturn: true)
         return Rally(start: range.start, end: range.end, score: 0, impulseCount: 0, isHighlightCandidate: false,
                      motionEnd: point, reconstruction: review)
     }

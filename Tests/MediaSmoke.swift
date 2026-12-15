@@ -25,6 +25,7 @@ struct MediaSmoke {
         try checkServiceCorrections()
         try checkLegacyServiceOrder()
         try checkCutReview()
+        try checkJoinedCuts()
         try checkReviewedCopy()
         try checkAutoReview()
         try checkFinalExchange()
@@ -532,6 +533,55 @@ struct MediaSmoke {
         try check(servers()[3] == .right && servers()[5] == .left, "honor existing race setting")
         board.games[0].serviceRule = .manual
         try check(servers()[0] == .right && servers()[1] == nil && servers()[4] == .left, "manual mode retains corrections")
+    }
+
+    static func checkJoinedCuts() throws {
+        let scope = AnalysisRange(start: 0, end: 20)
+        let pass = TimelineEvent(time: 5.4, kind: .crossing, side: .right)
+        let motion = TimelineEvent(time: 3.3, kind: .strike, side: .left)
+        let paths = [EndingFlight(start: 1, end: 1.4, from: .left),
+                     EndingFlight(start: 5.2, end: 5.65, from: .right),
+                     EndingFlight(start: 6, end: 6.4, from: .left)]
+        let left = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [], first: 3.2, last: 4.6)
+        let right = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [],
+            first: pass.time, last: 6.5, qualification: .init(time: pass.time, title: "", detail: "", sources: [pass.id]), hasExchange: true)
+        var a = Rally(start: 3.2, end: 5, score: 0, impulseCount: 1, lastImpact: 4.4, detectedImpacts: [4.4], reconstruction: left)
+        var b = Rally(start: 5, end: 7, score: 0, impulseCount: 0, motionEnd: 6.5, reconstruction: right)
+        func run(_ events: [TimelineEvent] = [], blocked: [AnalysisRange] = [], ranges: [AnalysisRange]? = nil) -> [Rally] {
+            GameAudit.consolidate([a,b], scopes: ranges ?? [scope], events: [pass,motion] + events, flights: paths, blocked: blocked)
+        }
+        let joined = run()
+        try check(joined.count == 1 && joined.first?.start == a.start && joined.first?.end == b.end &&
+                  joined.first?.pointTime == b.pointTime && joined.first?.reconstruction?.joinedAt == 5 &&
+                  joined.first?.reconstruction?.requiresReview == true, "isolated prefix rejoins a return with a reviewable seam")
+        try check(run([TimelineEvent(time: 5.1, kind: .serve)]).count == 2 &&
+                  run(blocked: [.init(start: 4.5, end: 4.6)]).count == 2 &&
+                  run(ranges: [.init(start: 0, end: 5), .init(start: 5, end: 20)]).count == 2,
+                  "new serve, manual retain, or game boundary blocks joining")
+        a.boundariesConfirmed = true
+        try check(run().first == a && run().count == 2, "confirmed cut never joins")
+        let walk = Rally(start: 3, end: 4, score: 0, impulseCount: 0, softAudioRecovery: true, motionEnd: 3.8, reconstruction: left)
+        func walked(_ extra: [TimelineEvent]) -> [Rally] {
+            GameAudit.consolidate([walk], scopes: [scope], events: [motion] + extra, flights: paths, blocked: [])
+        }
+        try check(walked([]).isEmpty && walked([TimelineEvent(time: 3.6, kind: .net)]) == [walk],
+                  "motion alone drops out, a net event remains eligible")
+        b.start = 9
+        b.end = 12
+        b.boundariesConfirmed = true
+        func passOnly(_ extra: [TimelineEvent], retained: Set<TimelineEvent.Key> = []) -> Bool {
+            PointDetector.isUncorroboratedPass(pass, between: a, and: b, events: [pass] + extra,
+                                               flights: [paths[1]], retained: retained)
+        }
+        try check(passOnly([]) && !passOnly([], retained: [pass.id]) &&
+                  !passOnly([TimelineEvent(time: 6.2, kind: .crossing, side: .left)]) &&
+                  !passOnly([TimelineEvent(time: 5.1, kind: .softImpact)]),
+                  "a single pass between confirmed points needs independent evidence")
+        try check(passOnly([TimelineEvent(time: 8.1, kind: .crossing, side: .left),
+                            TimelineEvent(time: 7.4, kind: .softImpact)]),
+                  "distant crossing and unrelated noise do not support a pass")
+        b.boundariesConfirmed = nil
+        try check(!passOnly([]), "keep searching unreviewed gaps")
     }
 
     static func checkCutReview() throws {

@@ -212,6 +212,7 @@ private struct StudioView: View {
     @State private var showingMatchReview = false
     @State private var quickQueue: [UUID] = []
     @State private var checkingCuts: Double?
+    @State private var doubtfulCutsOnly = false
     @State private var skippedCuts: Set<UUID> = []
     @State private var coverageReview: CoverageReviewSession?
     @State private var showMatchReviewAfterCoverage = false
@@ -2891,6 +2892,7 @@ private struct StudioView: View {
         quickQueue = []
         skippedCuts = []
         checkingCuts = game.id
+        doubtfulCutsOnly = false
         selectedRallyFilter = .highlight(.all)
         selectedRallyIDs = []
         timelineSelection = nil
@@ -2916,13 +2918,25 @@ private struct StudioView: View {
         case .opening:
             if model.startGameAtCut(clip) { model.preview(clip) }
             return
+        case .toggleScope:
+            doubtfulCutsOnly.toggle()
+            skippedCuts = []
+            let queue = model.cutQueue(in: game, doubtsOnly: doubtfulCutsOnly)
+            if !queue.contains(clip), let next = queue.first { model.preview(next) }
+            return
+        case .separate:
+            model.pausePlayback()
+            model.separateJoinedCut(clip)
+            doubtfulCutsOnly = false
+            if let first = model.pendingCuts(in: game).first(where: { $0.start == clip.start }) { model.preview(first) }
+            return
         case .skip: skippedCuts.insert(clip.id)
         case .edit:
             checkingCuts = nil
             model.pausePlayback()
             return
         }
-        let pending = model.pendingCuts(in: game).filter { !skippedCuts.contains($0.id) }
+        let pending = model.cutQueue(in: game, doubtsOnly: doubtfulCutsOnly).filter { !skippedCuts.contains($0.id) }
         if let next = pending.first(where: { $0.start > clip.start }) ?? pending.first {
             model.preview(next)
         } else {
@@ -2963,7 +2977,7 @@ private struct StudioView: View {
         if checkingCuts == model.reviewGame.id, model.clipMode == .allRallies,
            model.pendingCuts(in: model.reviewGame).contains(rally) {
             ScrollView {
-                CutReviewPanel(model: model, clip: rally) { decideCut($0, rally) }.id(rally.id)
+                CutReviewPanel(model: model, clip: rally, doubtsOnly: doubtfulCutsOnly, skipped: skippedCuts) { decideCut($0, rally) }.id(rally.id)
             }
         } else if quickQueue.first == rally.id, model.clipMode == .allRallies,
            model.quickPoints(in: model.reviewGame).contains(rally) {
@@ -5285,27 +5299,31 @@ private struct RallyNonPointOptions: View {
     }
 }
 
-private enum CutChoice { case keep, discard, combine, opening, skip, edit }
+private enum CutChoice { case keep, discard, combine, opening, skip, edit, toggleScope, separate }
 
 private struct CutReviewPanel: View {
     @ObservedObject var model: StudioModel
     let clip: Rally
+    var doubtsOnly = false
+    var skipped: Set<UUID> = []
     let choose: (CutChoice) -> Void
 
     var body: some View {
         let game = model.reviewGame
         let prior = model.openingCandidates(before: clip).count
         let next = model.joinedNeighbor(for: clip)
-        let pending = model.pendingCuts(in: game).count
+        let pending = model.cutQueue(in: game, doubtsOnly: doubtsOnly).count { !skipped.contains($0.id) }
         let start = model.navigationOffset(at: clip.start)
         let end = model.navigationOffset(at: clip.end)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("核回合").font(.headline)
+                Button(doubtsOnly ? "查看全部" : "只看疑点") { choose(.toggleScope) }
+                    .disabled(!doubtsOnly && model.cutQueue(in: game, doubtsOnly: true).isEmpty)
+                    .help("跳过球路清楚的片段，不自动确认或改分")
                 Text("\(formatTime(start, precise: true)) – \(formatTime(end, precise: true))")
                     .monospacedDigit().foregroundStyle(steel)
                 Spacer()
-                Text("待核 \(pending)").foregroundStyle(steel)
+                Text((doubtsOnly ? "疑点 " : "待核 ") + String(pending)).foregroundStyle(steel)
             }
             Label(model.cutEvidence(for: clip), systemImage: "waveform.path.ecg")
                 .font(.caption).foregroundStyle(steel)
@@ -5327,7 +5345,15 @@ private struct CutReviewPanel: View {
                     .buttonStyle(CoverageDecisionStyle(fill: stepFill, ink: stepInk))
                     .disabled(!GameAudit.canDiscardCandidate(clip, board: model.scoreboard))
             }
-            if let next {
+            if let seam = clip.reconstruction?.joinedAt, clip.start < seam, seam < clip.end {
+                HStack {
+                    Button("看交界") {
+                        model.playPreview(from: max(clip.start, seam - 1.5), to: min(clip.end, seam + 1.5), rate: 0.5)
+                    }
+                    Button("拆回两球") { choose(.separate) }
+                        .disabled(!GameAudit.canDiscardCandidate(clip, board: model.scoreboard))
+                }
+            } else if let next {
                 HStack {
                     Button("连看两段") { model.playPreview(from: clip.start, to: next.end) }
                     Button("合为一球") { choose(.combine) }
