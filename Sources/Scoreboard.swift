@@ -399,7 +399,7 @@ enum MatchKind: String, CaseIterable, Codable, Sendable {
 enum RaceService: Int, CaseIterable, Codable, Sendable {
     case manual = 0, eachPoint = 1, everyTwo = 2, everyFive = 5
 
-    var label: String { self == .manual ? "按画面或手动" : "每 \(rawValue) 分换发" }
+    var label: String { self == .manual ? "按画面或手动" : "每人发 \(rawValue) 球" }
 }
 
 struct MatchRoster: Equatable, Codable, Sendable {
@@ -698,6 +698,27 @@ struct Scoreboard: Equatable, Codable, Sendable {
         return nil
     }
 
+    // A correction starts a run on this side. Count only scoring points
+    // from there. The original opener still governs earlier rallies and games.
+    private struct ServiceAnchor {
+        let player: MatchSide
+        let total: Int
+        let offset: Int
+
+        func server(at points: Int, rule: RaceService, deuce: Bool) -> MatchSide {
+            let elapsed = max(0, points - total)
+            let changes: Int
+            if deuce {
+                // At 10-all even an incomplete pair ends. Thereafter alternate.
+                let beforeDeuce = max(0, 20 - total)
+                changes = (beforeDeuce == 0 ? 0 : (beforeDeuce + offset + 1) / 2) + max(0, elapsed - beforeDeuce)
+            } else {
+                changes = (elapsed + offset) / max(1, rule.rawValue)
+            }
+            return changes.isMultiple(of: 2) ? player : player.opposite
+        }
+    }
+
     // Work on a single game's rallies. Pending points advance only the projected
     // service order, never the score, awards or their timestamps.
     func serviceTurns(in rallies: [Rally]) -> [UUID: ServiceTurn] {
@@ -715,11 +736,12 @@ struct Scoreboard: Equatable, Codable, Sendable {
         var pending = 0
         var parity: [UUID: Bool] = [:]
         var anchors = Set<MatchSide>()
+        var correction: ServiceAnchor?
         for rally in rallies {
             if rally.excludedAsDuplicate || isNoServeSegment(rally) { continue }
             while let entry = manual.first, entry.time <= rally.start {
                 for change in entry.changes {
-                    if case .resetPoints = change { pending = 0 }
+                    if case .resetPoints = change { pending = 0; correction = nil }
                     change.apply(to: &score, format: format, markedGames: games.count > 1)
                 }
                 manual.removeFirst()
@@ -733,7 +755,16 @@ struct Scoreboard: Equatable, Codable, Sendable {
             let observed = rally.observedServeSide ?? rally.reviewSuggestion?.observedServer
             let explicit = rally.serverOverride ?? rally.serveReceiveNote?.server
             let direct = explicit ?? observed.map { swapped ? $0.opposite : $0 }
-            if let opener = markedOpener, canInfer || rally.id == first.id {
+            if canInfer, let explicit, let offset = rally.serviceRunOffset {
+                correction = ServiceAnchor(player: explicit, total: total,
+                                           offset: min(max(0, offset), rule.rawValue - 1))
+            }
+            if let correction {
+                let expected = correction.server(at: total, rule: rule, deuce: deuce)
+                turns[rally.id] = ServiceTurn(player: explicit ?? expected,
+                                              source: explicit != nil ? "手动确认" : "按上次更正自动换发",
+                                              conflictsWithOpeningOrder: direct.map { $0 != expected } ?? false)
+            } else if let opener = markedOpener, canInfer || rally.id == first.id {
                 let expected = reversed ? opener.opposite : opener
                 let source = !canInfer ? "本段首发" : pending > 0 ? "按本局轮次预排" : "按首发和比分推算"
                 turns[rally.id] = ServiceTurn(player: explicit ?? expected,
@@ -743,7 +774,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
                 turns[rally.id] = ServiceTurn(player: direct, source: explicit != nil ? "手动确认" : (rally.serveFramesReviewed == true ? "画面核对" : "画面识别"))
                 if pending == 0 && canInfer { anchors.insert(reversed ? direct.opposite : direct) }
             }
-            if pending == 0 && canInfer { parity[rally.id] = reversed }
+            if correction == nil && pending == 0 && canInfer { parity[rally.id] = reversed }
             if isNonPoint(rally) { continue }
             if let award = award(for: rally), !award.automatic {
                 if award.winner == .left { score.left += 1 } else { score.right += 1 }
@@ -887,7 +918,10 @@ struct Scoreboard: Equatable, Codable, Sendable {
             }
             return
         }
-        if server == nil { clip.serverOverride = other.serverOverride }
+        if server == nil, let otherServer = other.serverOverride {
+            clip.serverOverride = otherServer
+            clip.serviceRunOffset = other.serviceRunOffset
+        }
         guard award(for: clip) == nil, other.isBoundaryConfirmed,
               let point = board.award(for: other), !point.automatic, point.fromSourceScore != true,
               point.time.isFinite, awardTime(for: clip, near: point.time) == point.time else { return }

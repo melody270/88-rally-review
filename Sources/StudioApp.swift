@@ -3099,29 +3099,7 @@ private struct StudioView: View {
                 let turn = model.scoreboard.serviceTurns(in: model.rallies(in: game))[rally.id]
                 HStack(spacing: 5) {
                     servicePaddle
-                    Menu {
-                        if model.scoreboard.opener(for: game) == nil && model.scoreboard.serviceRule(for: game) != .manual {
-                            Section("选一次，自动换发") {
-                                ForEach([MatchSide.left, .right], id: \.self) { side in
-                                    Button(model.scoreboard.lineupName(side, in: game) + "先发") {
-                                        model.setOpeningServer(side, for: game)
-                                    }
-                                }
-                            }
-                        }
-                        ForEach([MatchSide.left, .right], id: \.self) { side in
-                            Button("仅本球改为" + model.scoreboard.lineupName(side, in: game) + "发球") {
-                                model.setServer(side, for: rally)
-                            }
-                        }
-                        if rally.serverOverride != nil { Button("取消本球更正") { model.setServer(nil, for: rally) } }
-                        Divider()
-                        Button("从画面识别本局发球方") { model.identifyServers() }
-                            .disabled(model.scoringTable == nil || model.operation != nil)
-                    } label: {
-                        Text(turn.map { model.scoreboard.lineupName($0.player, in: game) + "发球" } ??
-                             (model.scoreboard.serviceRule(for: game) == .manual ? "本球发球方" : "选本局首发")).lineLimit(1)
-                    }.menuStyle(.borderlessButton).help(turn?.source ?? "可在本局上方确认首发，或更正这一球的发球方")
+                    RallyServerMenu(model: model, game: game, clip: rally, turn: turn)
                     if rally.isBoundaryConfirmed && !rally.excludedAsDuplicate {
                         Spacer(minLength: 2)
                         Button(rally.serveReceiveNote == nil ? "发接发记录" : "发接发已记") {
@@ -5223,6 +5201,56 @@ private struct RallyNonPointOptions: View {
     }
 }
 
+private struct RallyServerMenu: View {
+    @ObservedObject var model: StudioModel
+    let game: GameMark
+    let clip: Rally
+    let turn: Scoreboard.ServiceTurn?
+
+    var body: some View {
+        let board = model.scoreboard
+        let rule = board.serviceRule(for: game)
+        let sides: [MatchSide] = [.left, .right]
+        return Menu {
+            if board.opener(for: game) == nil && rule != .manual {
+                Section("本" + board.unit + "首发") {
+                    ForEach(sides, id: \.self) { side in
+                        Button(board.lineupName(side, in: game) + "先发") { model.setOpeningServer(side, for: game) }
+                    }
+                }
+            }
+            Section(rule == .manual ? "只改本球" : "从本球起 · " + rule.label) {
+                ForEach(sides, id: \.self) { side in
+                    Button(board.lineupName(side, in: game) + "发球") {
+                        model.setServer(side, for: clip)
+                    }
+                }
+                if rule.rawValue > 1 {
+                    Menu("本球是本轮最后一发") {
+                        ForEach(sides, id: \.self) { side in
+                            Button(board.lineupName(side, in: game) + "发球，下一球换人") {
+                                model.setServer(side, for: clip, offset: rule.rawValue - 1)
+                            }
+                        }
+                    }
+                }
+            }
+            if clip.serverOverride != nil || clip.serviceRunOffset != nil {
+                Button("取消这次更正") { model.setServer(nil, for: clip) }
+            }
+            Divider()
+            Menu("换发规则") { ServiceRuleOptions(model: model, game: game) }
+            Button("从画面识别本局发球方") { model.identifyServers() }
+                .disabled(model.scoringTable == nil || model.operation != nil)
+        } label: {
+            Text(turn.map { board.lineupName($0.player, in: game) + "发球" } ??
+                 (rule == .manual ? "本球发球方" : "选本局首发")).lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .help(rule == .manual ? "仅更改本球发球方" : (turn?.source ?? "可选首发") + " · 更正后本" + board.unit + "从这球起自动换发")
+    }
+}
+
 private struct QuickPointPanel: View {
     @ObservedObject var model: StudioModel
     let clip: Rally
@@ -5257,14 +5285,17 @@ private struct QuickPointPanel: View {
                     Button("非回合 · 排除") { model.excludeDuplicate(clip); skip() }
                 }.fixedSize()
             }
-            if model.hasConflictingWinnerSuggestion(for: clip) || turn?.conflictsWithOpeningOrder == true {
-                Label("画面与比分或发球顺序冲突，请看整球", systemImage: "exclamationmark.triangle").foregroundStyle(amberInk)
-            } else if model.needsRallyConfirmation(clip) || clip.reviewSuggestion?.restart != nil {
-                Label("剪点存疑，建议看整球再判分", systemImage: "scissors").foregroundStyle(amberInk)
-            } else {
-                Text(turn.map { board.lineupName($0.player, in: game) + "发球" } ?? "首发未设定")
-                    .foregroundStyle(steel)
-            }
+            HStack(spacing: 6) {
+                RallyServerMenu(model: model, game: game, clip: clip, turn: turn)
+                    .fixedSize().foregroundStyle(accent)
+                if model.hasConflictingWinnerSuggestion(for: clip) || turn?.conflictsWithOpeningOrder == true {
+                    Label("判分或发球冲突，请看整球", systemImage: "exclamationmark.triangle").foregroundStyle(amberInk)
+                } else if model.needsRallyConfirmation(clip) || clip.reviewSuggestion?.restart != nil {
+                    Label("剪点存疑，建议看整球", systemImage: "scissors").foregroundStyle(amberInk)
+                } else {
+                    Text(board.serviceRule(for: game).label).foregroundStyle(steel)
+                }
+            }.font(.caption)
             HStack(spacing: 8) {
                 ForEach([MatchSide.left, .right], id: \.self) { side in
                     Button { score(side, nil) } label: {
@@ -8441,13 +8472,26 @@ private struct ScoreboardGameControls: View {
                     }
                     .labelsHidden().fixedSize()
                     let rule = board.serviceRule(for: game)
-                    Menu(rule.label) { ServiceRuleOptions(model: model, game: game) }
-                        .fixedSize().accessibilityLabel("本" + board.unit + "换发规则")
-                    if board.format.pointTarget == nil && rule == .everyTwo {
-                        Text("10 平后每分换发").font(.caption2).foregroundStyle(steel)
+                    ForEach([RaceService.everyTwo, .eachPoint], id: \.self) { choice in
+                        Button(choice.label) { model.setServiceRule(choice, for: game) }
+                            .buttonStyle(RallyReviewButtonStyle(emphasized: rule == choice))
+                            .accessibilityAddTraits(rule == choice ? .isSelected : [])
                     }
+                    Menu {
+                        ServiceRuleOptions(model: model, game: game)
+                    } label: {
+                        if rule == .manual || rule == .everyFive {
+                            Text(rule == .manual ? "手动" : "5 球")
+                        } else {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                    }
+                    .fixedSize().accessibilityLabel("本" + board.unit + "换发规则")
                 }
                 .controlSize(.small)
+                if board.format.pointTarget == nil && board.serviceRule(for: game) == .everyTwo {
+                    Text("10 平后每分换发").font(.caption2).foregroundStyle(steel)
+                }
                 if board.kind == .team {
                     Button {
                         selectedID = game.id

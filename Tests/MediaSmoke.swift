@@ -22,6 +22,7 @@ struct MediaSmoke {
         try checkScoreLeadTime()
         try checkEdgeBallReasons()
         try checkServiceRotation()
+        try checkServiceCorrections()
         try checkReviewedCopy()
         try checkAutoReview()
         try checkFinalExchange()
@@ -526,6 +527,52 @@ struct MediaSmoke {
         try check(servers()[3] == .right && servers()[5] == .left, "honor existing race setting")
         board.games[0].serviceRule = .manual
         try check(servers()[0] == .right && servers()[1] == nil && servers()[4] == .left, "manual mode retains corrections")
+    }
+
+    static func checkServiceCorrections() throws {
+        var board = Scoreboard(format: .bestOfThree)
+        board.games = [GameMark(start: 0, openingServer: .left), GameMark(start: 20)]
+        var clips = (0..<8).map { Rally(start: Double($0 * 2), end: Double($0 * 2 + 1), score: 0, impulseCount: 0) }
+        board.setWinner(.right, for: clips[0], automatic: false)
+        board.moveAward(for: clips[0], to: 0.35)
+        let awards = board.awards
+        func order() -> [MatchSide?] { board.serviceSpans(for: clips).map(\.player) }
+        clips[1].serverOverride = .right
+        clips[1].serviceRunOffset = 0
+        try check(order() == [.left, .right, .right, .left, .left, .right, .right, .left],
+                  "restart two-serve rotation at a manual correction on an even-numbered point")
+        clips[1].serviceRunOffset = 1
+        try check(order() == [.left, .right, .left, .left, .right, .right, .left, .left],
+                  "a correction marked as the second serve gives the next point to the opponent")
+        clips[1].serviceRunOffset = 0
+        clips[4].serveReceiveNote = ServeReceiveNote(server: .right)
+        clips[4].serviceRunOffset = 0
+        clips[5].observedServeSide = .left
+        let turns = board.serviceTurns(in: clips)
+        try check(turns[clips[4].id]?.conflictsWithOpeningOrder == false &&
+                  turns[clips[5].id]?.conflictsWithOpeningOrder == true &&
+                  order() == [.left, .right, .right, .left, .right, .right, .left, .left],
+                  "later manual anchors take precedence, uncertain observations never restart rotation")
+        clips[5].observedServeSide = nil
+        board.games[0].serviceRule = .eachPoint
+        try check(order() == [.left, .right, .left, .right, .right, .left, .right, .left],
+                  "changing to one serve recalculates all intervals")
+        board.markServiceLet(clips[4])
+        clips[6].excludedAsDuplicate = true
+        try check(order() == [.left, .right, .left, .right, .right, .right, nil, .left],
+                  "a let keeps the server and a duplicate consumes no serve")
+        let decoded = try JSONDecoder().decode([Rally].self, from: JSONEncoder().encode(clips))
+        let later = Rally(start: 21, end: 22, score: 0, impulseCount: 0)
+        try check(board.serviceSpans(for: decoded + [later]).map(\.player) == order() + [.right] && board.awards == awards,
+                  "saved corrections and exports respect game boundaries without retiming points")
+        board.games[0].openingServer = nil
+        try check(order()[0] == nil && order()[2] == .left, "a midgame anchor only projects forward without an opener")
+        board.games[0].serviceRule = .manual
+        try check(order()[1] == .right && order()[2] == nil, "manual mode has no automatic continuation")
+        board.games[0].serviceRule = .everyTwo
+        board.openingScore = MatchScore(left: 9, right: 9)
+        try check(Array(order().prefix(4)) == [nil, .right, .left, .right],
+                  "regular scoring switches to single serves at deuce after a correction")
     }
 
     static func checkEdgeBallReasons() throws {

@@ -2811,6 +2811,8 @@ final class StudioModel: ObservableObject {
                 candidate.id = old.id
                 candidate.lossStage = old.lossStage
                 candidate.serverOverride = old.serverOverride
+                candidate.serviceRunOffset = old.serviceRunOffset
+                candidate.serveReceiveNote = old.serveReceiveNote
                 if old.serveFramesReviewed == true || candidate.observedServeSide == nil {
                     candidate.observedServeSide = old.observedServeSide
                     candidate.serveFramesReviewed = old.serveFramesReviewed
@@ -3410,11 +3412,14 @@ final class StudioModel: ObservableObject {
         original.reviewSuggestion = nil
         if pointIsInFirst { original.end = cut } else {
             original.start = cut; original.observedServeSide = nil; original.serveFramesReviewed = nil; original.serverOverride = nil
+            original.serviceRunOffset = nil
             original.serveReceiveNote = nil
         }
         let added = Rally(start: pointIsInFirst ? cut : rally.start,
                           end: pointIsInFirst ? rally.end : cut,
                           score: 0, impulseCount: 0, framing: rally.framing, included: rally.included, timingEdited: true,
+                          serverOverride: pointIsInFirst ? nil : rally.serverOverride,
+                          serviceRunOffset: pointIsInFirst ? nil : rally.serviceRunOffset,
                           serveReceiveNote: pointIsInFirst ? nil : rally.serveReceiveNote)
         return (original, added, pointIsInFirst ? added : original)
     }
@@ -3427,6 +3432,7 @@ final class StudioModel: ObservableObject {
         next.observedServeSide = current.observedServeSide
         next.serveFramesReviewed = current.serveFramesReviewed
         next.serverOverride = current.serverOverride
+        next.serviceRunOffset = current.serviceRunOffset
         next.serveReceiveNote = current.serveReceiveNote
         next.start = current.start
         next.end = max(current.end, next.end)
@@ -4010,7 +4016,15 @@ final class StudioModel: ObservableObject {
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }),
               rallies[index].isBoundaryConfirmed, !rallies[index].excludedAsDuplicate,
               !scoreboard.isNoServeSegment(rallies[index]) else { return }
-        recordEdit { rallies[index].serveReceiveNote = note.hasDetails || note.server != nil ? note : nil }
+        recordEdit {
+            if note.server != rallies[index].serveReceiveNote?.server {
+                if note.server != nil { rallies[index].serverOverride = nil }
+                if rallies[index].serverOverride == nil {
+                    rallies[index].serviceRunOffset = note.server == nil ? nil : 0
+                }
+            }
+            rallies[index].serveReceiveNote = note.hasDetails || note.server != nil ? note : nil
+        }
     }
 
     func setInitiative(_ review: InitiativeReview, for rally: Rally) {
@@ -4201,9 +4215,19 @@ final class StudioModel: ObservableObject {
         recordEdit { scoreboard.removeAward(award.id) }
     }
 
-    func setServer(_ player: MatchSide?, for rally: Rally) {
-        guard let i = rallies.firstIndex(where: { $0.id == rally.id }) else { return }
-        recordEdit { rallies[i].serverOverride = player }
+    func setServer(_ player: MatchSide?, for rally: Rally, offset: Int = 0) {
+        guard operation == nil, let i = rallies.firstIndex(where: { $0.id == rally.id }),
+              !rallies[i].excludedAsDuplicate, !scoreboard.isNoServeSegment(rallies[i]) else { return }
+        recordEdit {
+            // Keep any spin, placement and receive annotations. Only one
+            // explicit server should be active when switching entry points.
+            if player != nil || rallies[i].serviceRunOffset != nil {
+                rallies[i].serveReceiveNote?.server = nil
+                if rallies[i].serveReceiveNote?.hasDetails == false { rallies[i].serveReceiveNote = nil }
+            }
+            rallies[i].serverOverride = player
+            rallies[i].serviceRunOffset = player == nil ? nil : offset
+        }
     }
 
     func identifyServers() {
