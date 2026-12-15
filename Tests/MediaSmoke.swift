@@ -18,6 +18,7 @@ struct MediaSmoke {
             return
         }
         try checkTeamLineups()
+        try checkSegmentScoreDisplay()
         try checkScoreLeadTime()
         try checkEdgeBallReasons()
         try checkServiceRotation()
@@ -538,6 +539,42 @@ struct MediaSmoke {
         try check(abs(short.defaultScoreTime - 3.2) < 0.001, "short clips reserve at most half for the new lead")
     }
 
+    static func checkSegmentScoreDisplay() throws {
+        func range(_ start: Int, _ end: Int) -> CMTimeRange {
+            CMTimeRange(start: CMTime(value: Int64(start), timescale: 1),
+                        end: CMTime(value: Int64(end), timescale: 1))
+        }
+        for format in [MatchFormat.raceTo60, .raceTo100] {
+            var board = Scoreboard(format: format, onlyConfirmedPoints: true)
+            board.openingScore = MatchScore(left: 2, right: 10)
+            board.games = [GameMark(start: 0), GameMark(start: 5), GameMark(start: 10)]
+            board.adjustPoint(for: .right, by: 1, at: 2)
+            board.adjustPoint(for: .left, by: 1, at: 6)
+            board.adjustPoint(for: .right, by: 1, at: 8)
+            let zero = MatchScore(), first = MatchScore(right: 1), second = MatchScore(left: 1)
+            let tie = MatchScore(left: 1, right: 1)
+            try check(board.score(at: 2) == MatchScore(left: 2, right: 11) &&
+                      board.displayScore(at: 2) == first && board.displayScore(at: 5) == zero &&
+                      board.displayScore(at: 6) == second && board.displayScore(at: 10) == zero,
+                      "preview starts at zero in each race segment and retains underlying totals")
+            let spanning = board.timeline(for: [range(1, 11)])
+            try check(spanning.map(\.time) == [0, 1, 4, 5, 7, 9] &&
+                      spanning.map(\.score) == [zero, first, zero, second, tie, zero] &&
+                      spanning.map(\.segmentStart) == [0, 0, 5, 5, 5, 10],
+                      "export resets at source boundaries even when the same players stay on")
+            let reordered = board.timeline(for: [range(7, 9), range(3, 4), range(10, 12)])
+            try check(reordered.map(\.score) == [second, tie, first, zero] &&
+                      reordered.map(\.time) == [0, 1, 2, 3] && board.displayCues.map(\.score) == [first, second, tie],
+                      "mid-segment and reordered exports keep earlier points only from the same segment")
+            board.games[0].expected = GamePoints(left: 21, right: 25)
+            board.games[2].resumePoints = GamePoints(left: 35, right: 39)
+            board.adjustPoint(for: .right, by: 1, at: 10)
+            try check(board.displayScore(at: 8) == tie && board.score(at: 8) == MatchScore(left: 22, right: 26) &&
+                      board.displayScore(at: 10) == first && board.score(at: 10) == MatchScore(left: 35, right: 40),
+                      "a score at the boundary belongs to the new segment after applying the recorded opening")
+        }
+    }
+
     static func checkTeamLineups() throws {
         var board = Scoreboard(format: .raceTo60)
         board.matchKind = .team
@@ -553,8 +590,9 @@ struct MediaSmoke {
                         duration: CMTime(value: Int64(seconds), timescale: 1))
         }
         let cues = board.timeline(for: [clip(2, 10)])
-        try check(cues.map(\.time) == [0, 3, 8] && cues.allSatisfy { $0.score == board.openingScore },
-                  "a lineup-only change must update the overlay without resetting the race score")
+        try check(cues.map(\.time) == [0, 3, 8] && cues.allSatisfy { $0.score == MatchScore() } &&
+                  board.score(at: 11) == board.openingScore,
+                  "lineup changes display segment points without resetting the underlying race score")
         let reordered = board.timeline(for: [clip(6, 2), clip(1, 2), clip(11, 1)])
         try check(reordered.map(\.lineup) == [doubles, singles, nil] && reordered.map(\.time) == [0, 2, 4],
                   "each exported clip resolves players from its source position")

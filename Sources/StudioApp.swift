@@ -1936,7 +1936,7 @@ private struct StudioView: View {
             .font(.callout)
             .disabled(model.operation != nil)
             .disabled(model.scoreboard.sourceRegion != nil)
-            .help("剪完回合后进入判分，并把累计比分写入成片。")
+            .help("剪完回合后进入判分，成片按当前局或段显示比分。")
         }
         .padding(16)
         .frame(width: 300)
@@ -6437,7 +6437,7 @@ private struct RallyEditTimeline: View {
                         label: award.winner == .left ? board.leftName + "得分" : board.rightName + "得分",
                         color: !award.automatic && award.winner == board.markedPlayer ? gold : (award.winner == .left ? accent : steel))
         }
-        return points + board.cues.map { cue in
+        return points + board.displayCues.map { cue in
             ScoreMarker(id: .manual(cue.time), time: cue.time, label: "比分 \(cue.score.left):\(cue.score.right)",
                         color: amberInk)
         }
@@ -8278,7 +8278,7 @@ private struct ScoreboardPane: View {
     var body: some View {
         let score = model.liveScore
         let format = model.scoreboard.format
-        let manualScores = model.scoreboard.cues
+        let manualScores = model.scoreboard.displayCues
         ScrollView {
             scorePanel(score: score, format: format, manualScores: manualScores)
         }
@@ -8386,9 +8386,10 @@ private struct ScoreboardPane: View {
                     .onSubmit { applyOpeningScore() }
                 }
                 .font(.caption)
-                counter(model.scoreboard.leftName, score: score, left: true, format: format)
-                counter(model.scoreboard.rightName, score: score, left: false, format: format)
-                if let winner = score.matchWinner(in: format) {
+                let winner = model.scoreboard.score(at: model.position).matchWinner(in: format)
+                counter(model.scoreboard.leftName, score: score, left: true, format: format, finished: winner != nil)
+                counter(model.scoreboard.rightName, score: score, left: false, format: format, finished: winner != nil)
+                if let winner {
                     Text("\(winner == .left ? model.scoreboard.leftName : model.scoreboard.rightName)获胜")
                         .font(.caption.weight(.semibold)).foregroundStyle(accent)
                 }
@@ -8484,7 +8485,7 @@ private struct ScoreboardPane: View {
         .background(canvas, in: RoundedRectangle(cornerRadius: 6))
     }
 
-    private func counter(_ name: String, score: MatchScore, left: Bool, format: MatchFormat) -> some View {
+    private func counter(_ name: String, score: MatchScore, left: Bool, format: MatchFormat, finished: Bool) -> some View {
         let points = left ? score.left : score.right
         let games = left ? score.leftGames : score.rightGames
         return HStack {
@@ -8500,7 +8501,7 @@ private struct ScoreboardPane: View {
                 .disabled(points == 0)
                 .accessibilityLabel("\(name)减一分")
             Button("+1") { model.adjustScore(left: left, by: 1) }
-                .disabled(score.matchWinner(in: format) != nil || points == 999)
+                .disabled(finished || points == 999)
                 .accessibilityLabel("\(name)加一分")
         }
     }
@@ -8762,6 +8763,7 @@ private final class PlaybackScoreOverlay: NSView {
         let score: MatchScore
         let format: MatchFormat
         let placement: ScoreboardPosition
+        let segmentStart: Double?
         let server: MatchSide?
     }
 
@@ -8827,7 +8829,8 @@ private final class PlaybackScoreOverlay: NSView {
         let next = Artwork(left: board.lineupName(swapped ? .right : .left, lineup: lineup),
                            right: board.lineupName(swapped ? .left : .right, lineup: lineup),
                            score: swapped ? MatchScore(left: score.right, right: score.left, leftGames: score.rightGames, rightGames: score.leftGames) : score,
-                           format: board.format, placement: board.position, server: server)
+                           format: board.format, placement: board.position,
+                           segmentStart: board.format.pointTarget == nil ? nil : board.gameID(at: time), server: server)
         let artworkChanged = artwork != next
         if artworkChanged {
             let previous = artwork
@@ -8839,7 +8842,7 @@ private final class PlaybackScoreOverlay: NSView {
                 layer.sublayers?.filter { $0.name == "previousDigits" }.forEach { $0.removeFromSuperlayer() }
                 layer.contents = board.badge(score: score, swapped: swapped, server: server, lineup: lineup)
                 if let previous, previous.score != next.score, previous.left == next.left, previous.right == next.right,
-                   previous.format == next.format, previous.placement == next.placement,
+                   previous.format == next.format, previous.placement == next.placement, previous.segmentStart == next.segmentStart,
                    !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                     ScoreboardRendering.fadeDigits(on: layer, board: board, previous: previous.score, swapped: false, start: 0)
                 }

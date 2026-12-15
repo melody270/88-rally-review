@@ -105,6 +105,7 @@ struct ScoreCue: Identifiable, Equatable, Sendable {
     var swapped = false
     var lineup: GameLineup?
     var pointReason: String?
+    var segmentStart: Double?
     var id: Double { time }
 }
 
@@ -591,6 +592,27 @@ struct Scoreboard: Equatable, Codable, Sendable {
 
     func score(at time: Double) -> MatchScore {
         allChanges.last { $0.time <= time }?.score ?? initialScore
+    }
+
+    // Subtract the source segment's opening only for display. Service order,
+    // match results and scoring edits always use the original race totals.
+    func segmentPoints(_ total: MatchScore, in game: GameMark, changes: [ScoreCue]) -> GamePoints {
+        let opening = openingScore(for: game, confirmed: changes)
+        return GamePoints(left: total.left - opening.left, right: total.right - opening.right)
+    }
+
+    func displayScore(at time: Double, changes cached: [ScoreCue]? = nil) -> MatchScore {
+        let changes = cached ?? allChanges
+        let total = changes.last { $0.time <= time }?.score ?? initialScore
+        guard format.pointTarget != nil, let game = games.last(where: { $0.start <= time }) else { return total }
+        let local = segmentPoints(total, in: game, changes: changes)
+        return MatchScore(left: max(0, local.left), right: max(0, local.right))
+    }
+
+    var displayCues: [ScoreCue] {
+        let timeline = buildTimeline()
+        guard format.pointTarget != nil else { return timeline.manual }
+        return timeline.manual.map { ScoreCue(time: $0.time, score: displayScore(at: $0.time, changes: timeline.all)) }
     }
 
     func swapsEnds(at time: Double, score: MatchScore) -> Bool {
@@ -1109,10 +1131,11 @@ struct Scoreboard: Equatable, Codable, Sendable {
             let end = range.end.seconds
             let times = Set(boundaries.filter { $0 > start && $0 < end }).union([start]).sorted()
             for time in times {
-                let score = changes.last { $0.time <= time }?.score ?? initialScore
+                let score = displayScore(at: time, changes: changes)
                 let server = service.last { $0.start <= time && time < $0.end }?.player
                 let cue = ScoreCue(time: outputStart + (time - start), score: score, server: server,
-                                   swapped: swapsEnds(at: time, score: score), lineup: lineup(at: time))
+                                   swapped: swapsEnds(at: time, score: score), lineup: lineup(at: time),
+                                   segmentStart: format.pointTarget == nil ? nil : gameID(at: time))
                 if result.last?.score != score || result.last?.server != server || result.last?.swapped != cue.swapped ||
                     result.last?.lineup != cue.lineup {
                     result.append(cue)
@@ -1273,7 +1296,8 @@ enum ScoreboardRendering {
                 animation.toValue = 1
                 animation.isRemovedOnCompletion = false
                 score.add(animation, forKey: "score")
-                if index > 0, cues[index - 1].swapped == cue.swapped, cues[index - 1].lineup == cue.lineup,
+                if index > 0, cues[index - 1].segmentStart == cue.segmentStart,
+                   cues[index - 1].swapped == cue.swapped, cues[index - 1].lineup == cue.lineup,
                    cues[index - 1].score != cue.score {
                     fadeDigits(on: score, board: board, previous: cues[index - 1].score, swapped: cue.swapped,
                                start: animation.beginTime, duration: min(0.16, animation.duration), scale: pixelScale)

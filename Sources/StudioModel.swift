@@ -844,7 +844,7 @@ final class StudioModel: ObservableObject {
     }
     var canUndo: Bool { page != .importVideo && operation == nil && !undoStack.isEmpty }
     var canRedo: Bool { page != .importVideo && operation == nil && !redoStack.isEmpty }
-    var liveScore: MatchScore { scoreboard.score(at: position) }
+    var liveScore: MatchScore { scoreboard.displayScore(at: position) }
     var unconfirmedScores: Int {
         unconfirmedScores(for: exportClips(ids: nil))
     }
@@ -1545,8 +1545,7 @@ final class StudioModel: ObservableObject {
             let scores = scoreboard.confirmedGameScores(for: all)
             let last = scores.last { $0.time < range.end }?.score ?? scoreboard.initialScore
             confirmed = GamePoints(left: last.left, right: last.right)
-            let opening = scoreboard.openingScore(for: game, confirmed: scores)
-            let earned = GamePoints(left: last.left - opening.left, right: last.right - opening.right)
+            let earned = scoreboard.segmentPoints(last, in: game, changes: scores)
             roundListScore = earned.left >= 0 && earned.right >= 0 ? earned : nil
         } else {
             for clip in active {
