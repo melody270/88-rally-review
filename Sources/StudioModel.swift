@@ -221,7 +221,9 @@ extension UTType {
 struct GameAudit {
     static let longGapSeconds = 8.0
 
+    // Keep the cumulative value for checking the recorded end score.
     let confirmed: GamePoints
+    let roundListScore: GamePoints?
     let pending: [Rally]
     let pendingLoss: [Rally]
     let pendingBoundaries: [Rally]
@@ -1537,16 +1539,21 @@ final class StudioModel: ObservableObject {
         let pendingBoundaries = active.filter { !$0.isBoundaryConfirmed }
         var confirmed = game.start == 0 ? GamePoints(left: scoreboard.openingScore.left,
                                                      right: scoreboard.openingScore.right) : GamePoints()
+        let roundListScore: GamePoints?
         if scoreboard.format.pointTarget != nil {
             let all = Set(rallies.filter { !$0.excludedAsDuplicate && !scoreboard.isNonPoint($0) }.map(\.id))
             let scores = scoreboard.confirmedGameScores(for: all)
             let last = scores.last { $0.time < range.end }?.score ?? scoreboard.initialScore
             confirmed = GamePoints(left: last.left, right: last.right)
+            let opening = scoreboard.openingScore(for: game, confirmed: scores)
+            let earned = GamePoints(left: last.left - opening.left, right: last.right - opening.right)
+            roundListScore = earned.left >= 0 && earned.right >= 0 ? earned : nil
         } else {
             for clip in active {
                 guard let award = scoreboard.award(for: clip), !award.automatic else { continue }
                 if award.winner == .left { confirmed.left += 1 } else { confirmed.right += 1 }
             }
+            roundListScore = confirmed
         }
         var repeated: Set<UUID> = []
         for index in active.indices {
@@ -1575,7 +1582,8 @@ final class StudioModel: ObservableObject {
             if scope.end - cursor >= GameAudit.longGapSeconds { result.append(AnalysisRange(start: cursor, end: scope.end)) }
             return result
         }
-        return GameAudit(confirmed: confirmed, pending: pending, pendingLoss: pendingLoss, pendingBoundaries: pendingBoundaries,
+        return GameAudit(confirmed: confirmed, roundListScore: roundListScore, pending: pending,
+                         pendingLoss: pendingLoss, pendingBoundaries: pendingBoundaries,
                          duplicates: active.filter { repeated.contains($0.id) },
                          crossingBoundary: active.filter { $0.start < range.start || $0.end > range.end }, gaps: gaps)
     }

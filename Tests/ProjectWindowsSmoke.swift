@@ -132,6 +132,21 @@ struct ProjectWindowsSmoke {
         precondition(reopened.rallies.count == 2 && reopened.scoreboard.awards.isEmpty)
         print("PASS: enclosed and nonconsecutive deletion, protected edges, atomic undo and redo")
         print("PASS: background analysis, concurrent editing, undo, redo, duplicate prevention, save and reopen")
+
+        reopened.undoEdit()
+        precondition(reopened.scoreboard == before)
+        for format in [MatchFormat.raceTo60, .raceTo100] {
+            reopened.setMatchFormat(format)
+            reopened.setOpeningScore(left: 2, right: 10)
+            let review = reopened.audit(for: reopened.reviewGame)
+            precondition(review.confirmed == GamePoints(left: 2, right: 11))
+            precondition(review.roundListScore == GamePoints(right: 1))
+            precondition(reopened.scoreboard.awards == before.awards)
+        }
+        reopened.setMatchFormat(.bestOfThree)
+        let regular = reopened.audit(for: reopened.reviewGame)
+        precondition(regular.roundListScore == regular.confirmed)
+        print("PASS: rally header isolates race points without changing regular games or award times")
     }
 
     static func ready(_ model: StudioModel) async throws {

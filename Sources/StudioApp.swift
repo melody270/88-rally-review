@@ -2146,9 +2146,11 @@ private struct StudioView: View {
                         if model.selectedGames.count <= 2 {
                             HStack(spacing: 4) { gameButtons }
                         }
-                        Text("\(review.confirmed.left):\(review.confirmed.right)").monospacedDigit()
-                        if model.scoreboard.format.pointTarget != nil {
-                            Text("累计").font(.caption2).foregroundStyle(steel)
+                        if let score = review.roundListScore {
+                            Text("\(score.left):\(score.right)").monospacedDigit()
+                                .help("本\(model.scoreboard.unit)已确认得分")
+                        } else {
+                            Text("—").help("本段记分低于起始比分，请核对记分")
                         }
                     } else { Text("回合").font(.headline) }
                     Spacer()
