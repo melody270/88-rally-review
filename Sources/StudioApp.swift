@@ -5364,7 +5364,7 @@ private struct RallyServerMenu: View {
             }
             Section(rule == .manual ? "只改本球" : "从本球起 · " + rule.label) {
                 ForEach(sides, id: \.self) { side in
-                    Button(board.lineupName(side, in: game) + "发球") {
+                    Button(board.lineupName(side, in: game) + (rule == .manual ? "发球" : "从本球起发球")) {
                         model.setServer(side, for: clip)
                     }
                 }
@@ -5378,7 +5378,7 @@ private struct RallyServerMenu: View {
                     }
                 }
             }
-            if clip.serverOverride != nil || clip.serviceRunOffset != nil {
+            if turn?.supersedesEarlierEdit != true, clip.serverOverride != nil || clip.serveReceiveNote?.server != nil {
                 Button("取消这次更正") { model.setServer(nil, for: clip) }
             }
             Divider()

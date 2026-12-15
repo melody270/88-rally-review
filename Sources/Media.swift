@@ -26,8 +26,9 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var serveFramesReviewed: Bool?
     var observedServeSide: MatchSide?
     var serverOverride: MatchSide?
-    // Nil preserves older, explicitly single-rally corrections. Zero starts a new turn.
+    // Older projects omit the offset. A manual selection starts a turn by default.
     var serviceRunOffset: Int?
+    var serviceRunRevision: Int?
     var suggestedLossStage: LossStage?
     var reviewSuggestion: RallyReviewSuggestion?
     var serveReceiveNote: ServeReceiveNote?

@@ -675,6 +675,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         let player: MatchSide
         let source: String
         var conflictsWithOpeningOrder = false
+        var supersedesEarlierEdit = false
     }
 
     func serviceRule(for game: GameMark) -> RaceService {
@@ -704,6 +705,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         let player: MatchSide
         let total: Int
         let offset: Int
+        let revision: Int
 
         func server(at points: Int, rule: RaceService, deuce: Bool) -> MatchSide {
             let elapsed = max(0, points - total)
@@ -753,17 +755,22 @@ struct Scoreboard: Equatable, Codable, Sendable {
             let reversed = !turn.isMultiple(of: 2)
             let swapped = swapsEnds(at: rally.start, score: score)
             let observed = rally.observedServeSide ?? rally.reviewSuggestion?.observedServer
-            let explicit = rally.serverOverride ?? rally.serveReceiveNote?.server
+            // A new correction takes precedence over older downstream edits.
+            // Keep the originals so undoing the correction restores the previous order.
+            let revision = rally.serviceRunRevision ?? 0
+            let manualServer = rally.serverOverride ?? rally.serveReceiveNote?.server
+            let explicit = revision >= (correction?.revision ?? 0) ? manualServer : nil
             let direct = explicit ?? observed.map { swapped ? $0.opposite : $0 }
-            if canInfer, let explicit, let offset = rally.serviceRunOffset {
-                correction = ServiceAnchor(player: explicit, total: total,
-                                           offset: min(max(0, offset), rule.rawValue - 1))
+            if canInfer, let explicit {
+                let offset = min(max(0, rally.serviceRunOffset ?? 0), rule.rawValue - 1)
+                correction = ServiceAnchor(player: explicit, total: total, offset: offset, revision: revision)
             }
             if let correction {
                 let expected = correction.server(at: total, rule: rule, deuce: deuce)
-                turns[rally.id] = ServiceTurn(player: explicit ?? expected,
+                turns[rally.id] = ServiceTurn(player: expected,
                                               source: explicit != nil ? "手动确认" : "按上次更正自动换发",
-                                              conflictsWithOpeningOrder: direct.map { $0 != expected } ?? false)
+                                              conflictsWithOpeningOrder: direct.map { $0 != expected } ?? false,
+                                              supersedesEarlierEdit: manualServer != nil && explicit == nil)
             } else if let opener = markedOpener, canInfer || rally.id == first.id {
                 let expected = reversed ? opener.opposite : opener
                 let source = !canInfer ? "本段首发" : pending > 0 ? "按本局轮次预排" : "按首发和比分推算"
@@ -921,6 +928,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         if server == nil, let otherServer = other.serverOverride {
             clip.serverOverride = otherServer
             clip.serviceRunOffset = other.serviceRunOffset
+            clip.serviceRunRevision = other.serviceRunRevision
         }
         guard award(for: clip) == nil, other.isBoundaryConfirmed,
               let point = board.award(for: other), !point.automatic, point.fromSourceScore != true,

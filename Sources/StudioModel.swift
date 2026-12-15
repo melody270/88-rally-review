@@ -719,12 +719,11 @@ final class StudioModel: ObservableObject {
             let review = winner.flatMap { award?.strokeReviews?[$0.opposite.rawValue] }
             let popup = review?.stroke == .receive && review?.scenario.map(ReviewStroke.canonicalScenario) == ReviewStroke.receivePopup
             let turn = turns[rally.id]
-            let explicit = rally.serverOverride ?? rally.serveReceiveNote?.server
             let annotated = serverFromTechnique(award, rally: rally)
             let preferredTurn = turn?.source == "按比分推算" ? nil : turn
-            let server = explicit ?? preferredTurn?.player ?? annotated ?? turn?.player
+            let server = preferredTurn?.player ?? annotated ?? turn?.player
             guard includePending || saved || server != nil else { return nil }
-            let origin = explicit != nil ? "手动确认" : preferredTurn?.source ?? (annotated != nil ? "按拍次标注" : turn?.source ?? "")
+            let origin = preferredTurn?.source ?? (annotated != nil ? "按拍次标注" : turn?.source ?? "")
             return ServeLibrarySample(id: rally.id, server: server.map(name) ?? "发球方待定", receiver: server.map { name($0.opposite) } ?? "接发方待定",
                                       project: project, source: source, start: rally.start, end: rally.end,
                                       turns: board.turns, note: rally.serveReceiveNote, popupLoss: popup,
@@ -746,11 +745,20 @@ final class StudioModel: ObservableObject {
         return hints.count == 1 ? hints.first : nil
     }
 
+    private func activeServeNote(for rally: Rally) -> ServeReceiveNote? {
+        var note = rally.serveReceiveNote
+        if note?.server != nil, let game = scoreboard.games.last(where: { $0.start <= rally.pointTime }),
+           scoreboard.serviceTurns(in: rallies(in: game))[rally.id]?.supersedesEarlierEdit == true {
+            note?.server = nil
+        }
+        return note
+    }
+
     func servePlaybackSample(for rally: Rally) -> ServeLibrarySample? {
         guard let source else { return nil }
         return ServeLibrarySample(id: rally.id, server: "", receiver: "", project: "", source: source,
                                   start: rally.start, end: rally.end, turns: scoreboard.turns,
-                                  note: rally.serveReceiveNote, popupLoss: false, serverSource: "", leveling: scoreboard.leveling)
+                                  note: activeServeNote(for: rally), popupLoss: false, serverSource: "", leveling: scoreboard.leveling)
     }
 
     private let recoveryURL: URL
@@ -2869,6 +2877,7 @@ final class StudioModel: ObservableObject {
                 candidate.lossStage = old.lossStage
                 candidate.serverOverride = old.serverOverride
                 candidate.serviceRunOffset = old.serviceRunOffset
+                candidate.serviceRunRevision = old.serviceRunRevision
                 candidate.serveReceiveNote = old.serveReceiveNote
                 if old.serveFramesReviewed == true || candidate.observedServeSide == nil {
                     candidate.observedServeSide = old.observedServeSide
@@ -3470,6 +3479,7 @@ final class StudioModel: ObservableObject {
         if pointIsInFirst { original.end = cut } else {
             original.start = cut; original.observedServeSide = nil; original.serveFramesReviewed = nil; original.serverOverride = nil
             original.serviceRunOffset = nil
+            original.serviceRunRevision = nil
             original.serveReceiveNote = nil
         }
         let added = Rally(start: pointIsInFirst ? cut : rally.start,
@@ -3477,6 +3487,7 @@ final class StudioModel: ObservableObject {
                           score: 0, impulseCount: 0, framing: rally.framing, included: rally.included, timingEdited: true,
                           serverOverride: pointIsInFirst ? nil : rally.serverOverride,
                           serviceRunOffset: pointIsInFirst ? nil : rally.serviceRunOffset,
+                          serviceRunRevision: pointIsInFirst ? nil : rally.serviceRunRevision,
                           serveReceiveNote: pointIsInFirst ? nil : rally.serveReceiveNote)
         return (original, added, pointIsInFirst ? added : original)
     }
@@ -3491,6 +3502,7 @@ final class StudioModel: ObservableObject {
         next.serveFramesReviewed = current.serveFramesReviewed
         next.serverOverride = current.serverOverride
         next.serviceRunOffset = current.serviceRunOffset
+        next.serviceRunRevision = current.serviceRunRevision
         next.serveReceiveNote = current.serveReceiveNote
         next.start = current.start
         next.end = max(current.end, next.end)
@@ -3722,7 +3734,6 @@ final class StudioModel: ObservableObject {
               let award = scoreboard.award(for: rally), !award.automatic else { return nil }
         let player = pointReasonPlayer(for: award)
         let won = award.winner == player
-        let server = rally.serverOverride ?? rally.serveReceiveNote?.server ?? server
         let existing = award.strokeReviews?[player.rawValue]
         if existing?.complete(won: won) == true { return nil }
         func proposal(_ entry: StrokeReview, evidence: String, time: Double? = nil) -> PointReasonSuggestion? {
@@ -3892,8 +3903,7 @@ final class StudioModel: ObservableObject {
         let won = award.winner == player
         let board = scoreboard
         let current = rallies(in: reviewGame)
-        let serving = (rally.serverOverride ?? rally.serveReceiveNote?.server ??
-            board.serviceTurns(in: current)[rally.id]?.player).map { $0 == player }
+        let serving = board.serviceTurns(in: current)[rally.id].map { $0.player == player }
         func records(in clips: [Rally]) -> [StrokeReview] {
             let turns = board.serviceTurns(in: clips)
             return clips.compactMap { clip in
@@ -3902,7 +3912,7 @@ final class StudioModel: ObservableObject {
                       reason.complete(won: won), reason.stroke != .unclear, reason.mainScenario != "只记拍次",
                       reason.mainScenario.map(reason.stroke.selectableScenarios(won: won).contains) ?? true else { return nil }
                 if let serving {
-                    let server = clip.serverOverride ?? clip.serveReceiveNote?.server ?? turns[clip.id]?.player
+                    let server = turns[clip.id]?.player
                     guard server.map({ $0 == player }) == serving else { return nil }
                 }
                 return StrokeReview(stroke: reason.stroke, scenario: reason.mainScenario)
@@ -4079,10 +4089,16 @@ final class StudioModel: ObservableObject {
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }),
               rallies[index].isBoundaryConfirmed, !rallies[index].excludedAsDuplicate,
               !scoreboard.isNoServeSegment(rallies[index]) else { return }
+        let serverChanged = note.server != activeServeNote(for: rallies[index])?.server
         recordEdit {
-            if note.server != rallies[index].serveReceiveNote?.server {
+            var note = note
+            if !serverChanged {
+                // Editing spin or placement must not reactivate a superseded server.
+                note.server = rallies[index].serveReceiveNote?.server
+            } else {
                 if note.server != nil { rallies[index].serverOverride = nil }
                 if rallies[index].serverOverride == nil {
+                    rallies[index].serviceRunRevision = note.server == nil ? nil : nextServiceRevision
                     rallies[index].serviceRunOffset = note.server == nil ? nil : 0
                 }
             }
@@ -4336,16 +4352,23 @@ final class StudioModel: ObservableObject {
         recordEdit { scoreboard.removeAward(award.id) }
     }
 
+    private var nextServiceRevision: Int {
+        let latest = max(rallies.compactMap(\.serviceRunRevision).max() ?? 0,
+                         inactiveRallies.compactMap(\.serviceRunRevision).max() ?? 0)
+        return latest < Int.max ? latest + 1 : latest
+    }
+
     func setServer(_ player: MatchSide?, for rally: Rally, offset: Int = 0) {
         guard operation == nil, let i = rallies.firstIndex(where: { $0.id == rally.id }),
               !rallies[i].excludedAsDuplicate, !scoreboard.isNoServeSegment(rallies[i]) else { return }
         recordEdit {
             // Keep any spin, placement and receive annotations. Only one
             // explicit server should be active when switching entry points.
-            if player != nil || rallies[i].serviceRunOffset != nil {
+            if player != nil || rallies[i].serverOverride == nil {
                 rallies[i].serveReceiveNote?.server = nil
                 if rallies[i].serveReceiveNote?.hasDetails == false { rallies[i].serveReceiveNote = nil }
             }
+            rallies[i].serviceRunRevision = player == nil ? nil : nextServiceRevision
             rallies[i].serverOverride = player
             rallies[i].serviceRunOffset = player == nil ? nil : offset
         }

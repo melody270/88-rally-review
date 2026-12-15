@@ -23,6 +23,7 @@ struct MediaSmoke {
         try checkEdgeBallReasons()
         try checkServiceRotation()
         try checkServiceCorrections()
+        try checkLegacyServiceOrder()
         try checkCutReview()
         try checkReviewedCopy()
         try checkAutoReview()
@@ -506,11 +507,14 @@ struct MediaSmoke {
         clips[6].serveReceiveNote = ServeReceiveNote(server: .right)
         try check(servers()[6] == .right, "preserve explicit serve notes")
         clips[6].serveReceiveNote = nil
+        clips[4].serverOverride = nil
         clips[3].excludedAsDuplicate = true
         try check(servers()[3] == nil && servers()[5] == .right, "duplicates never take a turn")
         clips[3].excludedAsDuplicate = false
         board.games[1].serviceRule = .eachPoint
-        try check(servers()[4] == .left && servers()[5] == .right && board.awards == before, "one correction leaves later turns and score timing intact")
+        clips[4].serverOverride = .left
+        try check(servers()[4] == .left && servers()[5] == .left && servers()[6] == .right && board.awards == before,
+                  "legacy manual corrections restart pairs without moving a score")
         let second = clips.prefix(3).map { Rally(start: $0.start + 20, end: $0.end + 20, score: 0, impulseCount: 0) }
         let decoded = try JSONDecoder().decode(Scoreboard.self, from: JSONEncoder().encode(board))
         try check(decoded.serviceSpans(for: second).map(\.player) == [.right, .left, .right] && decoded.awards == before,
@@ -552,6 +556,38 @@ struct MediaSmoke {
         try check(GameAudit.hasReturn(in: first, flights: flights), "two connected flights support a return")
         try check(!GameAudit.hasReturn(in: first, flights: [flights[0], .init(start: 6, end: 6.4, from: .right)]),
                   "a late ball transfer must not corroborate a return")
+    }
+
+    static func checkLegacyServiceOrder() throws {
+        var board = Scoreboard(format: .raceTo60)
+        board.games = [GameMark(start: 0, openingServer: .right), GameMark(start: 20)]
+        board.games[0].serviceRule = .everyTwo
+        var clips = (0..<9).map { Rally(start: Double($0 * 2), end: Double($0 * 2 + 1), score: 0, impulseCount: 0) }
+        board.setWinner(.right, for: clips[0], automatic: false)
+        board.moveAward(for: clips[0], to: 0.63)
+        let before = board
+        func servers() -> [MatchSide?] { board.serviceSpans(for: clips).map(\.player) }
+        let expected: [MatchSide?] = [.right, .left, .left, .right, .right, .left, .left, .right, .right]
+        clips[1].serverOverride = .left
+        try check(servers() == expected, "old projects with a correction on #2 must not show three identical servers")
+        clips[3].serverOverride = .right
+        try check(servers() == expected, "corrections without offset on #2 and #4 restart the rotation")
+        clips[5].serveReceiveNote = ServeReceiveNote(server: .right, spin: .back)
+        clips[5].serviceRunRevision = 1
+        clips[7].serverOverride = .left
+        clips[3].serviceRunRevision = 2
+        let recovered = try JSONDecoder().decode([Rally].self, from: JSONEncoder().encode(clips))
+        let turns = board.serviceTurns(in: recovered)
+        try check(recovered.map { turns[$0.id]?.player } == expected && servers() == expected &&
+                  turns[clips[5].id]?.supersedesEarlierEdit == true && recovered[5].serveReceiveNote?.spin == .back,
+                  "a new edit on #4 must supersede old notes and overrides without losing their annotations")
+        clips[6].serverOverride = .right
+        clips[6].serviceRunRevision = 3
+        try check(servers() == [.right,.left,.left,.right,.right,.left,.right,.right,.left] && board == before,
+                  "another deliberate edit restarts the rotation from that point only")
+        board.games[0].serviceRule = .eachPoint
+        try check(servers() == [.right,.left,.right,.right,.left,.right,.right,.left,.right],
+                  "one-serve mode uses the same precedence")
     }
 
     static func checkServiceCorrections() throws {
