@@ -268,7 +268,7 @@ final class StudioModel: ObservableObject {
 
     private struct TimelineEventScan: Codable, Sendable {
         // Missing in older projects. Keep their timeline inspectable until the next analysis.
-        static let currentVersion = 3
+        static let currentVersion = 4
         var detectorVersion: Int? = Self.currentVersion
         let table: TableCorners
         let ranges: [AnalysisRange]
@@ -1270,6 +1270,11 @@ final class StudioModel: ObservableObject {
               scan.turns == scoreboard.turns, scan.sensitivity == sensitivity,
               scoringTable.map({ $0 == scan.table }) ?? true else { return nil }
         return scan
+    }
+
+    var showsPreviousDetection: Bool {
+        guard let scan = timelineEventScan, !rallies.isEmpty, operation == nil else { return false }
+        return currentScan == nil || scan.detectorVersion != TimelineEventScan.currentVersion
     }
 
     var timelineEvents: [TimelineEvent]? { currentScan == nil ? nil : reconstruction.events }
@@ -2658,9 +2663,14 @@ final class StudioModel: ObservableObject {
                                   repair.impact.map(eventIDs.contains) ?? true else { return }
                             starts[repair.earlier] = min(starts[repair.earlier] ?? clip.start, clip.start)
                         }
+                        // Removed events are absent from evidence. Keep their times as
+                        // barriers so the flight-only fallback cannot recreate them.
+                        let exclusions = observed.decisions.compactMap { key, decision in
+                            decision == .exclude ? AnalysisRange(start: key.time, end: key.time.nextUp) : nil
+                        }
                         candidates = try await PointDetector.recheckRallyCuts(source, cuts: reconciled, scopes: visualRanges,
                             protected: fixed, evidence: evidence, baselineFlights: flights, retainedEvents: retained,
-                            reviewedGaps: reviewedGaps, recheckedServes: recheckedServes, table: layout, turns: turns) { [weak self] fraction in
+                            reviewedGaps: reviewedGaps + serviceLets + exclusions, recheckedServes: recheckedServes, table: layout, turns: turns) { [weak self] fraction in
                             await self?.setProgress(0.91 + fraction * 0.09)
                         }
                         observed.isolatedImpacts = ignored.isEmpty ? nil : ignored

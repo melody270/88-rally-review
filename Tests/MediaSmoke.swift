@@ -24,6 +24,7 @@ struct MediaSmoke {
         try checkServiceRotation()
         try checkReviewedCopy()
         try checkAutoReview()
+        try checkForeshortenedTable()
         if CommandLine.arguments.dropFirst().elementsEqual(["--timeline-events"]) {
             try checkHighlightMotionScope()
             try checkTimelineEvents()
@@ -232,8 +233,10 @@ struct MediaSmoke {
         let secondBall = cuts[1]
         rallyBoard.setWinner(.left, for: firstBall, automatic: false)
         rallyBoard.setWinner(.right, for: secondBall, automatic: false)
+        try check(rallyBoard.award(for: firstBall)?.time == 2.0, "short clip reserves the score lead before manual timing")
+        rallyBoard.moveAward(for: firstBall, to: 2.8)
         try check(rallyBoard.score(at: 2.79) == MatchScore() && rallyBoard.score(at: 2.95).left == 1,
-                  "the displayed score keeps the previous count until the ball ends")
+                  "the displayed score respects an explicitly marked finish even inside the lead window")
         rallyBoard.moveAward(for: firstBall, to: 3.0)
         try check(rallyBoard.score(at: 2.95) == MatchScore() && rallyBoard.score(at: 3.05).left == 1,
                   "moving the cue changes its display time")
@@ -1518,6 +1521,12 @@ struct MediaSmoke {
         try check(clips.filter { receiveLosses.includes($0, board: board) } == Array(clips.prefix(2)),
                   "only rallies with confirmed cuts and completed loss reasons match")
         try check(clips.filter { attacked.includes($0, board: board) } == [clips[0]], "merged labels match old saved loss reasons")
+        board.setStrokeReview(StrokeReview(stroke: .receive, scenario: "接发冒高被扣杀"), for: clips[1].id, player: .left)
+        try check(clips.filter { attacked.includes($0, board: board) } == Array(clips.prefix(2)),
+                  "combined receive filter includes legacy popups as well as long receives")
+        let popupOnly = RallyTechniqueFilter(won: false, stroke: .receive, scenario: ReviewStroke.receivePopup)
+        try check(clips.filter { popupOnly.includes($0, board: board) } == [clips[1]],
+                  "a detailed cause still matches the original observation only")
         try check(clips.filter { shortWins.includes($0, board: board) } == [clips[2]], "the focused player's wins and losses filter separately")
         board.setNonPoint(clips[0], ignored: true, noServe: true)
         try check(!attacked.includes(clips[0], board: board), "an unscored clip drops out of the reason filter")
@@ -1627,8 +1636,19 @@ struct MediaSmoke {
             RallySignal(time: 2.2, kind: .finish), RallySignal(time: 2.4, kind: .crossing),
             RallySignal(time: 3.4, kind: .finish),
         ]
-        let clips = PointDetector.combineRallies(signals: signals, audio: [],
-                                               scope: AnalysisRange(start: 0, end: 5))
+        let scope = AnalysisRange(start: 0, end: 5)
+        let separated = [RallySignal(time: 1, kind: .serve, fromSide: .left),
+                         RallySignal(time: 1.7, kind: .crossing, fromSide: .left),
+                         RallySignal(time: 2.2, kind: .finish)]
+        try check(PointDetector.combineRallies(signals: separated, audio: [], scope: scope).isEmpty,
+                  "a toss, pass and exit on unrelated tracks cannot verify an unreturned serve")
+        try check(PointDetector.combineRallies(signals: signals, audio: [], scope: scope).isEmpty,
+                  "two undirected flashes without audio cannot verify a rally")
+        var directed = signals
+        directed[1].fromSide = .left
+        directed[3].fromSide = .right
+        directed.append(RallySignal(time: 2.93, kind: .crossing, fromSide: .left))
+        let clips = PointDetector.combineRallies(signals: directed, audio: [], scope: scope)
         try check(clips.count == 1 && clips[0].visualEnd == 3.4 && clips[0].end > 3.7,
                   "a visible return keeps the exchange together past the apparent first finish")
     }
@@ -1710,9 +1730,99 @@ struct MediaSmoke {
             }
             let signals = [RallySignal(time: 1, kind: .serve)] + crossings +
                 [RallySignal(time: crossings.last!.time + 0.45, kind: .finish)]
-            let clip = PointDetector.combineRallies(signals: signals, audio: [], scope: scope).first
+            // Short points need corroboration. Test stroke classification with a
+            // synchronized contact instead of bypassing the visual-only safeguard.
+            let contact = Rally(start: 1.1, end: 1.6, score: 1, impulseCount: 1,
+                                lastImpact: 1.35, detectedImpacts: [1.35])
+            let clip = PointDetector.combineRallies(signals: signals, audio: [contact], scope: scope).first
             try check(clip?.suggestedLossStage == stage && clip?.lossStage == nil, "loss stage is suggested from continuous alternating strokes")
         }
+    }
+
+    static func checkForeshortenedTable() throws {
+        let image = TableCorners(points: [
+            CGPoint(x: 0.60988, y: 0.59308), CGPoint(x: 0.66382, y: 0.40408),
+            CGPoint(x: 0.53885, y: 0.32449), CGPoint(x: 0.52063, y: 0.44672)
+        ], frameAspect: 0.475)
+        for rotation in 0..<4 {
+            var table = image.rotated(rotation)
+            try check(table.layout?.ends == .firstAndThird, "compressed sidelines must not become player ends")
+            table = TableCorners(points: Array(table.points.dropFirst()) + [table.points[0]], frameAspect: table.frameAspect)
+            try check(table.layout?.ends == .secondAndFourth, "end inference does not depend on the starting corner")
+            table.ends = .firstAndThird
+            try check(table.layout?.ends == .firstAndThird, "manual choice is authoritative")
+        }
+        let cuts = (0..<7).map { i in
+            let start = Double(i * 6)
+            return Rally(start: start, end: start + 4, score: 1, impulseCount: 2)
+        }
+        let scope = AnalysisRange(start: 0, end: 60)
+        var tracks: [EndingFlight] = []
+        for cut in cuts.prefix(4) {
+            tracks.append(EndingFlight(start: cut.start + 1, end: cut.start + 1.2, from: .left))
+            tracks.append(EndingFlight(start: cut.start + 1.6, end: cut.start + 1.8, from: .right))
+        }
+        tracks.append(EndingFlight(start: 45, end: 45.5, from: .right))
+        let hits = [TimelineEvent(time: 44.9, kind: .strike, side: .right),
+                    TimelineEvent(time: 45.6, kind: .strike, side: .left)]
+        func run(_ data: [EndingFlight], reviewed: [AnalysisRange] = []) -> [Rally] {
+            PointDetector.reconcileObliqueCuts(cuts, scopes: [scope], protected: [cuts[5]], events: hits,
+                flights: data, retained: [TimelineEvent(time: 37, kind: .crossing).id], reviewed: reviewed)
+        }
+        let checked = run(tracks)
+        try check(checked.count == 7 && checked.prefix(4).elementsEqual(cuts.prefix(4)) &&
+                  !checked.contains(cuts[4]) && checked.contains(cuts[5]) && checked.contains(cuts[6]),
+                  "discard unsupported audio but keep protected and explicitly retained cuts")
+        try check(checked.last?.reconstruction?.requiresReview == true && checked.last?.included == false,
+                  "untracked crossing with two contacts needs review and cannot silently enter the export")
+        try check(run(tracks, reviewed: [.init(start: 42, end: 48)]).count == 6,
+                  "do not reinsert a reviewed gap")
+        try check(run([]) == cuts, "poor visibility is not evidence against a rally")
+        var long = cuts
+        long[6].end = 48
+        long[6].motionEnd = 47
+        let chain = (0..<4).map { i in
+            let start = Double(i) * 0.7 + 37
+            return EndingFlight(start: start, end: start + 0.3, from: i.isMultiple(of: 2) ? .left : .right)
+        }
+        let contact = TimelineEvent(time: 39.4, kind: .softImpact)
+        func ending(extra: [TimelineEvent]) -> Rally? {
+            PointDetector.reconcileObliqueCuts(long, scopes: [scope], protected: [], events: [contact] + extra,
+                flights: Array(tracks.dropLast()) + chain, retained: [], reviewed: []).last
+        }
+        try check((ending(extra: [])?.end ?? 48) < 42 &&
+                  ending(extra: [TimelineEvent(time: 41, kind: .impact)]) == long[6],
+                  "trim a silent retrieval tail only if the exchange has stopped")
+        let gapTracks = Array(tracks.dropLast()) + [
+            EndingFlight(start: 45, end: 45.2, from: .left),
+            EndingFlight(start: 46, end: 46.3, from: .right)
+        ]
+        let crossing = TimelineEvent(time: 45.1, kind: .crossing, side: .left)
+        let recovered = PointDetector.reconcileObliqueCuts(cuts, scopes: [scope], protected: [], events: [crossing],
+            flights: gapTracks, retained: [], reviewed: [])
+        try check(recovered.last?.reconstruction?.requiresReview == true, "recover short serve with a tracked reply")
+        let impact = TimelineEvent(time: 47.4, kind: .softImpact)
+        let strike = TimelineEvent(time: 47.45, kind: .strike, side: .left)
+        func recoveryTail(_ events: [TimelineEvent], blocked: [AnalysisRange] = []) -> Rally? {
+            PointDetector.reconcileObliqueCuts(cuts, scopes: [scope], protected: [], events: [crossing] + events,
+                flights: gapTracks, retained: [], reviewed: blocked).last
+        }
+        let extended = recoveryTail([impact, strike])
+        try check((extended?.end ?? 0) > 48.5 && extended?.pointTime == recovered.last?.pointTime,
+                  "extend for a corroborated contact at the cut without shifting the scoring cue")
+        let restart = TimelineEvent(time: 48, kind: .serve, side: .right)
+        try check(recoveryTail([impact])?.end == recovered.last?.end &&
+                  recoveryTail([impact, strike, restart])?.end == recovered.last?.end &&
+                  recoveryTail([impact, strike], blocked: [.init(start: 48, end: 49)])?.end == recovered.last?.end,
+                  "noise alone, a new serve or a reviewed gap must not prolong the prior rally")
+        let pass = TimelineEvent(time: 48.2, kind: .crossing, side: .right)
+        let bounce = TimelineEvent(time: 48.3, kind: .bounce, side: .left)
+        try check((recoveryTail([pass, bounce])?.end ?? 0) > 49 &&
+                  recoveryTail([pass])?.end == recovered.last?.end,
+                  "require the receiving-side landing for a late crossing without sound")
+        let split = PointDetector.reconcileObliqueCuts(cuts, scopes: [.init(start: 0, end: 45.5), .init(start: 45.5, end: 60)],
+            protected: [], events: [crossing], flights: gapTracks, retained: [], reviewed: [])
+        try check(split.allSatisfy { $0.end < 45 }, "do not join evidence across game boundaries")
     }
 
     static func checkObliqueTable() throws {

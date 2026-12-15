@@ -39,14 +39,42 @@ struct TableCorners: Codable, Equatable, Sendable {
         guard turns.allSatisfy({ $0 > 0.00001 }) || turns.allSatisfy({ $0 < -0.00001 }),
               turns.reduce(0, { $0 + abs($1) }) >= 0.0016 else { return nil }
 
-        // The shorter opposite edges are the player ends. Use displayed proportions for this comparison.
+        // Screen lengths are only a fallback. A foreshortened sideline can look shorter than the end line.
         let lengths = points.indices.map { i in
             let edge = points[(i + 1) % 4] - points[i]
             return hypot(edge.x, edge.y / frameAspect)
         }
-        let resolvedEnds = ends ?? (lengths[0] + lengths[2] <= lengths[1] + lengths[3]
+        let resolvedEnds = ends ?? perspectiveEnds ?? (lengths[0] + lengths[2] <= lengths[1] + lengths[3]
                                     ? .firstAndThird : .secondAndFourth)
         return TableLayout(points: points, frameAspect: frameAspect, ends: resolvedEnds)
+    }
+
+    // For a rectangular table the diagonals bisect each other in space. Their
+    // image intersection gives relative corner depths. Solve for focal length
+    // using perpendicular edges, assuming square pixels and a centred camera.
+    private var perspectiveEnds: TableEnds? {
+        let p = points.map { CGPoint(x: $0.x - 0.5, y: ($0.y - 0.5) / frameAspect) }
+        let u = p[2] - p[0], v = p[3] - p[1], offset = p[1] - p[0]
+        let determinant = u.cross(v)
+        guard abs(determinant) > 1e-6 else { return nil }
+        let a = offset.cross(v) / determinant, b = offset.cross(u) / determinant
+        guard (0.2...0.8).contains(a), (0.2...0.8).contains(b) else { return nil }
+        let depth = [1 - a, 1 - b, a, b]
+        func edge(_ i: Int) -> (x: CGFloat, y: CGFloat, z: CGFloat) {
+            (p[i].x * depth[i] - p[0].x * depth[0],
+             p[i].y * depth[i] - p[0].y * depth[0], depth[i] - depth[0])
+        }
+        let first = edge(1), second = edge(3)
+        // Near-parallel projections and imprecise marks make the solve unstable.
+        guard abs(first.z * second.z) > 0.001 else { return nil }
+        let focalSquared = -(first.x * second.x + first.y * second.y) / (first.z * second.z)
+        let scale = max(1, 1 / frameAspect)
+        guard (0.09...4).contains(focalSquared / (scale * scale)) else { return nil }
+        let x = first.x * first.x + first.y * first.y + focalSquared * first.z * first.z
+        let y = second.x * second.x + second.y * second.y + focalSquared * second.z * second.z
+        // Only override the fallback when the recovered aspect resembles 2.74 : 1.525.
+        guard (1.45...2.2).contains(sqrt(max(x, y) / min(x, y))) else { return nil }
+        return x < y ? .firstAndThird : .secondAndFourth
     }
 }
 
@@ -256,6 +284,8 @@ struct RallySignal: Sendable {
     let time: Double
     let kind: Kind
     var fromSide: MatchSide?
+    // Only set when the same uninterrupted track contains both service bounces and the exit.
+    var unreturnedServeEnd: Double?
 }
 
 struct TimelineEvent: Identifiable, Hashable, Codable, Sendable {
@@ -2377,6 +2407,203 @@ enum PointDetector {
         return windows
     }
 
+    // When both player regions overlap, the usual pose check cannot run. Short
+    // apparent crossings from a passer-by can then look like a complete rally.
+    // Use independent, directed tracks only in scopes with good tracking coverage.
+    static func reconcileObliqueCuts(_ cuts: [Rally], scopes: [AnalysisRange], protected: [Rally],
+                                     events: [TimelineEvent], flights: [EndingFlight],
+                                     retained: Set<TimelineEvent.Key>, reviewed: [AnalysisRange]) -> [Rally] {
+        var result = cuts
+        for scope in scopes {
+            let tracks = EndingFlight.coalesced(flights.filter {
+                scope.start <= $0.start && $0.end <= scope.end
+            }).filter { $0.end - $0.start >= 0.13 }
+            let local = cuts.filter { scope.start <= $0.start && $0.end <= scope.end }.sorted { $0.start < $1.start }
+            // Reanalysis omits confirmed rallies from the candidate set. They
+            // still establish visibility on this table, but must never be edited.
+            let localIDs = Set(local.map(\.id))
+            let reference = local + protected.filter {
+                scope.start <= $0.start && $0.end <= scope.end && !localIDs.contains($0.id)
+            }
+            guard reference.count >= 6, tracks.count >= reference.count,
+                  reference.filter({ cut in tracks.contains { cut.start <= $0.start && $0.end <= cut.end } }).count * 2 >= reference.count,
+                  tracks.contains(where: { $0.from == .left }), tracks.contains(where: { $0.from == .right }) else { continue }
+            let cues = events.filter { $0.status == .observed && scope.start <= $0.time && $0.time < scope.end }
+            func locked(_ start: Double, _ end: Double) -> Bool {
+                protected.contains { $0.start < end && start < $0.end } ||
+                reviewed.contains { $0.start < end && start < $0.end } ||
+                retained.contains { start <= $0.time && $0.time <= end }
+            }
+            // A drop in tracking at the end of a rally can leave the final stroke
+            // in the reaction buffer. Look for corroboration across channels or
+            // a crossing followed by a landing on the receiving half. Do not
+            // move an award or use a subsequent serve to prolong the clip.
+            func followThrough(_ clip: inout Rally, before limit: Double) {
+                let limit = min(limit, clip.reconstruction?.nextService ?? limit,
+                                clip.reconstruction?.reactionEndLimit ?? limit)
+                let edge = min(limit, max(clip.end, clip.pointTime + Rally.defaultReactionSeconds))
+                let window = cues.filter { edge - 0.4 <= $0.time && $0.time < min(limit, edge + 1.4) }
+                guard !window.contains(where: { [.serve, .serviceLet].contains($0.kind) }) else { return }
+                let contact = window.first { hit in
+                    [.impact, .softImpact].contains(hit.kind) && abs(hit.time - edge) <= 0.3 &&
+                        window.contains { $0.kind == .strike && abs($0.time - hit.time) < 0.12 }
+                }
+                let landing = window.first { bounce in
+                    bounce.kind == .bounce && bounce.side != nil &&
+                    window.contains { pass in
+                        pass.kind == .crossing && pass.side == bounce.side?.opposite &&
+                            (0...0.25).contains(bounce.time - pass.time)
+                    }
+                }
+                guard let event = landing ?? contact else { return }
+                let pass = window.contains { $0.kind == .crossing && abs($0.time - event.time) < 0.15 }
+                let until = min(limit, event.time + (pass ? 1.0 : 0) + Rally.defaultReactionSeconds)
+                guard until > edge, !locked(clip.end, until),
+                      !cues.contains(where: { clip.end <= $0.time && $0.time < until && $0.kind == .serve }) else { return }
+                clip.extendForReaction(to: until)
+                let notes = clip.reconstruction?.cutNotes ?? []
+                clip.reconstruction?.cutNotes = notes + [landing != nil ? "末段过网后对侧落台，保留接球画面。" : "剪点附近击球与声音同步，补足收尾画面。"]
+            }
+            var removed = Set<UUID>()
+            for (index, cut) in local.enumerated() {
+                guard !cut.keepsTimingOnAnalysis, !cut.visualVerified, !locked(cut.start, cut.end) else { continue }
+                let next = index + 1 < local.count ? local[index + 1].start : scope.end
+                let limit = min(next, cut.end + 0.6)
+                let nearby = tracks.filter { cut.start <= $0.start && $0.start < limit && !locked($0.start, $0.end) }
+                let evidence = cues.filter { cut.start <= $0.time && $0.time < cut.end }
+                let service = evidence.contains { $0.kind == .serve }
+                let exchange = zip(nearby, nearby.dropFirst()).contains {
+                    $0.from != $1.from && (0.16...1.6).contains($1.start - $0.start)
+                }
+                let sustained = nearby.contains { $0.end - $0.start >= 0.30 }
+                let shortPoint = evidence.contains { $0.kind == .net || $0.kind == .long } ||
+                    (service && (!nearby.isEmpty || evidence.contains { $0.kind == .bounce }))
+                if !exchange && !sustained && !shortPoint {
+                    // A local tracking dropout is inconclusive, even in a well-lit game.
+                    let hasContext = tracks.contains { $0.end <= cut.start && cut.start - $0.end <= 15 } ||
+                        tracks.contains { cut.end <= $0.start && $0.start - cut.end <= 15 }
+                    if hasContext { removed.insert(cut.id) }
+                    continue
+                }
+                // The first visible flight can begin well after the server settled.
+                // Back up to the preparation cue only when a toss leads directly
+                // into that flight, with no intervening pass or prior cut.
+                if let first = nearby.first, first.start - cut.start < 1.2,
+                   first.end - first.start >= 0.3,
+                   let toss = cues.last(where: { [.serve, .toss].contains($0.kind) &&
+                       (0.1...1.1).contains(first.start - $0.time) }),
+                   let setup = cues.first(where: { $0.kind == .strike && $0.side == toss.side &&
+                       (0.25...1.8).contains(toss.time - $0.time) && $0.time < cut.start }),
+                   !cues.contains(where: { setup.time < $0.time && $0.time < toss.time &&
+                       [.crossing, .tableExit, .serviceLet, .net, .long].contains($0.kind) }),
+                   !locked(setup.time, cut.start),
+                   !result.contains(where: { $0.id != cut.id && setup.time < $0.end && $0.start < cut.start }),
+                   let i = result.firstIndex(where: { $0.id == cut.id }) {
+                    result[i].start = setup.time
+                    let notes = result[i].reconstruction?.cutNotes ?? []
+                    result[i].reconstruction?.cutNotes = notes + ["抛球紧接连续球路，保留同侧发球准备动作。"]
+                }
+                // After a sustained exchange, a foreground crossing can keep the
+                // machine alive through retrieval. Require either a synchronized
+                // impact or a tracked landing and return followed by silence.
+                func lastContact(at tail: EndingFlight) -> TimelineEvent? {
+                    if let hit = evidence.last(where: {
+                        [.impact, .softImpact].contains($0.kind) && abs($0.time - tail.end) < 0.18
+                    }) { return hit }
+                    guard nearby.count >= 5, let prior = nearby.dropLast().last,
+                          prior.from != tail.from, (0...0.8).contains(tail.start - prior.end),
+                          evidence.contains(where: { $0.kind == .bounce && $0.side == tail.from &&
+                              abs($0.time - prior.end) <= 0.15 }) else { return nil }
+                    return evidence.last { $0.kind == .strike && $0.side == prior.from &&
+                        (0...0.25).contains($0.time - tail.end) }
+                }
+                if nearby.count >= 4, let tail = nearby.last,
+                   cut.pointTime - tail.end > 3, tail.end < cut.end,
+                   zip(nearby, nearby.dropFirst()).count(where: {
+                       $0.from != $1.from && (0...1.2).contains($1.start - $0.end)
+                   }) >= 3,
+                   let hit = lastContact(at: tail),
+                   !evidence.contains(where: { (0.2...3).contains($0.time - tail.end) &&
+                       [.impact, .softImpact, .serviceLet, .net, .long, .tableExit].contains($0.kind) }),
+                   let i = result.firstIndex(where: { $0.id == cut.id }) {
+                    let finish = max(hit.time, tail.end) + 0.35
+                    result[i].motionEnd = finish
+                    result[i].reactionStart = finish
+                    result[i].end = finish + Rally.defaultReactionSeconds
+                    result[i].reconstruction?.last = finish
+                    result[i].reconstruction?.endingReview = [RallyDecision(time: finish, title: "复查收尾",
+                        detail: "连续往返后击球线索与末段轨迹相符，随后三秒没有新球路或击球声。", sources: [hit.id])]
+                    continue
+                }
+                // A short automatic clip may stop at the first crossing. Keep the
+                // receiver's stroke visible without moving the proposed score time.
+                if let tail = nearby.last, tail.end >= cut.end - 0.9,
+                   let i = result.firstIndex(where: { $0.id == cut.id }) {
+                    let buffer = sustained && !exchange ? 0.8 : 0.35
+                    let end = min(next, tail.end + buffer + Rally.defaultReactionSeconds)
+                    if !locked(cut.start, end) { result[i].extendForReaction(to: end) }
+                }
+                if (exchange || sustained), let i = result.firstIndex(where: { $0.id == cut.id }) {
+                    followThrough(&result[i], before: next)
+                }
+                // An audio-only tail can start in the middle of a continuous exchange.
+                if index > 0, cut.reconstruction?.qualification == nil, !service, exchange,
+                   let first = nearby.first, let last = nearby.last,
+                   let i = result.firstIndex(where: { $0.id == local[index - 1].id }),
+                   !removed.contains(result[i].id), !result[i].keepsTimingOnAnalysis, !result[i].visualVerified,
+                   !locked(result[i].start, cut.end), (0...0.25).contains(cut.start - result[i].end),
+                   last.end <= cut.end,
+                   let prior = tracks.last(where: { result[i].start <= $0.start && $0.end <= result[i].end }),
+                   prior.from != first.from, first.start - prior.end < 1.2,
+                   !cues.contains(where: { prior.end <= $0.time && $0.time <= first.start &&
+                       [.serve, .net, .long, .tableExit, .serviceLet].contains($0.kind) }) {
+                    result[i].end = cut.end
+                    result[i].motionEnd = last.end
+                    result[i].reactionStart = last.end
+                    result[i].reconstruction?.last = last.end
+                    result[i].reconstruction?.continuation = RallyDecision(time: first.start,
+                        title: "连续回球", detail: "剪点两侧球路连续反向，未见新发球，合并声音片段。")
+                    removed.insert(cut.id)
+                }
+            }
+            result.removeAll { removed.contains($0.id) }
+            // Recover a serve and reply even when the initial crossing was lost.
+            // Never resurrect a previously rejected gap or alter an existing cut.
+            for (i, flight) in tracks.enumerated() {
+                let start = max(scope.start, flight.start - 1.5)
+                let reply = tracks.dropFirst(i + 1).prefix { $0.start - flight.end < 1.25 }
+                    .first { $0.start >= flight.end && $0.from != flight.from }
+                let finish: Double
+                if let reply, cues.contains(where: { $0.kind == .crossing && $0.side == flight.from &&
+                    flight.start - 0.15 <= $0.time && $0.time <= flight.end + 0.15 }) {
+                    finish = reply.end
+                } else if flight.end - flight.start >= 0.4,
+                          cues.contains(where: { $0.kind == .strike && $0.side == flight.from &&
+                              flight.start - 0.25 <= $0.time && $0.time <= flight.start + 0.1 }),
+                          cues.contains(where: { $0.kind == .strike && $0.side == flight.from.opposite &&
+                              flight.end - 0.06 <= $0.time && $0.time <= flight.end + 0.25 }) {
+                    finish = flight.end + 0.85
+                } else { continue }
+                let end = min(scope.end, finish + 1.2)
+                guard finish < end, !locked(start, end),
+                      !events.contains(where: { start <= $0.time && $0.time <= end &&
+                        ($0.status == .excluded || $0.kind == .serviceLet) }),
+                      !cuts.contains(where: { $0.start < end && start < $0.end }),
+                      !result.contains(where: { $0.start < end && start < $0.end }) else { continue }
+                var clip = Rally(start: start, end: end, score: 0, impulseCount: 0, isHighlightCandidate: false, included: false)
+                clip.motionEnd = finish
+                clip.reactionStart = finish
+                clip.reconstruction = RallyExplanation(existence: "空档复查 · 主桌球路", start: "首段球路前预留发球准备",
+                    end: "按回球线索估计", outcome: "待判分", transitions: ["主桌连续球路与两端击球或反向回球相符。"],
+                    first: flight.start, last: finish, requiresReview: true)
+                let limit = result.filter { $0.start >= end }.map(\.start).min() ?? scope.end
+                followThrough(&clip, before: limit)
+                result.append(clip)
+            }
+        }
+        return result.sorted { $0.start < $1.start }
+    }
+
     static func recheckRallyCuts(
         _ url: URL, cuts: [Rally], scopes: [AnalysisRange], protected: [Rally], evidence: [TimelineEvent],
         baselineFlights: [EndingFlight], retainedEvents: Set<TimelineEvent.Key> = [], reviewedGaps: [AnalysisRange] = [],
@@ -2384,6 +2611,11 @@ enum PointDetector {
         table: TableLayout, turns: Int,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Rally] {
+        if table.sideViewNetCentre != nil, table.playerBounds.isEmpty,
+           let left = table.points.map(\.x).min(), let right = table.points.map(\.x).max(), right - left >= 0.15 {
+            return reconcileObliqueCuts(cuts, scopes: scopes, protected: protected, events: evidence,
+                flights: baselineFlights, retained: retainedEvents, reviewed: reviewedGaps)
+        }
         guard table.sideViewNetCentre != nil, table.playerBounds.count == 2 else { return cuts }
         let asset = AVURLAsset(url: url)
         guard let video = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
@@ -3509,10 +3741,26 @@ enum PointDetector {
             crossings.append(index)
             result.append(RallySignal(time: time, kind: .crossing, fromSide: from))
         }
+        let finish = visibleFinish(in: samples, table: table, near: nil)
         if let crossing = crossings.first, let serve = serveTime(in: samples, crossing: crossing, table: table) {
-            result.append(RallySignal(time: serve, kind: .serve, fromSide: table.side(at: samples[crossing - 1].point)))
+            let server = table.side(at: samples[crossing - 1].point)
+            var signal = RallySignal(time: serve, kind: .serve, fromSide: server)
+            if crossings.count == 1, let exit = finish,
+               exit.winner == server, (0.10...0.85).contains(exit.time - samples[crossing].time),
+               (2..<crossing).contains(where: { i in
+                   let bounce = samples[i].point
+                   return samples[i].time > serve && table.contains(bounce) && table.side(at: bounce) == server &&
+                       table.drops(from: samples[i-2].point, to: bounce) && table.drops(from: samples[i+2].point, to: bounce)
+               }) {
+                let track = samples.filter { serve <= $0.time && $0.time <= exit.time }
+                let direction: CGFloat = server == .left ? 1 : -1
+                if zip(track, track.dropFirst()).allSatisfy({ a, b in
+                    b.time - a.time <= 0.10 && direction * table.travel(from: a.point, to: b.point) >= -table.length * 0.025
+                }) { signal.unreturnedServeEnd = exit.time }
+            }
+            result.append(signal)
         }
-        if let finish = visibleFinish(in: samples, table: table, near: nil) {
+        if let finish {
             result.append(RallySignal(time: finish.time, kind: .finish))
         }
         return result
@@ -3596,8 +3844,13 @@ enum PointDetector {
                     }
                     exchanges.append(crossing)
                 }
-                guard exchanges.count >= 3, let first = exchanges.first, let last = exchanges.last,
-                      last.time - first.time >= 0.75 else { continue }
+                let completeServe = ordered.contains {
+                    $0.kind == .serve && $0.time == serve && $0.unreturnedServeEnd == finish
+                }
+                if !completeServe {
+                    guard exchanges.count >= 3, let first = exchanges.first, let last = exchanges.last,
+                          last.time - first.time >= 0.75 else { continue }
+                }
             }
             verified.append(Rally(start: start, end: end, score: min(90, span * 5 + Double(hitCount) * 2.6),
                                   impulseCount: hitCount, isHighlightCandidate: span >= 1.5 || hitCount >= 3,

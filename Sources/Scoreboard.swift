@@ -294,6 +294,12 @@ struct RallyTechniqueFilter: Equatable {
     func includes(_ rally: Rally, board: Scoreboard) -> Bool {
         guard let entry = board.recordedTechnique(for: rally, won: won),
               stroke == nil || stroke == entry.stroke else { return false }
+        // The picker combines the two older receive errors. Match both without
+        // rewriting the saved cause or losing the distinction in analysis.
+        if scenario == ReviewStroke.receiveAttacked, let saved = entry.scenario {
+            return [ReviewStroke.receiveAttacked, ReviewStroke.receiveLong, ReviewStroke.receivePopup]
+                .contains(ReviewStroke.canonicalScenario(saved))
+        }
         if scenario == ReviewStroke.lineChange {
             return entry.scenario.map(ReviewStroke.groupedScenario) == scenario
         }

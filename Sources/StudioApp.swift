@@ -2240,6 +2240,12 @@ private struct StudioView: View {
                 }
                 .controlSize(.small).padding(.horizontal, 9).padding(.bottom, 7)
             }
+            if model.showsPreviousDetection {
+                Label("当前为旧识别结果，点「自动剪辑」按新范围和球网重算。", systemImage: "clock.arrow.circlepath")
+                    .font(.caption).foregroundStyle(accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 9).padding(.bottom, 6)
+            }
             if let review, !model.rallies.isEmpty {
                 let opening = model.openingCoverageGap(for: model.reviewGame)
                 if let gap = opening ?? review.gaps.first(where: { $0.duration >= 24 }) {
