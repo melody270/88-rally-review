@@ -19,6 +19,7 @@ struct MediaSmoke {
         }
         try checkTeamLineups()
         try checkScoreLeadTime()
+        try checkEdgeBallReasons()
         try checkServiceRotation()
         try checkReviewedCopy()
         try checkAutoReview()
@@ -477,6 +478,44 @@ struct MediaSmoke {
         try check(servers()[3] == .right && servers()[5] == .left, "honor existing race setting")
         board.games[0].serviceRule = .manual
         try check(servers()[0] == .right && servers()[1] == nil && servers()[4] == .left, "manual mode retains corrections")
+    }
+
+    static func checkEdgeBallReasons() throws {
+        for won in [true, false] {
+            let net = won ? "擦网得分" : "对方擦网得分"
+            let edge = won ? "擦边得分" : "对方擦边得分"
+            for stroke in [ReviewStroke.receive, .third, .fourth, .later] {
+                let menu = stroke.selectableScenarios(won: won)
+                try check(menu.suffix(3).elementsEqual([net, edge, "只记拍次"]),
+                          "edge ball follows net cord on both sides")
+            }
+            let serve = ReviewStroke.serve.selectableScenarios(won: won)
+            try check(serve.contains(edge) && !serve.contains(net), "a service let remains separate")
+            var board = Scoreboard()
+            board.showsPointReasons = true
+            let clip = Rally(start: 2, end: 8, score: 0, impulseCount: 0, boundariesConfirmed: true)
+            let winner: MatchSide = won ? .left : .right
+            board.setWinner(winner, for: clip, automatic: false)
+            board.moveAward(for: clip, to: 6.125)
+            let reason = StrokeReview(stroke: .third, scenario: edge, position: .backhand)
+            board.setStrokeReview(reason, for: clip.id, player: .left)
+            let saved = try JSONDecoder().decode(Scoreboard.self, from: JSONEncoder().encode(board))
+            let award = saved.award(for: clip)
+            try check(award?.time == 6.125 && award?.winner == winner && award?.strokeReviews?["left"] == reason,
+                      "save an edge ball without changing the point or time")
+            let range = CMTimeRange(start: CMTime(seconds: 2, preferredTimescale: 600),
+                                    duration: CMTime(seconds: 6, preferredTimescale: 600))
+            let preview = saved.pointReasonCues().first
+            let output = saved.pointReasonCues(for: [range]).first
+            try check(preview?.title.hasSuffix(edge + " · 反手位") == true &&
+                      output?.title == preview?.title && output?.start == 4.125,
+                      "preview and export keep the same edge ball label and timing")
+            let report = MatchAnalysis(board: saved, rallies: [clip], games: saved.games)
+            let recorded = won ? report.players[.left]?.wins : report.players[.left]?.losses
+            try check(recorded?[.init(stage: .third, scene: edge)] == 1 &&
+                      recorded?[.init(stage: .third, scene: net)] == nil,
+                      "analysis separates edge balls from net cords")
+        }
     }
 
     static func checkScoreLeadTime() throws {

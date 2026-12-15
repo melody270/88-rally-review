@@ -277,6 +277,9 @@ struct MatchAnalysis {
         let scene: String?
         var label: String { [stage.rawValue, scene].compactMap { $0 }.joined(separator: " · ") }
         var drill: String {
+            if scene == ReviewStroke.edgeBallLoss {
+                return "先看擦边前的站位和还原。球擦边后可能突然变向，单凭这一球无法判断技术失误。"
+            }
             if scene == ReviewStroke.netCordLoss {
                 return "回看擦网前的站位。让陪练随机送短球，练习读到来球减速后快速上步。"
             }
