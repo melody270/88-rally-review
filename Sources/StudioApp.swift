@@ -690,6 +690,7 @@ private struct StudioView: View {
             let anchor = trimViewport.anchor(at: model.position, duration: model.duration)
             trimViewport.show(span: visible.duration * factor, anchor: anchor, duration: model.duration)
         case .locate(let start):
+            guard !choosingAdditionalRange, start || model.rangeStart == nil else { return }
             let focused = model.focusedAnalysisRange
             let time = start ? (model.rangeStart ?? focused?.start ?? 0) : (focused?.end ?? model.duration)
             trimViewport.followsPlayhead = true
@@ -1485,7 +1486,7 @@ private struct StudioView: View {
     private func canSetSelectionBoundary(start: Bool) -> Bool {
         guard model.playbackReady, model.operation == nil else { return false }
         if model.rangeStart != nil { return start ? model.canMarkRangeStart : model.canFinishRange }
-        if !choosingAdditionalRange, model.focusedAnalysisRange != nil {
+        if !choosingAdditionalRange, !start || model.focusedAnalysisRange != nil {
             return model.rangeAdjustedToPlayhead(start: start) != nil
         }
         return start && model.canMarkRangeStart
@@ -1495,7 +1496,7 @@ private struct StudioView: View {
         guard canSetSelectionBoundary(start: start) else { return }
         if model.rangeStart != nil {
             if start { model.markRangeStart() } else { model.finishRange() }
-        } else if !choosingAdditionalRange, model.focusedAnalysisRange != nil {
+        } else if !choosingAdditionalRange, !start || model.focusedAnalysisRange != nil {
             model.setAnalysisRangeBoundaryAtPlayhead(start: start)
         } else {
             model.markRangeStart()
@@ -1512,24 +1513,13 @@ private struct StudioView: View {
                     Spacer(minLength: 4)
                     Button("取消选段") { model.cancelRange() }.controlSize(.small)
                 }
-                selectionAction("O  确认终点", highlighted: true, enabled: canSetSelectionBoundary(start: false)) {
-                    setSelectionBoundary(start: false)
-                }
+                selectionButtons
             } else {
                 let range = choosingAdditionalRange ? nil : model.focusedAnalysisRange
+                selectionButtons
                 RangeTimeFields(model: model, range: range) {
                     choosingAdditionalRange = false
                 }.id(range.map { "\($0.start)-\($0.end)" })
-                HStack(spacing: 8) {
-                    selectionAction("I  播放线设起点", highlighted: true,
-                                    enabled: canSetSelectionBoundary(start: true)) {
-                        setSelectionBoundary(start: true)
-                    }
-                    selectionAction("O  播放线设终点", highlighted: false,
-                                    enabled: canSetSelectionBoundary(start: false)) {
-                        setSelectionBoundary(start: false)
-                    }
-                }
                 if let range {
                     HStack {
                         Button { model.previewRange(range) } label: {
@@ -1551,17 +1541,12 @@ private struct StudioView: View {
         .disabled(!model.playbackReady || model.operation != nil)
     }
 
-    private func selectionAction(_ title: String, highlighted: Bool, enabled: Bool,
-                                 action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.callout.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 34)
-                .foregroundStyle(highlighted && enabled ? stepInk : steel)
-                .background(highlighted && enabled ? stepFill : canvas, in: RoundedRectangle(cornerRadius: 7))
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
+    private var selectionButtons: some View {
+        TrimBoundaryButtons(pending: model.rangeStart != nil,
+                            fromBeginning: model.analysisRanges.isEmpty && !choosingAdditionalRange,
+                            canSetStart: canSetSelectionBoundary(start: true),
+                            canSetEnd: canSetSelectionBoundary(start: false),
+                            expanded: true, setBoundary: { setSelectionBoundary(start: $0) })
     }
 
     private var selectionVideoTools: some View {
@@ -7583,6 +7568,44 @@ private struct TrimViewport {
     }
 }
 
+private struct TrimBoundaryButtons: View {
+    let pending: Bool
+    let fromBeginning: Bool
+    let canSetStart: Bool
+    let canSetEnd: Bool
+    var expanded = false
+    let setBoundary: (Bool) -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            boundary(start: true, title: pending ? "重设起点" : "设为起点", enabled: canSetStart)
+                .help("把当前播放位置设为起点（I）")
+            boundary(start: false, title: "设为终点", enabled: canSetEnd)
+                .help(fromBeginning && !pending ? "从原片开头截到当前播放位置（O）" : "把当前播放位置设为终点（O）")
+        }
+    }
+
+    private func boundary(start: Bool, title: String, enabled: Bool) -> some View {
+        Button { setBoundary(start) } label: {
+            HStack(spacing: 6) {
+                Text(start ? "I" : "O").font(.caption.monospaced().bold())
+                    .frame(width: 16, height: 16)
+                    .background(.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                Text(title).font(.callout.weight(.semibold))
+            }
+            .fixedSize()
+            .padding(.horizontal, 9)
+            .frame(maxWidth: expanded ? .infinity : nil, minHeight: expanded ? 32 : 27)
+            .foregroundStyle(enabled ? (start ? accent : .white) : steel)
+            .background(enabled ? (start ? gold : accent) : canvas, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(title)
+    }
+}
+
 private struct RangeTrimTimeline: View {
     @ObservedObject var model: StudioModel
     let trackHeight: CGFloat
@@ -7644,12 +7667,15 @@ private struct RangeTrimTimeline: View {
         let visible = viewport.visible(duration: model.duration)
         VStack(spacing: 5) {
             HStack(spacing: 6) {
-                Text(formatTime(visible.start) + " – " + formatTime(visible.end)).monospacedDigit().lineLimit(1)
-                Spacer(minLength: 8)
-                Button("定位起点") { perform(.locate(true)) }
-                    .help("跳到起点（[）")
-                Button("定位终点") { perform(.locate(false)) }
-                    .help("跳到终点（]）")
+                TrimBoundaryButtons(pending: model.rangeStart != nil,
+                                    fromBeginning: focused == nil && !choosingNewRange,
+                                    canSetStart: canSetStart, canSetEnd: canSetEnd, setBoundary: setBoundary)
+                ViewThatFits(in: .horizontal) {
+                    Label(formatTime(model.position, precise: true), systemImage: "playhead")
+                        .monospacedDigit().foregroundStyle(steel).fixedSize()
+                    Color.clear.frame(width: 0, height: 0)
+                }
+                Spacer(minLength: 0)
                 zoomSlider(visible: visible)
                 Button("全片") { perform(.whole) }
                     .disabled(viewport.window == nil).help("查看全片（0）")
@@ -7694,20 +7720,15 @@ private struct RangeTrimTimeline: View {
                     .accessibilityLabel("平移选段时间轴")
                     .disabled(viewport.window == nil || model.operation != nil)
                     .help("拖动平移时间轴（⌥← / ⌥→）")
-                Button(model.rangeStart == nil ? "设起点" : "重设起点") { setBoundary(true) }
-                    .disabled(!canSetStart)
-                    .help("把播放线设为片段起点（I）")
-                Button(model.rangeStart == nil && focused != nil && !choosingNewRange ? "设终点" : "确认终点") {
-                    setBoundary(false)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(accent)
-                .disabled(!canSetEnd)
-                .help(model.rangeStart == nil && (focused == nil || choosingNewRange)
-                      ? "先设起点，再拖动播放线确定终点"
-                      : "把当前播放线设为片段终点（O）")
+                Button("定位起点") { perform(.locate(true)) }
+                    .disabled(choosingNewRange)
+                    .help("跳到起点并放大时间轴（[）")
+                Button("定位终点") { perform(.locate(false)) }
+                    .disabled(choosingNewRange || model.rangeStart != nil)
+                    .help("跳到终点并放大时间轴（]）")
             }
             .controlSize(.small)
+            .disabled(!model.playbackReady || model.operation != nil)
         }
         .onChange(of: pinchActive) { _, active in if !active { pinchReference = nil } }
         .onChange(of: model.isPlaying) { _, playing in
@@ -7829,7 +7850,16 @@ private struct TrimTimeline: View {
             HStack {
                 Text("\(startLabel) \(formatTime(pendingStart ?? bounds.start, precise: showsRuler))")
                 Spacer()
-                Text("\(endLabel) \(formatTime(pendingStart == nil ? bounds.end : position, precise: showsRuler))")
+                if showsRuler {
+                    if let start = pendingStart {
+                        Text(position - start < minimumLength ? "向后移动播放线" : "按 O 设为终点")
+                            .foregroundStyle(stepInk)
+                    } else {
+                        Text("时长 " + formatTime(bounds.duration, precise: true)).foregroundStyle(steel)
+                    }
+                    Spacer()
+                }
+                Text(pendingStart == nil ? "\(endLabel) \(formatTime(bounds.end, precise: showsRuler))" : "终点待定")
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)

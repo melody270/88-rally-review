@@ -2340,7 +2340,11 @@ final class StudioModel: ObservableObject {
     }
 
     func rangeAdjustedToPlayhead(start: Bool) -> AnalysisRange? {
-        guard let range = focusedAnalysisRange else { return nil }
+        guard let range = focusedAnalysisRange else {
+            // With the whole video selected, O trims its end and keeps the source start.
+            guard !start, canDragRange, position >= AnalysisRange.minimumLength, position < duration else { return nil }
+            return AnalysisRange(start: 0, end: position)
+        }
         let boundary = start ? range.start : range.end
         guard let next = nudgedRange(start: start, by: position - boundary),
               abs((start ? next.start : next.end) - position) < 0.000_001 else { return nil }

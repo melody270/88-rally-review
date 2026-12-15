@@ -96,6 +96,25 @@ struct RallyPreviewSmoke {
         model.importMode = .allRallies
         model.requestImport(source)
         try await waitForIdle(model)
+        model.seek(to: 0.1)
+        guard model.rangeAdjustedToPlayhead(start: false) == nil else {
+            throw StateError("end-first selection must respect the minimum clip length")
+        }
+        model.seek(to: 3.25)
+        model.setAnalysisRangeBoundaryAtPlayhead(start: false)
+        guard model.analysisRanges == [AnalysisRange(start: 0, end: 3.25)] else {
+            throw StateError("setting the end first must preserve the implicit start of the video")
+        }
+        model.seek(to: 1.5)
+        model.setAnalysisRangeBoundaryAtPlayhead(start: true)
+        guard model.analysisRanges == [AnalysisRange(start: 1.5, end: 3.25)] else {
+            throw StateError("changing the start must not move the chosen end")
+        }
+        model.undoEdit()
+        guard model.analysisRanges == [AnalysisRange(start: 0, end: 3.25)] else {
+            throw StateError("undo must restore the previous start only")
+        }
+        model.useFullVideo()
         model.seek(to: 1.25)
         model.markRangeStart()
         model.seek(to: 3.5)
@@ -119,6 +138,11 @@ struct RallyPreviewSmoke {
         model.finishRange()
         guard model.analysisRanges == [AnalysisRange(start: 1.25, end: 2.5), AnalysisRange(start: 4, end: 5)] else {
             throw StateError("the editor scope must be able to finish a second selection at the playhead")
+        }
+        model.seek(to: 2)
+        model.setAnalysisRangeBoundaryAtPlayhead(start: true)
+        guard model.analysisRanges == [AnalysisRange(start: 1.25, end: 2.5), AnalysisRange(start: 4, end: 5)] else {
+            throw StateError("setting an overlapping boundary must not merge neighboring selections")
         }
     }
 
