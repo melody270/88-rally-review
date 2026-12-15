@@ -4000,6 +4000,16 @@ final class StudioModel: ObservableObject {
         recordEdit { scoreboard.firstGameLeftPlayer = player }
     }
 
+    func toggleStripOrder(in game: GameMark, at time: Double) {
+        guard operation == nil, time < duration else { return }
+        recordEdit { scoreboard.toggleStripOrder(in: game.id, at: time) }
+    }
+
+    func resetStripOrder(in game: GameMark) {
+        guard operation == nil, let i = scoreboard.games.firstIndex(where: { $0.id == game.id }) else { return }
+        recordEdit { scoreboard.games[i].stripSwitches = nil }
+    }
+
     func setScoreboardPosition(_ placement: ScoreboardPosition) {
         recordEdit { scoreboard.position = placement }
     }

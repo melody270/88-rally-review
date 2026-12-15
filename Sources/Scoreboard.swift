@@ -440,6 +440,9 @@ struct GameMark: Identifiable, Equatable, Codable, Sendable {
     var lineup: GameLineup?
     var resumePoints: GamePoints?
     var leftEndOverride: MatchSide?
+    // Absolute source times. A switch at the game start flips the whole strip.
+    // These never define the players' physical ends or change any score entry.
+    var stripSwitches: [Double]?
     var framing: CGRect?
     var id: Double { start }
 }
@@ -626,6 +629,24 @@ struct Scoreboard: Equatable, Codable, Sendable {
         let timeline = buildTimeline()
         guard format.pointTarget != nil else { return timeline.manual }
         return timeline.manual.map { ScoreCue(time: $0.time, score: displayScore(at: $0.time, changes: timeline.all)) }
+    }
+
+    func stripIsSwapped(at time: Double, score: MatchScore) -> Bool {
+        let changes = games.last { $0.start <= time }?.stripSwitches ?? []
+        let reversed = !changes.count(where: { $0 <= time }).isMultiple(of: 2)
+        return swapsEnds(at: time, score: score) != reversed
+    }
+
+    mutating func toggleStripOrder(in gameID: Double, at time: Double) {
+        guard time.isFinite, time >= gameID, self.gameID(at: time) == gameID,
+              let i = games.firstIndex(where: { $0.id == gameID }) else { return }
+        var switches = games[i].stripSwitches ?? []
+        if let index = switches.firstIndex(of: time) {
+            switches.remove(at: index)
+        } else {
+            switches.append(time)
+        }
+        games[i].stripSwitches = switches.isEmpty ? nil : switches.sorted()
     }
 
     func swapsEnds(at time: Double, score: MatchScore) -> Bool {
@@ -1138,7 +1159,11 @@ struct Scoreboard: Equatable, Codable, Sendable {
         var result: [ScoreCue] = []
         var outputStart = 0.0
         let changes = allChanges
-        let boundaries = service.flatMap { [$0.start, $0.end] } + changes.map(\.time)
+        var boundaries = service.flatMap { [$0.start, $0.end] } + changes.map(\.time)
+        // A switch can occur between points or in a gap omitted from the movie.
+        // A continuous export must also revert to the next game's own order.
+        boundaries += gameStarts
+        boundaries += games.flatMap { $0.stripSwitches ?? [] }
         for range in ranges {
             let start = range.start.seconds
             let end = range.end.seconds
@@ -1147,7 +1172,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
                 let score = displayScore(at: time, changes: changes)
                 let server = service.last { $0.start <= time && time < $0.end }?.player
                 let cue = ScoreCue(time: outputStart + (time - start), score: score, server: server,
-                                   swapped: swapsEnds(at: time, score: score), lineup: lineup(at: time),
+                                   swapped: stripIsSwapped(at: time, score: score), lineup: lineup(at: time),
                                    segmentStart: format.pointTarget == nil ? nil : gameID(at: time))
                 if result.last?.score != score || result.last?.server != server || result.last?.swapped != cue.swapped ||
                     result.last?.lineup != cue.lineup {

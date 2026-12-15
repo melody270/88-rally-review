@@ -8298,6 +8298,9 @@ private struct ScoreboardGameControls: View {
                         .accessibilityAddTraits(opener == side ? .isSelected : [])
                     }
                 }
+                if board.enabled {
+                    StripOrderControls(model: model, game: game)
+                }
                 if editing && board.kind == .team {
                     GameLineupEditor(board: board, game: game) { lineup in
                         model.setGameLineup(lineup, for: game)
@@ -8312,6 +8315,57 @@ private struct ScoreboardGameControls: View {
                 if !editing { selectedID = nil }
             }
         }
+    }
+}
+
+private struct StripOrderControls: View {
+    @ObservedObject var model: StudioModel
+    let game: GameMark
+
+    var body: some View {
+        let board = model.scoreboard
+        let current = board.gameID(at: model.position) == game.id
+        let changes = game.stripSwitches ?? []
+        let time = current ? model.position : game.start
+        let reversed = board.stripIsSwapped(at: time, score: board.displayScore(at: time))
+        let left = board.lineupName(reversed ? .right : .left, in: game)
+        let right = board.lineupName(reversed ? .left : .right, in: game)
+        HStack(spacing: 6) {
+            Text("记分条").font(.caption.weight(.semibold)).foregroundStyle(steel)
+            Button {
+                model.toggleStripOrder(in: game, at: game.start)
+            } label: {
+                Label("交换本" + board.unit, systemImage: "arrow.left.arrow.right")
+            }
+            .buttonStyle(.borderedProminent).tint(accent)
+            .help("整" + board.unit + "左右互换，得分、发球和记分时间保持不变")
+            Button(changes.contains(model.position) ? "取消此处换边" : "从此处换边") {
+                model.toggleStripOrder(in: game, at: model.position)
+            }
+            .disabled(!current || time <= game.start || time >= model.duration)
+            .help(current ? "从播放点起交换记分条，下一" + board.unit + "自动恢复" : "请先将播放点移到所选场次")
+            Spacer(minLength: 0)
+            Menu {
+                Text("左　" + left + "　｜　右　" + right)
+                if !changes.isEmpty {
+                    Divider()
+                    ForEach(changes, id: \.self) { t in
+                        Button(t == game.start ? "取消整" + board.unit + "交换" :
+                               "移除换边　" + formatTime(model.navigationOffset(at: t), precise: true)) {
+                            model.toggleStripOrder(in: game, at: t)
+                        }
+                    }
+                    Divider()
+                    Button("恢复本" + board.unit + "默认顺序") { model.resetStripOrder(in: game) }
+                }
+            } label: {
+                Image(systemName: changes.isEmpty ? "ellipsis.circle" : "arrow.triangle.2.circlepath.circle.fill")
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("记分条换边记录")
+            .help("左　" + left + "　｜　右　" + right + "。仅改变预览和成片的显示顺序")
+        }
+        .controlSize(.small)
     }
 }
 
@@ -8984,13 +9038,13 @@ private final class PlaybackScoreOverlay: NSView {
         let server = service.last { $0.start <= time && time < $0.end }?.player
         sizeFactor = board.sizeFactor
         placement = board.position
-        let swapped = board.swapsEnds(at: time, score: score)
+        let swapped = board.stripIsSwapped(at: time, score: score)
         let lineup = board.lineup(at: time)
         let next = Artwork(left: board.lineupName(swapped ? .right : .left, lineup: lineup),
                            right: board.lineupName(swapped ? .left : .right, lineup: lineup),
                            score: swapped ? MatchScore(left: score.right, right: score.left, leftGames: score.rightGames, rightGames: score.leftGames) : score,
                            format: board.format, placement: board.position,
-                           segmentStart: board.format.pointTarget == nil ? nil : board.gameID(at: time), server: server)
+                           segmentStart: board.format.pointTarget == nil ? nil : board.gameID(at: time), server: swapped ? server?.opposite : server)
         let artworkChanged = artwork != next
         if artworkChanged {
             let previous = artwork
