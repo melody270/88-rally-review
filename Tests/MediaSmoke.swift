@@ -23,6 +23,7 @@ struct MediaSmoke {
         try checkEdgeBallReasons()
         try checkServiceRotation()
         try checkServiceCorrections()
+        try checkCutReview()
         try checkReviewedCopy()
         try checkAutoReview()
         try checkFinalExchange()
@@ -527,6 +528,30 @@ struct MediaSmoke {
         try check(servers()[3] == .right && servers()[5] == .left, "honor existing race setting")
         board.games[0].serviceRule = .manual
         try check(servers()[0] == .right && servers()[1] == nil && servers()[4] == .left, "manual mode retains corrections")
+    }
+
+    static func checkCutReview() throws {
+        let scope = AnalysisRange(start: 0, end: 66)
+        let rejected = [AnalysisRange(start: 3, end: 18), AnalysisRange(start: 19, end: 36),
+                        AnalysisRange(start: 35, end: 62)]
+        try check(GameAudit.uncheckedParts(of: scope, excluding: rejected, minimum: 4).isEmpty,
+                  "deleted warm-up clips must not create a new minute-long opening warning")
+        let partial = GameAudit.uncheckedParts(of: scope, excluding: [rejected[2], rejected[0]], minimum: 4)
+        try check(partial == [AnalysisRange(start: 18, end: 35)],
+                  "review only the remaining gap, keeping possible missed points visible")
+        var first = Rally(start: 3, end: 7, score: 0, impulseCount: 2)
+        let next = Rally(start: 7.05, end: 11, score: 0, impulseCount: 3)
+        var board = Scoreboard()
+        try check(GameAudit.canGroup(first, next, board: board), "neighboring candidates can be inspected together")
+        board.setWinner(.right, for: next, automatic: false)
+        try check(!GameAudit.canGroup(first, next, board: board), "never merge a scored neighbor in one click")
+        first.timingEdited = true
+        try check(!GameAudit.canGroup(first, next, board: Scoreboard()), "protect trimmed clips")
+        let flights = [EndingFlight(start: 4, end: 4.4, from: .left),
+                       EndingFlight(start: 4.65, end: 5, from: .right)]
+        try check(GameAudit.hasReturn(in: first, flights: flights), "two connected flights support a return")
+        try check(!GameAudit.hasReturn(in: first, flights: [flights[0], .init(start: 6, end: 6.4, from: .right)]),
+                  "a late ball transfer must not corroborate a return")
     }
 
     static func checkServiceCorrections() throws {

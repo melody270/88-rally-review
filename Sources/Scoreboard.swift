@@ -992,7 +992,11 @@ struct Scoreboard: Equatable, Codable, Sendable {
     }
 
     func hasManualPoint(in clip: Rally) -> Bool {
-        manualEntries.contains { clip.start <= $0.time && $0.time < clip.end }
+        hasManualPoint(from: clip.start, to: clip.end)
+    }
+
+    func hasManualPoint(from start: Double, to end: Double) -> Bool {
+        manualEntries.contains { start <= $0.time && $0.time < end }
     }
 
     /// The review never retimes an award, even a provisional one. Read the

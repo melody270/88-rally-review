@@ -221,6 +221,50 @@ extension UTType {
 struct GameAudit {
     static let longGapSeconds = 8.0
 
+    // Deleting candidates is already a review decision. Never combine them
+    // into a new long "missing rally" alert. Keep genuinely unexamined gaps.
+    static func uncheckedParts(of gap: AnalysisRange, excluding dismissed: [AnalysisRange],
+                               minimum: Double) -> [AnalysisRange] {
+        var cursor = gap.start
+        var parts: [AnalysisRange] = []
+        func append(until end: Double) {
+            let threshold = cursor == gap.start ? minimum : longGapSeconds
+            if end - cursor >= threshold { parts.append(AnalysisRange(start: cursor, end: end)) }
+        }
+        for window in dismissed.sorted(by: { $0.start < $1.start }) where window.end > cursor && window.start < gap.end {
+            append(until: window.start)
+            cursor = max(cursor, window.end)
+        }
+        append(until: gap.end)
+        return parts
+    }
+
+    static func canDiscardCandidate(_ clip: Rally, board: Scoreboard) -> Bool {
+        !clip.keepsTimingOnAnalysis && !clip.excludedAsDuplicate && !board.isReviewed(clip) &&
+            !board.hasManualPoint(in: clip) && clip.starRating == nil && clip.labelColor == nil &&
+            clip.highlightReview == nil && clip.framing == nil && clip.serverOverride == nil &&
+            clip.serveReceiveNote == nil && clip.lossStage == nil
+    }
+
+    static func canGroup(_ first: Rally, _ next: Rally, board: Scoreboard) -> Bool {
+        first.id != next.id && first.start < next.start && abs(next.start - first.end) <= 0.35 &&
+            board.gameID(at: first.pointTime) == board.gameID(at: next.pointTime) &&
+            canDiscardCandidate(first, board: board) && canDiscardCandidate(next, board: board) &&
+            !board.hasManualPoint(from: first.start, to: next.end)
+    }
+
+    // Opposite crossing candidates can also come from a hand-off or a
+    // neighboring table. Report whether the tracked paths actually connect.
+    static func hasReturn(in clip: Rally, flights: [EndingFlight]) -> Bool {
+        let tracks = EndingFlight.coalesced(flights.filter {
+            clip.start <= $0.start && $0.end <= clip.endWithoutReaction && $0.end - $0.start >= 0.16
+        })
+        return zip(tracks, tracks.dropFirst()).contains { first, next in
+            first.from != next.from && (0.22...1.25).contains(next.start - first.start) &&
+                (-0.04...0.8).contains(next.start - first.end)
+        }
+    }
+
     // Keep the cumulative value for checking the recorded end score.
     let confirmed: GamePoints
     let roundListScore: GamePoints?
@@ -1510,6 +1554,14 @@ final class StudioModel: ObservableObject {
         advanceIfReviewed(rally)
     }
 
+    private func uncheckedParts(_ gap: AnalysisRange, minimum: Double) -> [AnalysisRange] {
+        let dismissed = rejectedRallies.compactMap { clip -> AnalysisRange? in
+            guard clip.start < gap.end, gap.start < clip.end else { return nil }
+            return AnalysisRange(start: clip.start, end: clip.end)
+        }
+        return GameAudit.uncheckedParts(of: gap, excluding: dismissed, minimum: minimum)
+    }
+
     func openingCoverageGap(for game: GameMark, includingReviewed: Bool = false) -> AnalysisRange? {
         let spans = selectedSpans(for: game)
         guard let span = spans.first(where: { $0.end > (game.openingServeTime ?? $0.start) }) else { return nil }
@@ -1521,7 +1573,8 @@ final class StudioModel: ObservableObject {
         let end = min(span.end, clips.map(\.start).min() ?? span.end)
         let minimum = game.openingServeTime == nil ? 4.0 : 2.5
         guard end - start >= minimum else { return nil }
-        let range = AnalysisRange(start: start, end: end)
+        guard let range = uncheckedParts(AnalysisRange(start: start, end: end), minimum: minimum).first,
+              range.start == start else { return nil }
         let finding = CoverageFinding(kind: .opening, range: range)
         return includingReviewed || !reviewedCoverage(in: game).contains(finding) ? range : nil
     }
@@ -1600,7 +1653,7 @@ final class StudioModel: ObservableObject {
                 cursor = max(cursor, min(scope.end, clip.end))
             }
             if scope.end - cursor >= GameAudit.longGapSeconds { result.append(AnalysisRange(start: cursor, end: scope.end)) }
-            return result
+            return result.flatMap { uncheckedParts($0, minimum: $0.start == scope.start ? 4 : GameAudit.longGapSeconds) }
         }
         return GameAudit(confirmed: confirmed, roundListScore: roundListScore, pending: pending,
                          pendingLoss: pendingLoss, pendingBoundaries: pendingBoundaries,
@@ -1624,7 +1677,9 @@ final class StudioModel: ObservableObject {
             CoverageFinding(kind: .recovered, range: AnalysisRange(start: $0.start, end: $0.end),
                             shortRally: $0.reviewSuggestion?.shortRally == true)
         }
-        if let opening { result.append(CoverageFinding(kind: .opening, range: opening)) }
+        if let opening, !recovered.contains(where: { opening.start <= $0.start && $0.end <= opening.end + 0.001 }) {
+            result.append(CoverageFinding(kind: .opening, range: opening))
+        }
         for gap in gaps {
             if recovered.contains(where: { gap.start <= $0.start && $0.end <= gap.end + 0.001 }) { continue }
             if let scan, scan.endingFlights != nil,
@@ -1667,9 +1722,11 @@ final class StudioModel: ObservableObject {
             let scanStart = max(scope.start, min(scope.end, opening - 0.85))
             var windows: [AnalysisRange] = []
             var cursor = scanStart
-            func appendGap(until end: Double) {
+            @MainActor func appendGap(until end: Double) {
                 let minimum = cursor < opening + 35 ? 1.4 : 2.8
-                if end - cursor >= minimum { windows.append(AnalysisRange(start: cursor, end: end)) }
+                if end - cursor >= minimum {
+                    windows += uncheckedParts(AnalysisRange(start: cursor, end: end), minimum: minimum)
+                }
             }
             for clip in clips where cursor < clip.end && clip.start < scope.end {
                 appendGap(until: clip.start)
@@ -3424,8 +3481,9 @@ final class StudioModel: ObservableObject {
         return (original, added, pointIsInFirst ? added : original)
     }
 
-    func mergeSelectionWithNext() {
+    func mergeSelectionWithNext(confirmCut: Bool = false) {
         guard canMergeSelection, let current = selection, var next = adjacentRally(offset: 1) else { return }
+        if confirmCut, joinedNeighbor(for: current) == nil { return }
         let nextID = next.id
         let earlierAward = scoreboard.award(for: current)
         let laterAward = scoreboard.award(for: next)
@@ -3438,7 +3496,12 @@ final class StudioModel: ObservableObject {
         next.end = max(current.end, next.end)
         next.included = current.included || next.included
         next.timingEdited = true
-        next.boundariesConfirmed = nil
+        next.boundariesConfirmed = confirmCut ? true : nil
+        if confirmCut {
+            next.detectedImpacts = (current.detectedImpacts + next.detectedImpacts).sorted()
+            next.impulseCount += current.impulseCount
+            next.reconstruction = nil
+        }
         next.suggestedLossStage = nil
         next.reviewSuggestion = nil
         if next.lossStage == nil { next.lossStage = current.lossStage }
@@ -4115,6 +4178,64 @@ final class StudioModel: ObservableObject {
         guard let target = rallyScoreTime(for: rally.id, near: seconds),
               let clip = rallies.first(where: { $0.id == rally.id }) else { return }
         recordEdit { scoreboard.moveAward(for: clip, to: target) }
+    }
+
+    func pendingCuts(in game: GameMark) -> [Rally] {
+        let spans = selectedSpans(for: game)
+        return rallies(in: game).filter { clip in
+            !clip.isBoundaryConfirmed && !clip.excludedAsDuplicate && !scoreboard.isConfirmed(clip) &&
+                !scoreboard.hasManualPoint(in: clip) && spans.contains { $0.start <= clip.start && clip.end <= $0.end }
+        }
+    }
+
+    func joinedNeighbor(for clip: Rally) -> Rally? {
+        guard selection == clip, canMergeSelection, let next = adjacentRally(offset: 1),
+              GameAudit.canGroup(clip, next, board: scoreboard),
+              selectedSpans(for: reviewGame).contains(where: { $0.start <= clip.start && next.end <= $0.end }) else { return nil }
+        return next
+    }
+
+    func cutEvidence(for clip: Rally) -> String {
+        guard let scan = currentScan, scan.detectorVersion == TimelineEventScan.currentVersion,
+              let flights = scan.endingFlights else { return "没有最新球路数据，请看画面" }
+        if GameAudit.hasReturn(in: clip, flights: flights) {
+            if reviewGame.openingServeTime == nil, !openingCandidates(before: clip).isEmpty {
+                return "有往返球路，若此前是热身可从这球开局"
+            }
+            return "有往返球路，检查发球和收尾是否完整"
+        }
+        if clip.reconstruction?.hasExchange == true { return "有过网线索，来回球路未连上" }
+        return "没跟到连续回球，留意短球或递球"
+    }
+
+    // Only offer a bulk opening correction when every preceding clip is
+    // untouched and in this same selected span. This is one undoable edit.
+    func openingCandidates(before clip: Rally) -> [Rally] {
+        let game = reviewGame
+        guard clipMode == .allRallies, selection == clip, !clip.isBoundaryConfirmed,
+              !scoreboard.isReviewed(clip), !clip.excludedAsDuplicate,
+              let scope = selectedSpans(for: game).first, scope.start <= clip.start, clip.end <= scope.end,
+              !scoreboard.hasManualPoint(from: scope.start, to: clip.end) else { return [] }
+        let earlier = rallies(in: game).prefix { $0.id != clip.id }
+        guard !earlier.isEmpty, earlier.allSatisfy({
+            scope.start <= $0.start && $0.end <= clip.start + 0.001 && GameAudit.canDiscardCandidate($0, board: scoreboard)
+        }) else { return [] }
+        return Array(earlier)
+    }
+
+    @discardableResult
+    func startGameAtCut(_ clip: Rally) -> Bool {
+        let prior = openingCandidates(before: clip)
+        guard operation == nil, !prior.isEmpty,
+              let index = scoreboard.games.firstIndex(where: { $0.id == reviewGame.id }) else { return false }
+        let ids = Set(prior.map(\.id))
+        pausePlayback()
+        recordEdit {
+            scoreboard.games[index].openingServeTime = clip.start
+            rallies.removeAll { ids.contains($0.id) }
+        }
+        status = "已从这球开局，排除前 \(prior.count) 段 · ⌘Z 撤销"
+        return true
     }
 
     func quickPoints(in game: GameMark) -> [Rally] {

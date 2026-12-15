@@ -211,6 +211,8 @@ private struct StudioView: View {
     @State private var showingPointReasons = false
     @State private var showingMatchReview = false
     @State private var quickQueue: [UUID] = []
+    @State private var checkingCuts: Double?
+    @State private var skippedCuts: Set<UUID> = []
     @State private var coverageReview: CoverageReviewSession?
     @State private var showMatchReviewAfterCoverage = false
     @State private var choosingSourceScore = false
@@ -405,10 +407,22 @@ private struct StudioView: View {
             if id == nil { showingSequence = false }
             if quickQueue.first != id { quickQueue = [] }
         }
+        .onChange(of: model.reviewGame.id) { _, id in
+            if checkingCuts != id { checkingCuts = nil }
+        }
         .onChange(of: model.coverageReviewReady) { _, value in
-            if value != nil { beginCoverageReview(for: model.selectedGames) }
+            guard value != nil else { return }
+            // Keep the timeline and list visible. Gap repair remains available
+            // from the audit list without making it a mandatory first step.
+            quickQueue = []
+            resetCoverageReview()
+            let game = model.reviewGame
+            if model.operation == nil, !model.pendingCuts(in: game).isEmpty {
+                startCutReview(game)
+            }
         }
         .onChange(of: model.matchReviewFinished) { _, value in
+            checkingCuts = nil
             guard value != nil else { return }
             quickQueue = []
             resetCoverageReview()
@@ -423,8 +437,8 @@ private struct StudioView: View {
                 if !report.findings.isEmpty {
                     showMatchReviewAfterCoverage = true
                     coverageReview = CoverageReviewSession([(report.game, report.findings)])
-                } else if let first = report.pendingCuts.first {
-                    model.select(first)
+                } else if !report.pendingCuts.isEmpty {
+                    startCutReview(report.game)
                 }
             }, reviewPoints: { report in
                 showingMatchReview = false
@@ -432,6 +446,7 @@ private struct StudioView: View {
             }, close: { showingMatchReview = false })
         }
         .onChange(of: model.currentProjectHistoryID) {
+            checkingCuts = nil
             quickQueue = []
             trimViewport = TrimViewport()
             selectedRallyIDs = []
@@ -442,6 +457,7 @@ private struct StudioView: View {
         }
         .onChange(of: model.page) {
             if !model.showingEditor {
+                checkingCuts = nil
                 quickQueue = []
                 timelineSelection = nil
                 resetCoverageReview()
@@ -638,6 +654,12 @@ private struct StudioView: View {
             else if rallyTools, case let .locate(start) = command { model.locateRallyEdge(start: start) }
             else { return false }
             return true
+        }
+        if rallyTools, checkingCuts == model.reviewGame.id, model.clipMode == .allRallies,
+           timelineSelection == nil, selectedRallyIDs.count <= 1, let clip = model.selection,
+           model.pendingCuts(in: model.reviewGame).contains(clip) {
+            if key == 8 { decideCut(.keep, clip); return true }
+            if key == 7 { decideCut(.discard, clip); return true }
         }
         switch key {
         case 18, 19:
@@ -2365,7 +2387,7 @@ private struct StudioView: View {
                         let rowHeight: CGFloat = model.clipMode == .highlights ? 43 : 30
                         let limits = WorkspaceSizing.listLimits(for: geometry.size.height, rowHeight: rowHeight,
                                                                  count: rows.count,
-                                                                 editorHeight: quickQueue.first == rally.id ? 270 : (model.clipMode == .allRallies ? 166 : 110))
+                                                                 editorHeight: checkingCuts != nil ? 225 : (quickQueue.first == rally.id ? 270 : (model.clipMode == .allRallies ? 166 : 110)))
                         let preferred = rallyListHeight > 0 ? rallyListHeight : rowHeight * 6
                         let height = WorkspaceSizing.clamp(preferred, to: limits)
                         VStack(spacing: 0) {
@@ -2403,11 +2425,20 @@ private struct StudioView: View {
                     .disabled(!model.playbackReady || model.quickPoints(in: model.reviewGame).isEmpty)
                     .help("只看本局待判球的末拍，按 1 或 2 记分后自动下一球")
             }
-            Button("开始核对") {
-                if rallyFilter.requiresConfirmedScore { selectedRallyFilter = .highlight(.all) }
-                if !hasGame || !beginCoverageReview(for: [model.reviewGame]) { model.startRallyReview() }
+            if hasGame, model.clipMode == .allRallies, !model.pendingCuts(in: model.reviewGame).isEmpty {
+                Button(checkingCuts == nil ? "核回合" : "退出核对") {
+                    if checkingCuts == nil { startCutReview(model.reviewGame) }
+                    else { checkingCuts = nil; model.pausePlayback() }
+                }
+                .disabled(!model.playbackReady)
+                .help("从选中片段开始，保留或排除后自动播放下一段")
+            } else {
+                Button("开始核对") {
+                    if rallyFilter.requiresConfirmedScore { selectedRallyFilter = .highlight(.all) }
+                    if !hasGame || !beginCoverageReview(for: [model.reviewGame]) { model.startRallyReview() }
+                }
+                .disabled(model.firstRallyToReview == nil && (!hasGame || currentCoverageFindings.isEmpty))
             }
-            .disabled(model.firstRallyToReview == nil && (!hasGame || currentCoverageFindings.isEmpty))
             if hasGame {
                 if !model.scoreboard.inferredGameStarts(in: model.rallies).isEmpty {
                     Button("按比分分局") { model.splitGamesFromScores() }
@@ -2440,6 +2471,7 @@ private struct StudioView: View {
         let session = CoverageReviewSession(games.map { ($0, model.coverageFindings(for: $0, audit: model.audit(for: $0))) })
         guard !session.items.isEmpty else { return false }
         showingGameAudit = false
+        checkingCuts = nil
         selectedRallyFilter = .highlight(.all)
         model.editorPane = .rallies
         coverageReview = session
@@ -2690,7 +2722,7 @@ private struct StudioView: View {
             } else { note = prefix + "未记原因" }
         } else { note = "待判分" }
         let confirm: (() -> Void)? = selected && step == .boundaries && !rally.excludedAsDuplicate
-            ? { model.confirmBoundaries(for: rally) } : nil
+            ? { if checkingCuts != nil { decideCut(.keep, rally) } else { model.confirmBoundaries(for: rally) } } : nil
         return ZStack {
             Button { selectRallyRow(rally, in: rowIDs) } label: {
                 Color.clear.frame(maxWidth: .infinity, minHeight: 28).contentShape(Rectangle())
@@ -2853,8 +2885,55 @@ private struct StudioView: View {
         }
     }
 
+    private func startCutReview(_ game: GameMark) {
+        let pending = model.pendingCuts(in: game)
+        guard let first = pending.first(where: { $0.id == model.selectedID }) ?? pending.first else { return }
+        quickQueue = []
+        skippedCuts = []
+        checkingCuts = game.id
+        selectedRallyFilter = .highlight(.all)
+        selectedRallyIDs = []
+        timelineSelection = nil
+        resetCoverageReview()
+        model.editorPane = .rallies
+        model.preview(first)
+    }
+
+    private func decideCut(_ choice: CutChoice, _ clip: Rally) {
+        let game = model.reviewGame
+        guard checkingCuts == game.id, model.operation == nil, model.selection == clip,
+              model.pendingCuts(in: game).contains(clip) else { return }
+        selectedRallyIDs = []
+        rallySelectionAnchor = nil
+        switch choice {
+        case .keep: model.confirmBoundaries(for: clip)
+        case .discard:
+            guard GameAudit.canDiscardCandidate(clip, board: model.scoreboard) else { return }
+            model.deleteRallies([clip.id])
+        case .combine:
+            guard model.joinedNeighbor(for: clip) != nil else { return }
+            model.mergeSelectionWithNext(confirmCut: true)
+        case .opening:
+            if model.startGameAtCut(clip) { model.preview(clip) }
+            return
+        case .skip: skippedCuts.insert(clip.id)
+        case .edit:
+            checkingCuts = nil
+            model.pausePlayback()
+            return
+        }
+        let pending = model.pendingCuts(in: game).filter { !skippedCuts.contains($0.id) }
+        if let next = pending.first(where: { $0.start > clip.start }) ?? pending.first {
+            model.preview(next)
+        } else {
+            checkingCuts = nil
+            model.pausePlayback()
+        }
+    }
+
     private func startQuickReview(_ game: GameMark) {
         guard let first = model.quickPoints(in: game).first else { return }
+        checkingCuts = nil
         selectedRallyFilter = .highlight(.all)
         selectedRallyIDs = []
         timelineSelection = nil
@@ -2881,7 +2960,12 @@ private struct StudioView: View {
     }
 
     @ViewBuilder private func rallyEditor(_ rally: Rally) -> some View {
-        if quickQueue.first == rally.id, model.clipMode == .allRallies,
+        if checkingCuts == model.reviewGame.id, model.clipMode == .allRallies,
+           model.pendingCuts(in: model.reviewGame).contains(rally) {
+            ScrollView {
+                CutReviewPanel(model: model, clip: rally) { decideCut($0, rally) }.id(rally.id)
+            }
+        } else if quickQueue.first == rally.id, model.clipMode == .allRallies,
            model.quickPoints(in: model.reviewGame).contains(rally) {
             ScrollView {
                 QuickPointPanel(model: model, clip: rally, remaining: quickQueue.count, score: { side, entry in
@@ -3501,7 +3585,7 @@ private struct StudioKeyboard: NSViewRepresentable {
                 } else if arrow {
                     guard modifiers.isEmpty || modifiers == .shift else { return event }
                 } else {
-                    guard modifiers.isEmpty, [0, 1, 8, 18, 19, 31, 34, 49, 51, 117].contains(event.keyCode) else { return event }
+                    guard modifiers.isEmpty, [0, 1, 7, 8, 18, 19, 31, 34, 49, 51, 117].contains(event.keyCode) else { return event }
                     if event.isARepeat { return nil }
                 }
                 return self.handle?(event.keyCode, modifiers) == true ? nil : event
@@ -5198,6 +5282,65 @@ private struct RallyNonPointOptions: View {
             Divider()
             Button("恢复计分", action: restore)
         }
+    }
+}
+
+private enum CutChoice { case keep, discard, combine, opening, skip, edit }
+
+private struct CutReviewPanel: View {
+    @ObservedObject var model: StudioModel
+    let clip: Rally
+    let choose: (CutChoice) -> Void
+
+    var body: some View {
+        let game = model.reviewGame
+        let prior = model.openingCandidates(before: clip).count
+        let next = model.joinedNeighbor(for: clip)
+        let pending = model.pendingCuts(in: game).count
+        let start = model.navigationOffset(at: clip.start)
+        let end = model.navigationOffset(at: clip.end)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("核回合").font(.headline)
+                Text("\(formatTime(start, precise: true)) – \(formatTime(end, precise: true))")
+                    .monospacedDigit().foregroundStyle(steel)
+                Spacer()
+                Text("待核 \(pending)").foregroundStyle(steel)
+            }
+            Label(model.cutEvidence(for: clip), systemImage: "waveform.path.ecg")
+                .font(.caption).foregroundStyle(steel)
+            HStack {
+                Button("重播") { model.preview(clip) }
+                Button("慢放") { model.playPreview(from: clip.start, to: clip.end, rate: 0.5) }
+                Button("看前后") {
+                    guard let span = model.selectedSpans(for: game).first(where: { $0.start <= clip.start && clip.end <= $0.end }) else { return }
+                    model.playPreview(from: max(span.start, clip.start - 1.5), to: min(span.end, clip.end + 1.5))
+                }
+                Spacer()
+                Button("微调") { choose(.edit) }
+                Button("稍后") { choose(.skip) }
+            }
+            HStack {
+                Button { choose(.keep) } label: { Label("保留  C", systemImage: "checkmark.circle.fill") }
+                    .buttonStyle(CoverageDecisionStyle(fill: accent, ink: .white))
+                Button { choose(.discard) } label: { Label("排除  X", systemImage: "xmark.circle") }
+                    .buttonStyle(CoverageDecisionStyle(fill: stepFill, ink: stepInk))
+                    .disabled(!GameAudit.canDiscardCandidate(clip, board: model.scoreboard))
+            }
+            if let next {
+                HStack {
+                    Button("连看两段") { model.playPreview(from: clip.start, to: next.end) }
+                    Button("合为一球") { choose(.combine) }
+                    Text("两段紧挨，检查是否切断").font(.caption2).foregroundStyle(steel)
+                }
+            }
+            if prior > 0 {
+                Button("从这球开局 · 排除前 \(prior) 段") { choose(.opening) }
+                    .buttonStyle(RallyReviewButtonStyle())
+            }
+            Text("只核剪点，自动下一段 · ⌘Z 撤销").font(.caption2).foregroundStyle(steel)
+        }
+        .controlSize(.small).padding(9)
     }
 }
 
