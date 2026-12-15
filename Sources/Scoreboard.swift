@@ -957,10 +957,14 @@ struct Scoreboard: Equatable, Codable, Sendable {
         }
     }
 
+    func hasManualPoint(in clip: Rally) -> Bool {
+        manualEntries.contains { clip.start <= $0.time && $0.time < clip.end }
+    }
+
     /// The review never retimes an award, even a provisional one. Read the
     /// terminal event's timestamp, not the automatic clip tail.
     mutating func acceptReviewedFinish(_ clip: Rally, review: RallyReviewSuggestion,
-                                       service: ServiceTurn?, unresolvedReturn: Bool) -> Bool {
+                                       service: ServiceTurn?, unresolvedReturn: Bool, verifiedExchange: Bool = false) -> Bool {
         guard !clip.excludedAsDuplicate, !isReviewed(clip), !unresolvedReturn,
               !manualEntries.contains(where: { clip.start <= $0.time && $0.time < clip.end }),
               review.restart == nil, service?.conflictsWithOpeningOrder != true,
@@ -976,7 +980,11 @@ struct Scoreboard: Equatable, Codable, Sendable {
         if let source = review.sourceWinner, source != winner { return false }
         let net = review.verifiedNet == true && review.ending?.kind == .net
         let corroborated = clip.isBoundaryConfirmed && sourceRegion != nil && review.sourceWinner == winner
-        guard net || corroborated else { return false }
+        let knownEnds = firstGameLeftPlayer != nil || ((kind == .team || format.pointTarget != nil) &&
+            games.last(where: { $0.start <= clip.start })?.leftEndOverride != nil)
+        let exchange = verifiedExchange && knownEnds && review.ending?.kind == .unreturned &&
+            service != nil && review.ending?.server == service.map { swapped ? $0.player.opposite : $0.player }
+        guard net || corroborated || exchange else { return false }
         awards.append(PointAward(id: clip.id, time: time, winner: winner, automatic: false, timingEdited: true))
         sourceUnclear?.remove(clip.id)
         return true

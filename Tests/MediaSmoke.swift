@@ -24,6 +24,7 @@ struct MediaSmoke {
         try checkServiceRotation()
         try checkReviewedCopy()
         try checkAutoReview()
+        try checkFinalExchange()
         try checkForeshortenedTable()
         if CommandLine.arguments.dropFirst().elementsEqual(["--timeline-events"]) {
             try checkHighlightMotionScope()
@@ -401,6 +402,49 @@ struct MediaSmoke {
         board = Scoreboard()
         board.adjustPoint(for: .right, by: 1, at: 4)
         try check(!apply(&board, net), "no extra point over a manual scoreboard change")
+    }
+
+    static func checkFinalExchange() throws {
+        var clip = Rally(start: 2, end: 8, score: 0, impulseCount: 0)
+        clip.motionEnd = 6
+        let flights: [EndingFlight] = [
+            .init(start: 3.1, end: 3.5, from: .left), .init(start: 3.9, end: 4.2, from: .right),
+            .init(start: 4.62, end: 4.9, from: .left), .init(start: 5.35, end: 5.8, from: .right)
+        ]
+        let bounce = TimelineEvent(time: 5.76, kind: .bounce, side: .left)
+        let visual = RallyReviewSuggestion(winnerEnd: .right, ending: .init(kind: .unreturned, time: 6, hitter: .right))
+        var review = visual
+        let verified = review.checkFinalExchange(clip, flights: flights, events: [bounce])
+        try check(verified && review.ending?.server == .left && review.ending?.strokes == 4,
+                  "a continuous alternating track corroborates the receiving-side bounce")
+        var board = Scoreboard()
+        func score(_ side: MatchSide) -> Bool {
+            board.acceptReviewedFinish(clip, review: review, service: .init(player: side, source: "首发"),
+                                       unresolvedReturn: false, verifiedExchange: verified)
+        }
+        try check(!score(.left), "unmapped court ends require confirmation")
+        board.firstGameLeftPlayer = .right
+        try check(!score(.left) && score(.right) && board.award(for: clip)?.winner == .left,
+                  "server must match the mapped first flight")
+        board.moveAward(for: clip, to: 6.33)
+        let prior = board
+        try check(!score(.right) && board == prior, "repeated passes protect the edited timestamp")
+        review = visual
+        let wrongSide = TimelineEvent(time: 5.76, kind: .bounce, side: .right)
+        try check(!review.checkFinalExchange(clip, flights: flights, events: [wrongSide]),
+                  "do not score from a landing on the hitting side")
+        for events in [[TimelineEvent(time: 6.5, kind: .crossing)],
+                       [TimelineEvent(time: 6.5, kind: .bounce), TimelineEvent(time: 6.6, kind: .tableExit)]] {
+            review = visual
+            try check(!review.checkFinalExchange(clip, flights: flights, events: [bounce] + events) &&
+                      review.winnerEnd == nil && review.ending == nil, "later play cancels a premature finish")
+        }
+        review = visual
+        try check(!review.checkFinalExchange(clip, flights: [flights[0], flights[3]], events: [bounce]) &&
+                  review.winnerEnd == nil, "separate exchanges must not be joined")
+        review = visual
+        try check(!review.checkFinalExchange(clip, flights: Array(flights.prefix(2)), events: [bounce]) &&
+                  review.winnerEnd == nil, "an isolated retrieval is not a finish")
     }
 
     static func checkReviewedCopy() throws {

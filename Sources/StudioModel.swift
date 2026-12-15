@@ -1992,6 +1992,8 @@ final class StudioModel: ObservableObject {
     private func finishMatchReview(_ result: MatchVideoReview.Result, games: [Double], ranges: [AnalysisRange],
                                    usedSourceScore: Bool, added: [UUID]) {
         var filled: [UUID] = []
+        var verified = Set<UUID>()
+        let scan = currentScan.flatMap { $0.detectorVersion == TimelineEventScan.currentVersion ? $0 : nil }
         recordEdit {
             for index in rallies.indices {
                 let clip = rallies[index]
@@ -1999,6 +2001,13 @@ final class StudioModel: ObservableObject {
                 if let ending = review.ending {
                     if let visual = review.winnerEnd, visual != ending.winner { review.winnerEnd = nil }
                     else { review.winnerEnd = ending.winner }
+                }
+                if let scan, let flights = scan.endingFlights, review.ending != nil || review.finish != nil {
+                    let local = scan.events.filter { clip.start <= $0.time && $0.time < clip.end }
+                    if review.checkFinalExchange(clip, flights: flights, events: local),
+                       !local.contains(where: { scan.decisions[$0.id] == .exclude }) {
+                        verified.insert(clip.id)
+                    }
                 }
                 let previous = clip.reviewSuggestion
                 review.shortRally = previous?.shortRally
@@ -2026,9 +2035,11 @@ final class StudioModel: ObservableObject {
                         rallies[index].observedServeSide = observed
                     }
                     if scoreboard.acceptReviewedFinish(clip, review: review, service: turn,
-                                                        unresolvedReturn: hasUnresolvedReturn(clip)) {
+                                                        unresolvedReturn: hasUnresolvedReturn(clip),
+                                                        verifiedExchange: verified.contains(clip.id)) {
                         filled.append(clip.id)
                         rallies[index].boundariesConfirmed = true
+                        fillTrackedReason(for: rallies[index], server: turn?.player)
                     }
                 }
             }
@@ -2084,6 +2095,17 @@ final class StudioModel: ObservableObject {
                                    findings: findings, pendingPoints: prioritized, agreed: agreed, conflicts: conflicts,
                                    checkedScore: audit.confirmed, serviceConflicts: clips.count { turns[$0.id]?.conflictsWithOpeningOrder == true })
         }
+    }
+
+    // Only call inside the edit that creates a new award. Existing human
+    // annotations, including incomplete annotations, never enter this path.
+    private func fillTrackedReason(for clip: Rally, server: MatchSide?) {
+        guard let award = scoreboard.award(for: clip), award.strokeReviews == nil,
+              let ending = clip.reviewSuggestion?.ending, ending.strokes != nil,
+              let suggestion = pointReasonSuggestion(for: clip, server: server), suggestion.time == ending.time else { return }
+        let player = pointReasonPlayer(for: award)
+        guard suggestion.entry.complete(won: award.winner == player) else { return }
+        scoreboard.setStrokeReview(suggestion.entry, for: clip.id, player: player)
     }
 
     func confirmMatchReviewScores(_ clips: [Rally]) {
@@ -4079,6 +4101,64 @@ final class StudioModel: ObservableObject {
         guard let target = rallyScoreTime(for: rally.id, near: seconds),
               let clip = rallies.first(where: { $0.id == rally.id }) else { return }
         recordEdit { scoreboard.moveAward(for: clip, to: target) }
+    }
+
+    func quickPoints(in game: GameMark) -> [Rally] {
+        let spans = selectedSpans(for: game)
+        return rallies(in: game).filter { clip in
+            !clip.excludedAsDuplicate && !scoreboard.isConfirmed(clip) && !scoreboard.hasManualPoint(in: clip) &&
+                spans.contains { $0.start <= clip.start && clip.end <= $0.end }
+        }
+    }
+
+    func previewFinish(_ clip: Rally, rate: Float? = nil) {
+        guard operation == nil, let current = rallies.first(where: { $0.id == clip.id }) else { return }
+        let moment = scoreboard.award(for: current)?.time ?? current.reviewSuggestion?.ending?.time ??
+            current.reviewSuggestion?.finish ?? current.pointTime
+        let end = min(current.end, max(current.start + 3.2, moment + 1.6))
+        let start = max(current.start, min(moment - 2.4, end - 3.2))
+        locate(current, at: start)
+        playPreview(from: start, to: end, rate: rate)
+    }
+
+    // Score and approve this cut as one undoable action. Do not duplicate
+    // independent scoreboard edits, or reopen an already decided point.
+    @discardableResult
+    func quickScore(_ clip: Rally, winner: MatchSide, reason: StrokeReview? = nil) -> Bool {
+        guard operation == nil, selectedID == clip.id, clipMode == .allRallies,
+              let index = rallies.firstIndex(where: { $0.id == clip.id }),
+              rallies[index] == clip, quickPoints(in: reviewGame).contains(clip) else { return false }
+        let player = scoreboard.markedPlayer ?? winner.opposite
+        let won = player == winner
+        if let reason {
+            guard ReviewStroke.stages(won: won).contains(reason.stroke), reason.complete(won: won) else { return false }
+        }
+        let server = scoreboard.serviceTurns(in: rallies(in: reviewGame))[clip.id]
+        let oldTime = scoreboard.award(for: clip)?.time
+        let suggested = suggestedRallyWinner(clip)
+        let moment = clip.reviewSuggestion?.ending?.time ?? clip.reviewSuggestion?.finish
+        let useEvidence = visualWinnerSuggestion(for: clip) == winner && suggested == winner && server?.conflictsWithOpeningOrder != true &&
+            clip.reviewSuggestion?.restart == nil && !hasUnresolvedReturn(clip)
+        let include = needsRallyConfirmation(clip)
+        pausePlayback()
+        recordEdit {
+            rallies[index].boundariesConfirmed = true
+            if include { rallies[index].included = true }
+            if scoreboard.sourceRegion == nil { scoreboard.enabled = true }
+            scoreboard.setWinner(winner, for: clip, automatic: false)
+            let detected = clip.visualEnd ?? clip.motionEnd
+            if let stamp = oldTime ?? (useEvidence ? moment : nil) ?? detected,
+               stamp.isFinite, clip.start <= stamp, stamp < clip.end {
+                scoreboard.moveAward(for: clip, to: stamp)
+            }
+            if let reason {
+                scoreboard.setStrokeReview(reason, for: clip.id, player: player)
+            } else if useEvidence {
+                fillTrackedReason(for: rallies[index], server: server?.player)
+            }
+        }
+        status = scoreboard.name(winner) + "得分 · 已确认本球，可撤销"
+        return true
     }
 
     func markWinner(_ winner: MatchSide, for rally: Rally) {
