@@ -440,6 +440,7 @@ struct GameMark: Identifiable, Equatable, Codable, Sendable {
     var lineup: GameLineup?
     var resumePoints: GamePoints?
     var leftEndOverride: MatchSide?
+    var framing: CGRect?
     var id: Double { start }
 }
 
@@ -585,6 +586,18 @@ struct Scoreboard: Equatable, Codable, Sendable {
             score.adjustPoint(for: award.winner, by: 1, format: format)
         }
         return starts
+    }
+
+    var hasGameFraming: Bool { games.contains { $0.framing != nil } }
+
+    // A GIF or a manually cropped clip has one fixed frame. Never carry it across a game boundary.
+    func gameFraming(from start: Double, to end: Double) -> CGRect? {
+        guard let game = games.last(where: { $0.start < end }), game.start <= start else { return nil }
+        return game.framing
+    }
+
+    func gameFraming(for rally: Rally) -> CGRect? {
+        gameFraming(from: rally.start, to: rally.end)
     }
 
     var gameStarts: [Double] { games.dropFirst().map(\.start) }

@@ -1212,12 +1212,23 @@ enum ClipExporter {
     }
 
     static func framingSpans(_ rallies: [Rally], within available: CMTimeRange, crop: FrameCrop,
-                             sourceScore: SourceScoreRegion?) -> [FramingSpan] {
+                             sourceScore: SourceScoreRegion?, games: [GameMark] = []) -> [FramingSpan] {
         let base = crop.preservingScore(sourceScore)
-        let overrides: [FramingSpan] = rallies.sorted { $0.start < $1.start }.compactMap { rally in
+        // Resolve in source time before concatenating cuts. An unframed game ends the previous crop.
+        let gameSpans: [FramingSpan] = games.indices.compactMap { index in
+            guard let framing = games[index].framing else { return nil }
+            let start = CMTime(seconds: games[index].start, preferredTimescale: 60_000)
+            let end = index + 1 < games.count
+                ? CMTime(seconds: games[index + 1].start, preferredTimescale: 60_000) : available.end
+            guard start < available.end, end > available.start else { return nil }
+            let range = CMTimeRange(start: start, end: end).intersection(available)
+            guard range.isValid, range.duration > .zero else { return nil }
+            return FramingSpan(range: range, crop: crop.framed(framing, preserving: sourceScore))
+        }
+        let overrides: [FramingSpan] = gameSpans + rallies.sorted { $0.start < $1.start }.compactMap { rally in
             guard let framing = rally.framing else { return nil }
             let effective = crop.framed(framing, preserving: sourceScore)
-            guard effective != base else { return nil }
+            guard effective != base || !gameSpans.isEmpty else { return nil }
             let start = CMTime(seconds: rally.start, preferredTimescale: 60_000)
             let end = CMTime(seconds: rally.end, preferredTimescale: 60_000)
             let range = CMTimeRange(start: start, end: end).intersection(available)
@@ -1335,6 +1346,7 @@ enum ClipExporter {
         let ranges = preserveOrder ? orderedCuts.map(\.range) : merged(rallies, within: videoRange)
         guard !ranges.isEmpty else { throw MediaError.noSelection }
         let framedRallies = original ? [] : rallies.filter { $0.included && $0.framing != nil }
+        let gameFrames = !original && scoreboard.hasGameFraming ? scoreboard.games : []
         var exportFraming: [FramingSpan] = []
 
         let composition = AVMutableComposition()
@@ -1358,10 +1370,10 @@ enum ClipExporter {
             if let audio, let audioTrack, let audioRange {
                 try insertAudio(audio, available: audioRange, into: audioTrack, for: range, at: cursor)
             }
-            if !framedRallies.isEmpty {
+            if !framedRallies.isEmpty || !gameFrames.isEmpty {
                 let framing = preserveOrder ? [orderedCuts[index].clip] : framedRallies
                 let sourceScore = preserveSourceScore ? presentation.sourceScore : nil
-                let spans = framingSpans(framing, within: range, crop: crop, sourceScore: sourceScore)
+                let spans = framingSpans(framing, within: range, crop: crop, sourceScore: sourceScore, games: gameFrames)
                 exportFraming.append(contentsOf: spans.map { span in
                     let target = CMTimeRange(start: cursor + (span.range.start - range.start), duration: span.range.duration)
                     return FramingSpan(range: target, crop: span.crop)
@@ -1380,6 +1392,10 @@ enum ClipExporter {
                 exportFraming.append(FramingSpan(range: CMTimeRange(start: cursor, duration: readingTime), crop: last.crop))
             }
             cursor = cursor + readingTime
+        }
+        if !gameFrames.isEmpty, framedRallies.isEmpty {
+            let base = crop.preservingScore(preserveSourceScore ? presentation.sourceScore : nil)
+            if exportFraming.allSatisfy({ $0.crop == base }) { exportFraming.removeAll() }
         }
         let fileType: AVFileType = original ? .mov : .mp4
         let sharing = shareScoreboard != nil

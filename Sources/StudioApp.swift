@@ -267,7 +267,7 @@ private struct StudioView: View {
     @State private var montageRequest: MontageRequest?
     @State private var queuedMontage: (id: URL, items: [TechniqueMontageItem])?
     @State private var serveReviewRequest: ServeReviewRequest?
-    @State private var framingRally: Rally?
+    @State private var framingRequest: FramingRequest?
     @State private var queuedExport: (ExportMode, Set<UUID>?)?
     @State private var projectRename: ProjectRenameRequest?
 
@@ -479,8 +479,8 @@ private struct StudioView: View {
                 try model.renameProject(name, historyID: request.id)
             }
         }
-        .sheet(item: $framingRally) { rally in
-            if let source = model.source { RallyFramingSheet(model: model, rally: rally, source: source) }
+        .sheet(item: $framingRequest) { request in
+            if let source = model.source { FramingSheet(model: model, request: request, source: source) }
         }
     }
 
@@ -626,7 +626,7 @@ private struct StudioView: View {
 
     private func handleWorkspaceKey(_ key: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
         guard !choosingSourceScore, !showingBoardSettings, !showingSteps, !showingCalibration, !showingExportPicker, !showingShareExport, !showingProfiles, !showingGameAudit, !showingMatchReview, !showingClipSettings, !showingDetectionSettings, !importer,
-              framingRally == nil, model.clipExportDraft == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
+              framingRequest == nil, model.clipExportDraft == nil, !showingServeLibrary, serveReviewRequest == nil, serveStudyRequest == nil,
               projectRename == nil, montageRequest == nil, mergeConfirmation == nil, deletion == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
               model.pendingScoreExport == nil, model.operation == nil else { return false }
         let rallyTools = model.showingEditor && model.editorPane == .rallies && coverageReview == nil && !showingSequence
@@ -1130,6 +1130,35 @@ private struct StudioView: View {
         rallyListHeight = 0
     }
 
+    private var framingTools: some View {
+        let game = model.clipMode == .allRallies ? model.reviewGame :
+            model.selectedGames.last(where: { $0.start <= model.position }) ?? model.reviewGame
+        let label = "第\(model.selectedGameNumber(at: game.start))\(model.scoreboard.unit)"
+        return HStack(spacing: 6) {
+            Button {
+                guard let clock = VideoRangeClock(model.selectedSpans(for: game)) else { return }
+                model.pausePlayback()
+                framingRequest = FramingRequest(target: .game(game), clock: clock, label: label)
+            } label: {
+                Label(label + "视野", systemImage: game.framing == nil ? "crop" : "checkmark.circle.fill")
+            }
+            .help("调整\(label)的裁剪视野，保留单独设置过的回合")
+            if let rally = model.selection, !rally.excludedAsDuplicate {
+                Button {
+                    guard let clock = VideoRangeClock([AnalysisRange(start: rally.start, end: rally.end)]) else { return }
+                    model.pausePlayback()
+                    framingRequest = FramingRequest(target: .rally(rally), clock: clock, label: "本球")
+                } label: {
+                    Label("本球", systemImage: rally.framing == nil ? "crop" : "checkmark.circle.fill")
+                }
+                .help("只调整当前回合的视野")
+            }
+        }
+        .controlSize(.small)
+        .fixedSize()
+        .disabled(!model.playbackReady || model.operation != nil)
+    }
+
     private func previewPane(availableHeight: CGFloat) -> some View {
         let foldedClock = model.foldedRallyClock
         let playbackDuration = foldedClock?.duration ?? model.navigationDuration
@@ -1156,17 +1185,7 @@ private struct StudioView: View {
                                   (model.includedCount == 0 && !model.isPreviewingRallies))
                         .help("按原片顺序连播勾选回合，暂停后从原位置继续")
                     }
-                    Button {
-                        guard let rally = model.selection else { return }
-                        model.pausePlayback()
-                        framingRally = rally
-                    } label: {
-                        Label(model.selection?.framing == nil ? "视野" : "已调视野", systemImage: "crop")
-                    }
-                    .controlSize(.small)
-                    .disabled(!model.playbackReady || model.selection == nil || model.selection?.excludedAsDuplicate == true ||
-                              model.operation != nil)
-                    .help("调整当前回合的画面")
+                    framingTools
                     Button { showingBoardSettings.toggle() } label: { Label("记分牌", systemImage: "rectangle.inset.filled") }
                         .controlSize(.small)
                         .popover(isPresented: $showingBoardSettings) {
@@ -5704,33 +5723,68 @@ private struct GameAuditPanel: View {
     }
 }
 
-private struct RallyFramingSheet: View {
+private struct FramingRequest: Identifiable {
+    enum Target { case game(GameMark), rally(Rally) }
+    let id = UUID()
+    let target: Target
+    let clock: VideoRangeClock
+    let label: String
+}
+
+private struct FramingSheet: View {
     @ObservedObject var model: StudioModel
-    let rally: Rally
+    let request: FramingRequest
     let source: URL
+    let base: FrameCrop
+    let resetLabel: String
     @Environment(\.dismiss) private var dismiss
-    @State private var time: Double
+    @State private var offset: Double
     @State private var draft: FrameCrop
     @State private var frame: CGImage?
     @State private var failed = false
 
-    init(model: StudioModel, rally: Rally, source: URL) {
+    init(model: StudioModel, request: FramingRequest, source: URL) {
         self.model = model
-        self.rally = rally
+        self.request = request
         self.source = source
-        _time = State(initialValue: min(max(rally.start, model.position), max(rally.start, rally.end - 0.04)))
-        _draft = State(initialValue: model.crop.framed(rally.framing, preserving: model.leveledSourceScore))
+        let custom: CGRect?
+        let inherited: CGRect?
+        switch request.target {
+        case .game(let game):
+            inherited = nil
+            custom = game.framing
+        case .rally(let rally):
+            inherited = model.scoreboard.gameFraming(for: rally)
+            custom = rally.framing
+        }
+        resetLabel = inherited == nil ? "恢复整场视野" : "恢复本\(model.scoreboard.unit)视野"
+        base = model.crop.framed(inherited, preserving: model.leveledSourceScore)
+        _offset = State(initialValue: request.clock.offset(at: model.position))
+        _draft = State(initialValue: model.crop.framed(custom ?? inherited, preserving: model.leveledSourceScore))
     }
 
-    private var base: FrameCrop { model.crop.preservingScore(model.leveledSourceScore) }
+    private var time: Double { request.clock.frameTime(at: offset) }
+
+    private func apply() {
+        let rect = draft.rect == base.rect ? nil : draft.rect
+        switch request.target {
+        case .game(let game): model.setGameFraming(rect, for: game.id)
+        case .rally(let rally): model.setRallyFraming(rect, for: rally.id)
+        }
+        dismiss()
+    }
+
     private var keepsScore: Bool {
         model.leveledSourceScore.map { draft.rect.contains($0.rect) } ?? true
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("调整本球视野").font(.title2.bold()).foregroundStyle(accent)
-            Text("拖四角缩放，拖框移动。").font(.subheadline).foregroundStyle(.secondary)
+            Text("调整" + request.label + "视野").font(.title2.bold()).foregroundStyle(accent)
+            HStack {
+                Text("拖四角缩放，拖框移动。")
+                if case .game = request.target { Text("单独调整过的回合保留原视野。") }
+            }.font(.subheadline).foregroundStyle(.secondary)
             ZStack {
                 Color.black
                 if let frame {
@@ -5746,20 +5800,19 @@ private struct RallyFramingSheet: View {
             }
             .frame(height: 340)
             .clipShape(RoundedRectangle(cornerRadius: 9))
-            Slider(value: $time, in: rally.start...max(rally.start + 0.001, rally.end - 0.04)) {
-                Text("选择本球预览帧")
-            }
-            .labelsHidden()
             HStack {
-                Button("恢复整场视野") { draft = base }
+                Text(formatTime(offset)).monospacedDigit()
+                Slider(value: $offset, in: 0...request.clock.duration)
+                    .accessibilityLabel("选择" + request.label + "预览帧")
+                Text(formatTime(request.clock.duration)).monospacedDigit()
+            }.foregroundStyle(steel)
+            HStack {
+                Button(resetLabel) { draft = base }
                     .disabled(draft.rect == base.rect)
                 if !keepsScore { Text("框内需保留原片比分").font(.caption).foregroundStyle(.secondary) }
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("应用到本球") {
-                    model.setRallyFraming(draft.rect == base.rect ? nil : draft.rect, for: rally.id)
-                    dismiss()
-                }
+                Button("应用到" + request.label, action: apply)
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(frame == nil || !keepsScore)
@@ -5777,7 +5830,7 @@ private struct RallyFramingSheet: View {
                 failed = false
             } catch is CancellationError {
             } catch {
-                if !Task.isCancelled { failed = true }
+                if !Task.isCancelled { frame = nil; failed = true }
             }
         }
     }
