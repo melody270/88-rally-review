@@ -93,7 +93,12 @@ private struct StudioWindow: View {
 
     private var title: String {
         let name = model.projectTitle ?? "88复盘台"
-        guard let operation = model.operation else { return name }
+        guard let operation = model.operation else {
+            guard let source = model.source else { return name }
+            let filename = source.lastPathComponent
+            return name == source.deletingPathExtension().lastPathComponent || name == filename
+                ? filename : "\(name) — \(filename)"
+        }
         return "\(name) · \(operation) \(Int(model.progress * 100))%"
     }
 
@@ -269,6 +274,14 @@ private struct StudioView: View {
     private struct ProjectRenameRequest: Identifiable {
         let id: URL
         let title: String
+        let filename: String
+    }
+
+    private func renameCurrentProject() {
+        guard model.operation == nil, let id = model.currentProjectHistoryID,
+              let title = model.projectTitle, let source = model.source else { return }
+        model.pausePlayback()
+        projectRename = ProjectRenameRequest(id: id, title: title, filename: source.lastPathComponent)
     }
 
     private struct ServeStudyRequest: Identifiable {
@@ -462,7 +475,7 @@ private struct StudioView: View {
         }
         .sheet(isPresented: $showingProfiles) { PlayerProfilesPanel(model: model) }
         .sheet(item: $projectRename) { request in
-            ProjectRenameSheet(title: request.title) { name in
+            ProjectRenameSheet(title: request.title, filename: request.filename) { name in
                 try model.renameProject(name, historyID: request.id)
             }
         }
@@ -756,13 +769,8 @@ private struct StudioView: View {
                     Button("从副本补入本局发球和得分…") { model.chooseReviewedCopy() }
                         .disabled(model.operation != nil)
                 }
-                Button("重命名项目…") {
-                    if let id = model.currentProjectHistoryID, let title = model.projectTitle {
-                        model.pausePlayback()
-                        projectRename = ProjectRenameRequest(id: id, title: title)
-                    }
-                }
-                .disabled(model.currentProjectHistoryID == nil)
+                Button("重命名项目…", action: renameCurrentProject)
+                    .disabled(model.currentProjectHistoryID == nil || model.operation != nil)
                 Button("另存为…") { model.chooseProjectDestination(saveAs: true) }
                     .disabled(model.source == nil)
                 Divider()
@@ -1063,7 +1071,7 @@ private struct StudioView: View {
             }.buttonStyle(.plain)
                 .help(pinned ? "取消置顶" : "置顶项目")
                 .accessibilityLabel(pinned ? "取消置顶 \(item.title)" : "置顶 \(item.title)")
-            Button { projectRename = ProjectRenameRequest(id: item.id, title: item.title) } label: {
+            Button { projectRename = ProjectRenameRequest(id: item.id, title: item.title, filename: item.filename) } label: {
                 Image(systemName: "pencil").frame(width: 24, height: 30)
             }.buttonStyle(.plain).accessibilityLabel("重命名 \(item.title)")
             Button(item.continuation) { model.openProject(item.id, recovering: true) }
@@ -1127,11 +1135,12 @@ private struct StudioView: View {
         let playbackOffset = foldedClock?.offset(at: model.position) ?? model.navigationOffset(at: model.position)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                let title = model.projectTitle ?? "比赛录像"
-                Text(title)
-                    .font(.headline).lineLimit(2).truncationMode(.middle)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .help([title, model.source?.lastPathComponent].compactMap { $0 }.joined(separator: "\n"))
+                if let source = model.source, let title = model.projectTitle {
+                    ProjectNameButton(title: title, filename: source.lastPathComponent, rename: renameCurrentProject)
+                        .disabled(model.operation != nil)
+                } else {
+                    Text("比赛录像").font(.headline)
+                }
                 Spacer()
                 if model.page == .selectRanges { selectionVideoTools }
                 if model.showingEditor {
@@ -3904,16 +3913,50 @@ private struct ExportClipsPicker: View {
     }
 }
 
+private struct ProjectNameButton: View {
+    let title: String
+    let filename: String
+    let rename: () -> Void
+
+    private var project: some View {
+        HStack(spacing: 5) {
+            Text(title).font(.headline).lineLimit(2).truncationMode(.middle)
+            Image(systemName: "pencil").foregroundStyle(accent).fixedSize()
+        }
+    }
+
+    private var source: some View {
+        Text("原片  \(filename)").font(.caption).foregroundStyle(steel)
+            .lineLimit(1).truncationMode(.middle)
+    }
+
+    var body: some View {
+        Button(action: rename) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { project; source }.fixedSize()
+                VStack(alignment: .leading, spacing: 2) { project; source }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("重命名项目 \(title)，原片 \(filename)")
+        .help("\(title)\n原片  \(filename)\n点击修改项目名称")
+    }
+}
+
 private struct ProjectRenameSheet: View {
     let title: String
+    let filename: String
     let rename: (String) throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
     @State private var message: String?
     @FocusState private var focused: Bool
 
-    init(title: String, rename: @escaping (String) throws -> Void) {
+    init(title: String, filename: String, rename: @escaping (String) throws -> Void) {
         self.title = title
+        self.filename = filename
         self.rename = rename
         _name = State(initialValue: title)
     }
@@ -3923,6 +3966,18 @@ private struct ProjectRenameSheet: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         VStack(alignment: .leading, spacing: 12) {
             Text("重命名项目").font(.headline)
+            HStack(spacing: 10) {
+                Text("原片  \(filename)").font(.callout).foregroundStyle(steel)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+                Button("用原片名") {
+                    name = (filename as NSString).deletingPathExtension
+                    focused = true
+                }
+                .controlSize(.small).fixedSize()
+                .help("将原视频文件名填入项目名称，保留原视频文件不变")
+            }
             // The native rounded border forces this field back to one line on macOS.
             TextField("项目名称", text: $name, axis: .vertical)
                 .textFieldStyle(.plain)
