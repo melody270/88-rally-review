@@ -75,11 +75,21 @@ struct ProjectWindowsSmoke {
         precondition(saved == data && first.scoreboard.leftName == originalBoard.leftName)
         precondition(first.scoreboard.awards == originalBoard.awards)
         precondition(editor.scoreboard.award(for: rally) == point)
+        let title = "周末乒乓球团体赛 · 第一阶段小组赛 · 甲队对乙队第三场单打正反手分析与精彩回合剪辑 🏓"
+        let originalClips = editor.rallies
+        try editor.renameProject(title, historyID: secondHistory)
+        precondition(editor.projectTitle == title && editor.projectURL == b)
+        precondition(editor.recentProjects.first { $0.id == secondHistory }?.title == title)
         editor.closeProjectWindow()
         first.closeProjectWindow()
         let reopened = StudioModel(recoveryURL: recovery)
+        let renamed = title + " · 复盘版"
+        try reopened.renameProject(renamed, historyID: secondHistory)
+        precondition(reopened.recentProjects.first { $0.id == secondHistory }?.title == renamed)
         reopened.openProject(b)
         try await ready(reopened)
+        precondition(reopened.projectTitle == renamed && reopened.rallies == originalClips)
+        print("PASS: long titles survive editor and home renames, save and reopen")
         precondition(reopened.scoreboard.award(for: rally) == point)
         precondition(reopened.addManual(in: AnalysisRange(start: 2.4, end: 3.0)))
         precondition(reopened.addManual(in: AnalysisRange(start: 3.2, end: 4.0)))

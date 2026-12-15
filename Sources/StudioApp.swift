@@ -1035,7 +1035,10 @@ private struct StudioView: View {
         let pinned = pinnedProjects.contains(item.pinID)
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(item.title).font(.callout.bold()).lineLimit(1)
+                Text(item.title).font(.callout.bold())
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
                 if let players = item.players {
                     Text(players).font(.caption).foregroundStyle(steel).lineLimit(1)
                 }
@@ -1124,9 +1127,11 @@ private struct StudioView: View {
         let playbackOffset = foldedClock?.offset(at: model.position) ?? model.navigationOffset(at: model.position)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(model.projectTitle ?? "比赛录像")
-                    .font(.headline).lineLimit(1).truncationMode(.middle)
-                    .help(model.source?.lastPathComponent ?? "比赛录像")
+                let title = model.projectTitle ?? "比赛录像"
+                Text(title)
+                    .font(.headline).lineLimit(2).truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help([title, model.source?.lastPathComponent].compactMap { $0 }.joined(separator: "\n"))
                 Spacer()
                 if model.page == .selectRanges { selectionVideoTools }
                 if model.showingEditor {
@@ -3914,29 +3919,46 @@ private struct ProjectRenameSheet: View {
     }
 
     var body: some View {
-        let newName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newName = name.split(whereSeparator: \.isNewline).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         VStack(alignment: .leading, spacing: 12) {
             Text("重命名项目").font(.headline)
-            TextField("项目名称", text: $name).textFieldStyle(.roundedBorder).focused($focused)
+            // The native rounded border forces this field back to one line on macOS.
+            TextField("项目名称", text: $name, axis: .vertical)
+                .textFieldStyle(.plain)
+                .lineLimit(2...6)
+                .fixedSize(horizontal: false, vertical: true)
+                .focused($focused)
+                .padding(9)
+                .background(.background, in: RoundedRectangle(cornerRadius: 7))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7)
+                        .strokeBorder(focused ? Color.accentColor : line, lineWidth: focused ? 1.5 : 1)
+                        .allowsHitTesting(false)
+                }
+                .onSubmit { save(newName) }
                 .onChange(of: name) { message = nil }
             if let message { Text(message).font(.caption).foregroundStyle(stepInk) }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存名称") {
-                    do {
-                        try rename(newName)
-                        dismiss()
-                    } catch { message = error.localizedDescription }
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(newName.isEmpty || newName == title)
+                Button("保存名称") { save(newName) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(newName.isEmpty || newName == title)
             }
         }
-        .padding(16)
-        .frame(width: 340)
+        .padding(18)
+        .frame(width: 520)
         .onAppear { focused = true }
+    }
+
+    private func save(_ newName: String) {
+        guard !newName.isEmpty, newName != title else { return }
+        do {
+            try rename(newName)
+            dismiss()
+        } catch { message = error.localizedDescription }
     }
 }
 
