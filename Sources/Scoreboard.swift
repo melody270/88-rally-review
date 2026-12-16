@@ -1163,13 +1163,18 @@ struct Scoreboard: Equatable, Codable, Sendable {
     }
 
     func pointReasonCues(for ranges: [CMTimeRange]) -> [PointReasonCue] {
+        pointReasonCues(slices: ranges.map { ExportSlice(source: $0) })
+    }
+
+    func pointReasonCues(slices: [ExportSlice]) -> [PointReasonCue] {
         guard showsPointReasons == true else { return [] }
         let changes = buildTimeline(includePointReasons: true).all
         var outputChanges: [ScoreCue] = []
         var outputStart = 0.0
         var previousEnd: Double?
         var previousChange: Int?
-        for range in ranges {
+        for slice in slices {
+            let range = slice.source
             let start = range.start.seconds
             let end = range.end.seconds
             let openingChange = changes.lastIndex { $0.time <= start }
@@ -1180,12 +1185,12 @@ struct Scoreboard: Equatable, Codable, Sendable {
                 outputChanges.append(ScoreCue(time: outputStart, score: opening?.score ?? initialScore, pointReason: reason))
             }
             for change in changes where start < change.time && change.time < end {
-                outputChanges.append(ScoreCue(time: outputStart + (change.time - start), score: change.score,
+                outputChanges.append(ScoreCue(time: outputStart + slice.offset(at: change.time), score: change.score,
                                               pointReason: change.pointReason))
             }
             previousChange = changes.lastIndex { $0.time < end }
             previousEnd = end
-            outputStart += range.duration.seconds
+            outputStart += slice.duration.seconds
         }
         return pointReasonCues(from: outputChanges, until: outputStart)
     }
@@ -1216,6 +1221,10 @@ struct Scoreboard: Equatable, Codable, Sendable {
     }
 
     func timeline(for ranges: [CMTimeRange], service: [ServiceSpan] = []) -> [ScoreCue] {
+        timeline(slices: ranges.map { ExportSlice(source: $0) }, service: service)
+    }
+
+    func timeline(slices: [ExportSlice], service: [ServiceSpan] = []) -> [ScoreCue] {
         var result: [ScoreCue] = []
         var outputStart = 0.0
         let changes = allChanges
@@ -1224,14 +1233,15 @@ struct Scoreboard: Equatable, Codable, Sendable {
         // A continuous export must also revert to the next game's own order.
         boundaries += gameStarts
         boundaries += games.flatMap { $0.stripSwitches ?? [] }
-        for range in ranges {
+        for slice in slices {
+            let range = slice.source
             let start = range.start.seconds
             let end = range.end.seconds
             let times = Set(boundaries.filter { $0 > start && $0 < end }).union([start]).sorted()
             for time in times {
                 let score = displayScore(at: time, changes: changes)
                 let server = service.last { $0.start <= time && time < $0.end }?.player
-                let cue = ScoreCue(time: outputStart + (time - start), score: score, server: server,
+                let cue = ScoreCue(time: outputStart + slice.offset(at: time), score: score, server: server,
                                    swapped: stripIsSwapped(at: time, score: score), lineup: lineup(at: time),
                                    segmentStart: format.pointTarget == nil ? nil : gameID(at: time))
                 if result.last?.score != score || result.last?.server != server || result.last?.swapped != cue.swapped ||
@@ -1239,7 +1249,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
                     result.append(cue)
                 }
             }
-            outputStart += range.duration.seconds
+            outputStart += slice.duration.seconds
         }
         return result
     }
@@ -1354,7 +1364,7 @@ enum ScoreboardRendering {
 
     static func addOverlay(
         _ board: Scoreboard,
-        ranges: [CMTimeRange],
+        slices: [ExportSlice],
         service: [Scoreboard.ServiceSpan] = [],
         duration: CMTime,
         analysisCards: [CGImage] = [],
@@ -1370,7 +1380,7 @@ enum ScoreboardRendering {
         overlay.addSublayer(video)
 
         let drawBadge = showScoreboard ?? (board.enabled || board.sourceRegion == nil)
-        let cues = drawBadge ? board.timeline(for: ranges, service: service) : []
+        let cues = drawBadge ? board.timeline(slices: slices, service: service) : []
         let placement = board.position.rect(in: size, format: board.format, sizeFactor: board.sizeFactor)
         let frame = CGRect(x: placement.minX, y: size.height - placement.maxY,
                            width: placement.width, height: placement.height)
@@ -1405,7 +1415,7 @@ enum ScoreboardRendering {
         }
 
         if drawBadge, board.showsPointReasons == true {
-            for cue in board.pointReasonCues(for: ranges) {
+            for cue in board.pointReasonCues(slices: slices) {
                 guard let artwork = reasonImage(cue.title, pixelScale: pixelScale) else { continue }
                 let rect = reasonRect(attachedTo: placement, position: board.position, format: board.format,
                                       artworkWidth: artwork.width)

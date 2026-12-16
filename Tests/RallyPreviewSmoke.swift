@@ -222,6 +222,28 @@ struct RallyPreviewSmoke {
                 throw StateError("preview fixture should place two rallies at the same cut")
             }
 
+            let saved = model.rallies
+            model.setClipSpeed(.double, for: first.id)
+            guard model.rallies[0].speed == .double, model.rallies[1] == next,
+                  model.rallyClipDraft(for: model.rallies[0])?.clipSpeed == .double,
+                  abs(model.exportDuration(for: model.rallies) - 1.5) < 0.01 else {
+                throw StateError("a speed edit should only shorten the selected clip in the movie")
+            }
+            model.setPlaybackRate(1)
+            model.toggleRallyPreview(ids: [first.id, next.id])
+            try await waitForPlayback("first rally at double speed") { model.player.rate == 2 }
+            model.toggleRallyPreview()
+            model.toggleRallyPreview()
+            try await waitForPlayback("resume at double speed") { model.player.rate == 2 }
+            try await waitForPlayback("next rally restores normal speed") { model.selectedID == next.id && model.player.rate == 1 }
+            model.pausePlayback()
+            model.undoEdit()
+            guard model.rallies == saved else { throw StateError("undo clip speed") }
+            model.redoEdit()
+            guard model.rallies[0].speed == .double else { throw StateError("redo clip speed") }
+            model.setClipSpeed(.normal, for: first.id)
+            guard model.rallies == saved else { throw StateError("restore normal speed") }
+
             model.setPlaybackRate(2)
             model.preview(first)
             try await verifyBoundedPreview(model, first: first, next: next)

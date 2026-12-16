@@ -2858,7 +2858,19 @@ private struct StudioView: View {
     }
 
     @ViewBuilder
+    private func speedOptions(_ rally: Rally) -> some View {
+        ForEach(ClipSpeed.allCases, id: \.self) { speed in
+            Button { model.setClipSpeed(speed, for: rally.id) } label: {
+                let title = speed == .normal ? "原速 1×" : speed.label
+                if speed == rally.speed { Label(title, systemImage: "checkmark") }
+                else { Text(title) }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func rallyMarkActions(_ rally: Rally) -> some View {
+        Menu("本球倍速 · " + rally.speed.label) { speedOptions(rally) }
         Menu("回合标记") {
             Picker("星级", selection: Binding(get: { rally.starRating }, set: { model.setRallyRating($0, for: rally.id) })) {
                 Text("不标星").tag(nil as Int?)
@@ -3047,19 +3059,30 @@ private struct StudioView: View {
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 }
-                Button { showingSequence = true } label: {
-                    HStack(spacing: 8) {
-                        Label("查看事件顺序图", systemImage: "arrow.left.arrow.right")
-                        if rally.reconstruction?.trajectoryGaps?.isEmpty == false {
-                            Text("中间球路待核对")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Button { showingSequence = true } label: {
+                        HStack(spacing: 8) {
+                            Label("查看事件顺序图", systemImage: "arrow.left.arrow.right")
+                            if rally.reconstruction?.trajectoryGaps?.isEmpty == false {
+                                Text("中间球路待核对")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .buttonStyle(.link)
+                    .help("查看这一球的检测、推断和剪点依据")
+                    Menu { speedOptions(rally) } label: {
+                        Label("本球 " + rally.speed.label, systemImage: "speedometer")
+                            .font(.callout.bold()).foregroundStyle(accent)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(rally.speed == .normal ? canvas : gold, in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("设置本球预览与导出的倍速，保留原片剪点和记分时间")
+                    .accessibilityLabel("本球倍速 " + rally.speed.label)
                 }
-                .buttonStyle(.link)
-                .help("查看这一球的检测、推断和剪点依据")
                 HStack(spacing: 4) {
                     Button { if let previous { model.select(previous) } } label: {
                         Label("上一球", systemImage: "backward.end.fill")
@@ -4466,6 +4489,12 @@ private struct RallyMarkBadge: View {
 
     var body: some View {
         HStack(spacing: 3) {
+            if rally.speed != .normal {
+                Text(rally.speed.label).font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(accent).fixedSize()
+                    .padding(.horizontal, 4).padding(.vertical, 2)
+                    .background(gold, in: Capsule())
+            }
             if let rating = rally.starRating {
                 HStack(spacing: 2) {
                     Text("\(rating)").monospacedDigit()
@@ -4736,7 +4765,7 @@ private struct HighlightLibraryPane: View {
                 }
                 Divider()
                 HStack {
-                    Text("已选 \(selection.count) 段 · " + formatTime(selection.reduce(0) { $0 + $1.clip.range.duration }))
+                    Text("已选 \(selection.count) 段 · " + formatTime(selection.reduce(0) { $0 + $1.clip.outputDuration }))
                         .font(.caption.monospacedDigit()).foregroundStyle(steel)
                     if !selection.isEmpty { Button("清空勾选") { selected.removeAll() }.controlSize(.small) }
                     Spacer()
@@ -4799,7 +4828,7 @@ private struct HighlightLibraryPane: View {
                 HStack {
                     Button {
                         if playback.isPlaying { playback.pause() }
-                        else { playback.play(speed: 1) }
+                        else { playback.play(speed: Float(entry.clip.clipSpeed.rawValue)) }
                     } label: {
                         Label(playback.isPlaying ? "暂停" : "播放片段", systemImage: playback.isPlaying ? "pause.fill" : "play.fill")
                     }.buttonStyle(.borderedProminent)
@@ -5138,7 +5167,7 @@ private struct TechniqueMontagePane: View {
                 montageList(byID)
             }
             HStack {
-                let total = items.reduce(0.0) { $0 + (byID[$1.id]?.draft(for: $1).range.duration ?? 0) }
+                let total = items.reduce(0.0) { $0 + (byID[$1.id]?.draft(for: $1).outputDuration ?? 0) }
                 Text("\(items.count) 段 · \(formatTime(total))").font(.caption.monospacedDigit()).foregroundStyle(steel)
                 Spacer()
                 Button("按顺序导出 MP4…") { export(items) }
@@ -6273,7 +6302,7 @@ private struct ClipRangeCropSheet: View {
     @State private var liveCrop: FrameCrop?
     @State private var enlarged = false
     @State private var paused = false
-    @State private var speed: GIFSpeed
+    @State private var speed: ClipSpeed
 
     init(clip: ClipCropDraft, limits: AnalysisRange? = nil, purpose: Purpose = .exportClip,
          exportMP4: ((ClipCropDraft) -> Void)? = nil,
@@ -6289,7 +6318,7 @@ private struct ClipRangeCropSheet: View {
         _cursor = State(initialValue: start)
         _crop = State(initialValue: purpose == .exportClip ? clip.crop : FrameCrop(rect: clip.crop.rect, aspect: .free))
         _caption = State(initialValue: clip.caption ?? ClipCaption())
-        _speed = State(initialValue: clip.gifSpeed)
+        _speed = State(initialValue: clip.clipSpeed)
     }
 
     private var span: AnalysisRange { AnalysisRange(start: 0, end: limits.duration) }
@@ -6333,7 +6362,7 @@ private struct ClipRangeCropSheet: View {
             }
             HStack(spacing: 10) {
                 if purpose == .exportClip {
-                    Text(gifSizeLabel + " · MP4 保持原速").font(.caption).foregroundStyle(steel)
+                    Text(gifSizeLabel + " · MP4 同步倍速").font(.caption).foregroundStyle(steel)
                 } else {
                     Button {
                         if previewing { stopPreview() } else { previewing = true }
@@ -6384,7 +6413,7 @@ private struct ClipRangeCropSheet: View {
                 }
                 VStack(spacing: 7) {
                     HStack {
-                        Label("GIF 预览", systemImage: "repeat").font(.callout.bold()).foregroundStyle(accent)
+                        Label("片段预览", systemImage: "repeat").font(.callout.bold()).foregroundStyle(accent)
                         Text("\(range.duration / speed.rawValue, specifier: "%.2f") 秒").monospacedDigit()
                             .foregroundStyle(steel)
                         Spacer()
@@ -6411,8 +6440,8 @@ private struct ClipRangeCropSheet: View {
                         .buttonStyle(.borderedProminent).tint(accent)
                         Button { restartPreview() } label: { Image(systemName: "arrow.counterclockwise") }
                             .help("从选段起点重播").accessibilityLabel("重播")
-                        Picker("GIF 倍速", selection: $speed) {
-                            ForEach(GIFSpeed.allCases, id: \.self) { Text($0.label).tag($0) }
+                        Picker("导出倍速", selection: $speed) {
+                            ForEach(ClipSpeed.allCases, id: \.self) { Text($0.label).tag($0) }
                         }
                         .labelsHidden().pickerStyle(.segmented)
                         .onChange(of: speed) { if previewing && !paused { resumePreview() } }
@@ -6541,7 +6570,7 @@ private struct ClipRangeCropSheet: View {
         if purpose == .exportClip {
             edited.caption = caption.isEmpty ? nil : caption
             edited.exportLimits = limits
-            edited.gifSpeed = speed
+            edited.clipSpeed = speed
         }
         action(edited)
         dismiss()

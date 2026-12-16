@@ -96,7 +96,8 @@ struct ClipCropDraft: Identifiable, Equatable, Sendable {
     var leveling = VideoLeveling()
     var caption: ClipCaption?
     var exportLimits: AnalysisRange?
-    var gifSpeed: GIFSpeed = .normal
+    var clipSpeed: ClipSpeed = .normal
+    var outputDuration: Double { range.duration / clipSpeed.rawValue }
 }
 
 struct HighlightLibraryClip: Identifiable {
@@ -242,7 +243,7 @@ struct GameAudit {
     static func canDiscardCandidate(_ clip: Rally, board: Scoreboard) -> Bool {
         !clip.keepsTimingOnAnalysis && !clip.excludedAsDuplicate && !board.isReviewed(clip) &&
             !board.hasManualPoint(in: clip) && clip.starRating == nil && clip.labelColor == nil &&
-            clip.highlightReview == nil && clip.framing == nil && clip.serverOverride == nil &&
+            clip.highlightReview == nil && clip.clipSpeed == nil && clip.framing == nil && clip.serverOverride == nil &&
             clip.serveReceiveNote == nil && clip.lossStage == nil
     }
 
@@ -763,6 +764,11 @@ final class StudioModel: ObservableObject {
     private var playbackID = UUID()
     private var continuingThroughRanges = false
     private var previewEnd: CMTime?
+    private var previewRallyID: UUID?
+    private var rallyPlaybackRate: Float {
+        guard let previewRallyID, let rally = rallies.first(where: { $0.id == previewRallyID }) else { return playbackRate }
+        return playbackRate * Float(rally.speed.rawValue)
+    }
     private var previewRequest: UUID?
     private var remainingPreviewRallies: ArraySlice<Rally> = []
     private var job: Task<Void, Never>?
@@ -930,7 +936,7 @@ final class StudioModel: ObservableObject {
                 guard range.start.isFinite, range.end.isFinite, range.start >= 0, range.duration > 0 else { continue }
                 let crop = edit.crop.framed(rally.framing ?? board.gameFraming(for: rally), preserving: board.sourceRegion)
                 let clip = ClipCropDraft(id: rally.id, source: source, turns: board.turns, range: range,
-                                         crop: crop, leveling: board.leveling)
+                                         crop: crop, leveling: board.leveling, clipSpeed: rally.speed)
                 let mark = rally.starRating.map { "\($0) 星" } ??
                     (rally.highlightReview == true ? "已确认" : "自动候选")
                 let item = HighlightLibraryClip(clip: clip, project: project.displayTitle, recordedAt: date, mark: mark)
@@ -1035,7 +1041,7 @@ final class StudioModel: ObservableObject {
                 let draft = ClipCropDraft(id: rally.id, source: source, turns: board.turns,
                                           range: AnalysisRange(start: rally.start, end: rally.end),
                                           crop: crop.framed(rally.framing ?? scoreboard.gameFraming(for: rally), preserving: sourceScore),
-                                          leveling: board.leveling)
+                                          leveling: board.leveling, clipSpeed: rally.speed)
                 return TechniqueMontageCandidate(draft: draft, game: game + 1, number: number + 1,
                                                  won: won, technique: technique)
             }
@@ -1326,7 +1332,7 @@ final class StudioModel: ObservableObject {
     }
     func exportDuration(for clips: [Rally]) -> Double {
         let timeline = CMTimeRange(start: .zero, duration: CMTime(seconds: duration, preferredTimescale: 60_000))
-        return ClipExporter.merged(clips, within: timeline).reduce(0) { $0 + $1.duration.seconds }
+        return ClipExporter.slices(clips, within: timeline).reduce(0) { $0 + $1.duration.seconds }
     }
     var shareResolution: CGSize {
         ShareVideo.renderSize(cropSize, aspect: crop.preservingScore(leveledSourceScore).aspect)
@@ -1699,7 +1705,7 @@ final class StudioModel: ObservableObject {
 
     private var protectedRallies: [Rally] {
         rallies.filter {
-            $0.keepsTimingOnAnalysis || $0.highlightReview != nil || $0.starRating != nil || $0.labelColor != nil || $0.framing != nil ||
+            $0.keepsTimingOnAnalysis || $0.clipSpeed != nil || $0.highlightReview != nil || $0.starRating != nil || $0.labelColor != nil || $0.framing != nil ||
                 scoreboard.isConfirmed($0) || scoreboard.isNonPoint($0)
         }
     }
@@ -2125,7 +2131,7 @@ final class StudioModel: ObservableObject {
     }
 
     func canRepairCoverage(_ rally: Rally) -> Bool {
-        !rally.keepsTimingOnAnalysis && !rally.excludedAsDuplicate &&
+        !rally.keepsTimingOnAnalysis && rally.clipSpeed == nil && !rally.excludedAsDuplicate &&
             !scoreboard.isConfirmed(rally) && !scoreboard.isNonPoint(rally)
     }
 
@@ -2747,7 +2753,7 @@ final class StudioModel: ObservableObject {
         guard Self.playbackRates.contains(rate) else { return }
         playbackRate = rate
         player.defaultRate = rate
-        if player.rate != 0 { player.rate = rate }
+        if player.rate != 0 { player.rate = rallyPlaybackRate }
     }
 
     func markRangeStart() {
@@ -3508,7 +3514,7 @@ final class StudioModel: ObservableObject {
         if isRallyPreviewPaused {
             player.pause()
         } else if previewRequest == nil, !finishPreviewIfReached(player.currentTime()) {
-            player.play()
+            player.rate = rallyPlaybackRate
         }
     }
 
@@ -3556,6 +3562,7 @@ final class StudioModel: ObservableObject {
         let stop = rallyPreviewEnd(rally)
         let start = position.flatMap { rally.start <= $0 && time($0) < stop ? $0 : nil } ?? rally.start
         locate(rally, at: start)
+        previewRallyID = rally.id
         beginPreview(from: start, to: stop, rate: rate)
     }
 
@@ -3589,7 +3596,7 @@ final class StudioModel: ObservableObject {
                 self.previewEnd = end
                 self.player.currentItem?.forwardPlaybackEndTime = end
                 guard !self.isRallyPreviewPaused else { return }
-                if let rate { self.player.rate = rate } else { self.player.play() }
+                self.player.rate = rate ?? self.rallyPlaybackRate
             }
         }
     }
@@ -3873,7 +3880,7 @@ final class StudioModel: ObservableObject {
                           serverOverride: pointIsInFirst ? nil : rally.serverOverride,
                           serviceRunOffset: pointIsInFirst ? nil : rally.serviceRunOffset,
                           serviceRunRevision: pointIsInFirst ? nil : rally.serviceRunRevision,
-                          serveReceiveNote: pointIsInFirst ? nil : rally.serveReceiveNote)
+                          serveReceiveNote: pointIsInFirst ? nil : rally.serveReceiveNote, clipSpeed: rally.clipSpeed)
         return (original, added, pointIsInFirst ? added : original)
     }
 
@@ -3905,6 +3912,7 @@ final class StudioModel: ObservableObject {
         if let rating = current.starRating, rating > (next.starRating ?? 0) { next.starRating = rating }
         if next.labelColor == nil { next.labelColor = current.labelColor }
         if next.framing == nil { next.framing = current.framing }
+        if next.clipSpeed == nil { next.clipSpeed = current.clipSpeed }
         recordEdit {
             scoreboard.removeReview(for: current)
             if let earlierAward, !earlierAward.automatic, laterAward?.automatic != false {
@@ -3923,6 +3931,13 @@ final class StudioModel: ObservableObject {
     func reviewHighlight(_ id: UUID, as highlight: Bool?) {
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == id }) else { return }
         recordEdit { rallies[index].highlightReview = highlight }
+    }
+
+    func setClipSpeed(_ speed: ClipSpeed, for id: UUID) {
+        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == id }),
+              rallies[index].speed != speed else { return }
+        recordEdit { rallies[index].clipSpeed = speed == .normal ? nil : speed }
+        if previewRallyID == id, player.rate != 0 { player.rate = rallyPlaybackRate }
     }
 
     func setRallyRating(_ rating: Int?, for id: UUID) {
@@ -5418,7 +5433,8 @@ final class StudioModel: ObservableObject {
         guard canCropClip(rally), let source else { return nil }
         return ClipCropDraft(id: rally.id, source: source, turns: scoreboard.turns,
                              range: AnalysisRange(start: rally.start, end: rally.end),
-                             crop: crop.framed(rally.framing ?? scoreboard.gameFraming(for: rally), preserving: leveledSourceScore), leveling: scoreboard.leveling)
+                             crop: crop.framed(rally.framing ?? scoreboard.gameFraming(for: rally), preserving: leveledSourceScore), leveling: scoreboard.leveling,
+                             clipSpeed: rally.speed)
     }
 
     func timelineClipDraft(for range: AnalysisRange) -> ClipCropDraft? {
@@ -5566,11 +5582,11 @@ final class StudioModel: ObservableObject {
                 case .gif:
                     try await ClipExporter.exportGIF(clip.range, source: source, to: destination, crop: clip.crop,
                                                      turns: clip.turns, leveling: clip.leveling, caption: clip.caption,
-                                                     speed: clip.gifSpeed, progress: progress)
+                                                     speed: clip.clipSpeed, progress: progress)
                 case .mp4:
                     try await ClipExporter.exportCroppedMP4(clip.range, source: source, to: destination, crop: clip.crop,
                                                             turns: clip.turns, leveling: clip.leveling, caption: clip.caption,
-                                                            progress: progress)
+                                                            speed: clip.clipSpeed, progress: progress)
                 }
                 await self?.finishExport(destination)
             } catch { await self?.endOperation(error) }
@@ -5646,6 +5662,7 @@ final class StudioModel: ObservableObject {
         if player.currentItem?.forwardPlaybackEndTime.isValid == true { player.currentItem?.forwardPlaybackEndTime = .invalid }
         continuingThroughRanges = false
         previewEnd = nil
+        previewRallyID = nil
         previewRequest = nil
         remainingPreviewRallies = []
         if isRallyPreviewPaused { isRallyPreviewPaused = false }

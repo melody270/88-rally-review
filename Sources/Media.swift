@@ -38,6 +38,9 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var reactionStart: Double?
     var motionEnd: Double?
     var reconstruction: RallyExplanation?
+    // Absent in older projects. All stored times remain in source seconds.
+    var clipSpeed: ClipSpeed?
+    var speed: ClipSpeed { clipSpeed ?? .normal }
 
     static let minimumLength = 0.15
     static let defaultReactionSeconds = 1.2
@@ -1017,10 +1020,30 @@ enum ShareVideo {
     }
 }
 
-enum GIFSpeed: Double, CaseIterable, Sendable {
-    case quarter = 0.25, half = 0.5, normal = 1, brisk = 1.5, double = 2
+enum ClipSpeed: Double, CaseIterable, Codable, Sendable {
+    case quarter = 0.25, half = 0.5, normal = 1, quick = 1.25, brisk = 1.5, double = 2
 
     var label: String { String(format: "%g×", rawValue) }
+}
+
+// One source interval played at a constant rate. Use the same mapping for
+// track edits, crop instructions, scoreboard changes and duration estimates.
+struct ExportSlice {
+    let source: CMTimeRange
+    var speed: ClipSpeed = .normal
+
+    func scaled(_ delta: CMTime) -> CMTime {
+        speed == .normal ? delta : CMTimeMultiplyByFloat64(delta, multiplier: 1 / speed.rawValue)
+    }
+    var duration: CMTime { scaled(source.duration) }
+    func offset(at time: Double) -> Double { (time - source.start.seconds) / speed.rawValue }
+
+    func insert(_ track: AVAssetTrack, into output: AVMutableCompositionTrack, at cursor: CMTime) throws {
+        try output.insertTimeRange(source, of: track, at: cursor)
+        if speed != .normal {
+            output.scaleTimeRange(CMTimeRange(start: cursor, duration: source.duration), toDuration: duration)
+        }
+    }
 }
 
 enum ClipExporter {
@@ -1073,14 +1096,15 @@ enum ClipExporter {
                                                                         preferredTrackID: kCMPersistentTrackID_Invalid)
             else { throw MediaError.cannotExport }
             tracks[url] = track
-            try track.insertTimeRange(range, of: video, at: cursor)
+            let slice = ExportSlice(source: range, speed: clip.clipSpeed)
+            try slice.insert(video, into: track, at: cursor)
             if let audio = try await asset.loadTracks(withMediaType: .audio).first {
                 if audioTrack == nil {
                     audioTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
                 }
                 guard let audioTrack else { throw MediaError.cannotExport }
                 let audioRange = try await audio.load(.timeRange)
-                try insertAudio(audio, available: audioRange, into: audioTrack, for: range, at: cursor)
+                try insertAudio(audio, available: audioRange, into: audioTrack, for: slice, at: cursor)
             }
             let geometry = VideoGeometry(naturalSize: size, orientation: orientation, frameRate: rate).rotated(turns)
             let bounds = geometry.uprightBounds
@@ -1095,11 +1119,11 @@ enum ClipExporter {
             layer.trackID = track.trackID
             layer.setTransform(transform, at: cursor)
             let instruction = AVMutableVideoCompositionInstruction()
-            instruction.timeRange = CMTimeRange(start: cursor, duration: range.duration)
+            instruction.timeRange = CMTimeRange(start: cursor, duration: slice.duration)
             instruction.layerInstructions = [layer]
             instructions.append(instruction)
             if rate.isFinite { frameRate = max(frameRate, min(60, Double(rate))) }
-            cursor = cursor + range.duration
+            cursor = cursor + slice.duration
             await progress(renderProgress * Double(index + 1) / Double(clips.count))
         }
         output.frameDuration = CMTime(seconds: 1 / frameRate, preferredTimescale: 60_000)
@@ -1125,13 +1149,14 @@ enum ClipExporter {
         _ clip: AnalysisRange, source: URL, to destination: URL, crop: FrameCrop, turns: Int,
         leveling: VideoLeveling = VideoLeveling(),
         caption: ClipCaption? = nil,
+        speed: ClipSpeed = .normal,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         var board = Scoreboard()
         board.sourceRegion = leveling.sourceScore
         board.rotationQuarterTurns = turns
         board.levelingDegrees = leveling.degrees
-        let rally = Rally(start: clip.start, end: clip.end, score: 0, impulseCount: 0)
+        let rally = Rally(start: clip.start, end: clip.end, score: 0, impulseCount: 0, clipSpeed: speed)
         try await export([rally], source: source, to: destination, scoreboard: board, crop: crop,
                          preserveSourceScore: false, caption: caption, progress: progress)
     }
@@ -1140,7 +1165,7 @@ enum ClipExporter {
         _ clip: AnalysisRange, source: URL, to destination: URL, crop: FrameCrop, turns: Int,
         leveling: VideoLeveling = VideoLeveling(),
         caption: ClipCaption? = nil,
-        speed: GIFSpeed = .normal,
+        speed: ClipSpeed = .normal,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -1298,18 +1323,29 @@ enum ClipExporter {
         throw MediaError.cannotExport
     }
 
-    static func merged(_ rallies: [Rally], within available: CMTimeRange) -> [CMTimeRange] {
-        let ordered = rallies.filter(\.included).sorted { $0.start < $1.start }
-        var ranges: [CMTimeRange] = []
+    static func slices(_ rallies: [Rally], within available: CMTimeRange, preserveOrder: Bool = false) -> [ExportSlice] {
+        let selected = rallies.filter(\.included)
+        let ordered = preserveOrder ? selected : selected.sorted { $0.start < $1.start }
+        var result: [ExportSlice] = []
         for rally in ordered {
-            guard let range = videoRange(for: rally, within: available) else { continue }
-            if let last = ranges.last, range.start <= last.end {
-                ranges[ranges.count - 1] = last.union(range)
-            } else {
-                ranges.append(range)
+            guard var range = videoRange(for: rally, within: available) else { continue }
+            // Like folded preview, play overlapping footage only once. A
+            // ranked montage intentionally plays the full clips in caller order.
+            if !preserveOrder, let last = result.last, range.start <= last.source.end {
+                guard range.end > last.source.end else { continue }
+                if last.speed == rally.speed {
+                    result[result.count - 1] = ExportSlice(source: last.source.union(range), speed: last.speed)
+                    continue
+                }
+                range = CMTimeRange(start: last.source.end, end: range.end)
             }
+            result.append(ExportSlice(source: range, speed: rally.speed))
         }
-        return ranges
+        return result
+    }
+
+    static func merged(_ rallies: [Rally], within available: CMTimeRange) -> [CMTimeRange] {
+        slices(rallies, within: available).map(\.source)
     }
 
     private static func videoRange(for rally: Rally, within available: CMTimeRange) -> CMTimeRange? {
@@ -1342,12 +1378,9 @@ enum ClipExporter {
         }
         let audio = try await asset.loadTracks(withMediaType: .audio).first
         let videoRange = try await video.load(.timeRange)
-        let orderedCuts: [(range: CMTimeRange, clip: Rally)] = preserveOrder ? rallies.compactMap { clip in
-            guard clip.included, let range = self.videoRange(for: clip, within: videoRange) else { return nil }
-            return (range, clip)
-        } : []
-        let ranges = preserveOrder ? orderedCuts.map(\.range) : merged(rallies, within: videoRange)
-        guard !ranges.isEmpty else { throw MediaError.noSelection }
+        let slices = slices(rallies, within: videoRange, preserveOrder: preserveOrder)
+        guard !slices.isEmpty else { throw MediaError.noSelection }
+        let orderedCuts = preserveOrder ? rallies.filter { $0.included && self.videoRange(for: $0, within: videoRange) != nil } : []
         let framedRallies = original ? [] : rallies.filter { $0.included && $0.framing != nil }
         let gameFrames = !original && scoreboard.hasGameFraming ? scoreboard.games : []
         var exportFraming: [FramingSpan] = []
@@ -1367,25 +1400,27 @@ enum ClipExporter {
         }
         let audioRange = try await audio?.load(.timeRange)
         var cursor = CMTime.zero
-        for (index, range) in ranges.enumerated() {
+        for (index, slice) in slices.enumerated() {
             try Task.checkCancellation()
-            try videoTrack.insertTimeRange(range, of: video, at: cursor)
+            let range = slice.source
+            try slice.insert(video, into: videoTrack, at: cursor)
             if let audio, let audioTrack, let audioRange {
-                try insertAudio(audio, available: audioRange, into: audioTrack, for: range, at: cursor)
+                try insertAudio(audio, available: audioRange, into: audioTrack, for: slice, at: cursor)
             }
             if !framedRallies.isEmpty || !gameFrames.isEmpty {
-                let framing = preserveOrder ? [orderedCuts[index].clip] : framedRallies
+                let framing = preserveOrder ? [orderedCuts[index]] : framedRallies
                 let sourceScore = preserveSourceScore ? presentation.sourceScore : nil
                 let spans = framingSpans(framing, within: range, crop: crop, sourceScore: sourceScore, games: gameFrames)
                 exportFraming.append(contentsOf: spans.map { span in
-                    let target = CMTimeRange(start: cursor + (span.range.start - range.start), duration: span.range.duration)
+                    let target = CMTimeRange(start: cursor + slice.scaled(span.range.start - range.start),
+                                             end: cursor + slice.scaled(span.range.end - range.start))
                     return FramingSpan(range: target, crop: span.crop)
                 })
             }
-            cursor = cursor + range.duration
+            cursor = cursor + slice.duration
         }
         let gameplayEnd = cursor
-        if !analysisCards.isEmpty, let last = ranges.last {
+        if !analysisCards.isEmpty, let last = slices.last?.source {
             let tail = CMTimeMinimum(last.duration, CMTime(seconds: 1, preferredTimescale: 600))
             let range = CMTimeRange(start: last.end - tail, duration: tail)
             try videoTrack.insertTimeRange(range, of: video, at: cursor)
@@ -1403,7 +1438,7 @@ enum ClipExporter {
         let fileType: AVFileType = original ? .mov : .mp4
         let sharing = shareScoreboard != nil
         let preset = (highQualityBoard || sharing) ? AVAssetExportPresetHEVCHighestQuality :
-            (original ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality)
+            (original && slices.allSatisfy { $0.speed == .normal } ? AVAssetExportPresetPassthrough : AVAssetExportPresetHighestQuality)
         guard let session = AVAssetExportSession(asset: composition, presetName: preset),
               session.supportedFileTypes.contains(fileType) else { throw MediaError.cannotExport }
         if sharing || !analysisCards.isEmpty {
@@ -1427,7 +1462,7 @@ enum ClipExporter {
             }
             let drawScoreboard = shareScoreboard.map { $0 && (scoreboard.enabled || scoreboard.sourceRegion == nil) }
             if (drawScoreboard ?? (scoreboard.enabled || highQualityBoard)) || !analysisCards.isEmpty || studioLogo {
-                ScoreboardRendering.addOverlay(scoreboard, ranges: ranges, service: service ?? scoreboard.serviceSpans(for: rallies),
+                ScoreboardRendering.addOverlay(scoreboard, slices: slices, service: service ?? scoreboard.serviceSpans(for: rallies),
                                                duration: gameplayEnd, analysisCards: analysisCards, showScoreboard: drawScoreboard ?? (scoreboard.enabled || highQualityBoard),
                                                studioLogo: studioLogo, to: rendered)
             } else if let caption, hasCaption {
@@ -1450,14 +1485,14 @@ enum ClipExporter {
     }
 
     private static func insertAudio(_ audio: AVAssetTrack, available: CMTimeRange,
-                                    into target: AVMutableCompositionTrack, for video: CMTimeRange, at cursor: CMTime) throws {
-        let audible = video.intersection(available)
+                                    into target: AVMutableCompositionTrack, for slice: ExportSlice, at cursor: CMTime) throws {
+        let audible = slice.source.intersection(available)
         guard audible.isValid, audible.duration > .zero else { return }
-        let offset = cursor + audible.start - video.start
+        let offset = cursor + slice.scaled(audible.start - slice.source.start)
         if offset > target.timeRange.end {
             target.insertEmptyTimeRange(CMTimeRange(start: target.timeRange.end, end: offset))
         }
-        try target.insertTimeRange(audible, of: audio, at: offset)
+        try ExportSlice(source: audible, speed: slice.speed).insert(audio, into: target, at: offset)
     }
 
     // Stage alongside the destination so cancellation or a failed export cannot overwrite an existing file.

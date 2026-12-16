@@ -13,6 +13,10 @@ struct MediaSmoke {
                   ShareVideo.renderSize(CGSize(width: 2880, height: 2160), aspect: .fourThree) == CGSize(width: 1440, height: 1080) &&
                   ShareVideo.renderSize(CGSize(width: 720, height: 1280), aspect: .portrait) == CGSize(width: 720, height: 1280),
                   "share resolution fits Full HD without stretching the selected aspect or upscaling")
+        if CommandLine.arguments.dropFirst().elementsEqual(["--clip-speed"]) {
+            try await checkClipSpeed()
+            return
+        }
         if CommandLine.arguments.dropFirst().elementsEqual(["--gif"]) {
             try await checkGIFSpeed()
             return
@@ -2228,6 +2232,50 @@ struct MediaSmoke {
                   "player movement does not confirm the ball trajectory or score")
     }
 
+    static func checkClipSpeed() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let video = folder.appendingPathComponent("silent.mov")
+        let audio = folder.appendingPathComponent("hits.wav")
+        let source = folder.appendingPathComponent("source.mp4")
+        try await makeVideo(video)
+        try makeAudio(audio, hits: [1, 3, 6])
+        try await mux(video: video, audio: audio, to: source)
+        var clips = [0.0, 2, 5].map { Rally(start: $0, end: $0 + 2, score: 0, impulseCount: 0) }
+        clips[1].clipSpeed = .double
+        clips[1].framing = CGRect(x: 0.1, y: 0.1, width: 0.8, height: 0.8)
+        let available = CMTimeRange(start: .zero, duration: CMTime(value: 12, timescale: 1))
+        let slices = ClipExporter.slices(clips, within: available)
+        try check(slices.map { $0.duration.seconds } == [2, 1, 2], "touching clips retain independent speeds")
+        var overlap = clips
+        overlap[1].start = 1.5
+        try check(ClipExporter.slices(overlap, within: available).map { $0.duration.seconds } == [2, 1, 2],
+                  "do not duplicate overlapping frames")
+        var board = Scoreboard()
+        board.enabled = true
+        board.showsPointReasons = true
+        board.setWinner(.left, for: clips[1], automatic: false)
+        board.setStrokeReview(StrokeReview(stroke: .third, scenario: "擦边得分", position: .backhand),
+                              for: clips[1].id, player: .left)
+        board.moveAward(for: clips[1], to: 3)
+        board.setWinner(.right, for: clips[2], automatic: false)
+        board.moveAward(for: clips[2], to: 6)
+        let awards = board.awards
+        try check(board.timeline(slices: slices).map(\.time) == [0, 2.5, 4], "scaled score times")
+        try check(board.pointReasonCues(slices: slices).first?.start == 2.5, "scaled reason time")
+        let movie = folder.appendingPathComponent("mixed.mp4")
+        try await ClipExporter.export(clips, source: source, to: movie, scoreboard: board) { _ in }
+        let asset = AVURLAsset(url: movie)
+        for type in [AVMediaType.video, .audio] {
+            guard let track = try await asset.loadTracks(withMediaType: type).first else { throw TestFailure("missing track") }
+            let range = try await track.load(.timeRange)
+            try check(abs(range.end.seconds - 5) < 0.1, "mixed-speed track length: \(range.end.seconds)")
+        }
+        try check(awards == board.awards && awards.map(\.time) == [3, 6], "manual times stay on source clock")
+        print("PASS: mixed speed, framing, score and reason timing, video and audio")
+    }
+
     static func checkGIFSpeed() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -2236,7 +2284,7 @@ struct MediaSmoke {
         try await makeVideo(source)
         let range = AnalysisRange(start: 1, end: 2.5)
         let crop = FrameCrop(rect: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), aspect: .free)
-        for speed in GIFSpeed.allCases {
+        for speed in ClipSpeed.allCases {
             let file = dir.appendingPathComponent("clip-\(speed.rawValue).gif")
             try await ClipExporter.exportGIF(range, source: source, to: file, crop: crop, turns: 0,
                                              speed: speed) { _ in }
