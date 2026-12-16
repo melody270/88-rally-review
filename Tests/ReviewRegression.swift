@@ -17,6 +17,8 @@ struct ReviewRegression {
 
     private struct Metrics {
         let paired: Int
+        let precise: Int
+        let diagnostics: [String]
         let predicted: Int
         let reviewed: Int
         let missed: Int
@@ -32,18 +34,55 @@ struct ReviewRegression {
             // Count each reviewed point and each prediction at most once.
             // An oversized cut spanning several points cannot claim them all.
             let expected = reference.sorted { $0.start < $1.start }
-            var best = Array(repeating: 0, count: expected.count + 1)
-            for range in candidates.sorted(by: { $0.start < $1.start }) {
+            let sorted = candidates.sorted { $0.start < $1.start }
+            struct Alignment {
+                var count = 0
+                var quality = 0.0
+                var pairs: [(Int, Int)] = []
+
+                func beats(_ other: Self) -> Bool {
+                    count != other.count ? count > other.count : quality > other.quality
+                }
+            }
+            var best = Array(repeating: Alignment(), count: expected.count + 1)
+            for (j, range) in sorted.enumerated() {
                 let previous = best
                 for (i, clip) in expected.enumerated() {
                     let span = max(clip.end, range.end) - min(clip.start, range.start)
-                    best[i + 1] = max(previous[i + 1], best[i])
-                    if span > 0, overlap(range, clip) >= 0.5 * span {
-                        best[i + 1] = max(best[i + 1], previous[i] + 1)
+                    if best[i].beats(best[i + 1]) { best[i + 1] = best[i] }
+                    let quality = span > 0 ? overlap(range, clip) / span : 0
+                    guard quality >= 0.5 else { continue }
+                    var option = previous[i]
+                    option.count += 1
+                    option.quality += quality
+                    if option.beats(best[i + 1]) {
+                        option.pairs.append((i, j))
+                        best[i + 1] = option
                     }
                 }
             }
-            paired = best[expected.count]
+            let pairs = best[expected.count].pairs
+            paired = pairs.count
+            let byPoint = Dictionary(uniqueKeysWithValues: pairs)
+            let used = Set(pairs.map { $0.1 })
+            var rows: [String] = []
+            var close = 0
+            for (i, clip) in expected.enumerated() {
+                let stamp = String(format: "#%d %.2f–%.2f", i + 1, clip.start, clip.end)
+                if let j = byPoint[i] {
+                    let a = sorted[j].start - clip.start, b = sorted[j].end - clip.end
+                    if abs(a) <= 1 && abs(b) <= 1 { close += 1 }
+                    else { rows.append(stamp + String(format: " start %+.2fs end %+.2fs", a, b)) }
+                } else {
+                    rows.append(stamp + (sorted.contains { overlap($0, clip) >= 0.6 } ? " offset or merged" : " missing"))
+                }
+            }
+            for (j, range) in sorted.enumerated() where !used.contains(j) {
+                let kind = expected.contains { overlap(range, $0) >= 0.6 } ? "overlap or split" : "extra"
+                rows.append(String(format: "%.2f–%.2f ", range.start, range.end) + kind)
+            }
+            precise = close
+            diagnostics = rows
             predicted = candidates.count
             reviewed = expected.count
             let byCandidate = candidates.map { range in
@@ -101,7 +140,10 @@ struct ReviewRegression {
                 reference.edit.scoreboard.isConfirmed($0) && !reference.edit.scoreboard.isNonPoint($0)
             }
             guard !points.isEmpty else { throw Failure("No confirmed points to compare.") }
-            print(Metrics(cuts, reference: points).summary)
+            let metrics = Metrics(cuts, reference: points)
+            print(metrics.summary)
+            print("Both boundaries within 1 second on matched points: \(metrics.precise)/\(metrics.reviewed)")
+            for row in metrics.diagnostics { print(row) }
             return
         }
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)

@@ -198,7 +198,12 @@ struct TableLayout: Sendable {
     // Narrow, independent windows for corroborating a candidate. The broader
     // exchange windows can overlap on a foreshortened table. Never use these
     // measurements as proof of a serve or to infer which side scored.
-    var verificationBounds: [CGRect] {
+    var verificationBounds: [CGRect] { verificationBounds(inside: false) }
+
+    // With strong foreshortening a receiver leaning over the table can
+    // completely leave the outer window. Sample the inside of the far end
+    // separately. Mixing the windows would turn bystanders into responses.
+    private func verificationBounds(inside: Bool) -> [CGRect] {
         let xs = points.map(\.x)
         let span = (xs.max() ?? 0) - (xs.min() ?? 0)
         let height = span * frameAspect
@@ -213,12 +218,20 @@ struct TableLayout: Sendable {
         let near = a.y > b.y ? a : b
         let far = a.y > b.y ? b : a
         let sign: CGFloat = near.x < far.x ? 1 : -1
+        if inside {
+            return [CGRect(x: far.x - (0.17 + sign * 0.12) * span, y: far.y - 0.28 * height,
+                           width: 0.34 * span, height: 0.30 * height)]
+        }
         return [
             CGRect(x: near.x - (0.25 + sign * 0.24) * span, y: near.y - 0.33 * height,
                    width: 0.50 * span, height: 0.58 * height),
             CGRect(x: far.x - (0.18 - sign * 0.045) * span, y: far.y - 0.34 * height,
                    width: 0.36 * span, height: 0.35 * height)
         ]
+    }
+
+    fileprivate var receiverReach: CGRect? {
+        playerBounds.isEmpty ? verificationBounds(inside: true).first : nil
     }
 
     // A wide region follows the closer player through a stroke. At the distant
@@ -385,7 +398,7 @@ struct PlayerMotion: Codable, Sendable {
 extension PlayerMotion {
     // Require sustained motion at both ends. Do not smooth across missing
     // frames (camera shake or an obstruction) or across game boundaries.
-    static func coordinated(_ samples: [Self]) -> [AnalysisRange] {
+    static func coordinated(_ samples: [Self], minimum: Double = 0.055) -> [AnalysisRange] {
         var result: [AnalysisRange] = []
         var start: Double?
         var last = 0.0
@@ -400,8 +413,8 @@ extension PlayerMotion {
             if i > 0 && time - samples[i - 1].time > 0.25 { finish() }
             let window = samples[max(0, i - 3)...min(samples.count - 1, i + 3)]
             guard window.count >= 4, window.last!.time - window.first!.time <= 0.65,
-                  window.reduce(0.0, { $0 + $1.near }) >= 0.055 * Double(window.count),
-                  window.reduce(0.0, { $0 + $1.far }) >= 0.055 * Double(window.count) else { continue }
+                  window.reduce(0.0, { $0 + $1.near }) >= minimum * Double(window.count),
+                  window.reduce(0.0, { $0 + $1.far }) >= minimum * Double(window.count) else { continue }
             if time - last > 0.38 { finish() }
             if start == nil { start = time }
             last = time
@@ -3572,7 +3585,7 @@ enum PointDetector {
     static func scanTimelineEvents(
         _ url: URL, duration: Double, ranges: [AnalysisRange], gameStarts: [Double],
         table: TableLayout, turns: Int, progress: @escaping @Sendable (Double) async -> Void
-    ) async throws -> (events: [TimelineEvent], flights: [EndingFlight], coordinated: [AnalysisRange]) {
+    ) async throws -> (events: [TimelineEvent], flights: [EndingFlight], coordinated: [AnalysisRange], reaches: [AnalysisRange]) {
         let asset = AVURLAsset(url: url)
         guard let video = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
         let (size, orientation) = try await video.load(.naturalSize, .preferredTransform)
@@ -3585,11 +3598,13 @@ enum PointDetector {
         var events: [TimelineEvent] = []
         var flights: [EndingFlight] = []
         var coordinated: [AnalysisRange] = []
+        var reaches: [AnalysisRange] = []
         for scope in scopes {
             var start = scope.start
             var candidates: [TimelineEvent] = []
             var movement: [PlayerMotion] = []
             var checks: [PlayerMotion] = []
+            var inside: [PlayerMotion] = []
             var wideMovement: [PlayerMotion] = []
             while start < scope.end {
                 try Task.checkCancellation()
@@ -3599,7 +3614,9 @@ enum PointDetector {
                                           transform: transform, players: table.exchangeBounds.map {
                                               $0.insetBy(dx: -table.length * 0.26, dy: 0)
                                           }, exchangePlayers: table.exchangeBounds,
-                                          fartherExchangePlayers: table.verificationBounds, recoveryTable: table)
+                                          fartherExchangePlayers: table.verificationBounds, receiverReach: table.receiverReach,
+                                          recoveryTable: table)
+                inside += batch.reachMotion.filter { start <= $0.time && $0.time < end }
                 checks += batch.fartherExchangeMotion.filter { start <= $0.time && $0.time < end }
                 wideMovement += batch.movement.filter { start <= $0.time && $0.time < end }
                 movement += batch.exchangeMotion.filter { start <= $0.time && $0.time < end }
@@ -3626,6 +3643,7 @@ enum PointDetector {
                 start = end
             }
             coordinated += PlayerMotion.coordinated(checks)
+            reaches += PlayerMotion.coordinated(inside, minimum: 0.045)
             // Players can retreat outside the close zones during a long exchange.
             // Wider motion can corroborate continuity, but never starts a point alone.
             let wide = PlayerActivity.wideActivity(wideMovement)
@@ -3647,7 +3665,7 @@ enum PointDetector {
                 }
             }
         }
-        return (events.sorted { $0.time < $1.time }, EndingFlight.coalesced(flights), coordinated)
+        return (events.sorted { $0.time < $1.time }, EndingFlight.coalesced(flights), coordinated, reaches)
     }
 
     // A separate track uses highlights visible in the middle of three frames only.
@@ -4177,10 +4195,10 @@ enum PointDetector {
     private static func readVideo(
         _ asset: AVURLAsset, track: AVAssetTrack, start: Double, end: Double,
         search: CGRect, transform: DisplayTransform, players: [CGRect] = [],
-        exchangePlayers: [CGRect] = [], fartherExchangePlayers: [CGRect] = [], trackBall: Bool = true,
+        exchangePlayers: [CGRect] = [], fartherExchangePlayers: [CGRect] = [], receiverReach: CGRect? = nil, trackBall: Bool = true,
         motionInterval: Double = PlayerMotion.interval, sampleSize: Int = 680, recoveryTable: TableLayout? = nil, netReview: NetReview? = nil
     ) throws -> (traces: [[BallSample]], flights: [[BallSample]], movement: [PlayerMotion], exchangeMotion: [PlayerMotion],
-                 fartherExchangeMotion: [PlayerMotion], transients: [[BallSample]], obstructions: [Double]) {
+                 fartherExchangeMotion: [PlayerMotion], reachMotion: [PlayerMotion], transients: [[BallSample]], obstructions: [Double]) {
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(
             start: CMTime(seconds: start, preferredTimescale: 60_000),
@@ -4223,6 +4241,11 @@ enum PointDetector {
         let playerBounds = visibleBounds(for: players)
         let exchangeBounds = visibleBounds(for: exchangePlayers)
         let fartherExchangeBounds = visibleBounds(for: fartherExchangePlayers)
+        let reach = receiverReach.flatMap { region -> CGRect? in
+            let area = transform.sourceBounds(for: region)
+            return area.width * area.height >= region.width * region.height * 0.70 ? area : nil
+        }
+        var reachMotion: [PlayerMotion] = []
         let nearIndex = players.count == 2 && players[0].height < players[1].height ? 1 : 0
         let background = transform.sourceBounds(for: CGRect(x: 0.08, y: 0.04, width: 0.84, height: 0.16))
         var motionFrame: GrayFrame?
@@ -4279,6 +4302,10 @@ enum PointDetector {
                                 let otherNear = fartherExchangeBounds[0] == nearBounds ? near
                                     : gray.changedFraction(from: motionFrame, in: fartherExchangeBounds[0])
                                 fartherExchanges.append(PlayerMotion(time: time, near: otherNear, far: far))
+                                if let reach {
+                                    let response = gray.changedFraction(from: motionFrame, in: reach)
+                                    reachMotion.append(PlayerMotion(time: time, near: otherNear, far: response))
+                                }
                             }
                         }
                     }
@@ -4291,7 +4318,7 @@ enum PointDetector {
         }
         try Task.checkCancellation()
         guard reader.status == .completed else { throw reader.error ?? MediaError.cannotTrackVideo }
-        return (tracks.traces, flights.traces, movement, exchanges, fartherExchanges, transientTracks.traces, obstructions)
+        return (tracks.traces, flights.traces, movement, exchanges, fartherExchanges, reachMotion, transientTracks.traces, obstructions)
     }
 }
 

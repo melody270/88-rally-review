@@ -258,7 +258,7 @@ struct GameAudit {
     // path can produce markers in both directions near the net.
     static func consolidate(_ cuts: [Rally], scopes: [AnalysisRange], events: [TimelineEvent],
                             flights: [EndingFlight], blocked: [AnalysisRange],
-                            coordinated: [AnalysisRange] = []) -> [Rally] {
+                            coordinated: [AnalysisRange] = [], reaches: [AnalysisRange] = []) -> [Rally] {
         guard !flights.isEmpty, !events.isEmpty else { return cuts }
         let paths = flights.sorted { $0.start < $1.start }
         let observations = events.filter { $0.status == .observed }.sorted { $0.time < $1.time }
@@ -314,7 +314,7 @@ struct GameAudit {
             }
             guard let head = result.last, var combined = head.reconstruction, scope.start <= head.start,
                   canJoin(head, clip, returned: returned, tracks: tracks, paths: paths,
-                          observations: observations, blocked: blocked) else {
+                          observations: observations, blocked: blocked, coordinated: reaches.isEmpty ? [] : coordinated) else {
                 result.append(clip)
                 continue
             }
@@ -342,9 +342,171 @@ struct GameAudit {
             joined.lastImpact = joined.detectedImpacts.last
             result.append(joined)
         }
-        guard !coordinated.isEmpty else { return result }
-        return verifyMovement(result, original: cuts, scopes: scopes, observations: observations,
-                              paths: paths, blocked: blocked, coordinated: coordinated)
+        guard !coordinated.isEmpty || !reaches.isEmpty else { return result }
+        let checked = verifyMovement(result, original: cuts, scopes: scopes, observations: observations,
+                                     paths: paths, blocked: blocked, coordinated: coordinated)
+        return recoverExchanges(checked, original: cuts, scopes: scopes, observations: observations, paths: paths,
+                                blocked: blocked, coordinated: coordinated, reaches: reaches)
+    }
+
+    // Work from observed play, not pairs of existing cuts. Otherwise the opening
+    // and final gaps, and games with too few long returns, are never examined.
+    private static func recoverExchanges(_ checked: [Rally], original: [Rally], scopes: [AnalysisRange],
+                                         observations: [TimelineEvent], paths: [EndingFlight], blocked: [AnalysisRange],
+                                         coordinated: [AnalysisRange], reaches: [AnalysisRange]) -> [Rally] {
+        var result = checked
+        var removed = Set<UUID>()
+        for scope in scopes {
+            let active = coordinated.filter { scope.start <= $0.start && $0.end <= scope.end }
+            let inside = reaches.filter { scope.start <= $0.start && $0.end <= scope.end }
+            let events = observations[observations.firstIndex(atOrAfter: scope.start, by: \.time)...]
+                .prefix { $0.time < scope.end }
+            let tracks = paths[paths.firstIndex(atOrAfter: scope.start, by: \.start)...]
+                .prefix { $0.start < scope.end }.filter { $0.end <= scope.end }
+            func protected(_ start: Double, _ end: Double) -> Bool {
+                blocked.contains { $0.start < end && start < $0.end } ||
+                    events.contains { $0.kind == .serviceLet && start <= $0.time && $0.time < end }
+            }
+            // The outer detector is the primary witness. A player reaching in
+            // over the far edge needs independent evidence of a ball on this table.
+            for (intervals, inward) in [(active, false), (inside, true)] {
+                for bout in intervals {
+                    let lo = bout.start - 0.7, hi = bout.end + 0.55
+                    guard !original.contains(where: { $0.start < hi && lo < $0.end }),
+                          !result.contains(where: { $0.start < hi && lo < $0.end }) else { continue }
+                    let local = events.filter { lo <= $0.time && $0.time < hi }
+                    let group = tracks.filter { $0.start >= lo && $0.start < hi && $0.end - $0.start >= 0.15 }
+                    guard let reason = exchangeReason(bout, inward: inward, tracks: group, events: local) else { continue }
+                    let start = max(scope.start, bout.start - (inward ? 1.1 : 1.85))
+                    let last = max(bout.end, group.last?.end ?? bout.end)
+                    let end = min(scope.end, last + 0.65)
+                    guard end - start >= 2.5, !protected(start, end),
+                          !original.contains(where: { $0.start < end && start < $0.end }),
+                          !result.contains(where: { $0.start < end && start < $0.end }) else { continue }
+                    let proof = RallyExplanation(existence: reason, start: "双方动作前预留准备时间", end: "主桌动作减弱",
+                        outcome: "待判分", transitions: [reason], first: min(bout.start, group.first?.start ?? bout.start),
+                        last: last, requiresReview: true, hasExchange: containsReturn(group),
+                        reactionEndLimit: min(scope.end, blocked.filter { $0.start >= end }.map(\.start).min() ?? scope.end))
+                    result.append(Rally(start: start, end: end, score: 0, impulseCount: 0, isHighlightCandidate: false,
+                                        included: false, motionEnd: last, reconstruction: proof))
+                }
+            }
+            // On an oblique view the first visible crossing is often already
+            // the return. Use an earlier verified exchange to restore the lead-in.
+            guard !inside.isEmpty else { continue }
+            let game = checked.filter { scope.start <= $0.start && $0.end <= scope.end }
+            // Calibrate on independent returns, not how many cuts remain.
+            // Confirming a rally removes it from the candidate list on rescans.
+            let calibrated = active.lazy.filter { bout in
+                containsReturn(tracks.filter { bout.start - 0.7 <= $0.start && $0.start <= bout.end + 0.55 })
+            }.prefix(4).count == 4
+            for i in result.indices {
+                let clip = result[i]
+                guard game.contains(where: { $0.id == clip.id }), !clip.keepsTimingOnAnalysis,
+                      !clip.excludedAsDuplicate, !clip.visualVerified, var proof = clip.reconstruction,
+                      proof.serviceStartRepair == nil, proof.joinedAt == nil, !protected(clip.start, clip.end) else { continue }
+                guard let bout = active.first(where: { $0.start <= proof.first + 0.5 && $0.end >= proof.first - 0.4 }) else {
+                    // Two crossing labels can be generated by the same handoff.
+                    // Never suppress a terminal event, sound-supported or reviewed clip.
+                    let passes = events.filter { clip.start <= $0.time && $0.time < clip.end && $0.kind == .crossing }
+                    let conflict = zip(passes, passes.dropFirst()).contains { a, b in
+                        a.side != nil && b.side != nil && a.side != b.side && b.time - a.time < 0.08
+                    }
+                    if calibrated, conflict, passes.count >= 3,
+                       proof.requiresReview == true, clip.impulseCount == 0, clip.lastImpact == nil,
+                       !active.contains(where: { $0.start < clip.end && clip.start < $0.end }),
+                       !hasReturn(in: clip, flights: tracks),
+                       !inside.contains(where: { $0.duration >= 1.0 && $0.start < clip.end && clip.start < $0.end }),
+                       !events.contains(where: { clip.start <= $0.time && $0.time < clip.end &&
+                           [.serve, .impact, .net, .long, .tableExit, .serviceLet, .doubleBounce].contains($0.kind) }) {
+                        removed.insert(clip.id)
+                    }
+                    continue
+                }
+                let group = tracks.filter { $0.start >= bout.start - 0.7 && $0.end <= clip.end }
+                // A short loss of the ball need not end the point. Require
+                // another crossing, a stroke and continued play at both ends.
+                if proof.requiresReview == true, proof.endingReview == nil, proof.continuation == nil,
+                   group.count >= 2, proof.last <= bout.end, bout.end - proof.last <= 0.85,
+                   let tail = active.first(where: { $0.start > bout.end && $0.start - bout.end <= 0.75 }),
+                   tail.duration <= 2.5, tail.end > clip.end, tail.end < (proof.nextService ?? scope.end),
+                   tail.end < (proof.reactionEndLimit ?? scope.end), !protected(clip.end, tail.end),
+                   !original.contains(where: { $0.id != clip.id && $0.start < tail.end && clip.end < $0.end }),
+                   !result.contains(where: { $0.id != clip.id && $0.start < tail.end && clip.end < $0.end }) {
+                    let rest = events.filter { proof.last < $0.time && $0.time <= tail.end }
+                    if rest.contains(where: { $0.kind == .crossing && $0.time >= tail.start }),
+                       rest.contains(where: { $0.kind == .strike && $0.time >= tail.start }),
+                       !rest.contains(where: { [.serve, .toss, .net, .tableExit, .long, .doubleBounce].contains($0.kind) }) {
+                        proof.end = "短暂断轨后双方仍在击球，延至最后一次交手"
+                        proof.last = tail.end
+                        result[i].motionEnd = tail.end
+                        result[i].end = tail.end
+                        result[i].reactionStart = nil
+                        result[i].reconstruction = proof
+                    }
+                }
+                guard proof.first - bout.start >= 0.8, containsReturn(group) else { continue }
+                let start = max(scope.start, min(bout.start, group[0].start) - 1.85)
+                guard start < clip.start, !protected(start, clip.end),
+                      !result.contains(where: { $0.id != clip.id && $0.start < clip.start && start < $0.end }) else { continue }
+                proof.cutNotes = (proof.cutNotes ?? []) + ["首个过网前已有双方动作和反向球路，补回发球准备"]
+                proof.proposedRange = AnalysisRange(start: start, end: result[i].end)
+                result[i].start = start
+                result[i].reconstruction = proof
+            }
+        }
+        return result.filter { !removed.contains($0.id) }.sorted { $0.start < $1.start }
+    }
+
+    // A short overlapping fragment may appear between the outgoing flight
+    // and the true return. It must neither count as a return nor hide it.
+    private static func containsReturn(_ tracks: [EndingFlight]) -> Bool {
+        for (index, first) in tracks.enumerated() {
+            let following = tracks.dropFirst(index + 1).prefix { $0.start <= first.start + 1.25 }
+            if following.contains(where: { isReturn(first, $0) }) { return true }
+        }
+        return false
+    }
+
+    private static func exchangeReason(_ bout: AnalysisRange, inward: Bool, tracks: [EndingFlight],
+                                       events: [TimelineEvent]) -> String? {
+        let kinds = Set(events.map(\.kind))
+        let crossing = events.filter { $0.kind == .crossing }
+        if inward {
+            guard bout.duration >= 1.25, !tracks.isEmpty else { return nil }
+            if let first = crossing.first, let last = crossing.last, last.time - first.time >= 0.35,
+               kinds.contains(.strike) { return "靠台接球，连续过网并伴随击球" }
+            if let hit = events.first(where: { $0.kind == .impact }),
+               tracks.contains(where: { abs($0.end - hit.time) <= 0.25 }),
+               events.contains(where: { $0.kind == .softImpact && (0.25...1.6).contains($0.time - hit.time) }) {
+                return "靠台动作与主桌球路、连续声音吻合"
+            }
+            return nil
+        }
+        let landing = kinds.contains(.bounce) || kinds.contains(.tableExit)
+        if containsReturn(tracks),
+           kinds.contains(.strike) || landing || kinds.contains(.impact) { return "双方动作与反向球路吻合" }
+        if landing, kinds.contains(.strike), tracks.count >= 2,
+           let first = crossing.first, let last = crossing.last, last.time - first.time > 0.35 {
+            return "击球与多次过网、落台吻合"
+        }
+        if tracks.contains(where: { $0.end - $0.start >= 0.26 }),
+           kinds.contains(.strike) && landing { return "主桌击球后落台或出台" }
+        if bout.duration >= 1.5, let impact = events.first(where: { $0.kind == .impact }) {
+            let bounces = events.filter { $0.kind == .bounce }
+            let timedFlight = tracks.contains { abs($0.start - impact.time) <= 0.3 && $0.end - $0.start >= 0.25 }
+            if timedFlight, (kinds.contains(.strike) && !crossing.isEmpty) || bounces.count >= 2 {
+                return "双方动作与主桌球路、击球声吻合"
+            }
+            if !crossing.isEmpty, let first = bounces.first, let last = bounces.last,
+               last.time - first.time >= 0.45, abs(last.time - impact.time) <= 0.25 {
+                return "过网前后落台，末次落台与声音吻合"
+            }
+        }
+        if bout.duration >= 1.2, landing, !crossing.isEmpty,
+           kinds.contains(.impact) || kinds.contains(.softImpact),
+           !tracks.isEmpty || kinds.contains(.tableExit) { return "双方动作、过网落台与声音吻合" }
+        return nil
     }
 
     private static func verifyMovement(_ result: [Rally], original cuts: [Rally], scopes: [AnalysisRange],
@@ -562,17 +724,33 @@ struct GameAudit {
 
     private static func canJoin(_ head: Rally, _ tail: Rally, returned: Bool, tracks: [EndingFlight],
                                 paths: [EndingFlight],
-                                observations: [TimelineEvent], blocked: [AnalysisRange]) -> Bool {
+                                observations: [TimelineEvent], blocked: [AnalysisRange], coordinated: [AnalysisRange]) -> Bool {
         guard !head.keepsTimingOnAnalysis, !head.excludedAsDuplicate, !head.visualVerified,
               let a = head.reconstruction, let b = tail.reconstruction, a.joinedAt == nil,
               a.nextService == nil, a.reactionEndLimit == nil, a.serviceStartRepair == nil,
               a.endingReview == nil, b.endingReview == nil, a.continuation == nil, b.continuation == nil,
-              (-0.01...0.45).contains(tail.start - head.end), tail.start - a.last <= 0.85,
+              (-0.01...0.75).contains(tail.start - head.end),
               !blocked.contains(where: { $0.start < tail.end && head.start < $0.end })
         else { return false }
         let seam = tail.start
         let nearby = observations[observations.firstIndex(atOrAfter: seam - 0.9, by: \.time)...]
             .prefix { $0.time <= min(tail.end, max(seam + 1.6, b.first)) }
+        // A tracking dropout can split a continuous exchange even when the
+        // last *labelled* pass was more than a second before the new cut.
+        if a.hasExchange == true, b.hasExchange == true, returned,
+           seam - a.last <= 1.65, b.first - seam <= 1.35, tail.end - head.start <= 15,
+           !nearby.contains(where: { [.serve, .pause, .net, .long, .tableExit, .doubleBounce, .serviceLet].contains($0.kind) }) {
+            let bridge = paths.filter { $0.start >= head.start && $0.end <= tail.end &&
+                                        $0.start >= seam - 2.5 && $0.start < seam + 1.5 }
+            let continuous = coordinated.contains { $0.start <= seam - 1.0 && $0.end >= seam + 1.0 }
+            let paired = coordinated.contains { $0.start <= a.last && $0.end >= a.last - 0.3 } &&
+                         coordinated.contains { $0.start <= seam && $0.end >= seam + 1.0 }
+            if containsReturn(bridge), (continuous && bridge.contains { abs($0.start - seam) <= 0.2 }) ||
+                (paired && bridge.count >= 5 && bridge.contains { $0.start < seam && $0.end > a.last + 0.4 }) {
+                return true
+            }
+        }
+        guard tail.start - head.end <= 0.45, tail.start - a.last <= 0.85 else { return false }
         // Only override a suspected long when the exact split trigger is
         // followed immediately by a tracked return. A new serve still wins.
         if let out = nearby.first(where: { $0.kind == .long }) {
@@ -678,7 +856,7 @@ final class StudioModel: ObservableObject {
 
     private struct TimelineEventScan: Codable, Sendable {
         // Missing in older projects. Keep their timeline inspectable until the next analysis.
-        static let currentVersion = 5
+        static let currentVersion = 6
         var detectorVersion: Int? = Self.currentVersion
         let table: TableCorners
         let ranges: [AnalysisRange]
@@ -688,6 +866,7 @@ final class StudioModel: ObservableObject {
         let events: [TimelineEvent]
         var endingFlights: [EndingFlight]?
         var coordinated: [AnalysisRange]?
+        var reaches: [AnalysisRange]?
         var isolatedImpacts: Set<TimelineEvent.Key>?
         var decisions: [TimelineEvent.Key: RallyReconstruction.Decision] = [:]
     }
@@ -1790,7 +1969,7 @@ final class StudioModel: ObservableObject {
                 let events = (video.events + TimelineEvent.audioMarkers(audio)).sorted { $0.time < $1.time }
                 await self?.finishTimelineEventScan(TimelineEventScan(table: table, ranges: ranges, gameStarts: gameStarts,
                                                                       turns: turns, sensitivity: sensitivity, events: events,
-                                                                      endingFlights: video.flights, coordinated: video.coordinated))
+                                                                      endingFlights: video.flights, coordinated: video.coordinated, reaches: video.reaches))
             } catch { await self?.endOperation(error) }
         }
     }
@@ -3092,7 +3271,7 @@ final class StudioModel: ObservableObject {
                             }
                             scan = TimelineEventScan(table: table, ranges: selectedRanges, gameStarts: gameStarts, turns: turns,
                                 sensitivity: setting, events: (video.events + TimelineEvent.audioMarkers(fullAudio)).sorted { $0.time < $1.time },
-                                endingFlights: video.flights, coordinated: video.coordinated)
+                                endingFlights: video.flights, coordinated: video.coordinated, reaches: video.reaches)
                             if let cachedScan, cachedScan.table == table { scan?.decisions = cachedScan.decisions }
                         }
                     }
@@ -3135,9 +3314,10 @@ final class StudioModel: ObservableObject {
                             await self?.setProgress(0.91 + fraction * 0.09)
                         }
                         let retainedRanges = retained.map { AnalysisRange(start: $0.time, end: $0.time.nextUp) }
-                        candidates = GameAudit.consolidate(candidates, scopes: visualRanges, events: evidence,
+                        let cutScopes = analysisScopes(duration: length, ranges: visualRanges, gameStarts: gameStarts)
+                        candidates = GameAudit.consolidate(candidates, scopes: cutScopes, events: evidence,
                             flights: flights, blocked: savedCuts + reviewedGaps + serviceLets + exclusions + retainedRanges,
-                            coordinated: observed.coordinated ?? [])
+                            coordinated: observed.coordinated ?? [], reaches: observed.reaches ?? [])
                         observed.isolatedImpacts = ignored.isEmpty ? nil : ignored
                         scan = observed
                     }

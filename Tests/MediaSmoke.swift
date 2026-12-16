@@ -32,6 +32,7 @@ struct MediaSmoke {
         try checkJoinedCuts()
         try checkRallyEvidence()
         try checkCoordinatedMovement()
+        try checkSparseExchanges()
         try checkReviewedCopy()
         try checkAutoReview()
         try checkFinalExchange()
@@ -539,6 +540,68 @@ struct MediaSmoke {
         try check(servers()[3] == .right && servers()[5] == .left, "honor existing race setting")
         board.games[0].serviceRule = .manual
         try check(servers()[0] == .right && servers()[1] == nil && servers()[4] == .left, "manual mode retains corrections")
+    }
+
+    static func checkSparseExchanges() throws {
+        let scope = AnalysisRange(start: 0, end: 30)
+        let activity = [AnalysisRange(start: 3, end: 4.5), AnalysisRange(start: 26, end: 27)]
+        let paths = [EndingFlight(start: 3.1, end: 3.4, from: .left),
+                     EndingFlight(start: 3.6, end: 3.9, from: .right),
+                     EndingFlight(start: 26, end: 26.4, from: .left)]
+        let events = [TimelineEvent(time: 3.5, kind: .strike), TimelineEvent(time: 3.9, kind: .crossing),
+                      TimelineEvent(time: 26.2, kind: .strike), TimelineEvent(time: 26.5, kind: .tableExit)]
+        func recover(_ blocked: [AnalysisRange] = [], extra: [TimelineEvent] = []) -> [Rally] {
+            GameAudit.consolidate([], scopes: [scope], events: events + extra, flights: paths,
+                                  blocked: blocked, coordinated: activity)
+        }
+        let found = recover()
+        try check(found.count == 2 && found[0].start < 3 && found[1].end > 27 &&
+                  found.allSatisfy { !$0.included && $0.reconstruction?.requiresReview == true },
+                  "recover the opening return and final table exit even without prior cuts or four calibration points")
+        try check(recover([.init(start: 3, end: 3.8)], extra: [.init(time: 26.1, kind: .serviceLet)]).isEmpty,
+                  "do not recreate a dismissed gap or a let")
+        try check(GameAudit.consolidate([], scopes: [scope], events: events, flights: [paths[0]],
+                                        blocked: [], coordinated: activity).isEmpty,
+                  "a single pass and movement without a terminal event are insufficient")
+
+        let inside = [AnalysisRange(start: 2.4, end: 4.6)]
+        let sound = [TimelineEvent(time: 3.35, kind: .impact), TimelineEvent(time: 4, kind: .softImpact)]
+        func reach(_ markers: [TimelineEvent], in scopes: [AnalysisRange] = [AnalysisRange(start: 0, end: 30)]) -> [Rally] {
+            GameAudit.consolidate([], scopes: scopes, events: markers, flights: [paths[0]], blocked: [], reaches: inside)
+        }
+        let returns = [TimelineEvent(time: 3, kind: .crossing), TimelineEvent(time: 3.6, kind: .crossing),
+                       TimelineEvent(time: 3.55, kind: .strike)]
+        try check(reach(sound).count == 1 && reach(returns).count == 1 && reach([sound[0]]).isEmpty &&
+                  reach(Array(returns.prefix(2))).isEmpty, "require a second witness for a player leaning in")
+        try check(reach(sound, in: [.init(start: 0, end: 3), .init(start: 3, end: 30)]).isEmpty,
+                  "a motion interval may not straddle games")
+
+        let fragment = EndingFlight(start: 3.2, end: 3.45, from: .right)
+        let interrupted = GameAudit.consolidate([], scopes: [scope], events: events,
+            flights: [paths[0], fragment, paths[1]], blocked: [], coordinated: activity)
+        try check(interrupted.count == 1 && interrupted[0].reconstruction?.hasExchange == true,
+                  "a short overlapping track must not hide an independent return")
+
+        var tracks: [EndingFlight] = []
+        var bouts: [AnalysisRange] = []
+        for t in [1.0, 6, 11, 16] {
+            tracks += [.init(start: t, end: t + 0.3, from: .left), .init(start: t + 0.5, end: t + 0.8, from: .right)]
+            bouts.append(.init(start: t, end: t + 1))
+        }
+        var point = Rally(start: 22, end: 26, score: 0, impulseCount: 0, motionEnd: 25,
+            reconstruction: .init(existence: "", start: "", end: "", outcome: "", transitions: [],
+                                  first: 23, last: 25, requiresReview: true))
+        let conflict = [TimelineEvent(time: 23, kind: .crossing, side: .right),
+                        TimelineEvent(time: 23.02, kind: .crossing, side: .left),
+                        TimelineEvent(time: 24, kind: .crossing, side: .right)]
+        func filter(_ signals: [TimelineEvent]) -> [Rally] {
+            GameAudit.consolidate([point], scopes: [scope], events: signals, flights: tracks,
+                                  blocked: [], coordinated: bouts, reaches: inside)
+        }
+        try check(filter([conflict[0], conflict[2]]) == [point] && filter(conflict).isEmpty,
+                  "lack of movement alone cannot invalidate a short point")
+        point.timingEdited = true
+        try check(filter(conflict) == [point], "keep the manually trimmed point even with conflicting detections")
     }
 
     static func checkCoordinatedMovement() throws {
