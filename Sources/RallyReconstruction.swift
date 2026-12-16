@@ -27,7 +27,7 @@ struct RallyExplanation: Codable, Equatable, Sendable {
     var end: String
     var outcome: String
     let transitions: [String]
-    let first: Double
+    var first: Double
     var last: Double
     var requiresReview: Bool?
     var decisions: [RallyDecision]?
@@ -1144,5 +1144,199 @@ extension RallyReconstruction {
             result += ordered.filter { $0.duration >= Rally.minimumLength }
         }
         return result.sorted { $0.start < $1.start }
+    }
+}
+
+/// Refine automatic cuts against the original time-ordered observations. The
+/// initial cut is a search hint, not evidence of a serve or of a dead ball.
+enum RallyPhaseReview {
+    private struct Exchange {
+        var flights: [EndingFlight]
+        var first: Double { flights[0].start }
+        var last: Double { flights[flights.count - 1].end }
+        var returned: Bool {
+            zip(flights, flights.dropFirst()).contains { a, b in
+                a.from != b.from && b.start >= a.end - 0.04 && b.start - a.start >= 0.20
+            }
+        }
+    }
+
+    private static func terminal(_ e: TimelineEvent) -> Bool {
+        [.net, .long, .doubleBounce, .tableExit].contains(e.kind)
+    }
+
+    // A toss alone is not play. A tracked outgoing ball starts play, a
+    // return keeps it live. A terminal event or a fresh serve breaks the run.
+    private static func exchanges(_ flights: [EndingFlight], events: [TimelineEvent]) -> [Exchange] {
+        var runs: [Exchange] = []
+        for flight in flights where flight.end - flight.start >= 0.14 {
+            if let last = runs.last?.last, flight.start - last <= 1.35 {
+                let reset = events.contains { e in
+                    last - 0.08 <= e.time && e.time < flight.start &&
+                        (terminal(e) || e.kind == .serve || (e.kind == .pause && flight.start - last > 0.5))
+                }
+                if !reset {
+                    if flight.end > last { runs[runs.count - 1].flights.append(flight) }
+                    continue
+                }
+            }
+            runs.append(Exchange(flights: [flight]))
+        }
+        return runs
+    }
+
+    static func refine(_ cuts: [Rally], scopes: [AnalysisRange], observations: [TimelineEvent],
+                       paths: [EndingFlight], blocked: [AnalysisRange], movement: [AnalysisRange]) -> [Rally] {
+        let barriers = blocked + observations.filter { $0.kind == .serviceLet }.map {
+            AnalysisRange(start: $0.time, end: $0.time.nextUp)
+        }
+        var result: [Rally] = []
+        for (i, clip) in cuts.enumerated() {
+            guard !clip.keepsTimingOnAnalysis, !clip.excludedAsDuplicate, !clip.visualVerified,
+                  let proof = clip.reconstruction, proof.joinedAt == nil, proof.serviceStartRepair == nil,
+                  proof.continuation == nil,
+                  let scope = scopes.first(where: { $0.start <= clip.start && clip.end <= $0.end }),
+                  !barriers.contains(where: { $0.start < clip.end && clip.start < $0.end }) else {
+                result.append(clip)
+                continue
+            }
+            var lo = max(scope.start, clip.start - 3.5, result.last?.end ?? scope.start)
+            var limit = min(scope.end, proof.nextService ?? scope.end, proof.reactionEndLimit ?? scope.end)
+            if i + 1 < cuts.count { limit = min(limit, cuts[i + 1].start) }
+            for fence in barriers {
+                if fence.end <= clip.start { lo = max(lo, fence.end) }
+                if fence.start >= clip.end { limit = min(limit, fence.start) }
+            }
+            let hi = min(limit, clip.end + 3.5)
+            guard lo <= clip.start, hi >= clip.end else { result.append(clip); continue }
+            let events = Array(observations[observations.firstIndex(atOrAfter: lo, by: \.time)...].prefix { $0.time < hi })
+            let tracks = paths[paths.firstIndex(atOrAfter: lo, by: \.start)...].prefix { $0.start < hi }.filter { $0.end <= hi }
+            let motion = movement.filter { $0.start < hi && $0.end > lo }
+            if var revised = refine(clip, events: events, tracks: tracks, motion: motion, lower: lo, upper: hi) {
+                if revised.end != clip.end { revised.reconstruction?.reactionEndLimit = limit }
+                result.append(revised)
+            }
+        }
+        return result
+    }
+
+    private static func refine(_ clip: Rally, events: [TimelineEvent], tracks: [EndingFlight],
+                               motion: [AnalysisRange], lower: Double, upper: Double) -> Rally? {
+        guard var proof = clip.reconstruction else { return clip }
+        let local = events.filter { clip.start <= $0.time && $0.time < clip.end }
+        let strikes = local.filter { $0.kind == .strike }
+        let bouts = motion.filter { $0.start < clip.end && $0.end > clip.start }
+        let runs = exchanges(tracks, events: events).filter { $0.first < clip.end && $0.last > clip.start }
+        let shortServe = local.contains { $0.kind == .serve || terminal($0) }
+        // No table flight, swing, player movement or terminal event. A nearby
+        // audio peak or isolated toss cannot establish a scoring point.
+        let ballCues = local.filter { $0.kind == .crossing || $0.kind == .bounce }
+        let burst = (ballCues.last?.time ?? 0) - (ballCues.first?.time ?? 0)
+        let uncorroborated = ballCues.isEmpty ||
+            (ballCues.count > 1 && burst < 0.5 && !local.contains { $0.kind == .impact })
+        if proof.endingReview == nil, runs.isEmpty, strikes.isEmpty, bouts.isEmpty, !shortServe, local.count > 1, uncorroborated {
+            return nil
+        }
+        guard let run = runs.max(by: { a, b in
+            weight(a, in: clip) < weight(b, in: clip)
+        }) else { return clip }
+        let nearby = events.filter { $0.time >= run.first - 0.7 && $0.time <= run.last + 0.65 }
+        let swings = nearby.filter { $0.kind == .strike }
+        let active = motion.filter { $0.start < run.last + 0.35 && $0.end > run.first - 0.35 }
+        // A sound-based clip may include the pickup before a short serve.
+        // Keep extra lead when there is only one tracked pass. Require an
+        // actual crossing, a quiet break and support on both sides of contact.
+        let singleAfterBreak = runs.count == 1 && run.flights.count == 1 && run.first - clip.start > 4 &&
+            local.contains { $0.kind == .pause && $0.time < run.first - 2 } &&
+            !strikes.contains { $0.time < run.first && $0.time > run.first - 2 } &&
+            nearby.contains { $0.kind == .crossing } &&
+            local.contains { ($0.kind == .impact || $0.kind == .softImpact) && (0...1.6).contains(run.first - $0.time) } &&
+            local.contains { ($0.kind == .impact || $0.kind == .softImpact) && (0...1.6).contains($0.time - run.last) }
+        // A silent one-way serve with a visible landing is a legitimate
+        // short point, but gives no independent evidence for moving its cuts.
+        guard singleAfterBreak || !swings.isEmpty || (!active.isEmpty && run.flights.count > 1),
+              singleAfterBreak || run.returned || run.flights.count >= 2 || !active.isEmpty || shortServe else { return clip }
+
+        // Preparation starts just before the final toss that leads into
+        // contact. Ignore earlier pickup movement separated by a pause.
+        let prep = events.filter { run.first - 1.25 <= $0.time && $0.time <= run.first }
+        let toss = prep.last { $0.kind == .toss || $0.kind == .serve }
+        let release = toss.flatMap { t in
+            prep.contains { $0.kind == .pause && $0.time > t.time } ? nil : t.time
+        }
+        var start = clip.start
+        let lead = run.first - start
+        let previousPlay = runs.contains { $0.last < run.first && $0.flights.count >= 2 } ||
+            local.contains { $0.time < run.first - 1.3 && ($0.kind == .serve || terminal($0)) }
+        let activeLead = bouts.contains { $0.start < run.first - 0.5 && $0.end >= run.first - 0.5 }
+        let earlyStroke = strikes.contains { $0.time < run.first - 1.25 }
+        if lead > 2.25, !previousPlay, !activeLead, !earlyStroke || lead > 4.0 {
+            start = max(start, min(run.first - (singleAfterBreak ? 2.1 : 1.65), (release ?? run.first) - 0.95))
+        } else if lead < 1.25, run.first >= lower, lead >= -1.8,
+                  lead >= 0 || clip.duration < 3 || active.contains(where: { $0.start < start && $0.end > start }) {
+            // If the toss and the first stroke are already in view, do
+            // not drag a short independent service into preceding dead time.
+            let prepared = proof.requiresReview == false && lead > 0.7 && (release ?? run.first) >= clip.start
+            let proposed = prepared ? clip.start : max(lower, min(run.first - 1.65, (release ?? run.first) - 0.9))
+            if !events.contains(where: { proposed <= $0.time && $0.time < clip.start &&
+                (terminal($0) || $0.kind == .pause || $0.kind == .serve) }) {
+                start = min(start, proposed)
+            }
+        }
+
+        // Inspect the actual last exchange, even when it straddles the cut.
+        // Reaction padding is still added once by the normal export pipeline.
+        let finish = nearby.first { $0.time >= run.last - 0.15 && terminal($0) }
+        var last = max(run.last, finish?.time ?? run.last)
+        if finish == nil, let swing = swings.last { last = max(last, swing.time) }
+        var cut = clip
+        let followingPlay = runs.contains { $0.first > run.last && $0.flights.count >= 2 }
+        let boundary = min(upper, last + 0.55)
+        let fullTail = clip.end - last
+        // A previous high-resolution tail check owns only the out point.
+        if proof.endingReview == nil, !followingPlay, fullTail > 3.6, clip.duration >= 7.0,
+           !local.contains(where: { $0.time > last + 0.75 && $0.kind == .serve }),
+           !active.contains(where: { $0.end > last + 1.5 }),
+           run.returned || finish != nil || !active.isEmpty {
+            cut.end = boundary
+        } else if proof.endingReview == nil, last > clip.end - 0.45, run.returned || (!active.isEmpty && run.flights.count >= 2),
+                  last <= clip.end + 0.85 || active.contains(where: { $0.end >= last - 0.45 }) ||
+                  containsLateReturn(run, past: clip.end) {
+            cut.end = max(clip.end, boundary)
+        }
+        guard cut.end - start >= 1.5 else { return clip }
+        if cut.end != clip.end {
+            cut.motionEnd = last
+            cut.reactionStart = nil
+            proof.last = last
+            proof.end = finish == nil ? "末次连续球路与收拍" : "末次球路后的结束事件"
+        }
+        guard start != clip.start || cut.end != clip.end else { return clip }
+        if start != clip.start {
+            guard start < cut.pointTime else { return clip }
+            proof.first = max(start, min(last, run.first))
+        }
+        guard proof.first <= proof.last else { return clip }
+        cut.start = start
+        cut.detectedImpacts = clip.detectedImpacts.filter { $0 >= start && $0 <= cut.end }
+        if let hit = clip.lastImpact, hit < start || hit > cut.end { cut.lastImpact = cut.detectedImpacts.last }
+        if !clip.detectedImpacts.isEmpty { cut.impulseCount = cut.detectedImpacts.count }
+        if !cut.isAutomatic { cut.motionEnd = last }
+        let reason = "根据主桌球路和动作复查回合边界"
+        proof.decisions = (proof.decisions ?? []) + [RallyDecision(time: run.first, title: "复查回合边界",
+            detail: reason, sources: [toss, swings.first, finish].compactMap { $0?.id })]
+        proof.proposedRange = AnalysisRange(start: cut.start, end: cut.end)
+        cut.reconstruction = proof
+        return cut
+    }
+
+    private static func containsLateReturn(_ run: Exchange, past end: Double) -> Bool {
+        let tail = run.flights.filter { $0.end > end }
+        return tail.count >= 2 && Exchange(flights: tail).returned
+    }
+
+    private static func weight(_ run: Exchange, in clip: Rally) -> Double {
+        let coverage = min(clip.end, run.last) - max(clip.start, run.first)
+        return coverage + (run.returned ? 0.8 : 0) + Double(run.flights.count) * 0.15
     }
 }

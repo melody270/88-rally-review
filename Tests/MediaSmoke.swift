@@ -33,6 +33,7 @@ struct MediaSmoke {
         try checkRallyEvidence()
         try checkCoordinatedMovement()
         try checkSparseExchanges()
+        try checkPhaseReview()
         try checkReviewedCopy()
         try checkAutoReview()
         try checkFinalExchange()
@@ -540,6 +541,63 @@ struct MediaSmoke {
         try check(servers()[3] == .right && servers()[5] == .left, "honor existing race setting")
         board.games[0].serviceRule = .manual
         try check(servers()[0] == .right && servers()[1] == nil && servers()[4] == .left, "manual mode retains corrections")
+    }
+
+    static func checkPhaseReview() throws {
+        let scope = AnalysisRange(start: 0, end: 30)
+        func candidate(_ start: Double, _ end: Double) -> Rally {
+            Rally(start: start, end: end, score: 0, impulseCount: 0, motionEnd: end - 0.5,
+                  reconstruction: .init(existence: "", start: "", end: "", outcome: "", transitions: [],
+                                        first: start + 1, last: end - 0.5, requiresReview: true))
+        }
+        let paths = [EndingFlight(start: 7.1, end: 7.4, from: .left),
+                     EndingFlight(start: 7.6, end: 7.9, from: .right),
+                     EndingFlight(start: 8.1, end: 8.4, from: .left)]
+        let events = [TimelineEvent(time: 2, kind: .toss), .init(time: 3, kind: .pause),
+                      .init(time: 6.5, kind: .toss), .init(time: 7, kind: .strike),
+                      .init(time: 7.5, kind: .strike), .init(time: 8.05, kind: .strike),
+                      .init(time: 8.5, kind: .tableExit), .init(time: 9, kind: .pause)]
+        func refine(_ cuts: [Rally], extra: [TimelineEvent] = [], blocked: [AnalysisRange] = []) -> [Rally] {
+            GameAudit.consolidate(cuts, scopes: [scope], events: events + extra, flights: paths,
+                                  blocked: blocked, coordinated: [.init(start: 6.7, end: 8.6)])
+        }
+        let long = candidate(1, 14)
+        let trimmed = refine([long])
+        try check(trimmed.count == 1 && trimmed[0].start > 4 && trimmed[0].start < 6.5 &&
+                  trimmed[0].end >= 8.5 && trimmed[0].end < 11,
+                  "second pass keeps the toss and last return, removing pickup before and after play")
+        var reviewedTail = long
+        reviewedTail.reconstruction?.endingReview = [.init(time: 8.5, title: "已查末板", detail: "")]
+        let revised = refine([reviewedTail])
+        try check(revised.count == 1 && revised[0].start > 4 && revised[0].start < 6.5 &&
+                  revised[0].end == reviewedTail.end && revised[0].pointTime == reviewedTail.pointTime,
+                  "a verified out point must not lock the unreviewed lead-in")
+        let short = candidate(7, 8)
+        let restored = refine([short])
+        try check(restored.count == 1 && restored[0].start < 6.5 && restored[0].end >= 8.4,
+                  "repair an early cut on the returning flight")
+        let guarded = refine([short], blocked: [.init(start: 6.3, end: 6.8), .init(start: 8.1, end: 10)])
+        try check(guarded.count == 1 && guarded[0].start >= 6.8 && guarded[0].end <= 8.1,
+                  "the second pass cannot enter a protected edit")
+        var saved = long
+        saved.boundariesConfirmed = true
+        try check(refine([saved]) == [saved] && refine([long], blocked: [scope]) == [long],
+                  "second pass does not modify confirmed or protected cuts")
+        let head = candidate(6, 7.5)
+        let tail = candidate(7.5, 9)
+        let projected = TimelineEvent(time: 7.4, kind: .tableExit)
+        let bridge = [TimelineEvent(time: 7.55, kind: .strike), .init(time: 8.05, kind: .strike), projected]
+        func split(_ markers: [TimelineEvent]) -> [Rally] {
+            GameAudit.consolidate([head, tail], scopes: [scope], events: markers, flights: paths, blocked: [])
+        }
+        try check(split(bridge).count == 1 && split(bridge + [.init(time: 7.5, kind: .serve)]).count == 2 &&
+                  split(bridge + [.init(time: 7.5, kind: .serviceLet)]).count == 2,
+                  "a rapid return disproves a projected exit, but never join across a new serve or let")
+        let fault = candidate(19, 21)
+        let serve = [TimelineEvent(time: 19.4, kind: .serve), .init(time: 19.8, kind: .net)]
+        let withFault = refine([fault], extra: serve)
+        try check(withFault.count == 2 && withFault.first!.end < fault.start && withFault.last == fault,
+                  "recover the early exchange and keep a separate serve fault without a return")
     }
 
     static func checkSparseExchanges() throws {

@@ -345,8 +345,10 @@ struct GameAudit {
         guard !coordinated.isEmpty || !reaches.isEmpty else { return result }
         let checked = verifyMovement(result, original: cuts, scopes: scopes, observations: observations,
                                      paths: paths, blocked: blocked, coordinated: coordinated)
-        return recoverExchanges(checked, original: cuts, scopes: scopes, observations: observations, paths: paths,
+        let recovered = recoverExchanges(checked, original: cuts, scopes: scopes, observations: observations, paths: paths,
                                 blocked: blocked, coordinated: coordinated, reaches: reaches)
+        return RallyPhaseReview.refine(recovered, scopes: scopes, observations: observations, paths: paths,
+                                        blocked: blocked, movement: coordinated + reaches)
     }
 
     // Work from observed play, not pairs of existing cuts. Otherwise the opening
@@ -735,6 +737,30 @@ struct GameAudit {
         let seam = tail.start
         let nearby = observations[observations.firstIndex(atOrAfter: seam - 0.9, by: \.time)...]
             .prefix { $0.time <= min(tail.end, max(seam + 1.6, b.first)) }
+        // A projected exit is disproved when the ball returns and is hit
+        // back again immediately. Never bridge a pause, let or new service.
+        if head.duration < 2.5, tail.duration < 2.5, tail.start - head.end <= 0.05,
+           !nearby.contains(where: { [.serve, .toss, .pause, .net, .long, .doubleBounce, .serviceLet].contains($0.kind) }),
+           let prior = paths.last(where: { $0.start >= head.start && $0.end <= seam }),
+           let first = tracks.first(where: { $0.start >= seam }), isReturn(prior, first),
+           first.start - prior.end < 0.25,
+           tracks.contains(where: { isReturn(first, $0) }),
+           nearby.contains(where: { $0.kind == .strike && $0.time >= first.start }) {
+            return true
+        }
+        // The fast pass sometimes splits a rally at a brief loss of the ball.
+        // Require a tracked exchange and a swing across a very short seam.
+        if tail.start - head.end <= 0.35, head.duration + tail.duration <= 12,
+           head.duration < 4.5 || tail.duration < 4.5,
+           !nearby.contains(where: { [.serve, .pause, .net, .long, .tableExit, .doubleBounce, .serviceLet].contains($0.kind) }),
+           let before = paths.last(where: { $0.start >= head.start && $0.start < seam && abs($0.end - seam) <= 0.95 }),
+           let after = tracks.first(where: { $0.start >= seam }), after.start - seam <= 1.1,
+           (-0.04...1.0).contains(after.start - before.end),
+           nearby.contains(where: { $0.kind == .strike && abs($0.time - seam) <= 0.75 }),
+           isReturn(before, after) || (a.hasExchange == true && b.hasExchange == true &&
+               (returned || (before.end >= seam && tracks.count >= 3))) {
+            return true
+        }
         // A tracking dropout can split a continuous exchange even when the
         // last *labelled* pass was more than a second before the new cut.
         if a.hasExchange == true, b.hasExchange == true, returned,
