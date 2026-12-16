@@ -25,7 +25,7 @@ struct RallyExplanation: Codable, Equatable, Sendable {
     let existence: String
     let start: String
     var end: String
-    let outcome: String
+    var outcome: String
     let transitions: [String]
     let first: Double
     var last: Double

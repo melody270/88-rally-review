@@ -261,7 +261,9 @@ struct GameAudit {
         let paths = flights.sorted { $0.start < $1.start }
         let observations = events.filter { $0.status == .observed }.sorted { $0.time < $1.time }
         var result: [Rally] = []
-        for var clip in cuts.sorted(by: { $0.start < $1.start }) {
+        let ordered = cuts.sorted { $0.start < $1.start }
+        for (index, original) in ordered.enumerated() {
+            var clip = original
             guard !clip.keepsTimingOnAnalysis, !clip.excludedAsDuplicate, !clip.visualVerified,
                   var proof = clip.reconstruction, proof.serviceStartRepair == nil,
                   !blocked.contains(where: { $0.start < clip.end && clip.start < $0.end }),
@@ -279,7 +281,29 @@ struct GameAudit {
                paths.first!.start < clip.start, paths.last!.end > clip.end {
                 continue
             }
+            let previous = index > 0 && ordered[index - 1].start >= scope.start ? ordered[index - 1] : nil
+            let next = index + 1 < ordered.count && ordered[index + 1].end <= scope.end ? ordered[index + 1] : nil
             let returned = hasReturn(in: clip, flights: tracks)
+            if !returned, isBetweenPoints(clip, proof: proof, previous: previous, next: next, local: local, tracks: tracks) {
+                // Removing a handoff must not allow reaction padding to put it
+                // back into the previous point. Weak trailing sound is not a cut.
+                if proof.qualification != nil, let prior = result.last, prior.id == previous?.id,
+                   !prior.keepsTimingOnAnalysis, !prior.visualVerified, !prior.excludedAsDuplicate,
+                   prior.reconstruction?.reactionEndLimit == nil, prior.end <= clip.start,
+                   !blocked.contains(where: { $0.start < prior.end && prior.start < $0.end }) {
+                    result[result.count - 1].reconstruction?.reactionEndLimit = clip.start
+                }
+                continue
+            }
+            if let start = visualLeadIn(clip, proof: proof, local: local, tracks: tracks) {
+                clip.start = start
+                proof.cutNotes = (proof.cutNotes ?? []) + ["原检测起点早于交手，按球路和发球准备收紧入点。"]
+            } else if returned, let start = earlierServe(clip, proof: proof, lower: previous?.end ?? scope.start,
+                                                         observations: observations, paths: paths, blocked: blocked) {
+                clip.start = start
+                proof.cutNotes = (proof.cutNotes ?? []) + ["声音入点前已有球路过网，已补回发球准备。"]
+            }
+            clip.reconstruction = proof
             if proof.hasExchange == true, !returned, proof.qualification?.sources.first?.kind == .crossing,
                proof.endingReview == nil, proof.continuation == nil {
                 proof.requiresReview = true
@@ -287,7 +311,7 @@ struct GameAudit {
                 clip.reconstruction = proof
             }
             guard let head = result.last, var combined = head.reconstruction, scope.start <= head.start,
-                  canJoin(head, clip, returned: returned, tracks: tracks,
+                  canJoin(head, clip, returned: returned, tracks: tracks, paths: paths,
                           observations: observations, blocked: blocked) else {
                 result.append(clip)
                 continue
@@ -297,6 +321,7 @@ struct GameAudit {
             let detail = "相邻检测片段之间没有新发球，已接回同一段。请检查交界处。"
             let decision = RallyDecision(time: clip.start, title: "接回相邻片段", detail: detail)
             combined.joinedAt = clip.start
+            combined.outcome = proof.outcome
             combined.last = proof.last
             combined.end = proof.end
             combined.requiresReview = true
@@ -318,19 +343,157 @@ struct GameAudit {
         return result
     }
 
+    // A crossing marker alone is not a return. During a handoff the detector
+    // sometimes pairs two markers from a one-way pass, or starts its pair
+    // after a table exit. Require independent evidence before removing either.
+    private static func looksLikeHandoff(_ clip: Rally, proof: RallyExplanation, next: Rally,
+                                         local: ArraySlice<TimelineEvent>, tracks: [EndingFlight]) -> Bool {
+        guard let sources = proof.qualification?.sources, let first = sources.first,
+              let side = first.side, let last = sources.last, last.kind == .crossing,
+              !local.contains(where: { [.net, .long, .doubleBounce, .serviceLet, .activity].contains($0.kind) })
+        else { return false }
+        let passes = local.filter { $0.kind == .crossing }
+        let gap = next.start - proof.last
+        let silent = clip.impulseCount == 0 && clip.detectedImpacts.isEmpty && clip.lastImpact == nil
+        if first.kind == .crossing, proof.hasExchange == true, last.side == side.opposite {
+            guard !local.contains(where: { $0.kind == .serve || ($0.kind == .impact && $0.time <= last.time + 0.8) }),
+                  !tracks.contains(where: { $0.from == side.opposite && $0.start <= last.time + 0.15 && $0.end >= first.time })
+            else { return false }
+            // Both markers are after an exit, without a new outgoing flight.
+            if local.contains(where: { $0.kind == .tableExit && (0...0.5).contains(first.time - $0.time) }),
+               !tracks.contains(where: { $0.from == side && $0.end >= first.time - 0.3 }),
+               !local.contains(where: { $0.kind == .impact || $0.kind == .serve }) {
+                return true
+            }
+            // A bounce at the first crossing, then a direction flip without
+            // a return path or a second landing, just before the next rally.
+            let landings = local.filter { $0.kind == .bounce }
+            return silent && passes.count == 2 && (0...1.5).contains(gap) &&
+                landings.count == 1 && abs(landings[0].time - first.time) < 0.1 &&
+                !tracks.isEmpty && tracks.allSatisfy { $0.from == side && $0.end <= last.time + 0.1 }
+        }
+        guard silent, proof.requiresReview == true, proof.hasExchange != true, passes.count == 1,
+              last.side == side, !local.contains(where: { [.impact, .bounce, .tableExit].contains($0.kind) })
+        else { return false }
+        if first.kind == .toss {
+            return (0...1.55).contains(gap) && tracks.count <= 1 && tracks.allSatisfy { $0.end - $0.start < 0.30 } &&
+                !local.contains { $0.kind == .serve }
+        }
+        // Slow single pass well after a tentative serve, with no contact,
+        // bounce or ending cue. A fast or audible short serve stays intact.
+        guard first.kind == .serve, last.time - first.time >= 0.85,
+              tracks.count == 1, let path = tracks.first, path.from == side,
+              path.start - first.time >= 0.5, path.end - path.start >= 0.6,
+              path.start <= last.time, last.time <= path.end else { return false }
+        return !local.contains { $0.kind == .softImpact || ($0.kind == .serve && $0.id != first) }
+    }
+
+    private static func isBetweenPoints(_ clip: Rally, proof: RallyExplanation, previous: Rally?, next: Rally?,
+                                        local: ArraySlice<TimelineEvent>, tracks: [EndingFlight]) -> Bool {
+        guard !local.isEmpty, proof.endingReview == nil, proof.continuation == nil,
+              proof.recoveredReturn != true, proof.joinedAt == nil else { return false }
+        if let next, next.reconstruction?.hasExchange == true,
+           looksLikeHandoff(clip, proof: proof, next: next, local: local, tracks: tracks) {
+            return true
+        }
+        guard !local.contains(where: { [.impact, .bounce, .serve, .net, .long, .tableExit, .doubleBounce, .serviceLet].contains($0.kind) })
+        else { return false }
+        let passes = local.filter { $0.kind == .crossing }
+        if clip.softAudioRecovery == true, proof.qualification == nil, clip.motionEnd == nil,
+           let previous, previous.reconstruction?.hasExchange == true,
+           (0...0.2).contains(clip.start - previous.end), clip.start - previous.pointTime <= 0.45,
+           passes.isEmpty, local.contains(where: { $0.kind == .softImpact }),
+           tracks.allSatisfy({ $0.end <= clip.start + 1 }), Set(tracks.map(\.from)).count <= 1 {
+            return true
+        }
+        guard clip.impulseCount == 0, clip.detectedImpacts.isEmpty, clip.lastImpact == nil,
+              let source = proof.qualification?.sources.first else { return false }
+        return source.kind == .crossing && proof.hasExchange == true && tracks.isEmpty &&
+            proof.last - proof.first <= 0.45 && passes.count >= 2 &&
+            !local.contains { $0.kind == .softImpact || $0.kind == .activity }
+    }
+
+    // A wide audio proposal can precede the exchange by several seconds. Use the
+    // visual lead-in, retaining an earlier tracked path or sound-backed toss.
+    private static func visualLeadIn(_ clip: Rally, proof: RallyExplanation,
+                                     local: ArraySlice<TimelineEvent>, tracks: [EndingFlight]) -> Double? {
+        guard proof.hasExchange == true, proof.first - clip.start > 2,
+              let proposed = proof.proposedRange, proposed.start > clip.start,
+              proof.recoveredReturn != true, proof.continuation == nil, !tracks.isEmpty else { return nil }
+        var start = min(proposed.start, proof.first - 1.25)
+        if let flight = tracks.first { start = min(start, flight.start - 0.55) }
+        for cue in local.prefix(while: { $0.time < proof.first }) {
+            if [.serve, .crossing, .bounce, .net, .tableExit, .long].contains(cue.kind) {
+                start = min(start, cue.time - 0.55)
+            } else if cue.kind == .toss, proof.first - cue.time <= 2.25,
+                      clip.detectedImpacts.contains(where: { abs($0 - cue.time) <= 0.12 }) {
+                start = min(start, cue.time - 0.35)
+            }
+        }
+        return start > clip.start && start < clip.pointTime ? start : nil
+    }
+
+    // Audio fallback can start on the return. Require a real path through the
+    // earlier marker, linked to the same exchange, with no reset in between.
+    private static func earlierServe(_ clip: Rally, proof: RallyExplanation, lower: Double,
+                                     observations: [TimelineEvent], paths: [EndingFlight],
+                                     blocked: [AnalysisRange]) -> Double? {
+        guard clip.softAudioRecovery == true, proof.qualification == nil, clip.motionEnd == nil,
+              clip.start > lower, clip.impulseCount >= 2 else { return nil }
+        let floor = max(lower, clip.start - 2)
+        let cues = observations[observations.firstIndex(atOrAfter: floor, by: \.time)...]
+            .prefix { $0.time <= min(clip.endWithoutReaction, clip.start + 1.5) }
+        guard let pass = cues.last(where: { $0.time < clip.start && $0.kind == .crossing }),
+              let side = pass.side,
+              let flight = paths[paths.firstIndex(atOrAfter: floor, by: \.start)...]
+                .prefix(while: { $0.start <= pass.time }).last(where: {
+                    $0.from == side && $0.end >= pass.time && $0.end - $0.start >= 0.25
+                }),
+              let next = cues.first(where: { $0.time >= clip.start && $0.kind == .crossing }),
+              next.time - flight.end <= 1.6,
+              cues.contains(where: { $0.kind == .bounce && $0.time >= clip.start }),
+              !cues.contains(where: { $0.time >= flight.start && $0.time <= next.time &&
+                  [.pause, .serve, .net, .tableExit, .long, .doubleBounce, .serviceLet].contains($0.kind) })
+        else { return nil }
+        let start = max(lower, flight.start - 0.65)
+        guard !blocked.contains(where: { $0.start < clip.start && start < $0.end }) else { return nil }
+        return start
+    }
+
     private static func canJoin(_ head: Rally, _ tail: Rally, returned: Bool, tracks: [EndingFlight],
+                                paths: [EndingFlight],
                                 observations: [TimelineEvent], blocked: [AnalysisRange]) -> Bool {
         guard !head.keepsTimingOnAnalysis, !head.excludedAsDuplicate, !head.visualVerified,
               let a = head.reconstruction, let b = tail.reconstruction, a.joinedAt == nil,
               a.nextService == nil, a.reactionEndLimit == nil, a.serviceStartRepair == nil,
               a.endingReview == nil, b.endingReview == nil, a.continuation == nil, b.continuation == nil,
               (-0.01...0.45).contains(tail.start - head.end), tail.start - a.last <= 0.85,
-              tail.end - head.start <= 12, !blocked.contains(where: { $0.start < tail.end && head.start < $0.end })
+              !blocked.contains(where: { $0.start < tail.end && head.start < $0.end })
         else { return false }
         let seam = tail.start
         let nearby = observations[observations.firstIndex(atOrAfter: seam - 0.9, by: \.time)...]
             .prefix { $0.time <= min(tail.end, max(seam + 1.6, b.first)) }
-        guard !nearby.contains(where: { [.serve, .pause, .net, .long, .doubleBounce, .serviceLet].contains($0.kind) })
+        // Only override a suspected long when the exact split trigger is
+        // followed immediately by a tracked return. A new serve still wins.
+        if let out = nearby.first(where: { $0.kind == .long }) {
+            guard let side = out.side, returned, a.hasExchange == true, b.hasExchange == true,
+                  let trigger = a.decisions?.last?.sources, trigger.first == out.id,
+                  let pass = trigger.last, pass.kind == .crossing, pass.side == side,
+                  (0...0.45).contains(pass.time - out.time), abs(pass.time - b.first) <= 0.05,
+                  !nearby.contains(where: { $0.id != out.id &&
+                      [.serve, .pause, .net, .long, .tableExit, .doubleBounce, .serviceLet].contains($0.kind) }),
+                  nearby.contains(where: { $0.kind == .crossing && $0.side == side.opposite &&
+                      (0.16...0.9).contains($0.time - pass.time) }),
+                  let outgoing = tracks.first(where: { $0.from == side && abs($0.start - pass.time) <= 0.25 }),
+                  tracks.contains(where: { $0.from == side.opposite && (0.16...0.9).contains($0.start - outgoing.start)
+                      && $0.end - $0.start >= 0.16 && $0.start >= outgoing.end - 0.04 })
+            else { return false }
+            let before = paths[paths.firstIndex(atOrAfter: out.time - 2, by: \.start)...]
+                .prefix { $0.start < out.time }
+            return hasReturn(in: head, flights: Array(before))
+        }
+        guard tail.end - head.start <= 12,
+              !nearby.contains(where: { [.serve, .pause, .net, .doubleBounce, .serviceLet].contains($0.kind) })
         else { return false }
         if b.qualification?.sources.first?.kind == .crossing, b.first - seam <= 1.35,
            !nearby.contains(where: { $0.kind == .toss && $0.time <= b.first }) {

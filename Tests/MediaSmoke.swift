@@ -26,6 +26,7 @@ struct MediaSmoke {
         try checkLegacyServiceOrder()
         try checkCutReview()
         try checkJoinedCuts()
+        try checkRallyEvidence()
         try checkReviewedCopy()
         try checkAutoReview()
         try checkFinalExchange()
@@ -533,6 +534,99 @@ struct MediaSmoke {
         try check(servers()[3] == .right && servers()[5] == .left, "honor existing race setting")
         board.games[0].serviceRule = .manual
         try check(servers()[0] == .right && servers()[1] == nil && servers()[4] == .left, "manual mode retains corrections")
+    }
+
+    static func checkRallyEvidence() throws {
+        let crossing = TimelineEvent(time: 6.2, kind: .crossing, side: .right)
+        let out = TimelineEvent(time: 5.9, kind: .long, side: .right)
+        let exchange = RallyDecision(time: 6.2, title: "", detail: "", sources: [crossing.id])
+        let ending = RallyDecision(time: 5.9, title: "", detail: "", sources: [out.id, crossing.id])
+        let a = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [],
+            first: 4, last: 5.9, decisions: [ending], qualification: exchange,
+            proposedRange: .init(start: 2.75, end: 6), hasExchange: true)
+        let b = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [],
+            first: 6.2, last: 12, qualification: exchange, hasExchange: true)
+        let head = Rally(start: 0, end: 6, score: 0, impulseCount: 0, motionEnd: 5.9, reconstruction: a)
+        let tail = Rally(start: 6, end: 13, score: 0, impulseCount: 0, motionEnd: 12, reconstruction: b)
+        let paths = [EndingFlight(start: 4.9, end: 5.2, from: .left), EndingFlight(start: 5.4, end: 5.7, from: .right),
+                     EndingFlight(start: 6.25, end: 6.55, from: .right), EndingFlight(start: 6.7, end: 7, from: .left)]
+        func checkCuts(_ cuts: [Rally], _ events: [TimelineEvent], _ flights: [EndingFlight],
+                       blocked: [AnalysisRange] = []) -> [Rally] {
+            GameAudit.consolidate(cuts, scopes: [.init(start: 0, end: 20)], events: events, flights: flights, blocked: blocked)
+        }
+        let continued = [out, crossing, TimelineEvent(time: 6.8, kind: .crossing, side: .left)]
+        let merged = checkCuts([head, tail], continued, paths)
+        try check(merged.count == 1 && merged.first?.start == 2.75 && merged.first?.pointTime == tail.pointTime &&
+                  merged.first?.reconstruction?.joinedAt == 6, "discard unsupported lead and rejoin an uninterrupted exchange after a false long")
+        for kind in [TimelineEvent.Kind.serve, .pause, .net, .tableExit, .serviceLet] {
+            try check(checkCuts([head, tail], continued + [.init(time: 6.05, kind: kind)], paths).count == 2,
+                      "independent end or serve evidence prevents rejoining")
+        }
+        try check(checkCuts([head, tail], continued, Array(paths.dropLast())).count == 2 &&
+                  checkCuts([head, tail], continued, paths, blocked: [.init(start: 1, end: 2)]).first == head,
+                  "require a tracked return and respect protected cuts")
+        let audio = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [], first: 6, last: 8)
+        let late = Rally(start: 6, end: 9, score: 0, impulseCount: 2, softAudioRecovery: true, reconstruction: audio)
+        let lead = TimelineEvent(time: 5.5, kind: .crossing, side: .right)
+        let leadPaths = [EndingFlight(start: 5.1, end: 5.6, from: .right)] + Array(paths.suffix(2))
+        let cues = [lead, crossing, TimelineEvent(time: 6.65, kind: .bounce)]
+        let restored = checkCuts([late], cues, leadPaths)
+        try check((restored.first?.start ?? 6) < 5.1 && restored.first?.end == late.end &&
+                  checkCuts([late], cues, leadPaths, blocked: [.init(start: 5.7, end: 5.8)]) == [late] &&
+                  checkCuts([late], cues + [.init(time: 5.8, kind: .pause)], leadPaths) == [late],
+                  "recover a tracked service before weak audio without crossing a pause or a protected interval")
+        var short = tail
+        short.end = 8
+        short.motionEnd = 6.5
+        short.reconstruction?.last = 6.5
+        let markers = [crossing, TimelineEvent(time: 6.5, kind: .crossing, side: .left)]
+        let distant = Array(paths.prefix(2))
+        try check(checkCuts([short], markers, distant).isEmpty &&
+                  !checkCuts([short], markers + [.init(time: 6.4, kind: .net)], distant).isEmpty &&
+                  !checkCuts([short], markers, paths).isEmpty, "unsupported direction flips alone do not make a point")
+        let toss = TimelineEvent(time: 6.1, kind: .toss, side: .right)
+        short.reconstruction?.qualification = .init(time: 6.2, title: "", detail: "", sources: [toss.id, crossing.id])
+        short.reconstruction?.hasExchange = false
+        short.reconstruction?.requiresReview = true
+        var next = tail
+        next.start = 8
+        next.reconstruction = .init(existence: "", start: "", end: "", outcome: "", transitions: [],
+            first: 9, last: 12, hasExchange: true)
+        let pass = [toss, crossing]
+        try check(checkCuts([short, next], pass, distant) == [next] &&
+                  checkCuts([short, next], pass + [.init(time: 6.4, kind: .bounce)], distant).count == 2 &&
+                  checkCuts([short, next], pass + [.init(time: 6.4, kind: .impact)], distant).count == 2,
+                  "distinguish a handoff before the next exchange from a real short serve")
+        let bounded = checkCuts([head, short, next], pass, distant)
+        var saved = head
+        saved.boundariesConfirmed = true
+        try check(bounded.first?.reconstruction?.reactionEndLimit == short.start &&
+                  checkCuts([saved, short, next], pass, distant).first == saved,
+                  "removed handoff limits reaction padding without rewriting a confirmed cut")
+        short.end = 7.25
+        try check(checkCuts([short, next], pass, distant) == [next] &&
+                  checkCuts([short], pass, distant) == [short], "evaluate gap from evidence independent of reaction padding")
+        let serve = TimelineEvent(time: 5.3, kind: .serve, side: .right)
+        short.start = 5
+        short.reconstruction?.qualification = .init(time: 6.2, title: "", detail: "", sources: [serve.id, crossing.id])
+        let slow = [EndingFlight(start: 5.9, end: 6.6, from: .right)]
+        try check(checkCuts([short, next], [serve, crossing], slow) == [next] &&
+                  checkCuts([short, next], [serve, crossing, .init(time: 6, kind: .softImpact)], slow).count == 2 &&
+                  checkCuts([short, next], [serve, crossing, .init(time: 6.4, kind: .net)], slow).count == 2,
+                  "silent slow handoff, audible serve, and net serve remain distinguishable")
+        short.reconstruction?.hasExchange = true
+        short.reconstruction?.qualification = .init(time: 6.5, title: "", detail: "", sources: markers.map(\.id))
+        let flip = markers + [TimelineEvent(time: 6.25, kind: .bounce)]
+        try check(checkCuts([short, next], flip, slow) == [next] &&
+                  checkCuts([short, next], flip + [.init(time: 6.85, kind: .bounce)], slow).count == 2,
+                  "a second landing protects short exchanges even without a return track")
+        let afterExit = markers + [TimelineEvent(time: 6.0, kind: .tableExit)]
+        try check(checkCuts([short, next], afterExit, Array(distant.prefix(1))) == [next] &&
+                  checkCuts([short, next], afterExit, paths).count == 2,
+                  "direction markers after an exit require a new flight")
+        try check(checkCuts([head, late], [.init(time: 7, kind: .softImpact)], distant).count == 1 &&
+                  checkCuts([head, late], [.init(time: 7, kind: .impact)], distant).count == 2,
+                  "weak trailing sound alone cannot open a fresh rally")
     }
 
     static func checkJoinedCuts() throws {
