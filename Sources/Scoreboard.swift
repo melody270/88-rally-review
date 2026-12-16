@@ -909,9 +909,9 @@ struct Scoreboard: Equatable, Codable, Sendable {
         let old = award(for: rally)
         if automatic && old?.automatic == false { return }
         removeAward(rally.id)
-        let editedTime = old.flatMap { $0.timingEdited ? $0.time : nil }
-        let time = awardTime(for: rally, near: editedTime ?? rally.defaultScoreTime)
-        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, strokeReviews: old?.winner == winner ? old?.strokeReviews : nil, winningPlay: old?.winner == winner ? old?.winningPlay : nil, initiative: old?.initiative, timingEdited: editedTime != nil))
+        // Confirming a scorer is independent of moving the score marker.
+        let time = old?.time ?? awardTime(for: rally, near: rally.defaultScoreTime)
+        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, strokeReviews: old?.winner == winner ? old?.strokeReviews : nil, winningPlay: old?.winner == winner ? old?.winningPlay : nil, initiative: old?.initiative, timingEdited: old?.timingEdited ?? false))
     }
 
     // Only transfer explicit decisions from the same cut. Inferred service order
@@ -1022,9 +1022,8 @@ struct Scoreboard: Equatable, Codable, Sendable {
               awardTime(for: clip, near: time) == time else { return false }
         let swapped = swapsEnds(at: clip.start, score: score(at: clip.start))
         let winner = swapped ? side.opposite : side
-        if let seen = review.observedServer, let service,
-           (swapped ? seen.opposite : seen) != service.player { return false }
-        if let ending = review.ending, ending.winner != side { return false }
+        let serving = service.map { swapped ? $0.player.opposite : $0.player }
+        guard review.consistentFinish(in: clip, serving: serving) else { return false }
         if let source = review.sourceWinner, source != winner { return false }
         let net = review.verifiedNet == true && review.ending?.kind == .net
         let corroborated = clip.isBoundaryConfirmed && sourceRegion != nil && review.sourceWinner == winner
@@ -1032,7 +1031,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
             games.last(where: { $0.start <= clip.start })?.leftEndOverride != nil)
         let exchange = verifiedExchange && knownEnds && review.ending?.kind == .unreturned &&
             service != nil && review.ending?.server == service.map { swapped ? $0.player.opposite : $0.player }
-        guard net || corroborated || exchange else { return false }
+        guard (net && knownEnds) || corroborated || exchange else { return false }
         awards.append(PointAward(id: clip.id, time: time, winner: winner, automatic: false, timingEdited: true))
         sourceUnclear?.remove(clip.id)
         return true
@@ -1040,7 +1039,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
 
     mutating func applyInferred(_ points: [UUID: MatchSide], to rallies: [Rally]) {
         let ids = Set(rallies.map(\.id))
-        awards.removeAll { $0.automatic && ids.contains($0.id) }
+        awards.removeAll { $0.automatic && ids.contains($0.id) && points[$0.id] == nil }
         for rally in rallies {
             if let side = points[rally.id], !isConfirmed(rally) {
                 let before = rally.start
@@ -1052,8 +1051,10 @@ struct Scoreboard: Equatable, Codable, Sendable {
 
     mutating func updateReviewTime(for rally: Rally) {
         if let index = awards.firstIndex(where: { $0.id == rally.id }) {
-            let proposed = awards[index].timingEdited ? awards[index].time : rally.defaultScoreTime
-            awards[index].time = awardTime(for: rally, near: proposed)
+            let existing = awards[index].time
+            if existing < rally.start || existing >= rally.end || gameID(at: existing) != gameID(at: rally.pointTime) {
+                awards[index].time = awardTime(for: rally, near: existing)
+            }
         }
         if nonPoints[rally.id] != nil { nonPoints[rally.id] = rally.pointTime }
     }

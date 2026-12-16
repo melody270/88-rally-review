@@ -37,6 +37,7 @@ struct MediaSmoke {
         try checkReviewedCopy()
         try checkAutoReview()
         try checkFinalExchange()
+        try checkPointEvidence()
         try checkForeshortenedTable()
         if CommandLine.arguments.dropFirst().elementsEqual(["--timeline-events"]) {
             try checkHighlightMotionScope()
@@ -414,6 +415,71 @@ struct MediaSmoke {
         board = Scoreboard()
         board.adjustPoint(for: .right, by: 1, at: 4)
         try check(!apply(&board, net), "no extra point over a manual scoreboard change")
+    }
+
+    @MainActor
+    static func checkPointEvidence() throws {
+        var clip = Rally(start: 2, end: 8, score: 0, impulseCount: 1, motionEnd: 6)
+        let flights = [EndingFlight(start: 4.62, end: 4.9, from: .left),
+                       EndingFlight(start: 5.35, end: 5.8, from: .right)]
+        let serve = TimelineEvent(time: 4.1, kind: .serve, side: .left)
+        let bounce = TimelineEvent(time: 5.76, kind: .bounce, side: .left)
+        let exit = TimelineEvent(time: 5.98, kind: .tableExit, side: .left)
+        let visual = RallyReviewSuggestion(winnerEnd: .right, ending: .init(kind: .unreturned, time: 6, hitter: .right))
+        var review = visual
+        try check(review.checkFinalExchange(clip, flights: flights, events: [serve, bounce, exit]) &&
+                  review.ending?.strokes == 2, "serve, receive winner, landing and exit")
+        for cues in [[serve,bounce], [bounce,exit], [serve,exit],
+                     [TimelineEvent(time: 4.1, kind: .serve, side: .right),bounce,exit],
+                     [serve,bounce,TimelineEvent(time: 6, kind: .tableExit, side: .right)],
+                     [serve,bounce,exit,TimelineEvent(time: 6.2, kind: .serviceLet)],
+                     [serve,bounce,exit,TimelineEvent(time: 6.4, kind: .crossing)]] {
+            var ambiguous = visual
+            try check(!ambiguous.checkFinalExchange(clip, flights: flights, events: cues), "ambiguous short point stays open")
+        }
+        var late = visual
+        try check(!late.checkFinalExchange(clip, flights: [], events: [TimelineEvent(time: 6.7, kind: .crossing)]) &&
+                  late.ending == nil, "a later crossing cancels a finish even if the flight list was lost")
+        var board = Scoreboard()
+        let net = RallyReviewSuggestion(winnerEnd: .right, ending: .init(kind: .net, time: 5.33, hitter: .left,
+                                        strokes: 3, server: .left), verifiedNet: true)
+        try check(!board.acceptReviewedFinish(clip, review: net, service: nil, unresolvedReturn: false),
+                  "do not infer player mapping from strip order")
+        try check(net.consistentFinish(in: clip, serving: .left) && !net.consistentFinish(in: clip, serving: .right),
+                  "match physical server")
+        var invalid = net
+        invalid.ending?.strokes = 2
+        try check(!invalid.consistentFinish(in: clip, serving: .left), "reject impossible stroke parity")
+        invalid = net
+        invalid.observedServer = .right
+        try check(!invalid.consistentFinish(in: clip, serving: nil), "contradictory server traces")
+        clip.motionEnd = 5.27
+        board.setWinner(.right, for: clip, automatic: true)
+        let stamp = clip.defaultScoreTime
+        clip.motionEnd = 6
+        board.applyInferred([clip.id: .right], to: [clip])
+        board.setWinner(.right, for: clip, automatic: false)
+        try check(board.award(for: clip)?.time == stamp && board.isConfirmed(clip), "keep provisional timestamp")
+        clip.end = 8.5
+        board.updateReviewTime(for: clip)
+        try check(board.award(for: clip)?.time == stamp, "extending tail must not retime point")
+        board.moveAward(for: clip, to: 5.123)
+        board.setWinner(.left, for: clip, automatic: false)
+        try check(board.award(for: clip)?.time == 5.123, "changing winner preserves manual time")
+        let model = StudioModel(recoveryURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        clip.reviewSuggestion = net
+        let turn = Scoreboard.ServiceTurn(player: .left, source: "首发")
+        let reason = model.suggestedPointReason(for: clip, winner: .right, turn: turn)
+        try check(reason?.stroke == .third && reason?.scenario == ReviewStroke.returnNet && reason?.position == nil &&
+                  model.scoreboard.awards.isEmpty, "third shot net error preview is read-only and does not invent position")
+        try check(model.suggestedPointReason(for: clip, winner: .left, turn: turn) == nil, "no reason on wrong winner")
+        clip.reviewSuggestion?.sourceWinner = .left
+        try check(model.suggestedPointReason(for: clip, winner: .right, turn: turn) == nil, "conflicting source blocks reason")
+        clip.reviewSuggestion = review
+        try check(model.suggestedPointReason(for: clip, winner: .right, turn: turn)?.scenario == ReviewStroke.unansweredLoss,
+                  "unanswered second ball maps to the third shot loss")
+        clip.reviewSuggestion?.restart = 7
+        try check(model.suggestedRallyWinner(clip) == nil, "restart blocks suggestion")
     }
 
     static func checkFinalExchange() throws {

@@ -885,8 +885,14 @@ enum PointDetector {
                    $0.time <= rally.endWithoutReaction }),
                !finishes.contains(where: { $0.time >= contact.time - 0.15 && $0.winner != contact.winner }),
                ending.map({ $0.time < contact.time - 0.15 || $0.winner == contact.winner }) ?? true {
-                verified = contact
-                ending = contact
+                var combined = contact
+                if let trace = ending, trace.kind == .net, trace.hitter == contact.hitter,
+                   abs(contact.time - trace.time) <= 0.20 {
+                    combined.strokes = trace.strokes
+                    combined.server = trace.server
+                }
+                verified = combined
+                ending = combined
             }
             results[rally.id] = RallyReviewSuggestion(exchange: exchange, finish: verified?.time ?? finish?.time,
                                                        winnerEnd: verified?.winner ?? finish?.winner, lastCrossing: verified == nil ? stroke : nil,

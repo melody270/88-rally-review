@@ -2727,7 +2727,11 @@ final class StudioModel: ObservableObject {
                 guard $0.isBoundaryConfirmed, !exclusions.contains($0.id),
                       checked?.contains($0.id) != false,
                       turns[$0.id]?.conflictsWithOpeningOrder != true,
+                      !scoreboard.hasManualPoint(in: $0),
                       case .agreed = matchPointEvidence(for: $0) else { return false }
+                let swapped = scoreboard.swapsEnds(at: $0.start, score: scoreboard.score(at: $0.start))
+                let serving = turns[$0.id].map { swapped ? $0.player.opposite : $0.player }
+                guard $0.reviewSuggestion?.consistentFinish(in: $0, serving: serving) == true else { return false }
                 return true
             }
             let conflicts = pending.filter { matchPointEvidence(for: $0) == .conflict }
@@ -2759,7 +2763,7 @@ final class StudioModel: ObservableObject {
             for clip in eligible {
                 guard scoreboard.award(for: clip)?.automatic != false,
                       case .agreed(let winner) = matchPointEvidence(for: clip) else { continue }
-                scoreboard.setWinner(winner, for: clip, automatic: false)
+                recordWinner(winner, for: clip)
                 applied += 1
             }
         }
@@ -4298,7 +4302,9 @@ final class StudioModel: ObservableObject {
     }
 
     func visualWinnerSuggestion(for rally: Rally) -> MatchSide? {
-        guard !hasUnresolvedReturn(rally), let side = rally.reviewSuggestion?.winnerEnd else { return nil }
+        guard let review = rally.reviewSuggestion, review.restart == nil,
+              let side = review.winnerEnd, !hasUnresolvedReturn(rally),
+              review.ending == nil || review.consistentFinish(in: rally, serving: nil) else { return nil }
         return scoreboard.swapsEnds(at: rally.start, score: scoreboard.score(at: rally.start)) ? side.opposite : side
     }
 
@@ -4309,7 +4315,7 @@ final class StudioModel: ObservableObject {
     }
 
     func suggestedRallyWinner(_ rally: Rally) -> MatchSide? {
-        guard !hasConflictingWinnerSuggestion(for: rally) else { return nil }
+        guard rally.reviewSuggestion?.restart == nil, !hasConflictingWinnerSuggestion(for: rally) else { return nil }
         if let suggestion = rally.reviewSuggestion {
             return visualWinnerSuggestion(for: rally) ?? suggestion.sourceWinner
         }
@@ -4335,9 +4341,22 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    private func pointReasonSuggestion(for rally: Rally, server: MatchSide?) -> PointReasonSuggestion? {
-        guard rally.isBoundaryConfirmed, !rally.excludedAsDuplicate, !scoreboard.isNonPoint(rally),
-              let award = scoreboard.award(for: rally), !award.automatic else { return nil }
+    // A preview must not create an award or change the service rotation.
+    func suggestedPointReason(for rally: Rally, winner: MatchSide, turn: Scoreboard.ServiceTurn?) -> StrokeReview? {
+        guard !scoreboard.isConfirmed(rally), !scoreboard.hasManualPoint(in: rally),
+              turn?.conflictsWithOpeningOrder != true, scoreboard.award(for: rally)?.strokeReviews == nil,
+              let ending = rally.reviewSuggestion?.ending, ending.strokes != nil,
+              visualWinnerSuggestion(for: rally) == winner else { return nil }
+        let preview = PointAward(id: rally.id, time: ending.time, winner: winner, automatic: false)
+        guard let item = pointReasonSuggestion(for: rally, server: turn?.player, proposedAward: preview),
+              item.time == ending.time, item.entry.complete(won: winner == pointReasonPlayer(for: preview)) else { return nil }
+        return item.entry
+    }
+
+    private func pointReasonSuggestion(for rally: Rally, server: MatchSide?,
+                                       proposedAward: PointAward? = nil) -> PointReasonSuggestion? {
+        guard rally.isBoundaryConfirmed || proposedAward != nil, !rally.excludedAsDuplicate, !scoreboard.isNonPoint(rally),
+              let award = proposedAward ?? scoreboard.award(for: rally), !award.automatic else { return nil }
         let player = pointReasonPlayer(for: award)
         let won = award.winner == player
         let existing = award.strokeReviews?[player.rawValue]
@@ -4355,16 +4374,25 @@ final class StudioModel: ObservableObject {
                 }
                 if let needsServe, needsServe != (server == player) { return nil }
             }
-            return PointReasonSuggestion(entry: entry, evidence: evidence, time: time)
+            var result = entry
+            if let position = existing?.recordedPosition {
+                guard entry.mainScenario.map(ReviewStroke.supportsPosition) == true else { return nil }
+                result.position = position
+            }
+            return PointReasonSuggestion(entry: result, evidence: evidence, time: time)
         }
         if let other = award.strokeReviews?[player.opposite.rawValue], other.complete(won: !won),
            let reflected = reflectedPointReason(other, won: won),
            let suggestion = proposal(reflected, evidence: "根据本球另一位选手已确认的记录") { return suggestion }
         if let ending = rally.reviewSuggestion?.ending {
             let swapped = scoreboard.swapsEnds(at: rally.start, score: scoreboard.score(at: rally.start))
-            let videoWinner = swapped ? ending.winner.opposite : ending.winner
-            let videoServer = ending.server.map { swapped ? $0.opposite : $0 }
-            guard videoWinner == award.winner, videoServer == nil || server == nil || videoServer == server else { return nil }
+            let serving = server.map { swapped ? $0.opposite : $0 }
+            guard var review = rally.reviewSuggestion, !hasUnresolvedReturn(rally),
+                  review.sourceWinner == nil || review.sourceWinner == award.winner,
+                  (swapped ? ending.winner.opposite : ending.winner) == award.winner else { return nil }
+            // Older reviews can contain just a terminal trace.
+            if review.winnerEnd == nil { review.winnerEnd = ending.winner }
+            guard review.consistentFinish(in: rally, serving: serving) else { return nil }
             let hit = ending.strokes
             let strokeNumber = hit.map { ending.kind == .unreturned ? (won ? $0 : $0 + 1) : (won ? $0 - 1 : $0) }
             if strokeNumber == 0 {
@@ -4535,7 +4563,9 @@ final class StudioModel: ObservableObject {
             let currentRecords = records(in: current)
             let local = frequent(currentRecords)
             if !local.isEmpty { return local }
-            let otherRecords = selectedGames.filter { $0.id != reviewGame.id }.flatMap { records(in: rallies(in: $0)) }
+            let otherRecords = selectedGames.filter {
+                $0.id != reviewGame.id && (board.kind != .team || (reviewGame.lineup != nil && $0.lineup == reviewGame.lineup))
+            }.flatMap { records(in: rallies(in: $0)) }
             return frequent(currentRecords + otherRecords)
         }
     }
@@ -4896,32 +4926,47 @@ final class StudioModel: ObservableObject {
         if let reason {
             guard ReviewStroke.stages(won: won).contains(reason.stroke), reason.complete(won: won) else { return false }
         }
-        let server = scoreboard.serviceTurns(in: rallies(in: reviewGame))[clip.id]
-        let oldTime = scoreboard.award(for: clip)?.time
-        let suggested = suggestedRallyWinner(clip)
-        let moment = clip.reviewSuggestion?.ending?.time ?? clip.reviewSuggestion?.finish
-        let useEvidence = visualWinnerSuggestion(for: clip) == winner && suggested == winner && server?.conflictsWithOpeningOrder != true &&
-            clip.reviewSuggestion?.restart == nil && !hasUnresolvedReturn(clip)
         let include = needsRallyConfirmation(clip)
         pausePlayback()
         recordEdit {
             rallies[index].boundariesConfirmed = true
             if include { rallies[index].included = true }
             if scoreboard.sourceRegion == nil { scoreboard.enabled = true }
-            scoreboard.setWinner(winner, for: clip, automatic: false)
-            let detected = clip.visualEnd ?? clip.motionEnd
-            if let stamp = oldTime ?? (useEvidence ? moment : nil) ?? detected,
-               stamp.isFinite, clip.start <= stamp, stamp < clip.end {
-                scoreboard.moveAward(for: clip, to: stamp)
-            }
-            if let reason {
-                scoreboard.setStrokeReview(reason, for: clip.id, player: player)
-            } else if useEvidence {
-                fillTrackedReason(for: rallies[index], server: server?.player)
-            }
+            recordWinner(winner, for: rallies[index], reason: reason)
         }
         status = scoreboard.name(winner) + "得分 · 已确认本球，可撤销"
         return true
+    }
+
+    private func reviewTurn(for clip: Rally) -> Scoreboard.ServiceTurn? {
+        guard let game = scoreboard.games.last(where: { $0.start <= clip.pointTime }) else { return nil }
+        return scoreboard.serviceTurns(in: rallies(in: game))[clip.id]
+    }
+
+    // Use the same evidence for +1, quick review and multi-select approval.
+    // An existing time or an explicit choice always takes priority.
+    private func recordWinner(_ winner: MatchSide, for clip: Rally, reason: StrokeReview? = nil) {
+        let prior = scoreboard.award(for: clip)
+        let turn = reviewTurn(for: clip)
+        let swapped = scoreboard.swapsEnds(at: clip.start, score: scoreboard.score(at: clip.start))
+        let serving = turn.map { swapped ? $0.player.opposite : $0.player }
+        let review = clip.reviewSuggestion
+        let supported = turn?.conflictsWithOpeningOrder != true &&
+            review?.consistentFinish(in: clip, serving: serving) == true &&
+            visualWinnerSuggestion(for: clip) == winner && suggestedRallyWinner(clip) == winner
+        scoreboard.setWinner(winner, for: clip, automatic: false)
+        if prior == nil {
+            let moment = supported ? (review?.ending?.time ?? review?.finish) : nil
+            if let stamp = moment ?? clip.visualEnd ?? clip.motionEnd, stamp.isFinite,
+               clip.start <= stamp, stamp < clip.end, scoreboard.awardTime(for: clip, near: stamp) == stamp {
+                scoreboard.moveAward(for: clip, to: stamp)
+            }
+        }
+        if let reason {
+            scoreboard.setStrokeReview(reason, for: clip.id, player: scoreboard.markedPlayer ?? winner.opposite)
+        } else if supported && prior?.automatic != false && prior?.strokeReviews == nil {
+            fillTrackedReason(for: clip, server: turn?.player)
+        }
     }
 
     func markWinner(_ winner: MatchSide, for rally: Rally) {
@@ -4930,7 +4975,7 @@ final class StudioModel: ObservableObject {
         recordEdit {
             restoreDuplicate(rally)
             if scoreboard.sourceRegion == nil { scoreboard.enabled = true }
-            scoreboard.setWinner(winner, for: rally, automatic: false)
+            recordWinner(winner, for: rally)
         }
         if wasPending, clipMode == .highlights { advanceIfReviewed(rally) }
     }

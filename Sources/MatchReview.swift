@@ -42,6 +42,23 @@ struct MatchReviewGame: Identifiable {
 }
 
 extension RallyReviewSuggestion {
+    // All three fields are in physical court coordinates. Map the service
+    // rotation to the court once, before comparing it to the two detectors.
+    func consistentFinish(in clip: Rally, serving: MatchSide?) -> Bool {
+        guard restart == nil, let side = winnerEnd,
+              let time = ending?.time ?? finish, time.isFinite,
+              clip.start < time, time < clip.end else { return false }
+        let servers = [serving, observedServer, ending?.server].compactMap { $0 }
+        guard servers.allSatisfy({ $0 == servers.first }) else { return false }
+        guard let ending else { return true }
+        guard ending.winner == side else { return false }
+        if let count = ending.strokes {
+            guard count > 0, count < Int.max else { return false }
+            if let first = servers.first, ending.hitter != (count.isMultiple(of: 2) ? first.opposite : first) { return false }
+        }
+        return true
+    }
+
     // Compare the high resolution terminal trace with the original full-rally
     // pass. A stray net contact during retrieval is not the end of a point.
     @discardableResult
@@ -50,7 +67,7 @@ extension RallyReviewSuggestion {
         let tracks = EndingFlight.coalesced(flights.filter {
             clip.start <= $0.start && $0.end <= clip.end
         }).filter { $0.end - $0.start >= 0.18 }
-        guard !tracks.isEmpty else { return false }
+
         let prior = tracks.filter { $0.start < time }
         let later = tracks.contains { $0.start > time + 0.12 }
         let isolated = prior.last.map { time - $0.end > 1.35 } ?? false
@@ -72,8 +89,22 @@ extension RallyReviewSuggestion {
             verifiedNet = nil
             return false
         }
+        // A two-shot return winner has one reversal, also common during
+        // retrieval. Require both an observed serve and a post-bounce exit.
+        let shortPoint = prior.count == 2 && events.contains { serve in
+            serve.status == .observed && serve.kind == .serve && serve.side == prior[0].from &&
+            (-0.1...1.05).contains(prior[0].start - serve.time)
+        } && events.contains { bounce in
+            bounce.status == .observed && bounce.kind == .bounce && bounce.side == prior[1].from.opposite &&
+            prior[1].start <= bounce.time && bounce.time <= time && abs(bounce.time - prior[1].end) <= 0.25 &&
+            events.contains { exit in
+                exit.status == .observed && exit.kind == .tableExit && exit.followedByReturn != true &&
+                (0.06...0.4).contains(exit.time - bounce.time) && abs(exit.time - time) <= 0.25 &&
+                (exit.side == nil || exit.side == bounce.side)
+            }
+        }
         guard var terminal = ending, terminal.kind == .unreturned,
-              winnerEnd == terminal.winner, prior.count >= 3,
+              winnerEnd == terminal.winner, prior.count >= 3 || shortPoint,
               let first = prior.first, let last = prior.last, last.from == terminal.hitter,
               abs(time - last.end) <= 0.35, abs(time - clip.pointTime) <= 0.45,
               clip.end - time >= 0.45, first.start - clip.start <= 3,
@@ -86,7 +117,8 @@ extension RallyReviewSuggestion {
                   $0.side == last.from.opposite && last.start <= $0.time && $0.time <= time &&
                   abs($0.time - last.end) <= 0.25 }),
               !events.contains(where: { $0.status == .excluded || $0.kind == .serviceLet ||
-                  ($0.time > time && $0.followedByReturn == true) }),
+                  ($0.time >= last.start && $0.followedByReturn == true) ||
+                  ($0.status == .observed && $0.kind == .serve && ($0.time > first.start + 0.1 || $0.side == first.from.opposite)) }),
               terminal.strokes == nil || terminal.strokes == prior.count,
               terminal.server == nil || terminal.server == first.from,
               observedServer == nil || observedServer == first.from else { return false }

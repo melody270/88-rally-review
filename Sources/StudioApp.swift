@@ -5523,10 +5523,10 @@ private struct QuickPointPanel: View {
                 }
             }
             HStack(alignment: .top, spacing: 8) {
-                reasonColumn(.left, server: turn?.player)
-                reasonColumn(.right, server: turn?.player)
+                reasonColumn(.left, turn: turn)
+                reasonColumn(.right, turn: turn)
             }
-            Text("点原因同时记分并下一球 · 只记分按 1 / 2 · ⌘Z 撤销")
+            Text("点原因同时记分并下一球 · 按 1 / 2 记分，带入末板建议 · ⌘Z 撤销")
                 .font(.caption).foregroundStyle(steel)
         }
         .controlSize(.small).padding(10)
@@ -5540,7 +5540,9 @@ private struct QuickPointPanel: View {
         }
     }
 
-    private func reasonColumn(_ winner: MatchSide, server: MatchSide?) -> some View {
+    private func reasonColumn(_ winner: MatchSide, turn: Scoreboard.ServiceTurn?) -> some View {
+        let server = turn?.player
+        let tracked = model.suggestedPointReason(for: clip, winner: winner, turn: turn)
         let board = model.scoreboard
         let player = board.markedPlayer ?? winner.opposite
         let won = player == winner
@@ -5558,17 +5560,18 @@ private struct QuickPointPanel: View {
         } else {
             defaults = []
         }
-        let choices = frequent + defaults.filter { !frequent.contains($0) }
+        let choices = [tracked].compactMap { $0 } + frequent.filter { $0 != tracked } +
+            defaults.filter { $0 != tracked && !frequent.contains($0) }
         return VStack(spacing: 5) {
             ForEach(Array(choices.prefix(2).enumerated()), id: \.offset) { _, entry in
                 Button {
                     var reason = entry
-                    reason.position = position
+                    if entry.mainScenario.map(ReviewStroke.supportsPosition) == true { reason.position = position }
                     score(winner, reason)
                 } label: {
-                    Text(shortcutLabel(entry)).lineLimit(1)
+                    Text((entry == tracked ? "末板 · " : "") + shortcutLabel(entry)).lineLimit(1)
                 }
-                .buttonStyle(RallyReviewButtonStyle())
+                .buttonStyle(RallyReviewButtonStyle(guidance: entry == tracked))
                 .help(entry.stroke.rawValue + " · " + (entry.scenario ?? ""))
             }
             Menu(board.lineupName(winner, in: model.reviewGame) + " +1 与原因") {
