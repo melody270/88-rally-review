@@ -374,8 +374,7 @@ struct GameAudit {
             for (intervals, inward) in [(active, false), (inside, true)] {
                 for bout in intervals {
                     let lo = bout.start - 0.7, hi = bout.end + 0.55
-                    guard !original.contains(where: { $0.start < hi && lo < $0.end }),
-                          !result.contains(where: { $0.start < hi && lo < $0.end }) else { continue }
+                    guard !result.contains(where: { $0.start < hi && lo < $0.end }) else { continue }
                     let local = events.filter { lo <= $0.time && $0.time < hi }
                     let group = tracks.filter { $0.start >= lo && $0.start < hi && $0.end - $0.start >= 0.15 }
                     guard let reason = exchangeReason(bout, inward: inward, tracks: group, events: local) else { continue }
@@ -383,8 +382,22 @@ struct GameAudit {
                     let last = max(bout.end, group.last?.end ?? bout.end)
                     let end = min(scope.end, last + 0.65)
                     guard end - start >= 2.5, !protected(start, end),
-                          !original.contains(where: { $0.start < end && start < $0.end }),
                           !result.contains(where: { $0.start < end && start < $0.end }) else { continue }
+                    // A rejected audio fragment may overlap the next exchange.
+                    // Only override this veto for three alternating flights with
+                    // a real stroke, a landing and activity at both ends.
+                    let rejected = original.filter { $0.start < end && start < $0.end }
+                    if !rejected.isEmpty {
+                        guard !inward, rejected.allSatisfy({ !$0.keepsTimingOnAnalysis && !$0.excludedAsDuplicate &&
+                            !$0.visualVerified && $0.reconstruction?.serviceStartRepair == nil }),
+                            group.count >= 3, let first = group.first, let lastPass = group.last,
+                            zip(group, group.dropFirst()).allSatisfy({ isReturn($0, $1) }),
+                            local.contains(where: { $0.kind == .strike && abs($0.time - first.start) < 0.35 }),
+                            local.contains(where: { $0.kind == .bounce && $0.side == lastPass.from.opposite &&
+                                (-0.2...0.4).contains($0.time - lastPass.end) }),
+                            !local.contains(where: { first.start < $0.time && $0.time < lastPass.start &&
+                                [.net, .long, .tableExit, .pause, .serve].contains($0.kind) }) else { continue }
+                    }
                     let proof = RallyExplanation(existence: reason, start: "双方动作前预留准备时间", end: "主桌动作减弱",
                         outcome: "待判分", transitions: [reason], first: min(bout.start, group.first?.start ?? bout.start),
                         last: last, requiresReview: true, hasExchange: containsReturn(group),

@@ -627,6 +627,42 @@ struct MediaSmoke {
             GameAudit.consolidate(cuts, scopes: [scope], events: events + extra, flights: paths,
                                   blocked: blocked, coordinated: [.init(start: 6.7, end: 8.6)])
         }
+        var weak = candidate(1, 8)
+        weak.softAudioRecovery = true
+        weak.motionEnd = nil
+        weak.impulseCount = 2
+        weak.detectedImpacts = [3.5, 5.8]
+        weak.lastImpact = 5.8
+        weak.reconstruction?.last = 6
+        let weakEvents = [TimelineEvent(time: 3.5, kind: .strike), .init(time: 5.8, kind: .softImpact),
+                          .init(time: 7.24, kind: .crossing), .init(time: 7.5, kind: .toss)]
+        func late(_ cuts: [Rally], fences: [AnalysisRange] = []) -> [Rally] {
+            RallyPhaseReview.refine(cuts, scopes: [scope], observations: weakEvents, paths: [paths[0]],
+                                    blocked: fences, movement: [])
+        }
+        let corrected = late([weak])
+        try check(corrected.count == 1 && corrected[0].start > 5 && corrected[0].end > 9 &&
+                  corrected[0].reconstruction?.requiresReview == true && corrected[0].isBoundaryConfirmed == false,
+                  "a weak lead-in ending just after a crossing stays a candidate with a visible tail")
+        let fence = AnalysisRange(start: 8.3, end: 10)
+        try check(late([weak], fences: [fence]) == [weak], "never extend past a reviewed gap")
+        weak.boundariesConfirmed = true
+        try check(late([weak]) == [weak], "never move a reviewed late crossing")
+        var fragment = candidate(4.6, 6.5)
+        fragment.softAudioRecovery = true
+        let around = [EndingFlight(start: 2, end: 2.3, from: .left)] + paths
+        let visualOnly = [TimelineEvent(time: 5, kind: .toss), .init(time: 7, kind: .strike),
+                          .init(time: 7.2, kind: .crossing), .init(time: 8.2, kind: .crossing),
+                          .init(time: 8.65, kind: .bounce, side: .right)]
+        func overlapping(_ tracks: [EndingFlight], _ blocked: [AnalysisRange] = []) -> [Rally] {
+            GameAudit.consolidate([fragment], scopes: [scope], events: visualOnly, flights: tracks,
+                                  blocked: blocked, coordinated: [.init(start: 6.7, end: 8.6)])
+        }
+        let found = overlapping(around)
+        try check(found.count == 1 && found[0].id != fragment.id && found[0].end > 8.6,
+                  "rejected weak audio does not veto a new three-shot exchange")
+        try check(overlapping(Array(around.prefix(2))).isEmpty && overlapping(around, [fence]).isEmpty,
+                  "no resurrection of a handoff or a protected gap")
         let long = candidate(1, 14)
         let trimmed = refine([long])
         try check(trimmed.count == 1 && trimmed[0].start > 4 && trimmed[0].start < 6.5 &&

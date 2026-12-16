@@ -1246,6 +1246,18 @@ enum RallyPhaseReview {
         // A sound-based clip may include the pickup before a short serve.
         // Keep extra lead when there is only one tracked pass. Require an
         // actual crossing, a quiet break and support on both sides of contact.
+        // A weak audio candidate can end just after the first visible
+        // crossing. Do not let a pair of old sounds anchor the whole clip.
+        let lateServe = clip.softAudioRecovery == true && proof.qualification == nil &&
+            proof.endingReview == nil && runs.count == 1 && run.flights.count == 1 &&
+            run.first - clip.start > 4 && run.first > proof.last + 0.7 &&
+            (0...1).contains(clip.end - run.last) && ballCues.count == 1 &&
+            ballCues[0].kind == .crossing && (run.first...run.last).contains(ballCues[0].time) &&
+            !shortServe && !strikes.contains { (0...1.8).contains(run.first - $0.time) } &&
+            local.contains { $0.kind == .softImpact && (0.5...1.6).contains(run.first - $0.time) } &&
+            nearby.contains { $0.kind == .toss && $0.time >= run.first } &&
+            !events.contains { run.last < $0.time && $0.time <= run.last + 1.6 &&
+                ($0.kind == .serve || $0.kind == .pause || terminal($0)) }
         let singleAfterBreak = runs.count == 1 && run.flights.count == 1 && run.first - clip.start > 4 &&
             local.contains { $0.kind == .pause && $0.time < run.first - 2 } &&
             !strikes.contains { $0.time < run.first && $0.time > run.first - 2 } &&
@@ -1254,8 +1266,8 @@ enum RallyPhaseReview {
             local.contains { ($0.kind == .impact || $0.kind == .softImpact) && (0...1.6).contains($0.time - run.last) }
         // A silent one-way serve with a visible landing is a legitimate
         // short point, but gives no independent evidence for moving its cuts.
-        guard singleAfterBreak || !swings.isEmpty || (!active.isEmpty && run.flights.count > 1),
-              singleAfterBreak || run.returned || run.flights.count >= 2 || !active.isEmpty || shortServe else { return clip }
+        guard lateServe || singleAfterBreak || !swings.isEmpty || (!active.isEmpty && run.flights.count > 1),
+              lateServe || singleAfterBreak || run.returned || run.flights.count >= 2 || !active.isEmpty || shortServe else { return clip }
 
         // Preparation starts just before the final toss that leads into
         // contact. Ignore earlier pickup movement separated by a pause.
@@ -1294,7 +1306,16 @@ enum RallyPhaseReview {
         let boundary = min(upper, last + 0.55)
         let fullTail = clip.end - last
         // A previous high-resolution tail check owns only the out point.
-        if proof.endingReview == nil, !followingPlay, fullTail > 3.6, clip.duration >= 7.0,
+        if lateServe && !previousPlay && !activeLead && upper >= run.last + 1.4 {
+            // Only a start is visible. Keep the possible short point for
+            // review, leaving the actual result and score undecided.
+            start = max(lower, run.first - 1.65)
+            last = run.last + 1.4
+            cut.end = min(upper, last + 0.55)
+            proof.requiresReview = true
+            proof.hasExchange = false
+            proof.cutNotes = (proof.cutNotes ?? []) + ["声音在前，过网在后，短球结尾待核对。"]
+        } else if proof.endingReview == nil, !followingPlay, fullTail > 3.6, clip.duration >= 7.0,
            !local.contains(where: { $0.time > last + 0.75 && $0.kind == .serve }),
            !active.contains(where: { $0.end > last + 1.5 }),
            run.returned || finish != nil || !active.isEmpty {
@@ -1309,7 +1330,7 @@ enum RallyPhaseReview {
             cut.motionEnd = last
             cut.reactionStart = nil
             proof.last = last
-            proof.end = finish == nil ? "末次连续球路与收拍" : "末次球路后的结束事件"
+            proof.end = lateServe ? "过网后预留接球时间，待核对" : (finish == nil ? "末次连续球路与收拍" : "末次球路后的结束事件")
         }
         guard start != clip.start || cut.end != clip.end else { return clip }
         if start != clip.start {
