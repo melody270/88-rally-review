@@ -6,6 +6,7 @@ import Foundation
 struct ReviewRegression {
     private struct Reference: Decodable {
         struct Edit: Decodable {
+            let ranges: [AnalysisRange]?
             let rallies: [Rally]
             let scoreboard: Scoreboard
             let lastAnalysisUsedVideo: Bool?
@@ -15,6 +16,9 @@ struct ReviewRegression {
     }
 
     private struct Metrics {
+        let paired: Int
+        let predicted: Int
+        let reviewed: Int
         let missed: Int
         let unmatched: Int
         let combined: Int
@@ -25,6 +29,23 @@ struct ReviewRegression {
             func overlap(_ range: AnalysisRange, _ clip: Rally) -> Double {
                 max(0, min(range.end, clip.end) - max(range.start, clip.start))
             }
+            // Count each reviewed point and each prediction at most once.
+            // An oversized cut spanning several points cannot claim them all.
+            let expected = reference.sorted { $0.start < $1.start }
+            var best = Array(repeating: 0, count: expected.count + 1)
+            for range in candidates.sorted(by: { $0.start < $1.start }) {
+                let previous = best
+                for (i, clip) in expected.enumerated() {
+                    let span = max(clip.end, range.end) - min(clip.start, range.start)
+                    best[i + 1] = max(previous[i + 1], best[i])
+                    if span > 0, overlap(range, clip) >= 0.5 * span {
+                        best[i + 1] = max(best[i + 1], previous[i] + 1)
+                    }
+                }
+            }
+            paired = best[expected.count]
+            predicted = candidates.count
+            reviewed = expected.count
             let byCandidate = candidates.map { range in
                 reference.indices.filter { index in
                     let clip = reference[index]
@@ -48,15 +69,17 @@ struct ReviewRegression {
         }
 
         var summary: String {
+            "IoU >= 0.50: precision \(paired)/\(predicted), recall \(paired)/\(reviewed); " +
             "missed \(missed), unmatched \(unmatched), combined \(combined), short starts \(shortStarts), short ends \(shortEnds)"
         }
     }
 
     static func main() async throws {
         let oneClick = CommandLine.arguments.contains("--one-click")
-        let paths = CommandLine.arguments.dropFirst().filter { $0 != "--one-click" }
-        guard paths.count == 2 else {
-            print("Usage: review-regression [--one-click] earlier.rallyproject reviewed.rallyproject")
+        let compareOnly = CommandLine.arguments.contains("--compare-only")
+        let paths = CommandLine.arguments.dropFirst().filter { $0 != "--one-click" && $0 != "--compare-only" }
+        guard paths.count == 2, !oneClick || !compareOnly else {
+            print("Usage: review-regression [--one-click | --compare-only] earlier.rallyproject reviewed.rallyproject")
             return
         }
         let input = URL(fileURLWithPath: paths[0])
@@ -66,6 +89,20 @@ struct ReviewRegression {
         let reference = try decoder.decode(Reference.self, from: Data(contentsOf: reviewed))
         guard original.source.standardizedFileURL == reference.source.standardizedFileURL else {
             throw Failure("The projects refer to different source videos.")
+        }
+        if compareOnly {
+            guard original.edit.ranges == reference.edit.ranges else {
+                throw Failure("The projects cover different time ranges.")
+            }
+            let cuts = original.edit.rallies.filter {
+                !$0.excludedAsDuplicate && !original.edit.scoreboard.isNonPoint($0)
+            }.map { AnalysisRange(start: $0.start, end: $0.end) }
+            let points = reference.edit.rallies.filter {
+                reference.edit.scoreboard.isConfirmed($0) && !reference.edit.scoreboard.isNonPoint($0)
+            }
+            guard !points.isEmpty else { throw Failure("No confirmed points to compare.") }
+            print(Metrics(cuts, reference: points).summary)
+            return
         }
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

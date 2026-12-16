@@ -27,6 +27,7 @@ struct MediaSmoke {
         try checkCutReview()
         try checkJoinedCuts()
         try checkRallyEvidence()
+        try checkCoordinatedMovement()
         try checkReviewedCopy()
         try checkAutoReview()
         try checkFinalExchange()
@@ -534,6 +535,61 @@ struct MediaSmoke {
         try check(servers()[3] == .right && servers()[5] == .left, "honor existing race setting")
         board.games[0].serviceRule = .manual
         try check(servers()[0] == .right && servers()[1] == nil && servers()[4] == .left, "manual mode retains corrections")
+    }
+
+    static func checkCoordinatedMovement() throws {
+        let frames = (0..<24).map { PlayerMotion(time: Double($0) / 12, near: 0.12, far: 0.1) }
+        let oneSide = frames.map { PlayerMotion(time: $0.time, near: $0.near, far: 0) }
+        try check(PlayerMotion.coordinated(frames).count == 1 &&
+                  PlayerMotion.coordinated(oneSide).isEmpty &&
+                  PlayerMotion.coordinated(Array(frames.prefix(5))).isEmpty,
+                  "one player walking and brief flashes cannot corroborate a point")
+        let scope = AnalysisRange(start: 0, end: 45)
+        var motion: [AnalysisRange] = []
+        var cuts: [Rally] = []
+        var paths: [EndingFlight] = []
+        for t in [0.0, 10, 20, 30] {
+            motion.append(.init(start: t + 1, end: t + 3))
+            paths.append(.init(start: t + 1, end: t + 1.3, from: .left))
+            paths.append(.init(start: t + 1.5, end: t + 1.8, from: .right))
+            cuts.append(Rally(start: t, end: t + 4, score: 0, impulseCount: 2, motionEnd: t + 3))
+        }
+        var tail = Rally(start: 34.5, end: 37, score: 0, impulseCount: 2, motionEnd: 36,
+            reconstruction: .init(existence: "", start: "", end: "", outcome: "", transitions: [],
+                                  first: 35, last: 36))
+        let impact = TimelineEvent(time: 35, kind: .impact)
+        func scan(_ extra: [TimelineEvent] = [], blocked: [AnalysisRange] = []) -> [Rally] {
+            GameAudit.consolidate(cuts + [tail], scopes: [scope], events: [impact] + extra,
+                                  flights: paths, blocked: blocked, coordinated: motion)
+        }
+        try check(scan() == cuts, "a second audio fragment after the rally has no supporting movement")
+        try check(scan([.init(time: 35.3, kind: .net)]).last == tail &&
+                  scan(blocked: [.init(start: 34.9, end: 35.1)]).last == tail,
+                  "a short net fault or retained event protects the clip")
+        tail.timingEdited = true
+        try check(scan().last == tail, "manual timing survives the motion audit")
+        tail.timingEdited = false
+        let soundTail = tail
+        tail.impulseCount = 0
+        paths.append(.init(start: 35, end: 35.3, from: .left))
+        motion.append(.init(start: 35, end: 36))
+        try check(scan([.init(time: 35, kind: .activity), .init(time: 35.4, kind: .bounce)]).last == tail,
+                  "a silent short point with synchronized movement and a landing survives")
+        paths.removeLast()
+        motion.removeLast()
+        tail = soundTail
+        let saved = motion.removeLast()
+        try check(scan().last == tail, "do not suppress candidates on a poorly observed table")
+        motion.append(saved)
+        motion.append(.init(start: 6, end: 7.5))
+        paths += [.init(start: 6, end: 6.3, from: .right), .init(start: 6.6, end: 6.9, from: .left),
+                  .init(start: 7.1, end: 7.4, from: .right)]
+        let toss = TimelineEvent(time: 5.7, kind: .toss)
+        let found = scan([toss])
+        try check(found.count == 5 && found[1].reconstruction?.requiresReview == true &&
+                  !found[1].included && found[1].start >= 4 && found[1].end <= 10 &&
+                  scan() == cuts && scan([toss], blocked: [.init(start: 6, end: 7)]) == cuts,
+                  "missing exchange needs a toss and stays out of reviewed gaps and automatic exports")
     }
 
     static func checkRallyEvidence() throws {

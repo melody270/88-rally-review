@@ -195,6 +195,32 @@ struct TableLayout: Sendable {
         }
     }
 
+    // Narrow, independent windows for corroborating a candidate. The broader
+    // exchange windows can overlap on a foreshortened table. Never use these
+    // measurements as proof of a serve or to infer which side scored.
+    var verificationBounds: [CGRect] {
+        let xs = points.map(\.x)
+        let span = (xs.max() ?? 0) - (xs.min() ?? 0)
+        let height = span * frameAspect
+        // Use the upper and lower edges of the projected outline for posture
+        // only. This is independent of the scoring axis, which may be ambiguous.
+        let widths = points.indices.map { abs(points[$0].x - points[($0 + 1) % 4].x) }
+        let i = widths[0] + widths[2] >= widths[1] + widths[3] ? 0 : 1
+        let a = Self.midpoint(points[i], points[i + 1])
+        let b = Self.midpoint(points[i + 2], points[(i + 3) % 4])
+        guard span >= 0.18, abs(a.x - b.x) >= span * 0.24,
+              abs(a.y - b.y) >= height * 0.10 else { return [] }
+        let near = a.y > b.y ? a : b
+        let far = a.y > b.y ? b : a
+        let sign: CGFloat = near.x < far.x ? 1 : -1
+        return [
+            CGRect(x: near.x - (0.25 + sign * 0.24) * span, y: near.y - 0.33 * height,
+                   width: 0.50 * span, height: 0.58 * height),
+            CGRect(x: far.x - (0.18 - sign * 0.045) * span, y: far.y - 0.34 * height,
+                   width: 0.36 * span, height: 0.35 * height)
+        ]
+    }
+
     // A wide region follows the closer player through a stroke. At the distant
     // end, sample the area around the receiver and the table rather than spectators.
     fileprivate var exchangeBounds: [CGRect] {
@@ -354,6 +380,35 @@ struct PlayerMotion: Codable, Sendable {
     let time: Double
     let near: Double
     let far: Double
+}
+
+extension PlayerMotion {
+    // Require sustained motion at both ends. Do not smooth across missing
+    // frames (camera shake or an obstruction) or across game boundaries.
+    static func coordinated(_ samples: [Self]) -> [AnalysisRange] {
+        var result: [AnalysisRange] = []
+        var start: Double?
+        var last = 0.0
+        func finish() {
+            if let start, last - start >= 0.55 {
+                result.append(AnalysisRange(start: start, end: last))
+            }
+            start = nil
+        }
+        for i in samples.indices {
+            let time = samples[i].time
+            if i > 0 && time - samples[i - 1].time > 0.25 { finish() }
+            let window = samples[max(0, i - 3)...min(samples.count - 1, i + 3)]
+            guard window.count >= 4, window.last!.time - window.first!.time <= 0.65,
+                  window.reduce(0.0, { $0 + $1.near }) >= 0.055 * Double(window.count),
+                  window.reduce(0.0, { $0 + $1.far }) >= 0.055 * Double(window.count) else { continue }
+            if time - last > 0.38 { finish() }
+            if start == nil { start = time }
+            last = time
+        }
+        finish()
+        return result
+    }
 }
 
 private struct PlayerActivity {
@@ -3517,7 +3572,7 @@ enum PointDetector {
     static func scanTimelineEvents(
         _ url: URL, duration: Double, ranges: [AnalysisRange], gameStarts: [Double],
         table: TableLayout, turns: Int, progress: @escaping @Sendable (Double) async -> Void
-    ) async throws -> (events: [TimelineEvent], flights: [EndingFlight]) {
+    ) async throws -> (events: [TimelineEvent], flights: [EndingFlight], coordinated: [AnalysisRange]) {
         let asset = AVURLAsset(url: url)
         guard let video = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
         let (size, orientation) = try await video.load(.naturalSize, .preferredTransform)
@@ -3529,10 +3584,12 @@ enum PointDetector {
         var completed = 0.0
         var events: [TimelineEvent] = []
         var flights: [EndingFlight] = []
+        var coordinated: [AnalysisRange] = []
         for scope in scopes {
             var start = scope.start
             var candidates: [TimelineEvent] = []
             var movement: [PlayerMotion] = []
+            var checks: [PlayerMotion] = []
             var wideMovement: [PlayerMotion] = []
             while start < scope.end {
                 try Task.checkCancellation()
@@ -3541,7 +3598,9 @@ enum PointDetector {
                                           end: min(scope.end, end + 1.6), search: table.searchBounds,
                                           transform: transform, players: table.exchangeBounds.map {
                                               $0.insetBy(dx: -table.length * 0.26, dy: 0)
-                                          }, exchangePlayers: table.exchangeBounds, recoveryTable: table)
+                                          }, exchangePlayers: table.exchangeBounds,
+                                          fartherExchangePlayers: table.verificationBounds, recoveryTable: table)
+                checks += batch.fartherExchangeMotion.filter { start <= $0.time && $0.time < end }
                 wideMovement += batch.movement.filter { start <= $0.time && $0.time < end }
                 movement += batch.exchangeMotion.filter { start <= $0.time && $0.time < end }
                 let ordinary = batch.traces.flatMap { timelineEvents(in: $0, table: table) }
@@ -3566,6 +3625,7 @@ enum PointDetector {
                 await progress(min(1, completed / total))
                 start = end
             }
+            coordinated += PlayerMotion.coordinated(checks)
             // Players can retreat outside the close zones during a long exchange.
             // Wider motion can corroborate continuity, but never starts a point alone.
             let wide = PlayerActivity.wideActivity(wideMovement)
@@ -3587,7 +3647,7 @@ enum PointDetector {
                 }
             }
         }
-        return (events.sorted { $0.time < $1.time }, EndingFlight.coalesced(flights))
+        return (events.sorted { $0.time < $1.time }, EndingFlight.coalesced(flights), coordinated)
     }
 
     // A separate track uses highlights visible in the middle of three frames only.
@@ -4195,7 +4255,11 @@ enum PointDetector {
                 if let motionFrame, tick == motionTick + 1,
                    gray.width == motionFrame.width, gray.height == motionFrame.height {
                     let jitter = gray.changedFraction(from: motionFrame, in: background)
-                    if let foreground, gray.changedFraction(from: motionFrame, in: foreground) > 0.10 {
+                    // The narrow verification windows may be the only visible
+                    // pair on an oblique table. They must not switch on the
+                    // side-view obstruction filter and erase real ball paths.
+                    if let foreground, !exchangeBounds.isEmpty || !playerBounds.isEmpty,
+                       gray.changedFraction(from: motionFrame, in: foreground) > 0.10 {
                         obstructions.append(time)
                     }
                     if jitter < 0.09 {
@@ -4212,7 +4276,9 @@ enum PointDetector {
                             }
                             if !fartherExchangeBounds.isEmpty {
                                 let far = gray.changedFraction(from: motionFrame, in: fartherExchangeBounds[1])
-                                fartherExchanges.append(PlayerMotion(time: time, near: near, far: far))
+                                let otherNear = fartherExchangeBounds[0] == nearBounds ? near
+                                    : gray.changedFraction(from: motionFrame, in: fartherExchangeBounds[0])
+                                fartherExchanges.append(PlayerMotion(time: time, near: otherNear, far: far))
                             }
                         }
                     }
