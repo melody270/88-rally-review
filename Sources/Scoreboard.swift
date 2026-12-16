@@ -749,8 +749,10 @@ struct Scoreboard: Equatable, Codable, Sendable {
                 manual.removeFirst()
             }
             let total = score.left + score.right + pending
+            // Pending clips advance the projected turn but cannot prove a tie.
+            // A single unscored clip would otherwise force single serves at 7-12.
             let deuce = format.pointTarget == nil && rule == .everyTwo &&
-                ((score.left >= 10 && score.right >= 10) || (pending > 0 && total >= 20))
+                score.left >= 10 && score.right >= 10
             let turn = deuce ? total - 20 : max(0, total - openingTotal) / max(1, rule.rawValue)
             let reversed = !turn.isMultiple(of: 2)
             let swapped = swapsEnds(at: rally.start, score: score)

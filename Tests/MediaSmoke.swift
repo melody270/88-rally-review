@@ -899,8 +899,30 @@ struct MediaSmoke {
         try check(order()[1] == .right && order()[2] == nil, "manual mode has no automatic continuation")
         board.games[0].serviceRule = .everyTwo
         board.openingScore = MatchScore(left: 9, right: 9)
+        try check(Array(order().prefix(4)) == [nil, .right, .right, .left],
+                  "a pending point at 9-10 cannot establish deuce")
+        board.setWinner(.left, for: clips[1], automatic: false)
         try check(Array(order().prefix(4)) == [nil, .right, .left, .right],
-                  "regular scoring switches to single serves at deuce after a correction")
+                  "confirmed deuce switches to single serves after a correction")
+
+        board = Scoreboard(format: .singleGame)
+        board.matchKind = .team
+        board.games[0].openingServer = .right
+        clips = (0..<26).map { Rally(start: Double($0 * 2), end: Double($0 * 2 + 1), score: 0, impulseCount: 0) }
+        for i in 0..<22 where i != 10 {
+            board.setWinner(i < 8 ? .left : .right, for: clips[i], automatic: false)
+        }
+        clips[21].serverOverride = .left
+        clips[21].serviceRunRevision = 1
+        let unchanged = board
+        let turnsAfterPending = board.serviceTurns(in: clips)
+        let expected: [MatchSide?] = [.left, .left, .right, .right, .left]
+        try check(Array(order().suffix(5)) == expected &&
+                  clips.suffix(5).map { turnsAfterPending[$0.id]?.player } == expected && board == unchanged,
+                  "pending clip before 8-13 must not force single serves in the list or export")
+        board.games[0].serviceRule = .eachPoint
+        try check(Array(order().suffix(5)) == [.left, .right, .left, .right, .left],
+                  "explicit one-serve setting still alternates")
     }
 
     static func checkEdgeBallReasons() throws {
