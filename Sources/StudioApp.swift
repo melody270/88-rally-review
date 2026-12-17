@@ -2494,7 +2494,7 @@ private struct StudioView: View {
                 Button { startGuided(model.reviewGame) } label: {
                     Label("连续复盘", systemImage: "play.fill")
                 }.buttonStyle(.borderedProminent).tint(accent).disabled(!model.playbackReady)
-                .help("本局按时间依次看漏球、剪点和待判分球。J / K 记分，回车采纳建议，G 稍后。")
+                .help("依次核对本局漏球、剪点和得分。点选后自动进入下一项。")
                 Menu("单项") {
                     Button("只判分") { startQuickReview(model.reviewGame) }
                         .disabled(!model.playbackReady || model.quickPoints(in: model.reviewGame).isEmpty)
@@ -5732,9 +5732,11 @@ private struct CutReviewPanel: View {
                 Button("稍后") { choose(.skip) }
             }
             HStack {
-                Button { choose(.keep) } label: { Label("保留  C", systemImage: "checkmark.circle.fill") }
+                Button { choose(.keep) } label: { Label("保留回合", systemImage: "checkmark.circle.fill") }
+                    .help("保留本球并继续（C）")
                     .buttonStyle(CoverageDecisionStyle(fill: accent, ink: .white))
-                Button { choose(.discard) } label: { Label("排除  X", systemImage: "xmark.circle") }
+                Button { choose(.discard) } label: { Label("排除误剪", systemImage: "xmark.circle") }
+                    .help("排除这个片段并继续（X）")
                     .buttonStyle(CoverageDecisionStyle(fill: stepFill, ink: stepInk))
                     .disabled(!GameAudit.canDiscardCandidate(clip, board: model.scoreboard))
             }
@@ -5757,7 +5759,7 @@ private struct CutReviewPanel: View {
                 Button("从这球开局 · 排除前 \(prior) 段") { choose(.opening) }
                     .buttonStyle(RallyReviewButtonStyle())
             }
-            Text("只核剪点，自动下一段 · ⌘Z 撤销").font(.caption2).foregroundStyle(steel)
+            Text("只核对剪点，确认后自动播放下一段").font(.caption2).foregroundStyle(steel)
         }
         .controlSize(.small).padding(9)
     }
@@ -5858,14 +5860,15 @@ private struct QuickPointPanel: View {
                 Spacer(minLength: 1)
                 if compact && !reasonsOnly { nonPoint }
                 if floating {
-                    Button { pinned.toggle() } label: {
-                        Image(systemName: pinned ? "pin.fill" : "pin")
-                    }.tint(pinned ? accent : nil)
-                    .accessibilityLabel(pinned ? "取消固定" : "固定连判")
-                    .help("固定连判，判完下一球仍在这里操作。点画面其他位置关闭")
+                    Toggle(isOn: $pinned) {
+                        Label("连判", systemImage: pinned ? "pin.fill" : "pin")
+                    }
+                    .toggleStyle(.button).fixedSize()
+                    .accessibilityLabel("固定面板连续判分")
+                    .help(pinned ? "已固定。再点一次，判分后自动收起面板" : "固定面板，判完一球后在原位继续判下一球")
                 }
-                Button("完整编辑", action: close)
-                if !compact { Button("稍后", action: skip).help("稍后处理（G）") }
+                Button(floating ? "编辑" : "完整编辑", action: close).help("打开完整回合编辑")
+                if !compact { skipButton }
             }
             if !compact { playbackRow }
             if let locked {
@@ -5894,7 +5897,7 @@ private struct QuickPointPanel: View {
                         .buttonStyle(RallyReviewButtonStyle(emphasized: position == p)).fixedSize()
                 }
                 Toggle("紧凑", isOn: $compact).toggleStyle(.button).fixedSize()
-                    .help("在每个常用原因旁显示正手和反手快捷键")
+                    .help("在常用原因旁显示正手和反手按钮，点一次同时记录原因和击球位")
                 Button { customizing.toggle() } label: {
                     Image(systemName: customizing ? "checkmark" : "slider.horizontal.3")
                 }.help(customizing ? "完成设置" : "更换常用原因，按位置固定")
@@ -5908,7 +5911,7 @@ private struct QuickPointPanel: View {
                 }
             }
             if !customizing && !compact {
-                Text(reasonsOnly ? "点原因补标 · 保留原记分" : "点原因同时记分 · J / K 只记分 · ⌘Z 撤销")
+                Text(reasonsOnly ? "点原因补标 · 保留原记分" : "点姓名记分，点原因可同时记分和标注")
                     .foregroundStyle(steel).font(.caption2).lineLimit(1).minimumScaleFactor(0.85)
             }
         }
@@ -5941,13 +5944,17 @@ private struct QuickPointPanel: View {
         }.fixedSize()
     }
 
+    private var skipButton: some View {
+        Button("稍后", action: skip).help("跳过本球，保留待核对状态（G）")
+    }
+
     private var playbackRow: some View {
         HStack(spacing: 5) {
-            Button("R 末拍") { model.previewFinish(clip) }
-            Button("T 慢放") { model.previewFinish(clip, rate: 0.5) }.help("末拍慢放 0.5×")
-            Button("Y 整球") { model.preview(clip) }
+            Button("看末拍") { model.previewFinish(clip) }.help("回看本球最后几拍（R）")
+            Button("慢放末拍") { model.previewFinish(clip, rate: 0.5) }.help("以半速回看最后几拍（T）")
+            Button("看整球") { model.preview(clip) }.help("从本球起点播到结束（Y）")
             Spacer(minLength: 1)
-            if compact { Button("G 稍后", action: skip) }
+            if compact { skipButton }
             else if !reasonsOnly { nonPoint }
         }
     }
@@ -5964,11 +5971,11 @@ private struct QuickPointPanel: View {
                 HStack(spacing: 4) {
                     Text("建议 " + name(proposed.winner) + " +1" + detail).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
-                    Image(systemName: "return")
+                    Text("确认").foregroundStyle(accent).fixedSize()
                 }.font(.caption.bold()).padding(.horizontal, 7).frame(height: 26)
                     .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
                     .contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(customizing).help("回车确认 " + name(proposed.winner) + "得分" + detail)
+            }.buttonStyle(.plain).disabled(customizing).help("采纳建议，" + name(proposed.winner) + "得分" + detail + "（回车）")
         } else {
             Text(model.hasConflictingWinnerSuggestion(for: clip) ? "得分证据冲突，请看整球" :
                     (model.needsRallyConfirmation(clip) || clip.reviewSuggestion?.restart != nil ? "剪点存疑，请先看整球" : "请选择得分方，或直接点下方原因"))
@@ -5978,15 +5985,13 @@ private struct QuickPointPanel: View {
 
     private func pointButton(_ side: MatchSide) -> some View {
         Button { score(side, nil) } label: {
-            HStack(spacing: 5) {
-                Text(side == .left ? "J" : "K").font(.caption.bold()).opacity(0.75)
-                Text(name(side) + " +1").lineLimit(1).fontWeight(.bold)
-            }
-            .frame(maxWidth: .infinity, minHeight: 34)
-            .foregroundStyle(side == .left ? Color.white : accent)
-            .background(side == .left ? accent : gold, in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(customizing).help("确认本球和得分方，自动播放下一项")
+            Text(name(side) + " +1").lineLimit(1).fontWeight(.bold)
+                .frame(maxWidth: .infinity, minHeight: 34)
+                .foregroundStyle(side == .left ? Color.white : accent)
+                .background(side == .left ? accent : gold, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(customizing)
+            .help("确认" + name(side) + "得分，自动播放下一项" + (side == .left ? "（J）" : "（K）"))
     }
 
     private func apply(_ entry: StrokeReview, to side: MatchSide) {
@@ -5999,9 +6004,10 @@ private struct QuickPointPanel: View {
             Button {
                 score(side, entry.atPosition(hand))
             } label: {
-                Text(hand == .forehand ? "正" : "反")
-                    .font(.caption.bold()).foregroundStyle(side == .left ? accent : amberInk)
-                    .frame(width: 25, height: 27)
+                Text(hand == .forehand ? "正手" : "反手")
+                    .font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.9)
+                    .foregroundStyle(side == .left ? accent : amberInk)
+                    .frame(width: 26, height: 27)
                     .background(side == .left ? Color.blue.opacity(0.16) : gold.opacity(0.42),
                                 in: RoundedRectangle(cornerRadius: 5))
                     .contentShape(Rectangle())
@@ -6028,7 +6034,9 @@ private struct QuickPointPanel: View {
                             .frame(maxWidth: .infinity, minHeight: 27)
                             .background(side == .left ? Color.blue.opacity(0.09) : gold.opacity(0.24),
                                         in: RoundedRectangle(cornerRadius: 5)).contentShape(Rectangle())
-                    }.buttonStyle(.plain).help(entry.stroke.rawValue + " · " + entry.padTitle)
+                    }.buttonStyle(.plain)
+                        .help(customizing ? "更换这项常用原因" :
+                              (reasonsOnly ? "只补原因" : name(side) + "得分") + " · " + entry.stroke.rawValue + " · " + entry.padTitle)
                     if split && side == .left { positionButtons(entry, side) }
                 }
             }
@@ -7613,7 +7621,7 @@ private struct RallyEditTimeline: View {
                 } else if let marker = focusedMarker {
                     scoreTools(marker)
                 } else {
-                    Text("拖回合行选段 · 滚动把手微调 · A 补球 · C 确认 · ← → 逐帧")
+                    Text("拖动回合行空白处选段，拖动回合两端调整长短")
                         .foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
                 }
@@ -7748,7 +7756,7 @@ private struct RallyEditTimeline: View {
         let next = index.flatMap { $0 + 1 < local.count ? local[$0 + 1] : nil }
             ?? (index == nil ? local.first { $0.time >= model.position } : nil)
         return Group {
-            Text(activeEvent.map(eventDescription) ?? "拖回合行选段 · 滚动把手微调 · A 补球 · C 确认 · ← → 逐帧")
+            Text(activeEvent.map(eventDescription) ?? "拖动回合行空白处选段，拖动回合两端调整长短")
                 .foregroundStyle(activeEvent == nil ? .secondary : .primary).monospacedDigit().lineLimit(1)
             if let activeEvent {
                 Button("判断依据") { showingEvidence = true }
