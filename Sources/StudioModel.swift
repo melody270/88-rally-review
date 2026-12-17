@@ -6134,6 +6134,13 @@ struct PicturePointDraft {
 
     var won: Bool { player == winner }
 
+    func choosing(_ entry: StrokeReview, at hand: ReviewStroke.CourtPosition? = nil) -> Self {
+        var next = self
+        next.reason = entry
+        next.position = hand
+        return next
+    }
+
     var completedReason: StrokeReview? {
         guard let reason else { return nil }
         if reason.mainScenario.map(ReviewStroke.supportsPosition) != true { return reason }

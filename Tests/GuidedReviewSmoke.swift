@@ -27,6 +27,8 @@ struct GuidedReviewSmoke {
         var draft = PicturePointDraft(clipID: id, winner: .right, player: .left)
         let loss = StrokeReview(stroke: .third, scenario: "拉球失误")
         precondition(!draft.won && draft.completedReason == nil)
+        precondition(draft.choosing(loss, at: .forehand).completedReason == loss.atPosition(.forehand))
+        precondition(draft.reason == nil && draft.position == nil)
         draft.reason = loss
         precondition(draft.completedReason == nil)
         draft.position = .forehand
@@ -35,6 +37,9 @@ struct GuidedReviewSmoke {
         draft.position = .backhand
         precondition(draft.won && draft.completedReason == nil)
         let win = StrokeReview(stroke: .third, scenario: "拉球得分")
+        precondition(draft.choosing(win, at: .backhand).completedReason == win.atPosition(.backhand))
+        precondition(draft.choosing(win).completedReason == nil)
+        precondition(draft.choosing(violation).completedReason == violation)
         draft.reason = win
         precondition(draft.completedReason == win.atPosition(.backhand))
         draft.reason = violation

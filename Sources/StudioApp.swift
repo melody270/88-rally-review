@@ -3377,44 +3377,48 @@ private struct StudioView: View {
         }
     }
 
-    private func rallyTransport(_ clip: Rally) -> some View {
+    private func rallyPlayButton(_ clip: Rally) -> some View {
         let here = model.pictureRally?.id == clip.id
         let playing = model.isPlaying
         let title = playing ? "暂停" : model.isRallyPreviewPaused ? "续播" :
             (here && model.atRallyEnd(clip) ? "再看" : (here && model.position > clip.start + 0.05 ? "继续" : "看本球"))
+        return Button { model.toggleRallyPlayback(clip) } label: {
+            Label(title, systemImage: playing ? "pause.fill" : "play.fill")
+                .frame(width: 72, height: 32).foregroundStyle(.white)
+                .background(accent, in: RoundedRectangle(cornerRadius: 7)).contentShape(Rectangle())
+        }
+        .help(model.isPreviewingRallies ? "暂停或继续连播" : "暂停后从当前位置继续，播到本球末尾停下")
+        .font(.callout.bold()).buttonStyle(.plain).fixedSize()
+    }
+
+    @ViewBuilder private func boundaryButton(_ clip: Rally, compact: Bool = false) -> some View {
+        let here = model.pictureRally?.id == clip.id
         let pending = model.reviewStep(for: clip) == .boundaries && !clip.excludedAsDuplicate
         let checking = checkingCuts == model.reviewGame.id
-        return HStack(spacing: 5) {
-            Button { model.toggleRallyPlayback(clip) } label: {
-                Label(title, systemImage: playing ? "pause.fill" : "play.fill")
-                    .frame(width: 72, height: 32).foregroundStyle(.white)
-                    .background(accent, in: RoundedRectangle(cornerRadius: 7)).contentShape(Rectangle())
+        if guided == nil && !model.scoreboard.isNonPoint(clip) && !clip.excludedAsDuplicate && (!compact || pending) {
+            Button {
+                guard pending, model.selection == clip, model.pictureRally?.id == clip.id else { return }
+                if checking { decideCut(.keep, clip) }
+                else { model.confirmBoundaries(for: clip) }
+            } label: {
+                Label(pending ? (checking ? "保留" : compact ? "只确认" : "确认回合") : "已确认",
+                      systemImage: pending ? "checkmark" : "checkmark.circle.fill")
+                    .frame(width: 76, height: 32)
+                    .foregroundStyle(pending ? accent : steel)
+                    .background(pending && !compact ? gold.opacity(0.38) : canvas, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
             }
-            .help(model.isPreviewingRallies ? "暂停或继续连播" : "暂停后从当前位置继续，播到本球末尾停下")
-            if let draft = pictureDraft, draft.clipID == clip.id, here, simpleReview {
-                Button { savePicturePoint(draft, for: clip, reason: nil) } label: {
-                    Text("只记分").frame(width: 76, height: 32).foregroundStyle(steel)
-                        .background(canvas, in: RoundedRectangle(cornerRadius: 7)).contentShape(Rectangle())
-                }
-                .help("跳过原因和击球位，保存得分并继续")
-            } else if guided == nil && !model.scoreboard.isNonPoint(clip) && !clip.excludedAsDuplicate {
-                Button {
-                    guard pending, model.selection == clip, model.pictureRally?.id == clip.id else { return }
-                    if checking { decideCut(.keep, clip) }
-                    else { model.confirmBoundaries(for: clip) }
-                } label: {
-                    Label(pending ? (checking ? "保留" : "确认回合") : "已确认",
-                          systemImage: pending ? "checkmark" : "checkmark.circle.fill")
-                        .frame(width: 76, height: 32)
-                        .foregroundStyle(pending ? accent : steel)
-                        .background(pending ? gold.opacity(0.38) : canvas, in: RoundedRectangle(cornerRadius: 7))
-                        .contentShape(Rectangle())
-                }
-                .disabled(!pending || !here || model.isPreviewingRallies)
-                .help(checking ? "保留并继续核对" : "只确认回合完整。直接判分也会同时确认回合。")
-            }
+            .disabled(!pending || !here || model.isPreviewingRallies)
+            .help(checking ? "保留并继续核对" : "只确认回合完整。直接判分也会同时确认回合。")
+            .font(.callout.bold()).buttonStyle(.plain).fixedSize()
         }
-        .font(.callout.bold()).buttonStyle(.plain).fixedSize()
+    }
+
+    private func rallyTransport(_ clip: Rally) -> some View {
+        HStack(spacing: 5) {
+            rallyPlayButton(clip)
+            boundaryButton(clip)
+        }
     }
 
     @ViewBuilder private func pictureControls(_ clip: Rally) -> some View {
@@ -3436,8 +3440,7 @@ private struct StudioView: View {
                             savePicturePoint(updated, for: clip, reason: reason)
                         } else { pictureDraft = updated }
                     },
-                    omitPosition: { savePicturePoint(draft, for: clip, reason: draft.reason) },
-                    cancel: { pictureDraft = nil })
+                    omitPosition: { savePicturePoint(draft, for: clip, reason: draft.reason) })
                     .id(draft.winner)
                     .onDisappear {
                         if pictureDraft?.clipID == clip.id && pictureDraft?.winner == draft.winner {
@@ -3446,12 +3449,17 @@ private struct StudioView: View {
                     }
             }
             HStack(spacing: 5) {
-                Button { model.preview(rows[index - 1]) } label: {
-                    Image(systemName: "backward.end.fill").frame(width: 20, height: 22)
-                }.disabled(index == 0 || pictureDraft != nil).accessibilityLabel("上一球").help("播放上一球")
-                rallyTransport(clip)
-                Button("末拍") { model.previewFinish(clip) }
-                    .fixedSize().help("回看最后几拍")
+                HStack(spacing: 5) {
+                    Button { model.preview(rows[index - 1]) } label: {
+                        Image(systemName: "backward.end.fill").frame(width: 20, height: 22)
+                    }.disabled(index == 0 || pictureDraft != nil).accessibilityLabel("上一球").help("播放上一球")
+                    rallyPlayButton(clip)
+                    Button { model.preview(rows[index + 1]) } label: {
+                        Image(systemName: "forward.end.fill").frame(width: 20, height: 22)
+                    }.disabled(index + 1 >= rows.count || pictureDraft != nil).accessibilityLabel("下一球").help("播放下一球")
+                    Button("看末拍") { model.previewFinish(clip) }
+                        .fixedSize().help("回看最后几拍")
+                }
                 if current?.id != clip.id {
                     if let current, rows.contains(where: { $0.id == current.id }) {
                         Button("定位画面中的第 \(rallyNumber(current)) 球") {
@@ -3462,9 +3470,20 @@ private struct StudioView: View {
                             .lineLimit(1).frame(maxWidth: .infinity)
                     }
                 } else if model.isPadCandidate(clip) {
-                    Text(pictureDraft == nil ? "谁得分？" : (pictureDraft?.reason == nil ? "选原因 ↑" : "选位置 ↑"))
-                        .font(.callout.bold()).foregroundStyle(accent).frame(width: 52)
-                        .help("直接点得分方即可同时确认回合，再选原因和正反手")
+                    Group {
+                        if let draft = pictureDraft, draft.clipID == clip.id {
+                            HStack(spacing: 4) {
+                                Button("取消") { pictureDraft = nil }.help("取消本次选择，不记分")
+                                Button("只记分") { savePicturePoint(draft, for: clip, reason: nil) }
+                                    .help("跳过原因和击球位，保存得分并继续")
+                            }.controlSize(.small)
+                        } else if model.reviewStep(for: clip) == .boundaries {
+                            boundaryButton(clip, compact: true)
+                        } else {
+                            Text("谁得分？").font(.callout.bold()).foregroundStyle(steel)
+                        }
+                    }
+                    .frame(width: 106)
                     ForEach([MatchSide.left, .right], id: \.self) { side in
                         PointButton(side: side, name: board.lineupName(side, in: model.reviewGame),
                                     staged: true, selected: pictureDraft?.winner == side) {
@@ -3480,9 +3499,6 @@ private struct StudioView: View {
                         .lineLimit(1).foregroundStyle(accent).frame(maxWidth: .infinity, minHeight: 34)
                         .background(canvas, in: RoundedRectangle(cornerRadius: 7))
                 }
-                Button { model.preview(rows[index + 1]) } label: {
-                    Image(systemName: "forward.end.fill").frame(width: 20, height: 22)
-                }.disabled(index + 1 >= rows.count || pictureDraft != nil).accessibilityLabel("下一球").help("播放下一球")
             }
             .controlSize(.regular).frame(height: 34)
         } else {
@@ -6286,72 +6302,82 @@ private struct PictureReasonStrip: View {
     let ranked: [StrokeReview]
     let change: (PicturePointDraft) -> Void
     let omitPosition: () -> Void
-    let cancel: () -> Void
     @AppStorage("review.reasonPins.v1") private var saved = Data()
     @State private var catalog = false
 
-    private func choose(_ entry: StrokeReview) {
-        var next = draft
-        next.reason = entry
-        change(next)
+    private var title: String { name + (draft.won ? "得分" : "失分") }
+
+    private func handButton(_ hand: ReviewStroke.CourtPosition, for entry: StrokeReview) -> some View {
+        let label: String = hand == .forehand ? "正手" : "反手"
+        let description = "\(entry.padTitle) · \(hand.rawValue)"
+        return Button(label) { change(draft.choosing(entry, at: hand)) }
+            .buttonStyle(RallyReviewButtonStyle())
+            .accessibilityLabel(Text(title + "，" + description))
+            .help(description + "，记分并继续")
     }
 
-    private func option(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            ReasonButtonTitle(title: title).font(.callout.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 29)
-                .foregroundStyle(selected && draft.winner == .left ? Color.white : accent)
-                .background(selected ? (draft.winner == .left ? accent : gold) : canvas,
-                            in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    private func hands(for entry: StrokeReview) -> some View {
+        HStack(spacing: 3) {
+            handButton(.forehand, for: entry)
+            handButton(.backhand, for: entry)
+        }
+    }
+
+    private func choice(_ entry: StrokeReview, index: Int) -> some View {
+        let needsHand = entry.mainScenario.map(ReviewStroke.supportsPosition) == true
+        return VStack(spacing: 2) {
+            Button { change(draft.choosing(entry)) } label: {
+                ReasonButtonTitle(title: entry.padTitle)
+                    .font(.callout.weight(.semibold)).foregroundStyle(accent)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(entry.stroke.rawValue + " · " + entry.padTitle + (needsHand ? "，选择击球位或不标位置" : "，记分并继续"))
+            .contextMenu {
+                ReasonPinAction(index: index, won: draft.won, side: draft.winner, ranked: ranked)
+            }
+            if needsHand { hands(for: entry) }
+        }
+        .padding(3).background(canvas, in: RoundedRectangle(cornerRadius: 7))
     }
 
     var body: some View {
         let pins = ReasonPins(data: saved).entries(won: draft.won, side: draft.winner, ranked: ranked)
-        let title = name + (draft.won ? "得分原因" : "失分原因")
-        VStack(spacing: 5) {
-            HStack(spacing: 6) {
+        HStack(spacing: 6) {
+            VStack(spacing: 5) {
                 Text(title).font(.callout.bold()).lineLimit(1).foregroundStyle(accent)
-                ForEach(ReviewStroke.CourtPosition.allCases, id: \.self) { hand in
-                    option(hand.rawValue, selected: draft.position == hand) {
+                    .truncationMode(.middle).help(title)
+                if draft.reason != nil {
+                    Button("重选原因") {
                         var next = draft
-                        next.position = next.position == hand ? nil : hand
+                        next.reason = nil
+                        next.position = nil
                         change(next)
-                    }.frame(width: 63)
-                }
-                if let reason = draft.reason {
-                    Text("选完自动下一球").font(.caption).foregroundStyle(steel).lineLimit(1).layoutPriority(-1)
-                    Button("不标位置") { omitPosition() }.fixedSize()
-                        .help("只保存得分和" + reason.padTitle)
-                } else {
-                    Text(draft.position == nil ? "选原因 → 选正反手 → 自动下一球" : "选原因后自动下一球")
-                        .font(.caption).foregroundStyle(steel).lineLimit(1).layoutPriority(-1)
-                }
-                Spacer(minLength: 0)
-                Button("取消", action: cancel).fixedSize().help("取消本次选择，不记分")
-            }
-            HStack(spacing: 5) {
-                ForEach(pins.indices, id: \.self) { index in
-                    let entry = pins[index]
-                    option(entry.padTitle, selected: draft.reason == entry) { choose(entry) }
-                        .help(entry.stroke.rawValue + " · " + entry.padTitle + "，右键固定或恢复自动排序")
-                        .contextMenu {
-                            ReasonPinAction(index: index, won: draft.won, side: draft.winner, ranked: ranked)
-                        }
-                }
-                Button("全部…") { catalog = true }.fixedSize()
-                    .popover(isPresented: $catalog) {
-                        ReasonCatalog(won: draft.won, ranked: ranked, title: title) { entry in
-                            catalog = false
-                            choose(entry)
-                        }
                     }
+                } else {
+                    Button("全部原因") { catalog = true }
+                        .popover(isPresented: $catalog) {
+                            ReasonCatalog(won: draft.won, ranked: ranked, title: title + "原因") { entry in
+                                catalog = false
+                                change(draft.choosing(entry))
+                            }
+                        }
+                }
             }
-            if let reason = draft.reason, !pins.contains(reason) {
-                Text("已选 " + reason.padTitle + "，请选择击球位").font(.caption).foregroundStyle(accent)
+            .frame(width: 78)
+            if let reason = draft.reason {
+                ReasonButtonTitle(title: reason.padTitle).font(.callout.bold()).foregroundStyle(accent)
+                    .frame(maxWidth: .infinity)
+                hands(for: reason)
+                Button("不标位置", action: omitPosition).fixedSize()
+                    .help("只保存得分和" + reason.padTitle)
+            } else {
+                ForEach(pins.indices, id: \.self) { index in
+                    choice(pins[index], index: index)
+                }
             }
-        }.controlSize(.small)
+        }
+        .frame(height: 61).controlSize(.small)
     }
 }
 
