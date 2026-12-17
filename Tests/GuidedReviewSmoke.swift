@@ -18,6 +18,8 @@ struct GuidedReviewSmoke {
             precondition(pins.entries(won: won, side: .left)[1] == defaults[0])
         }
 
+        let violation = StrokeReview(stroke: .serve, scenario: "发球违例")
+        precondition(violation.atPosition(.forehand) == violation)
         let id = UUID()
         let gap = GuidedReview.Step.coverage(CoverageFinding(kind: .gap, range: AnalysisRange(start: 1, end: 4)))
         let point = GuidedReview.Step.score(id, whole: true)
@@ -140,6 +142,19 @@ struct GuidedReviewSmoke {
                     precondition(model.scoreboard.award(for: clip)?.winner == proposal.winner)
                     model.undoEdit()
                     print("suggestion passed")
+                }
+                for winner in [MatchSide.left, .right] {
+                    let player = model.scoreboard.markedPlayer ?? winner.opposite
+                    let favorite = ReasonPins(data: Data()).entries(won: player == winner, side: winner)[2]
+                    for position: ReviewStroke.CourtPosition? in [nil, .forehand, .backhand] {
+                        let entry = favorite.atPosition(position)
+                        precondition(model.quickScore(clip, winner: winner, reason: entry))
+                        let point = model.scoreboard.award(for: clip)
+                        precondition(point?.winner == winner && point?.strokeReviews?[player.rawValue] == entry)
+                        precondition(entry.position == position)
+                        model.undoEdit()
+                        precondition(model.rallies == rallies && model.scoreboard.awards == before)
+                    }
                 }
                 precondition(model.quickScore(clip, winner: .right))
                 precondition(!model.guidedSteps(in: game).contains { $0.rallyID == clip.id })

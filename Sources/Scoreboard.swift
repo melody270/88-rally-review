@@ -226,6 +226,12 @@ struct StrokeReview: Codable, Equatable {
         return [ReviewStroke.sceneLabel(mainScenario), recordedPosition?.rawValue].compactMap { $0 }.joined(separator: " · ")
     }
 
+    func atPosition(_ selected: ReviewStroke.CourtPosition?) -> Self {
+        var entry = self
+        if let selected, mainScenario.map(ReviewStroke.supportsPosition) == true { entry.position = selected }
+        return entry
+    }
+
     func complete(won: Bool) -> Bool {
         let choices = stroke.scenarios(won: won)
         return choices.isEmpty || mainScenario.map(choices.contains) == true
