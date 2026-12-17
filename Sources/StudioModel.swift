@@ -6036,3 +6036,96 @@ private final class PlayerTimeObservation {
 
     deinit { player.removeTimeObserver(token) }
 }
+// The queue is rebuilt after each decision. Splits and recovered rallies
+// receive new IDs, and skipped items stay skipped only for this pass.
+struct GuidedReview {
+    enum Step: Identifiable, Equatable {
+        case coverage(CoverageFinding)
+        case score(UUID, whole: Bool)
+        case reason(UUID)
+
+        var rallyID: UUID? {
+            switch self {
+            case .coverage(let finding): finding.rally
+            case .score(let id, _), .reason(let id): id
+            }
+        }
+
+        var id: String {
+            switch self {
+            case .coverage(let finding): "gap-" + finding.id
+            case .score(let id, _): "point-" + id.uuidString
+            case .reason(let id): "reason-" + id.uuidString
+            }
+        }
+    }
+
+    let game: Double
+    let reasonsOnly: Bool
+    var skipped: Set<String> = []
+    var steps: [Step] = []
+    var current: Step? { steps.first }
+
+    func updated(with pending: [Step], skipping: Bool) -> Self {
+        var next = self
+        if skipping, let current { next.skipped.insert(current.id) }
+        next.skipped.formIntersection(pending.map(\.id))
+        next.steps = pending.filter { !next.skipped.contains($0.id) }
+        return next
+    }
+}
+
+extension StudioModel {
+    func guidedSteps(in game: GameMark, reasonsOnly: Bool = false) -> [GuidedReview.Step] {
+        let spans = selectedSpans(for: game)
+        if reasonsOnly {
+            return rallies(in: game).compactMap { clip in
+                guard !clip.excludedAsDuplicate, reviewStep(for: clip) == .lossStage,
+                      let award = scoreboard.award(for: clip),
+                      award.strokeReviews?[pointReasonPlayer(for: award).rawValue] == nil,
+                      spans.contains(where: { $0.start <= clip.start && clip.end <= $0.end }) else { return nil }
+                return .reason(clip.id)
+            }
+        }
+        let candidates = quickPoints(in: game)
+        let eligible = Set(candidates.map(\.id))
+        var items: [(time: Double, step: GuidedReview.Step)] = []
+        var structural: Set<UUID> = []
+        var whole: Set<UUID> = []
+        for finding in coverageFindings(for: game, audit: audit(for: game)) {
+            if let id = finding.rally {
+                guard eligible.contains(id), let clip = candidates.first(where: { $0.id == id }),
+                      canRepairCoverage(clip) else { continue }
+                if finding.kind == .preparation || finding.kind == .uncertainRally {
+                    whole.insert(id)
+                    continue
+                }
+                guard structural.insert(id).inserted else { continue }
+            } else {
+                guard spans.contains(where: { $0.start <= finding.range.start && finding.range.end <= $0.end }),
+                      !scoreboard.hasManualPoint(from: finding.range.start, to: finding.range.end) else { continue }
+            }
+            items.append((finding.range.start, .coverage(finding)))
+        }
+        let turns = scoreboard.serviceTurns(in: rallies(in: game))
+        for clip in candidates where !structural.contains(clip.id) {
+            let full = whole.contains(clip.id) || needsRallyConfirmation(clip) ||
+                clip.reviewSuggestion?.restart != nil || hasConflictingWinnerSuggestion(for: clip) ||
+                turns[clip.id]?.conflictsWithOpeningOrder == true
+            items.append((clip.start, .score(clip.id, whole: full)))
+        }
+        return items.sorted { $0.time < $1.time }.map(\.step)
+    }
+
+    // The reason-only pass cannot create an award or replace an existing entry.
+    func supplyMissingReason(for clip: Rally, winner: MatchSide, reason: StrokeReview) -> Bool {
+        guard operation == nil, selection == clip, clipMode == .allRallies,
+              guidedSteps(in: reviewGame, reasonsOnly: true).contains(.reason(clip.id)),
+              let award = scoreboard.award(for: clip), award.winner == winner else { return false }
+        let player = pointReasonPlayer(for: award)
+        let won = player == winner
+        guard ReviewStroke.stages(won: won).contains(reason.stroke), reason.complete(won: won) else { return false }
+        recordEdit { scoreboard.setStrokeReview(reason, for: clip.id, player: player) }
+        return true
+    }
+}

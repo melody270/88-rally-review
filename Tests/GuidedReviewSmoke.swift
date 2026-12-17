@@ -1,0 +1,136 @@
+import Foundation
+
+@main
+@MainActor
+struct GuidedReviewSmoke {
+    static func main() async throws {
+        checkCharts()
+        let id = UUID()
+        let gap = GuidedReview.Step.coverage(CoverageFinding(kind: .gap, range: AnalysisRange(start: 1, end: 4)))
+        let point = GuidedReview.Step.score(id, whole: true)
+        let session = GuidedReview(game: 0, reasonsOnly: false, steps: [gap, point])
+        let next = session.updated(with: [gap, point], skipping: true)
+        precondition(next.steps == [point] && next.skipped == [gap.id])
+        let split = GuidedReview.Step.score(UUID(), whole: false)
+        precondition(next.updated(with: [gap, point, split], skipping: false).steps == [point, split])
+        let finished = next.updated(with: [], skipping: true)
+        precondition(finished.current == nil && finished.skipped.isEmpty)
+        for folder in CommandLine.arguments.dropFirst() {
+            try await checkProject(URL(fileURLWithPath: folder, isDirectory: true))
+        }
+        print("Guided review and chart checks passed")
+    }
+
+    static func checkCharts() {
+        var board = Scoreboard()
+        board.games = [GameMark(start: 0, openingServer: .left), GameMark(start: 50, openingServer: .right)]
+        let clips = [1.0, 5, 9, 13, 17, 21, 55].map { start in
+            Rally(start: start, end: start + 2, score: 0, impulseCount: 2)
+        }
+        for index in [0, 1, 2, 6] {
+            let clip = clips[index]
+            let won = index == 2
+            board.setWinner(won ? .left : .right, for: clip, automatic: false)
+            let reason = StrokeReview(stroke: .third, scenario: won ? "拉球得分" : "拉球失误", position: .backhand)
+            board.setStrokeReview(reason, for: clip.id, player: .left)
+        }
+        board.setInitiative(.init(firstAttack: .right, thirdBall: .passed), for: clips[0].id)
+        board.setInitiative(.init(firstAttack: .left, thirdBall: .attacked), for: clips[1].id)
+        board.setInitiative(.init(firstAttack: .noAttack, thirdBall: .noOpportunity), for: clips[2].id)
+        board.markServiceLet(clips[3])
+        board.setWinner(.right, for: clips[4], automatic: true)
+        let report = MatchAnalysis(board: board, rallies: clips, games: board.games, game: 0)
+        let ids = clips.map(\.id)
+        let pair = Array(ids.prefix(2))
+        precondition(report.gameFootage(0, title: "").rallies == Array(ids.prefix(3)))
+        precondition(report.clips(for: .position(.backhand, false), side: .left) == pair)
+        precondition(report.clips(for: .position(.backhand, true), side: .left) == [ids[2]])
+        precondition(report.clips(for: .position(.forehand, true), side: .right).isEmpty)
+        precondition(report.clips(for: .stage(.third, false), side: .left) == pair)
+        precondition(report.clips(for: .run, side: .right) == pair)
+        precondition(report.clips(for: .points, side: .right) == pair)
+        precondition(report.clips(for: .serve, side: .left) == pair)
+        precondition(report.clips(for: .receive, side: .right) == pair)
+        precondition(report.clips(for: .opportunities, side: .left) == pair)
+        precondition(report.clips(for: .passed, side: .left) == [ids[0]])
+        precondition(report.clips(for: .lacked, side: .right) == [ids[2]])
+        precondition(report.clips(for: .first, side: .right) == [ids[0]])
+        let all = MatchAnalysis(board: board, rallies: clips, games: board.games)
+        precondition(all.serviceClips(game: 0, side: .right, serving: true) == [ids[2]])
+        precondition(all.serviceClips(game: 50, side: .left, serving: false) == [ids[6]])
+        precondition(all.clips(for: .position(.backhand, false), side: .left) == pair + [ids[6]])
+    }
+
+    // Optional fixture folders each contain a disposable qa.rallyproject and local video reference.
+    static func checkProject(_ folder: URL) async throws {
+        let model = StudioModel(recoveryURL: folder.appendingPathComponent("test.recovery.rallyproject"))
+        model.openProject(folder.appendingPathComponent("qa.rallyproject"))
+        for _ in 0..<600 {
+            if model.operation == nil && model.playbackReady { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        precondition(model.playbackReady, model.errorMessage ?? "Media missing")
+        if !model.showingEditor { model.continueEditing() }
+        let before = model.scoreboard.awards
+        let rallies = model.rallies
+        var pending = 0, reasons = 0, previews = 0
+        for game in model.selectedGames {
+            model.showReviewGame(game.id)
+            let queue = model.guidedSteps(in: game)
+            precondition(Set(queue.map(\.id)).count == queue.count)
+            for step in queue {
+                if let id = step.rallyID {
+                    precondition(!before.contains { $0.id == id && !$0.automatic })
+                }
+            }
+            if let finding = queue.compactMap({ step -> CoverageFinding? in
+                if case .coverage(let item) = step { return item }
+                return nil
+            }).first {
+                model.previewCoverage(finding, in: game, focused: true)
+                let keep = CoverageRepair(finding: finding, game: game.id, position: model.position, choice: .keep)
+                precondition(model.applyCoverageRepairs([keep]) == 1)
+                precondition(!model.guidedSteps(in: game).contains(.coverage(finding)))
+                precondition(model.scoreboard.awards == before)
+                model.undoEdit()
+            }
+            let report = MatchAnalysis(board: model.scoreboard, rallies: rallies, games: model.selectedGames, game: game.id)
+            let ids = report.gameFootage(game.id, title: "").rallies
+            if let first = ids.first, let clip = rallies.first(where: { $0.id == first }) {
+                model.editorPane = .analysis
+                model.previewReportRallies(ids)
+                precondition(model.selectedID == first && model.editorPane == .analysis)
+                model.pausePlayback()
+                model.editorPane = .rallies
+                precondition(!model.quickScore(clip, winner: .left))
+                previews += 1
+            }
+            if let clip = model.quickPoints(in: game).first {
+                model.previewFinish(clip)
+                precondition(model.quickScore(clip, winner: .right))
+                precondition(!model.guidedSteps(in: game).contains { $0.rallyID == clip.id })
+                precondition(!model.quickScore(clip, winner: .left))
+                model.undoEdit()
+                pending += 1
+            }
+            let missing = model.guidedSteps(in: game, reasonsOnly: true)
+            if let id = missing.first?.rallyID, let clip = rallies.first(where: { $0.id == id }),
+               let award = model.scoreboard.award(for: clip) {
+                model.previewFinish(clip)
+                let won = model.pointReasonPlayer(for: award) == award.winner
+                let reason = StrokeReview(stroke: .third, scenario: won ? "拉球得分" : "拉球失误", position: .backhand)
+                precondition(!model.supplyMissingReason(for: clip, winner: award.winner.opposite, reason: reason))
+                precondition(model.supplyMissingReason(for: clip, winner: award.winner, reason: reason))
+                precondition(!model.supplyMissingReason(for: clip, winner: award.winner, reason: reason))
+                precondition(model.scoreboard.award(for: clip)?.time == award.time)
+                precondition(model.scoreboard.award(for: clip)?.winner == award.winner)
+                model.undoEdit()
+                reasons += 1
+            }
+            model.pausePlayback()
+            precondition(model.scoreboard.awards == before && model.rallies == rallies)
+        }
+        try model.saveProject(to: folder.appendingPathComponent("verified.rallyproject"))
+        print(folder.lastPathComponent, "previews", previews, "scores", pending, "reasons", reasons)
+    }
+}

@@ -210,6 +210,7 @@ struct MatchAnalysis {
             let before: GamePoints
             var after: GamePoints
             var count = 1
+            var ids: [UUID] = []
         }
 
         struct Chase {
@@ -222,6 +223,7 @@ struct MatchAnalysis {
         var runs: [MatchSide: Run] = [:]
         var phases: [Phase: Rate] = [:]
         var close = Rate()
+        var closeClips: [UUID] = []
         var conversions: [MatchSide: Rate] = [:]
         var longest: Run?
         var missingContext = 0
@@ -336,6 +338,7 @@ struct MatchAnalysis {
         var thirdBallAttack = Rate()
         var thirdBallWithoutOpportunity = 0
         var servingClips: [UUID] = []
+        var replay: [Metric: [UUID]] = [:]
         var positionWins: [ReviewStroke.CourtPosition: [Technique: Int]] = [:]
         var positionLosses: [ReviewStroke.CourtPosition: [Technique: Int]] = [:]
         var winClips: [Technique: [UUID]] = [:]
@@ -403,7 +406,30 @@ struct MatchAnalysis {
         return Coaching(strength: strength, priority: priority, exercise: drill + plan, target: check)
     }
 
+    enum Metric: Hashable {
+        case points, serve, receive, close, run, first, opportunities, passed, lacked
+        case stage(ReviewStroke, Bool)
+        case position(ReviewStroke.CourtPosition, Bool?)
+    }
+
+    func clips(for metric: Metric, side: MatchSide) -> [UUID] {
+        switch metric {
+        case .serve: return players[side]?.servingClips ?? []
+        case .receive: return players[side == .left ? .right : .left]?.servingClips ?? []
+        case .run: return flowRows.compactMap { $0.flow.runs[side]?.ids }.max { $0.count < $1.count } ?? []
+        case .close: return flowRows.flatMap { $0.flow.closeClips }
+        case .stage(let stage, let won):
+            return footage(for: side, won: won, stage: stage, title: "").rallies
+        default: return players[side]?.replay[metric] ?? []
+        }
+    }
+
+    func serviceClips(game: Double, side: MatchSide, serving: Bool) -> [UUID] {
+        clips(for: serving ? .serve : .receive, side: side).filter { clipGames[$0] == game }
+    }
+
     struct Comparison {
+        let metric: Metric
         struct Reading {
             let text: String
             var detail: String? = nil
@@ -448,11 +474,11 @@ struct MatchAnalysis {
         let pointScale = max(left.points, right.points)
         let runScale = runs.compactMap { $0 }.max() ?? 1
         return [
-            Comparison(label: "确认得分", left: .count(left.points, scale: pointScale), right: .count(right.points, scale: pointScale)),
-            Comparison(label: "发球轮", left: .rate(left.serve), right: .rate(right.serve)),
-            Comparison(label: "接发轮", left: .rate(left.receive), right: .rate(right.receive)),
-            Comparison(label: "胶着分", left: .rate(close), right: .rate(closeRight)),
-            Comparison(label: "最长连得", left: .count(runs[0], scale: runScale), right: .count(runs[1], scale: runScale))
+            Comparison(metric: .points, label: "确认得分", left: .count(left.points, scale: pointScale), right: .count(right.points, scale: pointScale)),
+            Comparison(metric: .serve, label: "发球轮", left: .rate(left.serve), right: .rate(right.serve)),
+            Comparison(metric: .receive, label: "接发轮", left: .rate(left.receive), right: .rate(right.receive)),
+            Comparison(metric: .close, label: "胶着分", left: .rate(close), right: .rate(closeRight)),
+            Comparison(metric: .run, label: "最长连得", left: .count(runs[0], scale: runScale), right: .count(runs[1], scale: runScale))
         ]
     }
 
@@ -467,15 +493,15 @@ struct MatchAnalysis {
         func lost(_ player: Player, at stage: ReviewStroke) -> Int {
             player.losses.filter { $0.key.stage == stage }.values.reduce(0, +)
         }
-        func counts(_ label: String, _ a: Int?, _ b: Int?) -> Comparison {
+        func counts(_ metric: Metric, _ label: String, _ a: Int?, _ b: Int?) -> Comparison {
             let scale = max(a ?? 0, b ?? 0)
-            return Comparison(label: label, left: .count(a, scale: scale), right: .count(b, scale: scale))
+            return Comparison(metric: metric, label: label, left: .count(a, scale: scale), right: .count(b, scale: scale))
         }
-        let serve = counts("发球直接得分", left.wins.isEmpty ? nil : won(left, at: .serve),
+        let serve = counts(.stage(.serve, true), "发球直接得分", left.wins.isEmpty ? nil : won(left, at: .serve),
                            right.wins.isEmpty ? nil : won(right, at: .serve))
-        let thirdWins = counts("第三板终结得分", left.wins.isEmpty ? nil : won(left, at: .third),
+        let thirdWins = counts(.stage(.third, true), "第三板终结得分", left.wins.isEmpty ? nil : won(left, at: .third),
                                 right.wins.isEmpty ? nil : won(right, at: .third))
-        let thirdLosses = counts("第三板终结失分", left.losses.isEmpty ? nil : lost(left, at: .third),
+        let thirdLosses = counts(.stage(.third, false), "第三板终结失分", left.losses.isEmpty ? nil : lost(left, at: .third),
                                   right.losses.isEmpty ? nil : lost(right, at: .third))
         return [serve, thirdWins, thirdLosses]
     }
@@ -496,13 +522,13 @@ struct MatchAnalysis {
         }
         let firstAttackIsMarked = first > 0 || noAttackMarked > 0
         return [
-            Comparison(label: "先上手次数",
+            Comparison(metric: .first, label: "先上手次数",
                        left: .count(firstAttackIsMarked ? left.firstAttack.total : nil, scale: first, unit: "球"),
                        right: .count(firstAttackIsMarked ? right.firstAttack.total : nil, scale: first, unit: "球")),
-            Comparison(label: "先上手得分率", left: .rate(left.firstAttack), right: .rate(right.firstAttack)),
-            Comparison(label: "第三板出手率", left: .rate(left.thirdBallAttack), right: .rate(right.thirdBallAttack)),
-            Comparison(label: "第三板可攻未攻", left: passed(left), right: passed(right)),
-            Comparison(label: "第三板没机会", left: lacked(left), right: lacked(right))
+            Comparison(metric: .first, label: "先上手得分率", left: .rate(left.firstAttack), right: .rate(right.firstAttack)),
+            Comparison(metric: .opportunities, label: "第三板出手率", left: .rate(left.thirdBallAttack), right: .rate(right.thirdBallAttack)),
+            Comparison(metric: .passed, label: "第三板可攻未攻", left: passed(left), right: passed(right)),
+            Comparison(metric: .lacked, label: "第三板没机会", left: lacked(left), right: lacked(right))
         ]
     }
 
@@ -529,7 +555,7 @@ struct MatchAnalysis {
         let scale = rows.map { max($0.1.left + $0.1.right, $0.2.left + $0.2.right) }.max() ?? 0
         guard scale > 0 else { return [] }
         return rows.map { place, left, right in
-            Comparison(label: place.rawValue, left: .position(left, scale: scale), right: .position(right, scale: scale))
+            Comparison(metric: .position(place, nil), label: place.rawValue, left: .position(left, scale: scale), right: .position(right, scale: scale))
         }
     }
 
@@ -803,6 +829,7 @@ struct MatchAnalysis {
                 guard let award = board.award(for: rally), !award.automatic else { pending += 1; continue }
                 sequences[id, default: []].append(award.winner)
                 players[award.winner, default: Player()].points += 1
+                players[award.winner, default: Player()].replay[.points, default: []].append(rally.id)
                 clipStarts[rally.id] = rally.start
                 clipGames[rally.id] = id
                 if let note = rally.serveReceiveNote { notes[rally.id] = note }
@@ -812,14 +839,20 @@ struct MatchAnalysis {
                     initiativeMarked += 1
                     if let attacker = review.firstAttack?.player {
                         players[attacker, default: Player()].firstAttack.add(attacker == award.winner)
+                        players[attacker, default: Player()].replay[.first, default: []].append(rally.id)
                     } else if review.firstAttack == .noAttack {
                         noAttackMarked += 1
                     }
                     if let server, let third = review.thirdBall {
                         if third == .noOpportunity {
                             players[server, default: Player()].thirdBallWithoutOpportunity += 1
+                            players[server, default: Player()].replay[.lacked, default: []].append(rally.id)
                         } else {
                             players[server, default: Player()].thirdBallAttack.add(third == .attacked)
+                            players[server, default: Player()].replay[.opportunities, default: []].append(rally.id)
+                            if third == .passed {
+                                players[server, default: Player()].replay[.passed, default: []].append(rally.id)
+                            }
                         }
                     }
                 }
@@ -847,6 +880,7 @@ struct MatchAnalysis {
                     }
                     let technique = Technique(stage: review.stroke, scene: scene == "只记拍次" ? nil : scene)
                     if let place = recorded?.recordedPosition {
+                        players[side, default: Player()].replay[.position(place, won), default: []].append(rally.id)
                         if won { players[side, default: Player()].positionWins[place, default: [:]][technique, default: 0] += 1 }
                         else { players[side, default: Player()].positionLosses[place, default: [:]][technique, default: 0] += 1 }
                     }
@@ -929,7 +963,10 @@ extension MatchAnalysis {
                 if score.left == score.right { deepestDeficits.removeAll() }
             }
             if let segment {
-                if segment.phase(at: ordinal) == .late && margin <= 2 { result.close.add(winner == .left) }
+                if segment.phase(at: ordinal) == .late && margin <= 2 {
+                    result.close.add(winner == .left)
+                    result.closeClips.append(rally.id)
+                }
             } else {
                 let phase: Phase = if let target {
                     lead < target / 3 ? .opening : (lead < 2 * target / 3 ? .middle : .late)
@@ -937,7 +974,10 @@ extension MatchAnalysis {
                     before.left + before.right < 6 ? .opening : (lead < 8 ? .middle : .late)
                 }
                 result.phases[phase, default: Rate()].add(winner == .left)
-                if lead >= (target.map { $0 - 3 } ?? 8), margin <= 2 { result.close.add(winner == .left) }
+                if lead >= (target.map { $0 - 3 } ?? 8), margin <= 2 {
+                    result.close.add(winner == .left)
+                    result.closeClips.append(rally.id)
+                }
             }
             let left = before.left + offset.left, right = before.right + offset.right
             let isPointToWin = target.map { max(left, right) == $0 - 1 } ?? (lead >= 10 && (lead == 10 || margin == 1))
@@ -947,10 +987,11 @@ extension MatchAnalysis {
             }
             if var current = run, current.player == winner {
                 current.count += 1
+                current.ids.append(rally.id)
                 current.after = score
                 run = current
             } else {
-                run = GameFlow.Run(player: winner, before: before, after: score)
+                run = GameFlow.Run(player: winner, before: before, after: score, ids: [rally.id])
             }
             if let run {
                 if run.count > (result.longest?.count ?? 0) { result.longest = run }
@@ -1254,32 +1295,38 @@ private struct MatchFlowSection: View {
 private struct ServiceRateTable: View {
     let rows: [MatchAnalysis.ServiceRow]
     let players: AnalysisPlayers
+    var report: MatchAnalysis? = nil
+    var play: (([UUID]) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric private var sidebarLabelWidth: CGFloat = 46
+    private var labelWidth: CGFloat { report == nil ? 96 : sidebarLabelWidth }
 
     var body: some View {
         if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 5) {
-                Grid(alignment: .leading, horizontalSpacing: 7, verticalSpacing: 7) {
-                    GridRow {
-                        Text("局数").fixedSize()
-                        players.tag(.left).gridCellColumns(2)
-                        players.tag(.right).gridCellColumns(2)
+                // A spanning Grid cell can widen the entire report in narrow sidebars.
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 7) {
+                        Text("局数").frame(width: labelWidth, alignment: .leading)
+                        players.tag(.left).frame(maxWidth: .infinity, alignment: .leading)
+                        players.tag(.right).frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    GridRow {
-                        Color.clear.frame(height: 0).gridCellUnsizedAxes([.horizontal, .vertical])
-                        Text("发球").accessibilityLabel("发球得分率")
-                        Text("接发").accessibilityLabel("接发得分率")
-                        Text("发球").accessibilityLabel("发球得分率")
-                        Text("接发").accessibilityLabel("接发得分率")
+                    HStack(spacing: 7) {
+                        Color.clear.frame(width: labelWidth, height: 0)
+                        ForEach(0..<2, id: \.self) { _ in
+                            Text("发球").accessibilityLabel("发球得分率").frame(maxWidth: .infinity, alignment: .leading)
+                            Text("接发").accessibilityLabel("接发得分率").frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }.fontWeight(.semibold).foregroundStyle(.secondary)
                     Divider()
                     ForEach(rows) { row in
-                        GridRow {
-                            Text("第\(row.id)\(players.board.unit)").fontWeight(.semibold).fixedSize()
-                            result(row.left.serve, side: .left)
-                            result(row.left.receive, side: .left)
-                            result(row.right.serve, side: .right)
-                            result(row.right.receive, side: .right)
+                        HStack(alignment: .top, spacing: 7) {
+                            Text("第\(row.id)\(players.board.unit)").fontWeight(.semibold)
+                                .lineLimit(1).minimumScaleFactor(0.7).frame(width: labelWidth, alignment: .leading)
+                            rateCell(row.left.serve, row: row.id, side: .left, serve: true)
+                            rateCell(row.left.receive, row: row.id, side: .left, serve: false)
+                            rateCell(row.right.serve, row: row.id, side: .right, serve: true)
+                            rateCell(row.right.receive, row: row.id, side: .right, serve: false)
                         }
                     }
                 }
@@ -1291,6 +1338,19 @@ private struct ServiceRateTable: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder private func rateCell(_ value: MatchAnalysis.ServiceResult, row: Int, side: MatchSide, serve: Bool) -> some View {
+        Group {
+            if let report, let play, value.rate.total > 0, report.games.indices.contains(row - 1) {
+                let game = report.games[row - 1]
+                Button {
+                    play(report.serviceClips(game: game.id, side: side, serving: serve))
+                } label: {
+                    result(value, side: side).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("回看" + players.name(side) + (serve ? "发球轮" : "接发轮") + " · \(value.rate.total) 球")
+            } else { result(value, side: side) }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func result(_ result: MatchAnalysis.ServiceResult, side: MatchSide) -> some View {
@@ -1381,7 +1441,7 @@ struct MatchAnalysisPane: View {
                         .controlSize(.small).disabled(!report.hasScores && game == nil)
                         .help("导出当前范围的图表报告")
                 }
-                MatchAnalysisContent(report: report, board: board, openFootage: { footage = $0 })
+                MatchAnalysisContent(report: report, board: board, openFootage: { footage = $0 }, playClips: canPlay ? play : nil)
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1514,6 +1574,8 @@ private struct MatchChases: View {
 
 private struct MatchComparison: View {
     let rows: [MatchAnalysis.Comparison]
+    var report: MatchAnalysis? = nil
+    var play: (([UUID]) -> Void)? = nil
     let players: AnalysisPlayers
 
     var body: some View {
@@ -1526,8 +1588,8 @@ private struct MatchComparison: View {
             ForEach(rows, id: \.label) { row in
                 GridRow(alignment: .center) {
                     Text(row.label).fontWeight(.medium).fixedSize()
-                    cell(row.left, side: .left)
-                    cell(row.right, side: .right)
+                    cell(row, side: .left)
+                    cell(row, side: .right)
                 }
             }
         }
@@ -1536,7 +1598,41 @@ private struct MatchComparison: View {
         .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
     }
 
-    private func cell(_ reading: MatchAnalysis.Comparison.Reading, side: MatchSide) -> some View {
+    @ViewBuilder private func cell(_ row: MatchAnalysis.Comparison, side: MatchSide) -> some View {
+        let reading = side == .left ? row.left : row.right
+        if let report, let play, reading.available {
+            if case .position(let place, _) = row.metric {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        ForEach([true, false], id: \.self) { won in
+                            let ids = report.clips(for: .position(place, won), side: side)
+                            Button { play(ids) } label: {
+                                HStack(spacing: 2) {
+                                    Text((won ? "得 " : "失 ") + String(ids.count)).bold()
+                                    if !ids.isEmpty { Image(systemName: "play.fill").imageScale(.small) }
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(.plain).disabled(ids.isEmpty)
+                            .help("回看" + row.label + (won ? "得分" : "失分"))
+                        }
+                    }
+                    AnalysisMeter(reading: reading, color: players.color(side))
+                }
+            } else {
+                let ids = report.clips(for: row.metric, side: side)
+                if ids.isEmpty { readingView(reading, side: side) }
+                else {
+                    Button { play(ids) } label: {
+                        HStack(spacing: 3) {
+                            readingView(reading, side: side)
+                            Image(systemName: "play.fill").imageScale(.small).foregroundStyle(.secondary)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("回看" + row.label + " · \(ids.count) 球")
+                }
+            }
+        } else { readingView(reading, side: side) }
+    }
+
+    private func readingView(_ reading: MatchAnalysis.Comparison.Reading, side: MatchSide) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             if reading.available {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -1621,6 +1717,7 @@ private struct MatchAnalysisContent: View {
     let board: Scoreboard
     var forExport = false
     var openFootage: ((AnalysisFootage) -> Void)? = nil
+    var playClips: (([UUID]) -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     private let navy = Color(red: 0.08, green: 0.18, blue: 0.28)
     private let ochre = Color(red: 0.82, green: 0.58, blue: 0.12)
@@ -1644,19 +1741,24 @@ private struct MatchAnalysisContent: View {
                     trend(game.sequence, title: "第 \(game.number) \(board.unit)", game: game.id, scale: report.trendScale)
                 }
                 Divider()
-                Text("双方对比").font(.headline)
+                HStack {
+                    Text("双方对比").font(.headline)
+                    if playClips != nil {
+                        Text("点数据连播 · 正反手可分得失").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Text("已确认 \(report.points) 分 · 待判 \(report.pending) 球")
                     .font(.caption).foregroundStyle(.secondary)
-                MatchComparison(rows: report.comparison, players: players).font(.caption)
+                MatchComparison(rows: report.comparison, report: report, play: playClips, players: players).font(.caption)
                 if !report.positionComparison.isEmpty {
                     Text("正反手位").font(.subheadline.bold())
-                    MatchComparison(rows: report.positionComparison, players: players).font(.caption)
+                    MatchComparison(rows: report.positionComparison, report: report, play: playClips, players: players).font(.caption)
                     Text("实色为得分，虚线为失分。只统计已标位置的球。")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 if !report.result.scoped && !report.serviceRows.isEmpty {
                     Text("逐\(board.unit)发接发得分率").font(.headline)
-                    ServiceRateTable(rows: report.serviceRows, players: players).font(.caption)
+                    ServiceRateTable(rows: report.serviceRows, players: players, report: report, play: playClips).font(.caption)
                 }
                 Divider()
                 openingAnalysis
@@ -1677,7 +1779,7 @@ private struct MatchAnalysisContent: View {
 
     @ViewBuilder private var openingAnalysis: some View {
         Text("前三板与主动权").font(.headline)
-        MatchComparison(rows: report.openingComparison, players: players).font(.caption)
+        MatchComparison(rows: report.openingComparison, report: report, play: playClips, players: players).font(.caption)
         Text("以上三项来自已标注的终结拍次。").font(.caption2).foregroundStyle(.secondary)
         ForEach([MatchSide.left, .right], id: \.self) { side in
             if let summary = report.serviceOpeningSummary(for: side) {
@@ -1693,7 +1795,7 @@ private struct MatchAnalysisContent: View {
         } else {
             Text("已标主动权或第三板 \(report.initiativeMarked)/\(report.points) 球")
                 .font(.caption).foregroundStyle(.secondary)
-            MatchComparison(rows: report.initiativeComparison, players: players).font(.caption)
+            MatchComparison(rows: report.initiativeComparison, report: report, play: playClips, players: players).font(.caption)
             Text("第三板出手率只统计已标为有机会的球。").font(.caption2).foregroundStyle(.secondary)
         }
         if let openFootage {
@@ -1812,6 +1914,20 @@ private struct MatchAnalysisContent: View {
                         .symbol { Text(rightColor.marker).font(.system(size: 8)).foregroundStyle(rightPlot) }
                 }
             }.chartYScale(domain: 0...scale).frame(height: forExport ? 140 : 100)
+                .chartOverlay { proxy in
+                    if let playClips {
+                        GeometryReader { geo in
+                            Color.clear.contentShape(Rectangle()).help("点走势回看对应的一球")
+                                .onTapGesture { location in
+                                    guard let frame = proxy.plotFrame, geo[frame].contains(location),
+                                          let x: Double = proxy.value(atX: location.x - geo[frame].minX) else { return }
+                                    let ids = report.gameFootage(game, title: title).rallies
+                                    let index = Int(x.rounded()) - 1
+                                    if ids.indices.contains(index) { playClips([ids[index]]) }
+                                }
+                        }
+                    }
+                }
         }
     }
 
