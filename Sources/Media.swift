@@ -728,6 +728,79 @@ enum RallyDetector {
         return result
     }
 
+    // Use the source sample clock. Converting per AVAssetReader packet changes
+    // rounding with packet size, which can shift an impact to another 8 ms bin.
+    struct AnalysisPCM {
+        let rate: Double
+        private let step: Double
+        private let radius: Int
+        private let kernel: [[Float]]
+        private var samples: [Int16] = []
+        private var base = 0
+        private var emitted = 0
+
+        init(rate: Double) {
+            self.rate = rate
+            step = rate / RallyDetector.sampleRate
+            let half = rate == RallyDetector.sampleRate ? 0 : Int(ceil(8 * max(1, step)))
+            radius = half
+            let cutoff = 0.94 / max(1, step)
+            // A windowed sinc removes frequencies above the analysis bandwidth.
+            // The phase depends on the absolute output index, never packet size.
+            kernel = half == 0 ? [] : (0...160).map { phase in
+                let fraction = Double(phase) / 160
+                let taps = (-half...half).map { i -> Float in
+                    let x = Double(i) - fraction
+                    guard abs(x) < Double(half) else { return 0 }
+                    let a = Double.pi * x
+                    let sinc = a == 0 ? cutoff : sin(cutoff * a) / a
+                    return Float(sinc * (0.5 + 0.5 * cos(a / Double(half))))
+                }
+                let sum = taps.reduce(0, +)
+                return taps.map { $0 / sum }
+            }
+        }
+
+        mutating func read(_ packet: ArraySlice<Int16>, at offset: Int, through limit: Int,
+                           final: Bool = false, output: (Float) -> Void) {
+            // Do not allocate the entire silence of a long recording gap.
+            let until = min(offset, limit)
+            while until - (base + samples.count) > 8192 {
+                let at = base + samples.count
+                read(ArraySlice(repeating: 0, count: 8192), at: at, through: limit, output: output)
+            }
+            let cursor = base + samples.count
+            if until > cursor {
+                samples.append(contentsOf: repeatElement(0, count: until - cursor))
+            }
+            let skip = min(packet.count, max(0, cursor - offset))
+            samples.append(contentsOf: packet.dropFirst(skip).prefix(max(0, limit - offset - skip)))
+            let end = base + samples.count
+            // End padding supplies filter taps only, never extends the selection.
+            if final { samples.append(contentsOf: repeatElement(0, count: radius)) }
+            while true {
+                let position = Double(emitted) * step
+                let center = Int(position)
+                guard center < end, center + radius < base + samples.count else { break }
+                if radius == 0 {
+                    output(Float(samples[center - base]) / 32_768)
+                } else {
+                    let weights = kernel[Int(((position - Double(center)) * 160).rounded())]
+                    let first = center - radius - base
+                    var value: Float = 0
+                    for k in max(0, -first)..<weights.count {
+                        value += Float(samples[first + k]) * weights[k]
+                    }
+                    output(value / 32_768)
+                }
+                emitted += 1
+            }
+            let consumed = min(samples.count, max(0, Int(Double(emitted) * step) - radius - base))
+            samples.removeFirst(consumed)
+            base += consumed
+        }
+    }
+
     /// Read only the requested source interval and keep a small energy envelope in memory.
     private static func scan(
         _ asset: AVURLAsset,
@@ -745,7 +818,6 @@ enum RallyDetector {
         )
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: sampleRate,
             AVNumberOfChannelsKey: 1,
             AVLinearPCMBitDepthKey: 16,
             AVLinearPCMIsFloatKey: false,
@@ -764,7 +836,18 @@ enum RallyDetector {
         var previous: Float = 0
         var high: Float = 0
         var lastReport = -1.0
-        let maximumSamples = Int((scope.duration * sampleRate).rounded(.up))
+        var pcm: AnalysisPCM?
+        var sourceIndex = 0
+        func measure(_ value: Float) {
+            high = 0.70 * (high + value - previous)
+            previous = value
+            sum += high * high
+            sampleIndex += 1
+            if sampleIndex.isMultiple(of: windowSamples) {
+                envelope.append(10 * log10(max(1e-12, sum / Float(windowSamples))))
+                sum = 0
+            }
+        }
 
         while let buffer = output.copyNextSampleBuffer() {
             try Task.checkCancellation()
@@ -777,35 +860,14 @@ enum RallyDetector {
                                            destination: bytes.baseAddress!)
             }
             guard status == kCMBlockBufferNoErr else { throw MediaError.cannotReadAudio }
+            guard let rate = buffer.formatDescription?.audioStreamBasicDescription?.mSampleRate,
+                  rate.isFinite, (1_000...768_000).contains(rate) else { throw MediaError.cannotReadAudio }
+            if pcm == nil { pcm = AnalysisPCM(rate: rate) }
+            guard pcm?.rate == rate else { throw MediaError.cannotReadAudio }
             let timestamp = buffer.presentationTimeStamp.seconds - scope.start
-            let offset = timestamp.isFinite ? Int((timestamp * sampleRate).rounded()) : sampleIndex
-            let skip = min(count, max(0, -offset))
-            if skip < count {
-                // Fill gaps in the audio so timestamps remain relative to the source video.
-                let expectedIndex = min(maximumSamples, max(0, offset))
-                if expectedIndex - sampleIndex > windowSamples * 2 {
-                    let firstWindow = expectedIndex / windowSamples
-                    if firstWindow > envelope.count {
-                        envelope.append(contentsOf: repeatElement(-120, count: firstWindow - envelope.count))
-                    }
-                    sampleIndex = firstWindow * windowSamples
-                    sum = 0
-                    previous = 0
-                    high = 0
-                }
-            }
-            let stop = skip + max(0, min(count - skip, maximumSamples - sampleIndex))
-            for raw in scratch[skip..<stop] {
-                let value = Float(raw) / 32_768
-                high = 0.70 * (high + value - previous)
-                previous = value
-                sum += high * high
-                sampleIndex += 1
-                if sampleIndex.isMultiple(of: windowSamples) {
-                    envelope.append(10 * log10(max(1e-12, sum / Float(windowSamples))))
-                    sum = 0
-                }
-            }
+            let offset = timestamp.isFinite ? Int((timestamp * rate).rounded()) : sourceIndex
+            sourceIndex = offset + count
+            pcm?.read(scratch.prefix(count), at: offset, through: Int(ceil(scope.duration * rate)), output: measure)
             let fraction = min(0.96, Double(sampleIndex) / sampleRate / scope.duration * 0.96)
             if fraction - lastReport >= 0.025 {
                 await progress(fraction)
@@ -814,6 +876,9 @@ enum RallyDetector {
         }
         try Task.checkCancellation()
         guard reader.status == .completed else { throw reader.error ?? MediaError.cannotReadAudio }
+        if let rate = pcm?.rate {
+            pcm?.read([], at: sourceIndex, through: Int(ceil(scope.duration * rate)), final: true, output: measure)
+        }
         let evidence = candidateEvidence(envelope, duration: scope.duration, sensitivity: sensitivity, rallyGap: rallyGap)
         let rallies = evidence.rallies.map { candidate in
             var rally = candidate

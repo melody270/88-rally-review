@@ -33,6 +33,7 @@ struct MediaSmoke {
         try checkRallyEvidence()
         try checkCoordinatedMovement()
         try checkSparseExchanges()
+        try checkAudioClock()
         try checkPhaseReview()
         try checkReviewedCopy()
         try checkAutoReview()
@@ -607,6 +608,36 @@ struct MediaSmoke {
         try check(servers()[3] == .right && servers()[5] == .left, "honor existing race setting")
         board.games[0].serviceRule = .manual
         try check(servers()[0] == .right && servers()[1] == nil && servers()[4] == .left, "manual mode retains corrections")
+    }
+
+    static func checkAudioClock() throws {
+        for rate in [16_000, 44_100, 48_000] {
+            let count = rate / 10
+            var input = [Int16](repeating: 0, count: count)
+            input[count / 2] = 30_000
+            input[71] = -13_200
+            func convert(packetSize: Int) -> [Float] {
+                var converter = RallyDetector.AnalysisPCM(rate: Double(rate))
+                var result: [Float] = []
+                for start in stride(from: 0, to: count, by: packetSize) {
+                    let block = input[start..<min(start + packetSize, count)]
+                    converter.read(block, at: start, through: count) { result.append($0) }
+                }
+                converter.read([], at: count, through: count, final: true) { result.append($0) }
+                return result
+            }
+            let all = convert(packetSize: count)
+            try check(all.count == 1600 && all.firstIndex(of: all.max()!) == 800 &&
+                      all == convert(packetSize: 71) && all == convert(packetSize: 1024),
+                      "analysis time and amplitude cannot depend on decoder packet boundaries")
+        }
+        var converter = RallyDetector.AnalysisPCM(rate: 16_000)
+        var values: [Float] = []
+        converter.read([9, 1, 2], at: -1, through: 6) { values.append($0) }
+        converter.read([2, 3], at: 1, through: 6) { values.append($0) }
+        converter.read([6, 7], at: 5, through: 6, final: true) { values.append($0) }
+        try check(values.map { $0 * 32_768 } == [1, 2, 3, 0, 0, 6],
+                  "preroll, duplicate samples, gaps and trailing audio keep source time")
     }
 
     static func checkPhaseReview() throws {
