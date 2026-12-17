@@ -5,6 +5,7 @@ import Foundation
 struct GuidedReviewSmoke {
     static func main() async throws {
         checkCharts()
+        try checkFrequency()
         for won in [true, false] {
             var pins = ReasonPins(data: Data())
             let defaults = pins.entries(won: won, side: .left)
@@ -49,6 +50,46 @@ struct GuidedReviewSmoke {
             try await checkProject(URL(fileURLWithPath: folder, isDirectory: true))
         }
         print("Guided review and chart checks passed")
+    }
+
+    static func checkFrequency() throws {
+        let clips = (0..<7).map { i in
+            Rally(start: Double(i * 5), end: Double(i * 5 + 3), score: 0, impulseCount: 3)
+        }
+        let win = StrokeReview(stroke: .later, scenario: "防守得分")
+        let other = StrokeReview(stroke: .serve, scenario: "对方接发下网")
+        let loss = StrokeReview(stroke: .third, scenario: "被对方直接打穿")
+        var board = Scoreboard()
+        for (i, clip) in clips.enumerated() {
+            board.setWinner(i == 3 ? .right : .left, for: clip, automatic: false)
+            let entries = [win.atPosition(.forehand), win.atPosition(.backhand), other, loss,
+                           StrokeReview(stroke: .third, scenario: "只记拍次"), other, other]
+            board.setStrokeReview(entries[i], for: clip.id, player: .left, inferred: i > 4)
+        }
+        let sample = ReasonFrequency.Sample(board: board, clips: clips)
+        let ranked = ReasonFrequency(samples: [sample, sample])
+        precondition(ranked.ranked(won: true) == [win, other])
+        precondition(ranked.ranked(won: false) == [loss])
+        let override = ReasonFrequency.Sample(board: Scoreboard(), clips: [clips[0], clips[1]])
+        precondition(ReasonFrequency(samples: [override, sample]).ranked(won: true) == [other])
+        board.setStrokeReview(other, for: clips[5].id, player: .left)
+        let edited = ReasonFrequency.Sample(board: board, clips: clips)
+        precondition(ReasonFrequency(samples: [edited, sample]).ranked(won: true) == [other, win])
+        var pins = ReasonPins(data: Data())
+        let rankedWins = ranked.ranked(won: true)
+        let layout = pins.entries(won: true, side: .left, ranked: rankedWins)
+        precondition(layout.first == win && Set(layout).count == 4)
+        pins.replace(0, with: other, won: true, side: .left, ranked: rankedWins)
+        precondition(pins.entries(won: true, side: .left, ranked: rankedWins).prefix(2) == [other, win])
+        pins.unpin(0, won: true, side: .left)
+        precondition(pins.entries(won: true, side: .left, ranked: rankedWins) == layout)
+        var old = pins.entries(won: true, side: .left)
+        old[2] = win
+        let legacy = try JSONEncoder().encode([MatchSide.left.rawValue + ".won": old])
+        let migrated = ReasonPins(data: legacy)
+        let items = migrated.entries(won: true, side: .left, ranked: rankedWins)
+        precondition(items[0] == other && items[2] == win && Set(items).count == 4)
+        print("reason frequency and pin checks passed")
     }
 
     static func checkCharts() {
@@ -181,11 +222,14 @@ struct GuidedReviewSmoke {
                     let favorite = ReasonPins(data: Data()).entries(won: player == winner, side: winner)[2]
                     for position: ReviewStroke.CourtPosition? in [nil, .forehand, .backhand] {
                         let entry = favorite.atPosition(position)
+                        let previous = model.reasonFrequency.ranked(won: player == winner)
                         precondition(model.quickScore(clip, winner: winner, reason: entry))
+                        precondition(model.reasonFrequency.ranked(won: player == winner).contains(favorite))
                         let point = model.scoreboard.award(for: clip)
                         precondition(point?.winner == winner && point?.strokeReviews?[player.rawValue] == entry)
                         precondition(entry.position == position)
                         model.undoEdit()
+                        precondition(model.reasonFrequency.ranked(won: player == winner) == previous)
                         precondition(model.rallies == rallies && model.scoreboard.awards == before)
                     }
                 }

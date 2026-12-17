@@ -3227,6 +3227,7 @@ private struct StudioView: View {
             if let draft = pictureDraft, draft.clipID == clip.id, current?.id == clip.id,
                draft.player == (board.markedPlayer ?? draft.winner.opposite), model.isPadCandidate(clip) {
                 PictureReasonStrip(draft: draft, name: board.lineupName(draft.player, in: model.reviewGame),
+                    ranked: model.reasonFrequency.ranked(won: draft.won),
                     change: { updated in
                         if let reason = updated.completedReason {
                             savePicturePoint(updated, for: clip, reason: reason)
@@ -4009,7 +4010,7 @@ private struct StudioView: View {
         } else if let stage {
             common = model.commonPointReasons(for: stage, won: won).map { StrokeReview(stroke: stage, scenario: $0) }
         } else {
-            common = model.commonPointReasonPairs(for: rally, award: award)
+            common = model.commonPointReasonPairs(award: award)
         }
         let strokes = ReviewStroke.stages(won: won)
         return VStack(alignment: .leading, spacing: 6) {
@@ -6078,6 +6079,7 @@ private struct RallyServerMenu: View {
 private struct PictureReasonStrip: View {
     let draft: PicturePointDraft
     let name: String
+    let ranked: [StrokeReview]
     let change: (PicturePointDraft) -> Void
     let omitPosition: () -> Void
     let cancel: () -> Void
@@ -6092,7 +6094,7 @@ private struct PictureReasonStrip: View {
 
     private func option(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title).font(.callout.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.78)
+            ReasonButtonTitle(title: title).font(.callout.weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: 29)
                 .foregroundStyle(selected && draft.winner == .left ? Color.white : accent)
                 .background(selected ? (draft.winner == .left ? accent : gold) : canvas,
@@ -6102,7 +6104,7 @@ private struct PictureReasonStrip: View {
     }
 
     var body: some View {
-        let pins = ReasonPins(data: saved).entries(won: draft.won, side: draft.winner)
+        let pins = ReasonPins(data: saved).entries(won: draft.won, side: draft.winner, ranked: ranked)
         let title = name + (draft.won ? "得分原因" : "失分原因")
         VStack(spacing: 5) {
             HStack(spacing: 6) {
@@ -6128,11 +6130,14 @@ private struct PictureReasonStrip: View {
                 ForEach(pins.indices, id: \.self) { index in
                     let entry = pins[index]
                     option(entry.padTitle, selected: draft.reason == entry) { choose(entry) }
-                        .help(entry.stroke.rawValue + " · " + entry.padTitle)
+                        .help(entry.stroke.rawValue + " · " + entry.padTitle + "，右键固定或恢复自动排序")
+                        .contextMenu {
+                            ReasonPinAction(index: index, won: draft.won, side: draft.winner, ranked: ranked)
+                        }
                 }
                 Button("全部…") { catalog = true }.fixedSize()
                     .popover(isPresented: $catalog) {
-                        ReasonCatalog(won: draft.won, title: title) { entry in
+                        ReasonCatalog(won: draft.won, ranked: ranked, title: title) { entry in
                             catalog = false
                             choose(entry)
                         }
@@ -6295,11 +6300,13 @@ private struct QuickPointPanel: View {
         }
         .padding(8).controlSize(.small)
         .popover(item: $picker) { request in
-            ReasonCatalog(won: won(request.side), title: request.slot == nil ? name(request.side) + (reasonsOnly ? " · 只补原因" : " +1") : "更换常用原因") { entry in
+            ReasonCatalog(won: won(request.side), ranked: model.reasonFrequency.ranked(won: won(request.side)),
+                          title: request.slot == nil ? name(request.side) + (reasonsOnly ? " · 只补原因" : " +1") : "更换常用原因") { entry in
                 picker = nil
                 if let index = request.slot {
                     var pins = ReasonPins(data: saved)
-                    pins.replace(index, with: entry, won: won(request.side), side: request.side)
+                    pins.replace(index, with: entry, won: won(request.side), side: request.side,
+                                 ranked: model.reasonFrequency.ranked(won: won(request.side)))
                     saved = pins.data
                     customizing = false
                 } else { apply(entry, to: request.side) }
@@ -6376,7 +6383,8 @@ private struct QuickPointPanel: View {
     }
 
     private func column(_ side: MatchSide) -> some View {
-        let list = ReasonPins(data: saved).entries(won: won(side), side: side)
+        let ranked = model.reasonFrequency.ranked(won: won(side))
+        let list = ReasonPins(data: saved).entries(won: won(side), side: side, ranked: ranked)
         return VStack(spacing: 4) {
             ForEach(list.indices, id: \.self) { i in
                 let entry = list[i]
@@ -6389,13 +6397,16 @@ private struct QuickPointPanel: View {
                     } label: {
                         HStack(spacing: 2) {
                             if customizing { Image(systemName: "pencil") }
-                            Text(entry.padTitle).lineLimit(1).minimumScaleFactor(0.78)
+                            ReasonButtonTitle(title: entry.padTitle)
                         }.font(.caption.weight(.medium)).padding(.horizontal, 2)
                             .frame(maxWidth: .infinity, minHeight: 27)
                             .background(side == .left ? Color.blue.opacity(0.09) : gold.opacity(0.24),
                                         in: RoundedRectangle(cornerRadius: 5)).contentShape(Rectangle())
                     }.buttonStyle(.plain)
-                        .help(customizing ? "更换这项常用原因" :
+                    .contextMenu {
+                        ReasonPinAction(index: i, won: won(side), side: side, ranked: ranked)
+                    }
+                    .help(customizing ? "更换这项常用原因" :
                               (reasonsOnly ? "只补原因" : name(side) + "得分") + " · " + entry.stroke.rawValue + " · " + entry.padTitle)
                     if split && side == .left { positionButtons(entry, side) }
                 }
@@ -6417,14 +6428,52 @@ private extension StrokeReview {
 
 }
 
+private struct ReasonButtonTitle: View {
+    let title: String
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            Text(title).lineLimit(1).fixedSize()
+            Text(title.replacingOccurrences(of: " · ", with: "\n"))
+                .font(.caption.weight(.medium)).lineLimit(2).minimumScaleFactor(0.8)
+                .multilineTextAlignment(.center)
+        }
+    }
+}
+
+private struct ReasonPinAction: View {
+    let index: Int
+    let won: Bool
+    let side: MatchSide
+    let ranked: [StrokeReview]
+    @AppStorage("review.reasonPins.v1") private var saved = Data()
+
+    var body: some View {
+        let pins = ReasonPins(data: saved)
+        let fixed = pins.isFixed(index, won: won, side: side)
+        return Button(fixed ? "取消固定，按频率排序" : "固定在此位置") {
+            var updated = pins
+            if fixed {
+                updated.unpin(index, won: won, side: side)
+            } else {
+                let entry = pins.entries(won: won, side: side, ranked: ranked)[index]
+                updated.replace(index, with: entry, won: won, side: side, ranked: ranked)
+            }
+            saved = updated.data
+        }
+    }
+}
+
 private struct ReasonCatalog: View {
     let won: Bool
+    let ranked: [StrokeReview]
     let title: String
     let choose: (StrokeReview) -> Void
     @State private var query = ""
 
     var body: some View {
-        let all = ReasonPins.catalog(won: won)
+        let frequent = Set(ranked)
+        let all = ranked + ReasonPins.catalog(won: won).filter { !frequent.contains($0) }
         let results = all.filter { query.isEmpty || ($0.stroke.rawValue + $0.padTitle).localizedStandardContains(query) }
         return VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.headline)

@@ -214,7 +214,7 @@ enum ReviewStroke: String, Codable, CaseIterable {
     }
 }
 
-struct StrokeReview: Codable, Equatable {
+struct StrokeReview: Codable, Hashable {
     var stroke: ReviewStroke
     var scenario: String?
     var position: ReviewStroke.CourtPosition? = nil
@@ -341,6 +341,8 @@ struct PointAward: Equatable, Identifiable, Codable, Sendable {
     let winner: MatchSide
     let automatic: Bool
     var strokeReviews: [String: StrokeReview]?
+    // Only the automatic first annotation can be inferred. Later manual edits supersede it.
+    var inferredReasonPlayer: MatchSide?
     var winningPlay: WinningPlay?
     var fromSourceScore: Bool?
     var initiative: InitiativeReview?
@@ -917,7 +919,8 @@ struct Scoreboard: Equatable, Codable, Sendable {
         removeAward(rally.id)
         // Confirming a scorer is independent of moving the score marker.
         let time = old?.time ?? awardTime(for: rally, near: rally.defaultScoreTime)
-        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, strokeReviews: old?.winner == winner ? old?.strokeReviews : nil, winningPlay: old?.winner == winner ? old?.winningPlay : nil, initiative: old?.initiative, timingEdited: old?.timingEdited ?? false))
+        awards.append(PointAward(id: rally.id, time: time, winner: winner, automatic: automatic, strokeReviews: old?.winner == winner ? old?.strokeReviews : nil,
+                                 inferredReasonPlayer: old?.winner == winner ? old?.inferredReasonPlayer : nil, winningPlay: old?.winner == winner ? old?.winningPlay : nil, initiative: old?.initiative, timingEdited: old?.timingEdited ?? false))
     }
 
     // Only transfer explicit decisions from the same cut. Inferred service order
@@ -963,10 +966,12 @@ struct Scoreboard: Equatable, Codable, Sendable {
         }
     }
 
-    mutating func setStrokeReview(_ entry: StrokeReview, for id: UUID, player: MatchSide) {
+    mutating func setStrokeReview(_ entry: StrokeReview, for id: UUID, player: MatchSide, inferred: Bool = false) {
         guard let index = awards.firstIndex(where: { $0.id == id && !$0.automatic }) else { return }
         if awards[index].strokeReviews == nil { awards[index].strokeReviews = [:] }
         awards[index].strokeReviews?[player.rawValue] = entry
+        if inferred { awards[index].inferredReasonPlayer = player }
+        else if awards[index].inferredReasonPlayer == player { awards[index].inferredReasonPlayer = nil }
         awards[index].fromSourceScore = nil // Keep human-reviewed points on subsequent OCR passes.
     }
 
@@ -1070,7 +1075,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         let old = awards[index]
         let time = awardTime(for: rally, near: time)
         guard old.time != time else { return }
-        awards[index] = PointAward(id: old.id, time: time, winner: old.winner, automatic: false, strokeReviews: old.strokeReviews, winningPlay: old.winningPlay, initiative: old.initiative, timingEdited: true)
+        awards[index] = PointAward(id: old.id, time: time, winner: old.winner, automatic: false, strokeReviews: old.strokeReviews, inferredReasonPlayer: old.inferredReasonPlayer, winningPlay: old.winningPlay, initiative: old.initiative, timingEdited: true)
     }
 
     var initialScore: MatchScore {

@@ -943,7 +943,9 @@ final class StudioModel: ObservableObject {
     @Published private(set) var duration = 0.0
     @Published private(set) var crop = FrameCrop.full
     @Published private(set) var position = 0.0
-    @Published private(set) var rallies: [Rally] = []
+    @Published private(set) var rallies: [Rally] = [] {
+        didSet { cachedReasonFrequency = nil }
+    }
     private var inactiveRallies: [Rally] = []
     @Published private(set) var clipMode: ClipMode = .highlights
     @Published var editorPane: EditorPane = .rallies
@@ -953,7 +955,9 @@ final class StudioModel: ObservableObject {
     private var selectedRangeClock: VideoRangeClock?
     @Published private(set) var rangeStart: Double?
     @Published private(set) var focusedRangeStart: Double?
-    @Published private(set) var scoreboard = Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true)
+    @Published private(set) var scoreboard = Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true) {
+        didSet { cachedReasonFrequency = nil }
+    }
     @Published private var playerNameDrafts: [MatchSide: String] = [:]
     @Published private(set) var supplementsScore = false
     @Published private(set) var calibrationRequest: UUID?
@@ -1026,7 +1030,7 @@ final class StudioModel: ObservableObject {
     private var sourceBookmark: Data?
     private var autosaveTask: Task<Void, Never>?
     private var lastSavedProject: Data?
-    private var reasonShortcuts: [ReasonShortcutContext: [StrokeReview]] = [:]
+    private var cachedReasonFrequency: ReasonFrequency?
     private var attemptedRecovery = false
     private var savedSeek: Double?
     struct RecentProject: Identifiable {
@@ -1036,12 +1040,15 @@ final class StudioModel: ObservableObject {
         let filename: String
         let players: String?
         let continuation: String
+        let reasons: ReasonFrequency.Sample
         let mode: ClipMode
         let rallies: Int
         let ranges: [AnalysisRange]
         let date: Date
     }
-    @Published private(set) var recentProjects: [RecentProject] = []
+    @Published private(set) var recentProjects: [RecentProject] = [] {
+        didSet { cachedReasonFrequency = nil }
+    }
     @Published var presentingImporter = false
     private var libraryID: UUID? = UUID()
 
@@ -1126,6 +1133,7 @@ final class StudioModel: ObservableObject {
                 return RecentProject(id: file.resolvingSymlinksInPath(), pinID: p.libraryID?.uuidString ?? file.lastPathComponent,
                                      title: p.displayTitle, filename: p.source.lastPathComponent, players: players,
                                      continuation: continuation,
+                                     reasons: ReasonFrequency.Sample(board: board, clips: p.edit.rallies),
                                      mode: p.edit.mode, rallies: p.edit.rallies.count, ranges: p.edit.ranges, date: date ?? .distantPast)
             }.sorted { $0.date > $1.date }
         } catch { finish(error) }
@@ -2791,7 +2799,7 @@ final class StudioModel: ObservableObject {
               let suggestion = pointReasonSuggestion(for: clip, server: server), suggestion.time == ending.time else { return }
         let player = pointReasonPlayer(for: award)
         guard suggestion.entry.complete(won: award.winner == player) else { return }
-        scoreboard.setStrokeReview(suggestion.entry, for: clip.id, player: player)
+        scoreboard.setStrokeReview(suggestion.entry, for: clip.id, player: player, inferred: true)
     }
 
     func confirmMatchReviewScores(_ clips: [Rally]) {
@@ -2856,7 +2864,6 @@ final class StudioModel: ObservableObject {
                 rallies = []
                 inactiveRallies = []
                 rejectedRallies = []
-                reasonShortcuts.removeAll()
                 lastAnalysisUsedVideo = nil
                 checkedOpeningRanges = []
                 analysisRanges = []
@@ -4539,75 +4546,24 @@ final class StudioModel: ObservableObject {
         status = "已采用 \(checked.count) 条建议，可一次撤回。"
     }
 
-    private enum ReasonShortcutContext: Hashable {
-        case stage(ReviewStroke, won: Bool, markedPlayer: MatchSide?)
-        case rally(game: Double, player: MatchSide, won: Bool, serving: Bool?)
-    }
-
-    private func fixedReasonShortcuts(for context: ReasonShortcutContext, ranked: () -> [StrokeReview]) -> [StrokeReview] {
-        var shortcuts = reasonShortcuts[context, default: []]
-        guard shortcuts.count < 2 else { return shortcuts }
-        // Fill any empty slot while leaving shortcuts the user has seen in place.
-        for reason in ranked() where !shortcuts.contains(reason) {
-            shortcuts.append(reason)
-            if shortcuts.count == 2 { break }
-        }
-        reasonShortcuts[context] = shortcuts
-        return shortcuts
+    // Never re-read project files while playing video. The live edit wins
+    // over history, including after an undo, correction or deletion.
+    var reasonFrequency: ReasonFrequency {
+        if let cachedReasonFrequency { return cachedReasonFrequency }
+        let current = currentProjectHistoryID
+        let history = recentProjects.filter { $0.id != current }.map(\.reasons)
+        let result = ReasonFrequency(samples: [ReasonFrequency.Sample(board: scoreboard, clips: rallies)] + history)
+        cachedReasonFrequency = result
+        return result
     }
 
     func commonPointReasons(for stroke: ReviewStroke, won: Bool) -> [String] {
-        fixedReasonShortcuts(for: .stage(stroke, won: won, markedPlayer: scoreboard.markedPlayer)) {
-            let choices = stroke.selectableScenarios(won: won)
-            let grouped = Dictionary(grouping: scoreboard.awards.compactMap { award -> String? in
-                let player = pointReasonPlayer(for: award)
-                guard !award.automatic, (award.winner == player) == won, let entry = award.strokeReviews?[player.rawValue],
-                      entry.stroke == stroke, let scene = entry.mainScenario, scene != "只记拍次",
-                      choices.contains(scene) else { return nil }
-                return scene
-            }, by: { $0 })
-            return grouped.sorted { a, b in
-                a.value.count == b.value.count ? a.key < b.key : a.value.count > b.value.count
-            }.prefix(2).map { StrokeReview(stroke: stroke, scenario: $0.key) }
-        }.compactMap(\.scenario)
+        Array(reasonFrequency.ranked(won: won).filter { $0.stroke == stroke }.compactMap(\.scenario).prefix(2))
     }
 
-    func commonPointReasonPairs(for rally: Rally, award: PointAward) -> [StrokeReview] {
+    func commonPointReasonPairs(award: PointAward) -> [StrokeReview] {
         let player = pointReasonPlayer(for: award)
-        let won = award.winner == player
-        let board = scoreboard
-        let current = rallies(in: reviewGame)
-        let serving = board.serviceTurns(in: current)[rally.id].map { $0.player == player }
-        func records(in clips: [Rally]) -> [StrokeReview] {
-            let turns = board.serviceTurns(in: clips)
-            return clips.compactMap { clip in
-                guard clip.id != rally.id, let prior = board.award(for: clip), !prior.automatic,
-                      (prior.winner == player) == won, let reason = prior.strokeReviews?[player.rawValue],
-                      reason.complete(won: won), reason.stroke != .unclear, reason.mainScenario != "只记拍次",
-                      reason.mainScenario.map(reason.stroke.selectableScenarios(won: won).contains) ?? true else { return nil }
-                if let serving {
-                    let server = turns[clip.id]?.player
-                    guard server.map({ $0 == player }) == serving else { return nil }
-                }
-                return StrokeReview(stroke: reason.stroke, scenario: reason.mainScenario)
-            }
-        }
-        func frequent(_ entries: [StrokeReview]) -> [StrokeReview] {
-            Dictionary(grouping: entries) { [$0.stroke.rawValue, $0.scenario ?? ""] }
-                .filter { $0.value.count >= 2 }
-                .sorted { a, b in
-                    a.value.count == b.value.count ? a.key.lexicographicallyPrecedes(b.key) : a.value.count > b.value.count
-                }.prefix(2).compactMap { $0.value.first }
-        }
-        return fixedReasonShortcuts(for: .rally(game: reviewGame.id, player: player, won: won, serving: serving)) {
-            let currentRecords = records(in: current)
-            let local = frequent(currentRecords)
-            if !local.isEmpty { return local }
-            let otherRecords = selectedGames.filter {
-                $0.id != reviewGame.id && (board.kind != .team || (reviewGame.lineup != nil && $0.lineup == reviewGame.lineup))
-            }.flatMap { records(in: rallies(in: $0)) }
-            return frequent(currentRecords + otherRecords)
-        }
+        return Array(reasonFrequency.ranked(won: award.winner == player).prefix(2))
     }
 
     private func reviewConfirmedRallies(table: TableCorners) {
@@ -6151,13 +6107,78 @@ struct PicturePointDraft {
     }
 }
 
+// A rally contributes at most once to each player's reason. Count the
+// stage + scene, never the hand, project filename, or the side on screen.
+struct ReasonFrequency {
+    struct Sample {
+        let ids: Set<UUID>
+        let choices: [(id: UUID, won: Bool, reason: StrokeReview)]
+
+        init(board: Scoreboard, clips: [Rally]) {
+            ids = Set(clips.map(\.id))
+            let eligible = Set(clips.filter { !$0.excludedAsDuplicate && !board.isNonPoint($0) }.map(\.id))
+            var records: [(UUID, Bool, StrokeReview)] = []
+            for point in board.awards where !point.automatic && eligible.contains(point.id) {
+                guard let reviews = point.strokeReviews else { continue }
+                for (key, entry) in reviews {
+                    guard let player = MatchSide(rawValue: key), player != point.inferredReasonPlayer,
+                          entry.stroke != .unclear, entry.mainScenario != "只记拍次" else { continue }
+                    let won = point.winner == player
+                    let reason = StrokeReview(stroke: entry.stroke, scenario: entry.mainScenario)
+                    if reason.complete(won: won) { records.append((point.id, won, reason)) }
+                }
+            }
+            choices = records
+        }
+    }
+
+    private let wins: [StrokeReview]
+    private let losses: [StrokeReview]
+
+    init(samples: [Sample]) {
+        var seen = Set<UUID>()
+        var counts: [Bool: [StrokeReview: Int]] = [:]
+        for sample in samples {
+            for item in sample.choices where !seen.contains(item.id) {
+                counts[item.won, default: [:]][item.reason, default: 0] += 1
+            }
+            seen.formUnion(sample.ids)
+        }
+        func top(_ won: Bool) -> [StrokeReview] {
+            guard let scores = counts[won] else { return [] }
+            // Stable catalogue order breaks ties without shuffling on each render.
+            return ReasonPins.catalog(won: won).filter { scores[$0] != nil }
+                .sorted { scores[$0, default: 0] > scores[$1, default: 0] }
+        }
+        wins = top(true)
+        losses = top(false)
+    }
+
+    func ranked(won: Bool) -> [StrokeReview] { won ? wins : losses }
+}
+
 // The slots are user preferences, never project or score data. Keep separate
 // layouts for each column and perspective (both can describe the losing side).
 struct ReasonPins {
-    private var slots: [String: [StrokeReview]]
+    private var slots: [String: [Int: StrokeReview]] = [:]
 
     init(data: Data) {
-        slots = (try? JSONDecoder().decode([String: [StrokeReview]].self, from: data)) ?? [:]
+        let decoder = JSONDecoder()
+        if let saved = try? decoder.decode([String: [Int: StrokeReview]].self, from: data) {
+            slots = saved
+        } else if let legacy = try? decoder.decode([String: [StrokeReview]].self, from: data) {
+            // Earlier versions saved all four slots after a single customization.
+            for side in [MatchSide.left, .right] {
+                for won in [true, false] {
+                    let k = key(won, side)
+                    guard let items = legacy[k], items.count == 4 else { continue }
+                    let defaults = Self.defaults(won: won)
+                    for i in items.indices where items[i] != defaults[i] {
+                        slots[k, default: [:]][i] = items[i]
+                    }
+                }
+            }
+        }
     }
 
     var data: Data { (try? JSONEncoder().encode(slots)) ?? Data() }
@@ -6174,11 +6195,7 @@ struct ReasonPins {
         }
     }
 
-    func entries(won: Bool, side: MatchSide) -> [StrokeReview] {
-        if let saved = slots[key(won, side)], saved.count == 4,
-           saved.allSatisfy({ $0.complete(won: won) && ReviewStroke.stages(won: won).contains($0.stroke) }) {
-            return saved
-        }
+    private static func defaults(won: Bool) -> [StrokeReview] {
         return won ? [
             StrokeReview(stroke: .serve, scenario: "对方接发出界"),
             StrokeReview(stroke: .serve, scenario: "对方接发下网"),
@@ -6192,12 +6209,31 @@ struct ReasonPins {
         ]
     }
 
-    mutating func replace(_ index: Int, with entry: StrokeReview, won: Bool, side: MatchSide) {
-        var list = entries(won: won, side: side)
+    func entries(won: Bool, side: MatchSide, ranked: [StrokeReview] = []) -> [StrokeReview] {
+        let fixed = slots[key(won, side)] ?? [:]
+        let defaults = Self.defaults(won: won)
+        var used = Set(fixed.values)
+        var available = (ranked + defaults).filter { used.insert($0).inserted }.makeIterator()
+        return defaults.indices.map { fixed[$0] ?? available.next() ?? defaults[$0] }
+    }
+
+    func isFixed(_ index: Int, won: Bool, side: MatchSide) -> Bool {
+        slots[key(won, side)]?[index] != nil
+    }
+
+    mutating func unpin(_ index: Int, won: Bool, side: MatchSide) {
+        slots[key(won, side)]?[index] = nil
+    }
+
+    mutating func replace(_ index: Int, with entry: StrokeReview, won: Bool, side: MatchSide,
+                          ranked: [StrokeReview] = []) {
+        let list = entries(won: won, side: side, ranked: ranked)
         guard list.indices.contains(index), Self.catalog(won: won).contains(entry) else { return }
-        if let old = list.firstIndex(of: entry) { list.swapAt(index, old) }
-        else { list[index] = entry }
-        slots[key(won, side)] = list
+        let k = key(won, side)
+        if let other = list.firstIndex(of: entry), other != index, isFixed(other, won: won, side: side) {
+            slots[k]?[other] = list[index]
+        }
+        slots[k, default: [:]][index] = entry
     }
 }
 
