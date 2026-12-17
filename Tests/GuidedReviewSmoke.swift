@@ -134,6 +134,14 @@ struct GuidedReviewSmoke {
                 previews += 1
             }
             if let clip = model.quickPoints(in: game).first {
+                model.select(clip, at: (clip.start + clip.end) / 2)
+                precondition(model.pictureRally == clip)
+                if let other = model.quickPoints(in: game).first(where: { $0.start > clip.end }) {
+                    model.seek(to: (other.start + other.end) / 2)
+                    precondition(model.selectedID == clip.id && model.pictureRally == other)
+                    precondition(!model.quickScore(other, winner: .left))
+                    precondition(model.scoreboard.awards == before && model.rallies == rallies)
+                }
                 model.previewFinish(clip)
                 if model.canScrollTrim(clip), clip.duration > 1 {
                     precondition(model.scrollTrim(clip, start: true, frames: 2))
@@ -169,6 +177,14 @@ struct GuidedReviewSmoke {
                 precondition(model.quickScore(clip, winner: .right))
                 precondition(!model.guidedSteps(in: game).contains { $0.rallyID == clip.id })
                 precondition(!model.quickScore(clip, winner: .left))
+                precondition(!model.isPadCandidate(model.selection!))
+                for saved in before where !saved.automatic {
+                    precondition(model.scoreboard.awards.contains(saved))
+                }
+                for cut in rallies {
+                    let current = model.rallies.first { $0.id == cut.id }
+                    precondition(current?.start == cut.start && current?.end == cut.end)
+                }
                 model.undoEdit()
                 pending += 1
             }

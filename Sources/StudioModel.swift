@@ -6181,6 +6181,14 @@ struct ReasonPins {
 }
 
 extension StudioModel {
+    // Seeking the source does not always change the selected row. Never
+    // attribute the picture at the playhead to a stale selection.
+    var pictureRally: Rally? {
+        if let clip = selection, !clip.excludedAsDuplicate,
+           clip.start <= position, position < clip.end { return clip }
+        return rallyUnderPlayhead
+    }
+
     func isPadCandidate(_ clip: Rally) -> Bool {
         clipMode == .allRallies && operation == nil && !clip.excludedAsDuplicate &&
             !scoreboard.isConfirmed(clip) && !scoreboard.hasManualPoint(in: clip) &&
