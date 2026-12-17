@@ -21,6 +21,21 @@ struct GuidedReviewSmoke {
         let violation = StrokeReview(stroke: .serve, scenario: "发球违例")
         precondition(violation.atPosition(.forehand) == violation)
         let id = UUID()
+        var draft = PicturePointDraft(clipID: id, winner: .right, player: .left)
+        let loss = StrokeReview(stroke: .third, scenario: "拉球失误")
+        precondition(!draft.won && draft.completedReason == nil)
+        draft.reason = loss
+        precondition(draft.completedReason == nil)
+        draft.position = .forehand
+        precondition(draft.completedReason == loss.atPosition(.forehand))
+        draft = PicturePointDraft(clipID: id, winner: .left, player: .left)
+        draft.position = .backhand
+        precondition(draft.won && draft.completedReason == nil)
+        let win = StrokeReview(stroke: .third, scenario: "拉球得分")
+        draft.reason = win
+        precondition(draft.completedReason == win.atPosition(.backhand))
+        draft.reason = violation
+        precondition(draft.completedReason == violation)
         let gap = GuidedReview.Step.coverage(CoverageFinding(kind: .gap, range: AnalysisRange(start: 1, end: 4)))
         let point = GuidedReview.Step.score(id, whole: true)
         let session = GuidedReview(game: 0, reasonsOnly: false, steps: [gap, point])
@@ -174,7 +189,8 @@ struct GuidedReviewSmoke {
                         precondition(model.rallies == rallies && model.scoreboard.awards == before)
                     }
                 }
-                precondition(model.quickScore(clip, winner: .right))
+                precondition(model.quickScore(clip, winner: .right, inferReason: false))
+                precondition(model.scoreboard.award(for: clip)?.strokeReviews == before.first { $0.id == clip.id }?.strokeReviews)
                 precondition(!model.guidedSteps(in: game).contains { $0.rallyID == clip.id })
                 precondition(!model.quickScore(clip, winner: .left))
                 precondition(!model.isPadCandidate(model.selection!))

@@ -4954,7 +4954,8 @@ final class StudioModel: ObservableObject {
     // Score and approve this cut as one undoable action. Do not duplicate
     // independent scoreboard edits, or reopen an already decided point.
     @discardableResult
-    func quickScore(_ clip: Rally, winner: MatchSide, reason: StrokeReview? = nil) -> Bool {
+    func quickScore(_ clip: Rally, winner: MatchSide, reason: StrokeReview? = nil,
+                    inferReason: Bool = true) -> Bool {
         guard operation == nil, selectedID == clip.id, clipMode == .allRallies,
               let index = rallies.firstIndex(where: { $0.id == clip.id }),
               rallies[index] == clip, quickPoints(in: reviewGame).contains(clip) else { return false }
@@ -4969,7 +4970,7 @@ final class StudioModel: ObservableObject {
             rallies[index].boundariesConfirmed = true
             if include { rallies[index].included = true }
             if scoreboard.sourceRegion == nil { scoreboard.enabled = true }
-            recordWinner(winner, for: rallies[index], reason: reason)
+            recordWinner(winner, for: rallies[index], reason: reason, inferReason: inferReason)
         }
         status = scoreboard.name(winner) + "得分 · 已确认本球，可撤销"
         return true
@@ -4982,7 +4983,8 @@ final class StudioModel: ObservableObject {
 
     // Use the same evidence for +1, quick review and multi-select approval.
     // An existing time or an explicit choice always takes priority.
-    private func recordWinner(_ winner: MatchSide, for clip: Rally, reason: StrokeReview? = nil) {
+    private func recordWinner(_ winner: MatchSide, for clip: Rally, reason: StrokeReview? = nil,
+                              inferReason: Bool = true) {
         let prior = scoreboard.award(for: clip)
         let turn = reviewTurn(for: clip)
         let swapped = scoreboard.swapsEnds(at: clip.start, score: scoreboard.score(at: clip.start))
@@ -5001,7 +5003,7 @@ final class StudioModel: ObservableObject {
         }
         if let reason {
             scoreboard.setStrokeReview(reason, for: clip.id, player: scoreboard.markedPlayer ?? winner.opposite)
-        } else if supported && prior?.automatic != false && prior?.strokeReviews == nil {
+        } else if inferReason && supported && prior?.automatic != false && prior?.strokeReviews == nil {
             fillTrackedReason(for: clip, server: turn?.player)
         }
     }
@@ -6127,6 +6129,25 @@ extension StudioModel {
         guard ReviewStroke.stages(won: won).contains(reason.stroke), reason.complete(won: won) else { return false }
         recordEdit { scoreboard.setStrokeReview(reason, for: clip.id, player: player) }
         return true
+    }
+}
+
+// Kept only in the review view. No scoreboard mutations until the user
+// completes the pair, or explicitly skips the missing information.
+struct PicturePointDraft {
+    let clipID: UUID
+    let winner: MatchSide
+    let player: MatchSide
+    var reason: StrokeReview?
+    var position: ReviewStroke.CourtPosition?
+
+    var won: Bool { player == winner }
+
+    var completedReason: StrokeReview? {
+        guard let reason else { return nil }
+        if reason.mainScenario.map(ReviewStroke.supportsPosition) != true { return reason }
+        guard let position else { return nil }
+        return reason.atPosition(position)
     }
 }
 

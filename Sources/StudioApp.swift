@@ -212,6 +212,7 @@ private struct StudioView: View {
     @State private var showingMatchReview = false
     @State private var guided: GuidedReview?
     @State private var videoPad: Rally?
+    @State private var pictureDraft: PicturePointDraft?
     @State private var keepPadOpen = false
     @AppStorage("review.compactPad") private var compactPad = true
     @State private var padAnchor = UnitPoint.center
@@ -440,6 +441,7 @@ private struct StudioView: View {
         }
         .onChange(of: model.selectedID) { _, id in
             if videoPad?.id != id { videoPad = nil }
+            if pictureDraft?.clipID != id { pictureDraft = nil }
             padPosition = nil
             editingPins = false
             if detailID != id { detailID = nil }
@@ -697,6 +699,10 @@ private struct StudioView: View {
         if exportPicks != nil {
             if key == 53 { exportPicks = nil; return true }
             guard [49, 123, 124].contains(key) else { return false }
+        }
+        if rallyTools, key == 53, pictureDraft != nil, videoPad == nil {
+            pictureDraft = nil
+            return true
         }
         if rallyTools, key == 53, inFocus { focusReview = false; return true }
         if editingPins { return false }
@@ -2983,7 +2989,12 @@ private struct StudioView: View {
         if selected, step == .winner {
             let suggested = suggestion == side
             Button {
-                model.markWinner(side, for: rally)
+                if simpleReview, canUsePointPad, model.isPadCandidate(rally) {
+                    if model.pictureRally?.id != rally.id { model.select(rally) }
+                    selectPictureWinner(side, for: rally)
+                } else {
+                    model.markWinner(side, for: rally)
+                }
             } label: {
                 pointBadge("+1", fill: suggested ? Color(red: 1, green: 0.87, blue: 0.88) : panel,
                            ink: pointRed, outline: pointRed)
@@ -3187,6 +3198,24 @@ private struct StudioView: View {
         (model.visibleRallies.firstIndex { $0.id == clip.id } ?? 0) + 1
     }
 
+    private func selectPictureWinner(_ side: MatchSide, for clip: Rally) {
+        guard simpleReview, canUsePointPad, model.selection == clip,
+              model.pictureRally?.id == clip.id, model.isPadCandidate(clip) else { return }
+        model.pausePlayback()
+        videoPad = nil
+        pictureDraft = PicturePointDraft(clipID: clip.id, winner: side,
+                                         player: model.scoreboard.markedPlayer ?? side.opposite)
+    }
+
+    private func savePicturePoint(_ draft: PicturePointDraft, for clip: Rally, reason: StrokeReview?) {
+        guard simpleReview, canUsePointPad, model.pictureRally?.id == clip.id,
+              draft.clipID == clip.id, pictureDraft?.winner == draft.winner,
+              draft.player == (model.scoreboard.markedPlayer ?? draft.winner.opposite),
+              model.quickScore(clip, winner: draft.winner, reason: reason, inferReason: false) else { return }
+        pictureDraft = nil
+        advancePad(after: clip)
+    }
+
     @ViewBuilder private func pictureControls(_ clip: Rally) -> some View {
         let board = model.scoreboard
         let clips = model.visibleRallies
@@ -3194,6 +3223,24 @@ private struct StudioView: View {
         let rows = clips.filter { rallyFilter.includes($0, board: board, server: turns[$0.id]?.player) }
         if let index = rows.firstIndex(where: { $0.id == clip.id }) {
             let current = model.pictureRally
+            // Expand upwards, leaving the score buttons at the same mouse position.
+            if let draft = pictureDraft, draft.clipID == clip.id, current?.id == clip.id,
+               draft.player == (board.markedPlayer ?? draft.winner.opposite), model.isPadCandidate(clip) {
+                PictureReasonStrip(draft: draft, name: board.lineupName(draft.player, in: model.reviewGame),
+                    change: { updated in
+                        if let reason = updated.completedReason {
+                            savePicturePoint(updated, for: clip, reason: reason)
+                        } else { pictureDraft = updated }
+                    },
+                    omitPosition: { savePicturePoint(draft, for: clip, reason: draft.reason) },
+                    cancel: { pictureDraft = nil })
+                    .id(draft.winner)
+                    .onDisappear {
+                        if pictureDraft?.clipID == clip.id && pictureDraft?.winner == draft.winner {
+                            pictureDraft = nil
+                        }
+                    }
+            }
             HStack(spacing: 6) {
                 Button { model.preview(rows[index - 1]) } label: {
                     Image(systemName: "backward.end.fill").frame(width: 20, height: 22)
@@ -3211,13 +3258,19 @@ private struct StudioView: View {
                     }
                 } else if model.isPadCandidate(clip) {
                     ForEach([MatchSide.left, .right], id: \.self) { side in
-                        PointButton(side: side, name: board.lineupName(side, in: model.reviewGame)) {
-                            guard model.pictureRally?.id == clip.id else { return }
-                            finishPad(clip, side: side, reason: nil)
+                        PointButton(side: side, name: board.lineupName(side, in: model.reviewGame),
+                                    staged: true, selected: pictureDraft?.winner == side) {
+                            if pictureDraft?.winner != side { selectPictureWinner(side, for: clip) }
                         }
+                        .opacity(pictureDraft == nil || pictureDraft?.winner == side ? 1 : 0.55)
                     }
-                    Button("记原因") { _ = videoAction(at: UnitPoint(x: 0.8, y: 1)) }
-                        .fixedSize().help("点选原因同时判分，也可以在画面上右键操作")
+                    if let draft = pictureDraft, draft.clipID == clip.id {
+                        Button("只记分") { savePicturePoint(draft, for: clip, reason: nil) }
+                            .fixedSize().help("不填原因和击球位，保存得分后继续")
+                    } else {
+                        Button("记原因") { _ = videoAction(at: UnitPoint(x: 0.8, y: 1)) }
+                            .fixedSize().help("可先选得分方，或在快捷面板里直接点原因和击球位")
+                    }
                 } else {
                     let award = board.award(for: clip)
                     let result = board.isNonPoint(clip) ? "不计分" :
@@ -3294,7 +3347,11 @@ private struct StudioView: View {
     private func pointPad(_ clip: Rally, floating: Bool = false) -> some View {
         QuickPointPanel(model: model, clip: clip,
             remaining: guided?.steps.count ?? (quickQueue.isEmpty ? model.quickPoints(in: model.reviewGame).count : quickQueue.count),
-            score: { finishPad(clip, side: $0, reason: $1) },
+            score: { side, reason in
+                if floating && simpleReview && reason == nil {
+                    selectPictureWinner(side, for: clip)
+                } else { finishPad(clip, side: side, reason: reason) }
+            },
             skip: { advancePad(after: clip) },
             close: {
                 videoPad = nil
@@ -3303,7 +3360,8 @@ private struct StudioView: View {
                 leaveGuide()
                 detailID = clip.id
             }, position: $padPosition, customizing: $editingPins, compact: $compactPad, pinned: $keepPadOpen,
-            reasonsOnly: guided?.reasonsOnly == true, guided: guided != nil, floating: floating)
+            reasonsOnly: guided?.reasonsOnly == true, guided: guided != nil, floating: floating,
+            stagesWinner: floating && simpleReview)
         .id(clip.id)
     }
 
@@ -3377,9 +3435,13 @@ private struct StudioView: View {
         }
         guard !reasonsOnly else { return false }
         switch key {
-        case 38, 40: finishPad(clip, side: key == 38 ? .left : .right, reason: nil)
+        case 38, 40:
+            let side: MatchSide = key == 38 ? .left : .right
+            if pictureDraft != nil { selectPictureWinner(side, for: clip) }
+            else { finishPad(clip, side: side, reason: nil) }
         case 5: advancePad(after: clip)
         case 36, 76:
+            guard pictureDraft == nil else { return true }
             if let suggestion = model.padSuggestion(for: clip) {
                 finishPad(clip, side: suggestion.winner, reason: suggestion.reason?.atPosition(padPosition))
             }
@@ -6013,20 +6075,99 @@ private struct RallyServerMenu: View {
     }
 }
 
+private struct PictureReasonStrip: View {
+    let draft: PicturePointDraft
+    let name: String
+    let change: (PicturePointDraft) -> Void
+    let omitPosition: () -> Void
+    let cancel: () -> Void
+    @AppStorage("review.reasonPins.v1") private var saved = Data()
+    @State private var catalog = false
+
+    private func choose(_ entry: StrokeReview) {
+        var next = draft
+        next.reason = entry
+        change(next)
+    }
+
+    private func option(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(.callout.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.78)
+                .frame(maxWidth: .infinity, minHeight: 29)
+                .foregroundStyle(selected && draft.winner == .left ? Color.white : accent)
+                .background(selected ? (draft.winner == .left ? accent : gold) : canvas,
+                            in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    var body: some View {
+        let pins = ReasonPins(data: saved).entries(won: draft.won, side: draft.winner)
+        let title = name + (draft.won ? "得分原因" : "失分原因")
+        VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                Text(title).font(.callout.bold()).lineLimit(1).foregroundStyle(accent)
+                ForEach(ReviewStroke.CourtPosition.allCases, id: \.self) { hand in
+                    option(hand.rawValue, selected: draft.position == hand) {
+                        var next = draft
+                        next.position = next.position == hand ? nil : hand
+                        change(next)
+                    }.frame(width: 63)
+                }
+                if let reason = draft.reason {
+                    Button("不标位置") { omitPosition() }.fixedSize()
+                        .help("只保存得分和" + reason.padTitle)
+                } else {
+                    Text(draft.position == nil ? "原因和位置选齐后自动下一球" : "再选原因即保存")
+                        .font(.caption).foregroundStyle(steel).lineLimit(1).layoutPriority(-1)
+                }
+                Spacer(minLength: 0)
+                Button("取消", action: cancel).fixedSize().help("取消本次选择，不记分")
+            }
+            HStack(spacing: 5) {
+                ForEach(pins.indices, id: \.self) { index in
+                    let entry = pins[index]
+                    option(entry.padTitle, selected: draft.reason == entry) { choose(entry) }
+                        .help(entry.stroke.rawValue + " · " + entry.padTitle)
+                }
+                Button("全部…") { catalog = true }.fixedSize()
+                    .popover(isPresented: $catalog) {
+                        ReasonCatalog(won: draft.won, title: title) { entry in
+                            catalog = false
+                            choose(entry)
+                        }
+                    }
+            }
+            if let reason = draft.reason, !pins.contains(reason) {
+                Text("已选 " + reason.padTitle + "，请选择击球位").font(.caption).foregroundStyle(accent)
+            }
+        }.controlSize(.small)
+    }
+}
+
 private struct PointButton: View {
     let side: MatchSide
     let name: String
+    var staged = false
+    var selected = false
     let action: () -> Void
 
+    private var hint: String {
+        if staged { return "选择" + name + "得分，再选原因和击球位" }
+        let key = side == .left ? "（J）" : "（K）"
+        return "确认" + name + "得分，自动播放下一项" + key
+    }
+
     var body: some View {
-        Button(action: action) {
-            Text(name + " +1").lineLimit(1).minimumScaleFactor(0.75).fontWeight(.bold)
+        let title: String = (selected ? "✓ " : "") + name + " +1"
+        return Button(action: action) {
+            Text(title).lineLimit(1).minimumScaleFactor(0.75).fontWeight(.bold)
                 .frame(maxWidth: .infinity, minHeight: 34)
                 .foregroundStyle(side == .left ? Color.white : accent)
                 .background(side == .left ? accent : gold, in: RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain)
-            .help("确认" + name + "得分，自动播放下一项" + (side == .left ? "（J）" : "（K）"))
+            .help(hint)
     }
 }
 
@@ -6065,6 +6206,7 @@ private struct QuickPointPanel: View {
     var reasonsOnly = false
     var guided = false
     var floating = false
+    var stagesWinner = false
     @AppStorage("review.reasonPins.v1") private var saved = Data()
     @State private var picker: Choice?
 
@@ -6209,7 +6351,7 @@ private struct QuickPointPanel: View {
     }
 
     private func pointButton(_ side: MatchSide) -> some View {
-        PointButton(side: side, name: name(side)) { score(side, nil) }.disabled(customizing)
+        PointButton(side: side, name: name(side), staged: stagesWinner) { score(side, nil) }.disabled(customizing)
     }
 
     private func apply(_ entry: StrokeReview, to side: MatchSide) {
