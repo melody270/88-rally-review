@@ -4744,6 +4744,21 @@ final class StudioModel: ObservableObject {
         }
     }
 
+    // The list can edit a different rally while the current one is playing.
+    // Bind the edit to the point and perspective shown when the popover opened.
+    @discardableResult
+    func editPointReason(_ entry: StrokeReview, for point: PointAward, player: MatchSide) -> Bool {
+        guard operation == nil, clipMode == .allRallies, !point.automatic,
+              let clip = visibleRallies.first(where: { $0.id == point.id }),
+              clip.isBoundaryConfirmed, !clip.excludedAsDuplicate, !scoreboard.isNonPoint(clip),
+              scoreboard.award(for: clip) == point, pointReasonPlayer(for: point) == player else { return false }
+        let won = point.winner == player
+        guard ReviewStroke.stages(won: won).contains(entry.stroke), entry.complete(won: won),
+              entry.position == nil || entry.mainScenario.map(ReviewStroke.supportsPosition) == true else { return false }
+        recordEdit { scoreboard.setStrokeReview(entry, for: point.id, player: player) }
+        return true
+    }
+
     func reviewStroke(_ stroke: ReviewStroke, scenario: String? = nil, position: ReviewStroke.CourtPosition? = nil,
                       for rally: Rally) {
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == rally.id }) else { return }

@@ -363,6 +363,31 @@ struct GuidedReviewSmoke {
                     let current = model.rallies.first { $0.id == cut.id }
                     precondition(current?.start == cut.start && current?.end == cut.end)
                 }
+                if let next = model.quickPoints(in: game).first(where: { $0.id != clip.id }) {
+                    let point = model.scoreboard.award(for: clip)!
+                    let player = model.pointReasonPlayer(for: point)
+                    let won = player == point.winner
+                    let reason = StrokeReview(stroke: .third, scenario: won ? "拉球得分" : "拉球失误", position: .forehand)
+                    model.preview(next)
+                    let time = model.position, selection = model.selectedID, cuts = model.rallies
+                    let original = model.scoreboard
+                    var expected = original
+                    expected.setStrokeReview(reason, for: clip.id, player: player)
+                    precondition(!model.editPointReason(reason, for: point, player: player.opposite))
+                    precondition(model.editPointReason(reason, for: point, player: player))
+                    precondition(model.scoreboard == expected)
+                    let updated = model.scoreboard.award(for: clip)!
+                    let correction = reason.atPosition(.backhand)
+                    precondition(!model.editPointReason(correction, for: point, player: player))
+                    precondition(model.editPointReason(correction, for: updated, player: player))
+                    expected.setStrokeReview(correction, for: clip.id, player: player)
+                    precondition(model.scoreboard == expected && model.rallies == cuts)
+                    precondition(selection == next.id && model.selectedID == selection && model.position == time)
+                    model.undoEdit()
+                    model.undoEdit()
+                    precondition(model.scoreboard == original)
+                    print("prior point reason, correction and undo passed")
+                }
                 model.undoEdit()
                 pending += 1
             }
