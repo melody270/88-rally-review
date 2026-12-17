@@ -6728,33 +6728,108 @@ private struct ReasonCatalog: View {
     let title: String
     let choose: (StrokeReview) -> Void
     @State private var query = ""
+    @State private var selected: ReviewStroke?
 
-    var body: some View {
-        let frequent = Set(ranked)
-        let all = ranked + ReasonPins.catalog(won: won).filter { !frequent.contains($0) }
-        let results = all.filter { query.isEmpty || ($0.stroke.rawValue + $0.padTitle).localizedStandardContains(query) }
-        return VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.headline)
-            TextField("搜索拍次或原因，例如 第三板、擦边", text: $query)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 3) {
-                    if results.isEmpty { Text("没有匹配的原因").foregroundStyle(.secondary) }
-                    ForEach(results.indices, id: \.self) { index in
-                        let entry = results[index]
-                        Button {
-                            choose(entry)
-                        } label: {
-                            HStack {
-                                Text(entry.stroke.pickerTitle).foregroundStyle(steel).frame(width: 86, alignment: .leading)
-                                Text(entry.scenario.map(ReviewStroke.sceneLabel) ?? entry.stroke.pickerTitle)
-                                Spacer(minLength: 0)
-                            }.padding(5).frame(maxWidth: .infinity, alignment: .leading)
-                                .background(canvas, in: RoundedRectangle(cornerRadius: 5)).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+    private var stages: [ReviewStroke] {
+        ReviewStroke.stages(won: won).filter { !$0.selectableScenarios(won: won).isEmpty }
+    }
+
+    private var active: ReviewStroke {
+        selected ?? ranked.first(where: { stages.contains($0.stroke) })?.stroke ?? .serve
+    }
+
+    private var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func label(_ entry: StrokeReview) -> String {
+        guard let scene = entry.scenario else { return entry.stroke.pickerTitle }
+        return scene == "只记拍次" ? scene : ReviewStroke.sceneLabel(scene)
+    }
+
+    // Frequency only affects choices within a stage. Never shuffle the stage tabs.
+    private func entries(for stage: ReviewStroke) -> [StrokeReview] {
+        let options = ReasonPins.catalog(won: won).filter { $0.stroke == stage }
+        let common = ranked.filter { options.contains($0) }
+        return common + options.filter { !common.contains($0) }
+    }
+
+    private var stageTabs: some View {
+        HStack(spacing: 3) {
+            ForEach(stages, id: \.self) { stage in
+                let current = stage == active
+                Button { selected = stage } label: {
+                    Text(stage.pickerTitle).font(.callout.bold()).lineLimit(1)
+                        .foregroundStyle(current ? Color.white : accent)
+                        .frame(maxWidth: .infinity, minHeight: 30)
+                        .background(current ? accent : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).accessibilityAddTraits(current ? .isSelected : [])
+            }
+        }
+        .padding(3).background(canvas, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func choice(_ entry: StrokeReview) -> some View {
+        Button { choose(entry) } label: {
+            Text(label(entry)).lineLimit(1).minimumScaleFactor(0.84)
+                .frame(maxWidth: .infinity, minHeight: 29)
+        }
+        .buttonStyle(RallyReviewButtonStyle())
+        .accessibilityLabel(entry.scenario == nil ? label(entry) : entry.stroke.pickerTitle + "，" + label(entry))
+    }
+
+    private func grid(_ entries: [StrokeReview]) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 2), spacing: 5) {
+            ForEach(entries, id: \.self) { choice($0) }
+        }
+    }
+
+    private var searchResults: some View {
+        let matches = ReasonPins.catalog(won: won).filter { entry in
+            let text = entry.stroke.rawValue + entry.stroke.pickerTitle + label(entry)
+            return search.split(whereSeparator: { $0.isWhitespace }).allSatisfy { text.localizedStandardContains(String($0)) }
+        }
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 6) {
+                if matches.isEmpty { Text("没有匹配的原因").foregroundStyle(steel) }
+                ForEach(stages, id: \.self) { stage in
+                    let group = matches.filter { $0.stroke == stage }
+                    if !group.isEmpty {
+                        Text(stage.pickerTitle).font(.callout.bold()).foregroundStyle(accent)
+                        grid(group)
                     }
                 }
-            }.id(query)
-        }.padding(12).frame(width: 342, height: 386)
+                grid(matches.filter { $0.scenario == nil })
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.id(search)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(title).font(.headline).foregroundStyle(accent).lineLimit(1)
+                Spacer()
+                TextField("搜索全部拍次和原因", text: $query)
+                    .textFieldStyle(.roundedBorder).frame(width: 174)
+                if !query.isEmpty {
+                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).accessibilityLabel("清除搜索")
+                }
+            }
+            if search.isEmpty {
+                stageTabs
+                grid(entries(for: active))
+                Spacer(minLength: 0)
+                Divider()
+                HStack(spacing: 6) {
+                    ForEach(ReasonPins.catalog(won: won).filter { $0.scenario == nil }, id: \.self) { choice($0) }
+                }
+            } else {
+                searchResults
+            }
+        }
+        .padding(12).frame(width: 418, height: 352, alignment: .topLeading)
+        .background(panel)
     }
 }
 
