@@ -359,8 +359,267 @@ struct GameAudit {
                                      paths: paths, blocked: blocked, coordinated: coordinated)
         let recovered = recoverExchanges(checked, original: cuts, scopes: scopes, observations: observations, paths: paths,
                                 blocked: blocked, coordinated: coordinated, reaches: reaches)
-        return RallyPhaseReview.refine(recovered, scopes: scopes, observations: observations, paths: paths,
-                                        blocked: blocked, movement: coordinated + reaches)
+        let refined = RallyPhaseReview.refine(recovered, scopes: scopes, observations: observations, paths: paths,
+                                              blocked: blocked, movement: coordinated + reaches)
+        return reviewBrokenTracks(refined, original: cuts, scopes: scopes, observations: observations,
+                                  paths: paths, blocked: blocked, coordinated: coordinated, reaches: reaches)
+    }
+
+    // In crowded views, crossing markers alone can both split an occluded
+    // return and promote activity on another table. Estimate coverage within
+    // each game, never across camera changes or user-selected ranges.
+    private static func reviewBrokenTracks(_ cuts: [Rally], original: [Rally], scopes: [AnalysisRange],
+                                            observations: [TimelineEvent], paths: [EndingFlight],
+                                            blocked: [AnalysisRange], coordinated: [AnalysisRange],
+                                            reaches: [AnalysisRange]) -> [Rally] {
+        guard !coordinated.isEmpty, !reaches.isEmpty else { return cuts }
+        var result = cuts
+        for scope in scopes {
+            let events = observations[observations.firstIndex(atOrAfter: scope.start, by: \.time)...]
+                .prefix { $0.time < scope.end }
+            let passes = events.filter { $0.kind == .crossing }
+            guard passes.count >= 20 else { continue }
+            let tracks = paths[paths.firstIndex(atOrAfter: scope.start, by: \.start)...]
+                .prefix { $0.start < scope.end }.filter { $0.end <= scope.end }
+            var cursor = 0
+            let supported = passes.count { pass in
+                while cursor < tracks.count && tracks[cursor].end < pass.time - 0.2 { cursor += 1 }
+                return cursor < tracks.count && tracks[cursor].start <= pass.time + 0.2
+            }
+            // Only substitute motion evidence when over two thirds of the
+            // observed passes have no associated flight.
+            guard !tracks.isEmpty, supported * 3 < passes.count else { continue }
+            let outer = coordinated.filter { scope.start <= $0.start && $0.end <= scope.end }
+            let inner = reaches.filter { scope.start <= $0.start && $0.end <= scope.end }.sorted { $0.start < $1.start }
+            guard !outer.isEmpty, !inner.isEmpty else { continue }
+            let fences = blocked + events.filter { $0.kind == .serviceLet }.map { AnalysisRange(start: $0.time, end: $0.time.nextUp) }
+            func fenced(_ a: Double, _ b: Double) -> Bool {
+                fences.contains { $0.start < b && a < $0.end }
+            }
+            func nearby(_ a: Double, _ b: Double) -> [TimelineEvent] {
+                Array(observations[observations.firstIndex(atOrAfter: max(a, scope.start), by: \.time)...]
+                    .prefix { $0.time < min(b, scope.end) })
+            }
+            func shared(_ bout: AnalysisRange) -> Double {
+                outer.reduce(0) { $0 + max(0, min(bout.end, $1.end) - max(bout.start, $1.start)) }
+            }
+            func editable(_ cut: Rally, allowLimit: Bool = false) -> Bool {
+                guard scope.start <= cut.start, cut.end <= scope.end, !cut.keepsTimingOnAnalysis,
+                      !cut.visualVerified, !cut.excludedAsDuplicate, !fenced(cut.start, cut.end),
+                      let p = cut.reconstruction else { return false }
+                return p.serviceStartRepair == nil && p.endingReview == nil && p.joinedAt == nil &&
+                    p.continuation == nil && p.nextService == nil && (allowLimit || p.reactionEndLimit == nil)
+            }
+            let stops: Set<TimelineEvent.Kind> = [.serve, .serviceLet, .net, .tableExit, .long, .doubleBounce, .pause]
+            var revised: [Rally] = []
+            for cut in result {
+                guard editable(cut, allowLimit: true), let proof = cut.reconstruction else { revised.append(cut); continue }
+                let local = nearby(cut.start, cut.end)
+                let flights = tracks.filter { cut.start <= $0.start && $0.start < cut.end }
+                let kinds = Set(local.map(\.kind))
+                let crossings = local.filter { $0.kind == .crossing }
+                let silent = kinds.isDisjoint(with: [.impact, .net, .long, .tableExit, .doubleBounce])
+                let oneWay = Set(flights.map(\.from)).count == 1
+                // Successive markers can come from the same ball. Require
+                // corroboration before accepting pickup or adjacent-table noise.
+                if cut.impulseCount == 0, silent, !kinds.contains(.serve),
+                   Set(local.filter { $0.kind == .toss }.compactMap(\.side)).count == 2,
+                   local.count(where: { $0.kind == .strike }) <= 1,
+                   !outer.contains(where: { $0.start < cut.end && cut.start < $0.end }) { continue }
+                if cut.impulseCount == 0, silent, !crossings.isEmpty, !containsReturn(flights) {
+                    // A completely untracked, quiet lead may still connect to
+                    // an audible return in the next clip. Keep it for the seam check.
+                    if !flights.isEmpty, kinds.isDisjoint(with: [.strike, .softImpact]),
+                       proof.hasExchange != true || kinds.isDisjoint(with: [.serve, .toss]) { continue }
+                    if oneWay, !kinds.contains(.bounce), let first = flights.first, let pass = crossings.last,
+                       first.start > pass.time + 0.4, pass.time - crossings[0].time >= 0.35 { continue }
+                    if !kinds.contains(.serve), !kinds.contains(.bounce), kinds.contains(.toss),
+                       !inner.contains(where: { $0.start < cut.end && $0.end > cut.start && shared($0) > 0 }),
+                       Set(local.filter { $0.kind == .strike }.compactMap(\.side)).count == 1 { continue }
+                }
+                guard proof.reactionEndLimit == nil else { revised.append(cut); continue }
+
+                // A small gap in ball tracking is not a pause when both
+                // movement detectors bridge it and the return is audible.
+                if let head = revised.last, editable(head), (0...1).contains(cut.start - head.end),
+                   head.duration + cut.duration <= 12, !fenced(head.start, cut.end),
+                   let bridge = inner.first(where: { $0.start <= head.end + 0.2 && $0.end >= cut.start + 0.4 && shared($0) >= 1 }),
+                   outer.contains(where: { $0.start <= head.end + 0.2 && $0.end >= cut.start + 0.3 }),
+                   !tracks.contains(where: { head.start <= $0.start && $0.start < cut.end }),
+                   let previous = nearby(head.start, head.end).last(where: { $0.kind == .crossing }),
+                   let next = local.first(where: { $0.kind == .crossing }), next.time - previous.time <= 3.2,
+                   !nearby(previous.time, next.time).contains(where: { stops.contains($0.kind) || $0.kind == .toss }),
+                   let hit = local.first(where: { $0.kind == .strike && $0.time <= bridge.end }),
+                   let sound = local.first(where: { [.impact, .softImpact].contains($0.kind) && abs($0.time - hit.time) <= 0.25 }) {
+                    var joined = head
+                    let lead = nearby(head.start, previous.time).first { [.strike, .impact, .softImpact].contains($0.kind) }
+                    if let lead, !nearby(head.start, lead.time).contains(where: { [.serve, .toss].contains($0.kind) }) {
+                        joined.start = max(head.start, lead.time - 0.8)
+                    }
+                    let note = "断轨前后双方动作连续，击球与声音吻合，未见重新发球"
+                    let decision = RallyDecision(time: cut.start, title: "断轨接回", detail: note,
+                                                 sources: [previous.id, sound.id, hit.id, next.id])
+                    joined.end = cut.end
+                    joined.motionEnd = cut.pointTime
+                    joined.reactionStart = cut.endWithoutReaction
+                    joined.detectedImpacts = (head.detectedImpacts + cut.detectedImpacts).filter { $0 >= joined.start }
+                    joined.impulseCount = joined.detectedImpacts.count
+                    joined.lastImpact = joined.detectedImpacts.last
+                    joined.reconstruction = RallyExplanation(existence: note, start: "首个有效动作前", end: proof.end,
+                        outcome: "待判分", transitions: [note], first: lead?.time ?? previous.time, last: proof.last,
+                        requiresReview: true, decisions: [decision], joinedAt: cut.start)
+                    revised[revised.count - 1] = joined
+                    continue
+                }
+                var clip = cut
+                // Remove a disconnected audio lead only when a fresh toss
+                // starts the sustained exchange and no earlier return was seen.
+                if cut.duration >= 10, let bout = inner.last(where: {
+                    $0.start > cut.start + 5 && $0.start < cut.pointTime && cut.pointTime <= $0.end && shared($0) >= 2
+                }), let toss = local.last(where: { $0.kind == .toss && (0...1.5).contains(bout.start - $0.time) }),
+                   let first = flights.first(where: { $0.start >= toss.time }), first.start - toss.time <= 2,
+                   let prior = flights.last(where: { $0.start < toss.time }), toss.time - prior.end >= 3,
+                   !containsReturn(flights.filter { $0.start < toss.time }),
+                   !inner.contains(where: { $0.start < toss.time && cut.start < $0.end && shared($0) >= 1.5 }),
+                   local.contains(where: { $0.kind == .bounce && $0.time > first.start }) {
+                    clip.start = max(cut.start, toss.time - 0.8)
+                    clip.detectedImpacts = cut.detectedImpacts.filter { $0 >= clip.start }
+                    clip.impulseCount = clip.detectedImpacts.count
+                    clip.lastImpact = clip.detectedImpacts.last
+                    let note = "前段声音与主桌球路断开，从重新抛球前开始"
+                    clip.reconstruction = RallyExplanation(existence: proof.existence, start: note, end: proof.end,
+                        outcome: proof.outcome, transitions: [note], first: toss.time, last: proof.last, requiresReview: true,
+                        decisions: [.init(time: toss.time, title: "复查起点", detail: note, sources: [toss.id])],
+                        hasExchange: proof.hasExchange)
+                }
+                revised.append(clip)
+            }
+            let occupied = original + result
+            result = revised
+
+            func appendCandidate(start: Double, anchor: Double, last: Double, end: Double, reason: String) {
+                let sources = nearby(start, end).map(\.id)
+                let decision = RallyDecision(time: anchor, title: "断轨复查", detail: reason, sources: sources)
+                let limit = fences.filter { $0.start >= end }.map(\.start).min() ?? scope.end
+                let proof = RallyExplanation(existence: reason, start: "双方迎球前预留准备时间", end: "最后一段声画证据后",
+                    outcome: "待判分", transitions: [reason], first: sources.first?.time ?? anchor, last: last,
+                    requiresReview: true, decisions: [decision], reactionEndLimit: min(scope.end, limit))
+                result.append(Rally(start: start, end: end, score: 0, impulseCount: 0, isHighlightCandidate: false,
+                                    included: false, motionEnd: last, reconstruction: proof))
+            }
+
+            // With one player obscured the outer zones can stay quiet. Look
+            // for an ordered impact -> pass -> landing -> exit on this table,
+            // or a rapid two-sided exchange just after a lone audio fragment.
+            for bout in inner where shared(bout) == 0 {
+                let local = nearby(bout.start - 2, bout.end + 1)
+                let passes = local.filter { $0.kind == .crossing && (bout.duration < 1.5 || $0.time >= bout.start) }
+                guard let pass = passes.first, let final = passes.last, final.time > pass.time else { continue }
+                let start: Double, last: Double, reason: String
+                var displaced: UUID?
+                if bout.duration >= 1.5, pass.side != nil, pass.side == final.side,
+                   let sound = local.last(where: { $0.kind == .impact && (0...1).contains(pass.time - $0.time) }),
+                   let landing = local.first(where: { $0.kind == .bounce && $0.side == final.side?.opposite &&
+                       (0...0.45).contains($0.time - final.time) }),
+                   let exit = local.first(where: { $0.kind == .tableExit && (0...0.25).contains($0.time - landing.time) }),
+                   let echo = local.first(where: { $0.kind == .softImpact && (0.2...0.8).contains($0.time - exit.time) }) {
+                    start = max(scope.start, sound.time - 1.1)
+                    last = echo.time
+                    reason = "靠台动作与击球声、过网、对侧落台及出台顺序吻合"
+                } else {
+                    let hits = local.filter { $0.kind == .strike }
+                    guard let first = hits.first, let finalHit = hits.last, first.time < pass.time,
+                          finalHit.time >= bout.start, finalHit.time - first.time >= 1.2,
+                          zip(hits, hits.dropFirst()).count(where: { $0.side != nil && $1.side == $0.side?.opposite && $1.time - $0.time >= 0.12 }) >= 2,
+                          local.contains(where: { $0.kind == .softImpact && abs($0.time - first.time) < 0.2 }),
+                          let prior = result.lazy.filter({ $0.end < first.time }).max(by: { $0.end < $1.end }),
+                          editable(prior),
+                          (0...1.5).contains(first.time - prior.end), prior.impulseCount > 0,
+                          prior.reconstruction?.qualification == nil, prior.reconstruction?.hasExchange != true,
+                          !inner.contains(where: { $0.start < prior.end && prior.start < $0.end }),
+                          !outer.contains(where: { $0.start < prior.end && prior.start < $0.end }),
+                          nearby(prior.start, first.time).count(where: { $0.kind == .crossing }) <= 1,
+                          !nearby(prior.start, finalHit.time).contains(where: { stops.contains($0.kind) }) else { continue }
+                    start = max(prior.start, first.time - 1.1)
+                    last = finalHit.time
+                    displaced = prior.id
+                    reason = "声音候选没有双方动作，后方出现迎球和交替击球"
+                }
+                let end = min(scope.end, last + 0.65)
+                guard end - start >= 2.5, !fenced(start, end),
+                      !occupied.contains(where: { $0.id != displaced && $0.start < end && start < $0.end }),
+                      !result.contains(where: { $0.id != displaced && $0.start < end && start < $0.end }) else { continue }
+                if let displaced { result.removeAll { $0.id == displaced } }
+                appendCandidate(start: start, anchor: bout.start, last: last, end: end, reason: reason)
+            }
+            result.sort { $0.start < $1.start }
+
+            // Check the two movement windows independently before joining them.
+            // An excluded crossing, repeated sound alone or players walking
+            // around the table cannot satisfy both halves.
+            for (index, bout) in inner.enumerated() where bout.duration >= 1 {
+                let overlap = shared(bout)
+                guard overlap >= 0.5 else { continue }
+                let previousEnd = result.lazy.map(\.end).filter { $0 <= bout.start }.max() ?? scope.start
+                let start = max(scope.start, previousEnd, bout.start - 1.8)
+                guard !result.contains(where: { $0.start < bout.end && start < $0.end }),
+                      !occupied.contains(where: { $0.start < bout.end && start < $0.end }) else { continue }
+                let a = nearby(start, bout.end + 0.25)
+                let kinds = Set(a.map(\.kind))
+                let crosses = kinds.contains(.crossing)
+                let loud = a.count { $0.kind == .impact }
+                let tracked = tracks.contains { $0.start >= start && $0.start <= bout.end + 0.25 }
+                let hit = kinds.contains(.strike)
+                let landing = kinds.contains(.bounce)
+                var last = bout.end
+                var reason: String?
+                if crosses, loud > 0 || tracked && landing || a.count(where: { $0.kind == .strike }) >= 2,
+                   index + 1 < inner.count {
+                    let tail = inner[index + 1]
+                    if (0...2.4).contains(tail.start - bout.end), shared(tail) >= 0.7,
+                       !result.contains(where: { $0.start < tail.end && bout.end < $0.end }),
+                       !occupied.contains(where: { $0.start < tail.end && bout.end < $0.end }),
+                       !nearby(bout.start, tail.start).contains(where: { stops.contains($0.kind) }),
+                       !nearby(bout.end, tail.start).contains(where: { stops.contains($0.kind) || $0.kind == .toss }) {
+                        let b = nearby(max(bout.end, tail.start - 1), tail.end + 0.25)
+                        let markers = Set(b.map(\.kind))
+                        let hits = b.filter { $0.kind == .strike }
+                        let returnTrack = tracks.contains { $0.start >= max(bout.end, tail.start - 1) && $0.start <= tail.end }
+                        if !hits.isEmpty, markers.isDisjoint(with: stops),
+                           markers.contains(.impact) && markers.contains(.crossing) ||
+                            markers.contains(.bounce) && returnTrack ||
+                            hits.count >= 3 && Set(hits.compactMap(\.side)).count == 2 && markers.contains(.softImpact) {
+                            last = tail.end
+                            reason = "过网后双方再次迎球，后段击球有声画佐证"
+                        }
+                    }
+                }
+                if reason == nil {
+                    if overlap >= 2, crosses && loud > 0 || tracked && hit && kinds.contains(.softImpact) {
+                        if let ongoing = outer.first(where: { $0.start < bout.end && $0.end > bout.end }) {
+                            last = min(ongoing.end, bout.end + 0.8)
+                        }
+                        reason = "双方持续迎球，主桌动作与球路、声音相互印证"
+                    } else if overlap >= 1, loud >= 2, hit,
+                              let pass = nearby(bout.end, bout.end + 1.5).first(where: { $0.kind == .crossing }) {
+                        last = pass.time
+                        reason = "连续击球声与迎球动作后出现过网"
+                    } else if overlap >= 1.5, crosses, tracked, kinds.contains(.softImpact),
+                              let bounce = nearby(bout.end, bout.end + 1.1).first(where: { $0.kind == .bounce }) {
+                        last = bounce.time
+                        reason = "过网与双方迎球后出现落台和主桌球路"
+                    }
+                }
+                guard let reason else { continue }
+                let end = min(scope.end, last + 0.65)
+                guard !fenced(start, end), end - start >= 2.5,
+                      !occupied.contains(where: { $0.start < end && start < $0.end }),
+                      !result.contains(where: { $0.start < end && start < $0.end }) else { continue }
+                appendCandidate(start: start, anchor: bout.start, last: last, end: end, reason: reason)
+            }
+            result.sort { $0.start < $1.start }
+        }
+        return result
     }
 
     // Work from observed play, not pairs of existing cuts. Otherwise the opening

@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 struct GuidedReviewSmoke {
     static func main() async throws {
+        checkBrokenTracks()
         checkCharts()
         try checkFrequency()
         checkInlineTrim()
@@ -57,6 +58,71 @@ struct GuidedReviewSmoke {
             try await checkProject(URL(fileURLWithPath: folder, isDirectory: true))
         }
         print("Guided review and chart checks passed")
+    }
+
+    static func checkBrokenTracks() {
+        let scope = AnalysisRange(start: 0, end: 90)
+        let noise = (0..<22).map { TimelineEvent(time: Double($0), kind: .crossing, side: .left) }
+        let evidence: [TimelineEvent] = [
+            .init(time: 39.9, kind: .crossing, side: .left),
+            .init(time: 40.6, kind: .bounce, side: .right),
+            .init(time: 43.2, kind: .impact),
+            .init(time: 43.3, kind: .strike, side: .right),
+            .init(time: 43.7, kind: .crossing, side: .right)
+        ]
+        let track = EndingFlight(start: 40, end: 40.3, from: .left)
+        let movement = [AnalysisRange(start: 40, end: 41.6), AnalysisRange(start: 43, end: 44.3)]
+        func run(_ observations: [TimelineEvent], blocked: [AnalysisRange] = [], clips: [Rally] = [],
+                 extra: [EndingFlight] = []) -> [Rally] {
+            GameAudit.consolidate(clips, scopes: [scope], events: noise + observations, flights: [track] + extra,
+                                  blocked: blocked, coordinated: movement, reaches: movement)
+        }
+        let joined = run(evidence)
+        precondition(joined.count == 1 && joined[0].start < 40 && joined[0].end > 44)
+        precondition(!joined[0].included && joined[0].reconstruction?.requiresReview == true)
+        precondition(joined[0].reconstruction?.decisions?.first?.sources == evidence.map(\.id))
+        precondition(run(evidence, blocked: [.init(start: 42, end: 42.1)]).isEmpty)
+        for kind in [TimelineEvent.Kind.serve, .toss, .serviceLet, .net, .tableExit] {
+            precondition(run(evidence + [.init(time: 42, kind: kind)]).isEmpty)
+        }
+        var excluded = evidence
+        excluded[0].status = .excluded
+        precondition(run(excluded).isEmpty)
+        precondition(run(evidence.filter { $0.kind != .strike }).isEmpty)
+        let clear = noise.map { EndingFlight(start: $0.time, end: $0.time + 0.3, from: .left) }
+        precondition(run(evidence, extra: clear).isEmpty)
+        var fixed = joined[0]
+        fixed.timingEdited = true
+        precondition(run(evidence, clips: [fixed]) == [fixed])
+
+        // Two clips on opposite sides of an occlusion. Neither the earlier
+        // motion nor a sound on its own is sufficient to remove the seam.
+        func fragment(_ start: Double, _ end: Double) -> Rally {
+            let proof = RallyExplanation(existence: "过网", start: "", end: "", outcome: "待判分",
+                transitions: [], first: start + 0.1, last: end - 0.1, requiresReview: true, hasExchange: true)
+            return Rally(start: start, end: end, score: 0, impulseCount: 0,
+                         included: false, motionEnd: end - 0.1, reconstruction: proof)
+        }
+        let left = fragment(51, 54), right = fragment(54.5, 57)
+        let bridge = [AnalysisRange(start: 53.9, end: 55.6)]
+        let returnEvents: [TimelineEvent] = [
+            .init(time: 51.5, kind: .crossing, side: .right),
+            .init(time: 52.8, kind: .crossing, side: .left),
+            .init(time: 55, kind: .softImpact),
+            .init(time: 55.1, kind: .strike, side: .right),
+            .init(time: 55.3, kind: .crossing, side: .right),
+            .init(time: 56, kind: .crossing, side: .left)
+        ]
+        func join(_ markers: [TimelineEvent], _ protected: [AnalysisRange] = []) -> [Rally] {
+            GameAudit.consolidate([left, right], scopes: [scope], events: noise + markers, flights: [track],
+                                  blocked: protected, coordinated: bridge, reaches: bridge)
+        }
+        let restored = join(returnEvents)
+        precondition(restored.count == 1 && restored[0].reconstruction?.joinedAt == right.start)
+        precondition(restored[0].end == right.end && restored[0].reconstruction?.requiresReview == true)
+        precondition(join(returnEvents, [.init(start: 54.2, end: 54.3)]).count == 2)
+        precondition(join(returnEvents.filter { $0.kind != .softImpact }).count == 2)
+        precondition(join(returnEvents + [.init(time: 54.2, kind: .serve)]).count == 2)
     }
 
     static func checkInlineTrim() {
