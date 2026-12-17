@@ -91,6 +91,16 @@ struct GuidedReviewSmoke {
         var pending = 0, reasons = 0, previews = 0
         for game in model.selectedGames {
             model.showReviewGame(game.id)
+            let eligible = model.visibleRallies.filter { model.canExportRally($0) }
+            if eligible.count >= 3 {
+                let first = eligible[0], third = eligible[2]
+                let ids: Set<UUID> = [third.id, first.id]
+                let chosen = model.exportClips(ids: ids)
+                precondition(chosen.map(\.id) == [first.id, third.id])
+                precondition(chosen.allSatisfy(\.included))
+                precondition(model.exportClips(ids: []).isEmpty)
+                precondition(model.rallies == rallies && model.scoreboard.awards == before)
+            }
             let queue = model.guidedSteps(in: game)
             precondition(Set(queue.map(\.id)).count == queue.count)
             for step in queue {

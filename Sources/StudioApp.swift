@@ -369,6 +369,7 @@ private struct StudioView: View {
         }
         .onChange(of: model.analysisRanges) {
             guided = nil
+            exportPicks = nil
             timelineSelection = nil
             selectedRallyIDs = []
             rallySelectionAnchor = nil
@@ -376,12 +377,14 @@ private struct StudioView: View {
         }
         .onChange(of: timelineSelection != nil) {
             if timelineSelection != nil {
+                exportPicks = nil
                 selectedRallyIDs = []
                 rallySelectionAnchor = nil
             }
         }
         .onChange(of: model.editorPane) {
             if model.editorPane != .rallies { guided = nil; videoPad = nil; editingPins = false }
+            exportPicks = nil
             if model.editorPane == .scope { timelineSelection = nil }
         }
         .onChange(of: model.operation) { if model.operation != nil { guided = nil } }
@@ -445,6 +448,7 @@ private struct StudioView: View {
         }
         .onChange(of: model.reviewGame.id) { _, id in
             if checkingCuts != id { checkingCuts = nil }
+            exportPicks = nil
             if guided?.game != id { guided = nil }
         }
         .onChange(of: model.coverageReviewReady) { _, value in
@@ -484,6 +488,7 @@ private struct StudioView: View {
         }
         .onChange(of: model.currentProjectHistoryID) {
             guided = nil
+            exportPicks = nil
             checkingCuts = nil
             quickQueue = []
             trimViewport = TrimViewport()
@@ -495,6 +500,7 @@ private struct StudioView: View {
         }
         .onChange(of: model.page) {
             if !model.showingEditor {
+                exportPicks = nil
                 checkingCuts = nil
                 guided = nil
                 quickQueue = []
@@ -687,6 +693,10 @@ private struct StudioView: View {
               projectRename == nil, montageRequest == nil, mergeConfirmation == nil, deletion == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
               model.pendingScoreExport == nil, model.operation == nil else { return false }
         let rallyTools = model.showingEditor && model.editorPane == .rallies && coverageReview == nil && !showingSequence
+        if exportPicks != nil {
+            if key == 53 { exportPicks = nil; return true }
+            guard [49, 123, 124].contains(key) else { return false }
+        }
         if rallyTools, key == 53, inFocus { focusReview = false; return true }
         if editingPins { return false }
         if rallyTools, [5, 15, 16, 17, 36, 38, 40, 76].contains(key), pointPadKey(key) { return true }
@@ -977,7 +987,7 @@ private struct StudioView: View {
                     get: { model.pendingScoreExport != nil },
                     set: { if !$0 { model.dismissScoreExport() } }
                 ), presenting: model.pendingExportReview) { review in
-                    Button("继续核对", role: .cancel) { model.reviewScoresBeforeExport(review) }
+                    Button("继续核对", role: .cancel) { exportPicks = nil; model.reviewScoresBeforeExport(review) }
                     Button("仍要导出") { model.confirmScoreExport(review) }
                 } message: { review in
                     Text(review.notice)
@@ -2210,6 +2220,8 @@ private struct StudioView: View {
         selectedRallyFilter ?? .highlight(model.clipMode == .highlights ? .suggested : .all)
     }
 
+    // A temporary export never changes the persistent 成片 checkboxes.
+    @State private var exportPicks: Set<UUID>?
     @State private var selectedRallyIDs: Set<UUID> = []
     @State private var rallySelectionAnchor: UUID?
 
@@ -2234,6 +2246,73 @@ private struct StudioView: View {
             rallySelectionAnchor = rally.id
         }
         model.select(rally)
+    }
+
+    private func exportPicked(_ ids: Set<UUID>) {
+        guard !ids.isEmpty, model.operation == nil else { return }
+        guard model.exportClips(ids: ids).count == ids.count else {
+            model.errorMessage = "所选回合中有无法导出的片段。请先核对剪点，或取消选择这些片段。"
+            return
+        }
+        model.pausePlayback()
+        model.requestExport(.combined, ids: ids)
+    }
+
+    private func pickedExportButton(_ ids: Set<UUID>) -> some View {
+        Button { exportPicked(ids) } label: {
+            Label(ids.isEmpty ? "导出" : "导出 \(ids.count) 段", systemImage: "square.and.arrow.up")
+                .monospacedDigit()
+        }
+        .buttonStyle(.borderedProminent).tint(accent).fixedSize()
+        .disabled(ids.isEmpty || !model.playbackReady || model.operation != nil)
+        .help("仅把本次所选回合按录像顺序合并为一个 MP4，保留成片勾选")
+    }
+
+    private func exportPickerBar(_ picks: Set<UUID>, available: Set<UUID>) -> some View {
+        let chosen = picks.intersection(available)
+        let all = !available.isEmpty && chosen == available
+        return HStack(spacing: 6) {
+            Button("退出") { exportPicks = nil }.help("退出多选，清除本次临时选择")
+            Button(all ? "清空" : "全选") { exportPicks = all ? [] : available }
+                .disabled(available.isEmpty).help("只选择列表中可导出的回合")
+            Spacer(minLength: 0)
+            Button { model.toggleRallyPreview(ids: chosen) } label: {
+                Label("连播", systemImage: "play.fill")
+            }.disabled(chosen.isEmpty || !model.playbackReady)
+            pickedExportButton(chosen)
+        }
+        .controlSize(.small).padding(.horizontal, 9).padding(.vertical, 5)
+        .disabled(model.operation != nil)
+    }
+
+    private func exportPickerRow(_ clip: Rally, number: Int, enabled: Bool) -> some View {
+        let picked = exportPicks?.contains(clip.id) == true
+        let board = model.scoreboard
+        let award = board.award(for: clip)
+        return Button {
+            if picked { exportPicks?.remove(clip.id) }
+            else { exportPicks?.insert(clip.id) }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(picked ? accent : steel).font(.body)
+                Text("第 \(number) 球").bold().fixedSize()
+                if clip.starRating != nil { Image(systemName: "star.fill").foregroundStyle(amberInk) }
+                if let award, !award.automatic {
+                    Text(board.name(award.winner) + "得分").lineLimit(1)
+                }
+                Spacer(minLength: 2)
+                if enabled {
+                    Text(formatTime(model.navigationOffset(at: clip.start))).monospacedDigit()
+                    Text(String(format: "%.1f 秒", clip.duration)).foregroundStyle(steel).fixedSize()
+                } else { Text(clip.excludedAsDuplicate ? "已排除" : "需先核对剪点").fixedSize() }
+            }
+            .font(.callout).padding(.horizontal, 7).frame(maxWidth: .infinity, minHeight: 30)
+            .background(picked ? gold.opacity(0.33) : canvas, in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(!enabled)
+        .accessibilityValue(picked ? "已选" : "未选")
     }
 
     private var sidebar: some View {
@@ -2370,58 +2449,73 @@ private struct StudioView: View {
                 }
             }
             Divider().overlay(line)
-            HStack(spacing: 8) {
-                Text(model.clipMode == .highlights ? "精彩片段" : "回合列表")
-                    .font(.caption.weight(.semibold))
-                Spacer(minLength: 4)
-                if picked.count > 1 {
-                    Button { model.toggleRallyPreview(ids: picked) } label: {
-                        Label("连播 \(picked.count) 段", systemImage: "play.fill").monospacedDigit()
+            if let exportPicks {
+                let available = Set(rows.compactMap { model.canExportRally($0.element) ? $0.element.id : nil })
+                exportPickerBar(exportPicks, available: available)
+                Text("点选回合，按时间合并为一个 MP4 · 不改成片勾选")
+                    .font(.caption).foregroundStyle(steel).padding(.horizontal, 10).padding(.bottom, 5)
+            } else {
+                HStack(spacing: 5) {
+                    if picked.count <= 1 {
+                        Text(model.clipMode == .highlights ? "精彩片段" : "回合列表")
+                            .font(.caption.weight(.semibold)).fixedSize()
                     }
-                    .fixedSize()
-                    .disabled(!canInclude || !model.playbackReady)
-                    .help("播放在这个列表中多选的片段")
-                    Button(role: .destructive) { requestDeletion(picked) } label: {
-                        Image(systemName: "trash").foregroundStyle(pointRed)
-                    }
-                    .help("删除所选 \(picked.count) 个回合（Delete）")
-                    .accessibilityLabel("删除所选 \(picked.count) 个回合")
-                }
-                if model.clipMode == .allRallies, picked.count <= 1 {
-                    Button("得失分建议") { showingPointReasons.toggle() }
-                        .disabled(!model.canReviewConfirmedRallies)
-                        .fixedSize()
-                        .help("分析本局画面，核对并采用得失分建议")
-                        .popover(isPresented: $showingPointReasons) {
-                            PointReasonsPanel(model: model) { showingPointReasons = false }.id(model.reviewGame.id)
-                        }
-                }
-                Menu {
-                    RallyFilterOptions(selection: Binding(get: { rallyFilter }, set: { selectedRallyFilter = $0 }),
-                                       board: model.scoreboard)
-                    Divider()
-                    Button("全选当前列表") {
+                    Button("多选") {
                         timelineSelection = nil
-                        selectedRallyIDs = Set(rowIDs)
-                        rallySelectionAnchor = rowIDs.first
+                        exportPicks = picked.count > 1 ? picked : []
+                        selectedRallyIDs = []
+                        rallySelectionAnchor = nil
                     }
-                    .keyboardShortcut("a", modifiers: .command).disabled(rowIDs.isEmpty)
-                    Button("连播所选回合") { model.toggleRallyPreview(ids: picked) }
+                    .disabled(rowIDs.isEmpty).fixedSize().help("点选多个回合，连播或合并导出")
+                    if picked.count > 1 {
+                        Button { model.toggleRallyPreview(ids: picked) } label: {
+                            Label("连播", systemImage: "play.fill")
+                        }
+                        .fixedSize()
                         .disabled(!canInclude || !model.playbackReady)
-                    Button("加入所选回合到成片") { model.setIncluded(true, ids: picked) }.disabled(!canInclude)
-                    Button("从成片移除所选回合") { model.setIncluded(false, ids: picked) }.disabled(!canInclude)
-                    Button("对比所选回合的发接发…") { openServeStudy(selected: picked) }
-                        .disabled(picked.isEmpty || picked.count > ServeStudySettings.maxClips)
-                } label: {
-                    Label(rallyFilter.title(board: model.scoreboard), systemImage: "line.3.horizontal.decrease.circle").lineLimit(1)
+                        .help("播放在这个列表中多选的片段")
+                        pickedExportButton(picked)
+                        Button(role: .destructive) { requestDeletion(picked) } label: {
+                            Image(systemName: "trash").foregroundStyle(pointRed)
+                        }
+                        .help("删除所选 \(picked.count) 个回合（Delete）")
+                        .accessibilityLabel("删除所选 \(picked.count) 个回合")
+                    }
+                    if model.clipMode == .allRallies, picked.count <= 1 {
+                        Button("得失分建议") { showingPointReasons.toggle() }
+                            .disabled(!model.canReviewConfirmedRallies)
+                            .fixedSize()
+                            .help("分析本局画面，核对并采用得失分建议")
+                            .popover(isPresented: $showingPointReasons) {
+                                PointReasonsPanel(model: model) { showingPointReasons = false }.id(model.reviewGame.id)
+                            }
+                    }
+                    Menu {
+                        RallyFilterOptions(selection: Binding(get: { rallyFilter }, set: { selectedRallyFilter = $0 }),
+                                           board: model.scoreboard)
+                        Divider()
+                        Button("全选当前列表") {
+                            timelineSelection = nil
+                            selectedRallyIDs = Set(rowIDs)
+                            rallySelectionAnchor = rowIDs.first
+                        }
+                        .keyboardShortcut("a", modifiers: .command).disabled(rowIDs.isEmpty)
+                        Button("连播所选回合") { model.toggleRallyPreview(ids: picked) }
+                            .disabled(!canInclude || !model.playbackReady)
+                        Button("加入所选回合到成片") { model.setIncluded(true, ids: picked) }.disabled(!canInclude)
+                        Button("从成片移除所选回合") { model.setIncluded(false, ids: picked) }.disabled(!canInclude)
+                        Button("对比所选回合的发接发…") { openServeStudy(selected: picked) }
+                            .disabled(picked.isEmpty || picked.count > ServeStudySettings.maxClips)
+                    } label: {
+                        Label(rallyFilter.title(board: model.scoreboard), systemImage: "line.3.horizontal.decrease.circle").lineLimit(1)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .help("筛选回合 · " + rallyFilter.title(board: model.scoreboard))
                 }
-                .menuStyle(.borderlessButton)
-                .help("筛选回合 · " + rallyFilter.title(board: model.scoreboard))
+                .font(.caption).controlSize(.small)
+                .padding(.horizontal, 9).padding(.vertical, 5)
+                .disabled(model.operation != nil)
             }
-            .onChange(of: model.clipMode) { selectedRallyFilter = nil }
-            .font(.caption).controlSize(.small)
-            .padding(.horizontal, 9).padding(.vertical, 5)
-            .disabled(model.operation != nil)
             if rows.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "list.bullet.rectangle")
@@ -2445,7 +2539,7 @@ private struct StudioView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                if model.clipMode == .allRallies {
+                if exportPicks == nil, model.clipMode == .allRallies {
                     rallyColumns("回合", note: (model.scoreboard.markedPlayer.map { $0 == .left ? model.scoreboard.leftName : model.scoreboard.rightName } ?? "选手") + "得失分点", symbol: nil) { side in
                         Text(side == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
                     }
@@ -2454,7 +2548,7 @@ private struct StudioView: View {
                 }
                 GeometryReader { geometry in
                     let list = rallyRows(rows, ids: rowIDs, risky: risky, turns: turns, ranks: ranks)
-                    if let rally = model.selection, rowIDs.contains(rally.id) {
+                    if exportPicks == nil, let rally = model.selection, rowIDs.contains(rally.id) {
                         let rowHeight: CGFloat = model.clipMode == .highlights ? 43 : 30
                         let limits = WorkspaceSizing.listLimits(for: geometry.size.height, rowHeight: rowHeight,
                                                                  count: rows.count,
@@ -2480,7 +2574,9 @@ private struct StudioView: View {
             }
         }
         .frame(maxHeight: .infinity)
+        .onChange(of: model.clipMode) { selectedRallyFilter = nil; exportPicks = nil }
         .onChange(of: rowIDs) {
+            exportPicks?.formIntersection(rowIDs)
             selectedRallyIDs.formIntersection(rowIDs)
             if let anchor = rallySelectionAnchor, !rowIDs.contains(anchor) { rallySelectionAnchor = nil }
         }
@@ -2570,7 +2666,9 @@ private struct StudioView: View {
                 LazyVStack(spacing: 2) {
                     ForEach(rows, id: \.element.id) { index, rally in
                         Group {
-                            if model.clipMode == .highlights {
+                            if exportPicks != nil {
+                                exportPickerRow(rally, number: index + 1, enabled: model.canExportRally(rally))
+                            } else if model.clipMode == .highlights {
                                 highlightRow(rally, number: index + 1, rank: ranks[rally.id], rowIDs: ids)
                             } else {
                                 row(rally, number: index + 1, needsReview: risky.contains(rally.id),
@@ -2850,6 +2948,9 @@ private struct StudioView: View {
             }
             Button(rally.included ? "从成片移除" : "加入成片") { model.toggle(rally.id) }
                 .disabled(!model.canExportRally(rally))
+            if selectedRallyIDs.count > 1, selectedRallyIDs.contains(rally.id) {
+                Button("合并导出所选 \(selectedRallyIDs.count) 段…") { exportPicked(selectedRallyIDs) }
+            }
             Button("仅导出此回合…") { model.requestExport(.combined, ids: [rally.id]) }
                 .disabled(!model.canExportRally(rally) || model.operation != nil)
             Button("裁剪并导出…") { model.cropClip(from: rally) }
@@ -3037,7 +3138,7 @@ private struct StudioView: View {
     private var canUsePointPad: Bool {
         model.showingEditor && model.clipMode == .allRallies && model.editorPane == .rallies &&
         model.operation == nil && model.playbackReady && coverageReview == nil && !showingSequence &&
-        checkingCuts == nil && selectedRallyIDs.count <= 1 && timelineSelection == nil
+        checkingCuts == nil && exportPicks == nil && selectedRallyIDs.count <= 1 && timelineSelection == nil
     }
 
     private var inFocus: Bool { focusReview && canUsePointPad && guided != nil }
