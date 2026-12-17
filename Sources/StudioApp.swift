@@ -274,7 +274,8 @@ private struct StudioView: View {
 
     @State private var trimViewport = TrimViewport()
     @State private var showingClipSettings = false
-    @AppStorage("showRallyTechniqueColumn") private var showRallyTechniqueColumn = false
+    @AppStorage("review.showStrokeInList") private var showStrokeInList = false
+    @State private var narrowRallyList = false
     @AppStorage("workspaceSidebarWidth") private var sidebarWidth = 0.0
     @AppStorage("workspaceEditTrackHeight") private var editTrackHeight = 84.0
     @AppStorage("workspaceTrimTrackHeight") private var trimTrackHeight = 33.0
@@ -2454,7 +2455,7 @@ private struct StudioView: View {
                                     }
                                     Divider()
                                 }
-                                Toggle("列表显示得失分点", isOn: $showRallyTechniqueColumn)
+                                Toggle("原因旁显示拍次", isOn: $showStrokeInList)
                                 Toggle("核对完成后自动下一球", isOn: $model.autoAdvanceReview)
                                 if let review {
                                     Button("生成本局判分建议") { showingDetectionSettings = false; model.requestTableCalibration(game: model.reviewGame) }
@@ -2627,8 +2628,10 @@ private struct StudioView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 if exportPicks == nil, model.clipMode == .allRallies {
-                    rallyColumns("回合", note: (model.scoreboard.markedPlayer.map { $0 == .left ? model.scoreboard.leftName : model.scoreboard.rightName } ?? "选手") + "得失分点", symbol: nil) { side in
-                        Text(side == .left ? model.scoreboard.leftName : model.scoreboard.rightName)
+                    let board = model.scoreboard
+                    let label = board.markedPlayer.map { board.lineupName($0, in: model.reviewGame) + "得失分点" } ?? "得失分点"
+                    rallyColumns("回合", note: label, symbol: nil) { side in
+                        Text(board.lineupName(side, in: model.reviewGame))
                     }
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                         .padding(.horizontal, 6).padding(.vertical, 3)
@@ -2667,6 +2670,7 @@ private struct StudioView: View {
             }
         }
         .frame(maxHeight: .infinity)
+        .onGeometryChange(for: Bool.self) { $0.size.width < 325 } action: { narrowRallyList = $0 }
         .onChange(of: model.clipMode) { selectedRallyFilter = nil; exportPicks = nil }
         .onChange(of: rowIDs) {
             exportPicks?.formIntersection(rowIDs)
@@ -2821,68 +2825,79 @@ private struct StudioView: View {
                                           marks: Rally? = nil, confirm: (() -> Void)? = nil, choosingWinner: Bool = false,
                                           selected: Bool = false, selectRow: (() -> Void)? = nil,
                                           @ViewBuilder cell: (MatchSide) -> Cell) -> some View {
-        HStack(spacing: 2) {
-            HStack(spacing: 3) {
-                Text(index).monospacedDigit().fixedSize().allowsHitTesting(false)
-                if let confirm {
-                    Button(action: confirm) {
-                        RallyReviewCue(.boundaries)
+        let point = marks.flatMap { model.scoreboard.award(for: $0) }
+        let editable = point?.automatic == false && marks?.isBoundaryConfirmed == true &&
+            marks?.excludedAsDuplicate == false && marks.map { !model.scoreboard.isNonPoint($0) } == true
+        let below = narrowRallyList && editable
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 2) {
+                HStack(spacing: 3) {
+                    Text(index).monospacedDigit().fixedSize().allowsHitTesting(false)
+                    if let confirm {
+                        Button(action: confirm) {
+                            RallyReviewCue(.boundaries)
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击确认发球到结束都在片段内")
+                        .accessibilityLabel("第 1 步，确认本球完整")
+                    } else if choosingWinner {
+                        RallyReviewCue(.winner)
+                            .allowsHitTesting(false)
+                    } else {
+                        if highlight && marks?.starRating == nil {
+                            Image(systemName: "star.fill").font(.system(size: 9))
+                                .foregroundStyle(selected ? gold : accent)
+                                .accessibilityHidden(true).allowsHitTesting(false)
+                        }
+                        if let marks { RallyMarkBadge(rally: marks, showsColor: false).allowsHitTesting(false) }
                     }
-                    .buttonStyle(.plain)
-                    .help("点击确认发球到结束都在片段内")
-                    .accessibilityLabel("第 1 步，确认本球完整")
-                } else if choosingWinner {
-                    RallyReviewCue(.winner)
-                        .allowsHitTesting(false)
-                } else {
-                    if highlight && marks?.starRating == nil {
-                        Image(systemName: "star.fill").font(.system(size: 9))
-                            .foregroundStyle(selected ? gold : accent)
-                            .accessibilityHidden(true).allowsHitTesting(false)
+                }
+                .frame(width: 68, alignment: .leading)
+                .layoutPriority(1)
+                cell(.left).frame(width: narrowRallyList ? nil : 48).frame(maxWidth: narrowRallyList ? .infinity : nil)
+                cell(.right).frame(width: narrowRallyList ? nil : 48).frame(maxWidth: narrowRallyList ? .infinity : nil)
+                if !narrowRallyList {
+                    if editable, let point, let selectRow {
+                        reasonCell(point, number: index, note: note, selected: selected, selectRow: selectRow)
+                    } else {
+                        Text(note).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                            .allowsHitTesting(false)
                     }
-                    if let marks { RallyMarkBadge(rally: marks, showsColor: false).allowsHitTesting(false) }
                 }
-            }
-            .frame(width: 68, alignment: .leading)
-            .layoutPriority(1)
-            cell(.left).frame(width: showRallyTechniqueColumn ? 48 : nil).frame(maxWidth: showRallyTechniqueColumn ? nil : .infinity)
-            cell(.right).frame(width: showRallyTechniqueColumn ? 48 : nil).frame(maxWidth: showRallyTechniqueColumn ? nil : .infinity)
-            Group {
-                if let marks, let selectRow, let point = model.scoreboard.award(for: marks),
-                   !point.automatic, marks.isBoundaryConfirmed, !marks.excludedAsDuplicate,
-                   !model.scoreboard.isNonPoint(marks), selectedRallyIDs.count <= 1 {
-                    let player = model.pointReasonPlayer(for: point)
-                    RallyReasonCell(model: model, point: point, player: player, number: index,
-                                    note: note, expanded: showRallyTechniqueColumn, selected: selected,
-                                    selectRow: selectRow)
-                        .id(player)
-                } else if showRallyTechniqueColumn {
-                    Text(note).font(.caption).frame(maxWidth: .infinity, alignment: .leading).allowsHitTesting(false)
+                VStack(spacing: 1) {
+                    if let color = marks?.labelColor {
+                        Circle().fill(color.swatch)
+                            .overlay { Circle().strokeBorder(selected ? Color.white : accent.opacity(0.38)) }
+                            .frame(width: 8, height: 8)
+                    }
+                    Group {
+                        if let symbol { Image(systemName: symbol).font(.caption2) } else { Color.clear }
+                    }.frame(width: 12, height: 12)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                if let marks {
+                    rallyInclusionButton(marks, number: index, selected: selected)
                 } else {
-                    Text(marks == nil ? "原因" : "").font(.caption2).allowsHitTesting(false)
+                    Text("成片").font(.caption2).fixedSize().frame(width: 28)
+                        .help("勾选要加入成片的回合")
                 }
             }
-            .frame(width: showRallyTechniqueColumn ? nil : 38)
-            VStack(spacing: 1) {
-                if let color = marks?.labelColor {
-                    Circle().fill(color.swatch)
-                        .overlay { Circle().strokeBorder(selected ? Color.white : accent.opacity(0.38)) }
-                        .frame(width: 8, height: 8)
-                }
-                Group {
-                    if let symbol { Image(systemName: symbol).font(.caption2) } else { Color.clear }
-                }.frame(width: 12, height: 12)
-            }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-            if let marks {
-                rallyInclusionButton(marks, number: index, selected: selected)
-            } else {
-                Text("成片").font(.caption2).fixedSize().frame(width: 28)
-                    .help("勾选要加入成片的回合")
+            if below, let point, let selectRow {
+                reasonCell(point, number: index, note: note, selected: selected, selectRow: selectRow)
+                    .padding(.leading, 6)
             }
         }
         .lineLimit(1).padding(.horizontal, 4)
+    }
+
+    private func reasonCell(_ point: PointAward, number: String, note: String, selected: Bool,
+                            selectRow: @escaping () -> Void) -> some View {
+        let player = model.pointReasonPlayer(for: point)
+        return RallyReasonCell(model: model, point: point, player: player, number: number,
+                               note: note, showsStroke: showStrokeInList, selected: selected, selectRow: selectRow)
+            .id(player)
+            .allowsHitTesting(selectedRallyIDs.count <= 1)
     }
 
     private func rallyInclusionButton(_ rally: Rally, number: String, selected: Bool = false) -> some View {
@@ -6363,35 +6378,46 @@ private struct RallyReasonCell: View {
     let player: MatchSide
     let number: String
     let note: String
-    let expanded: Bool
+    let showsStroke: Bool
     let selected: Bool
     let selectRow: () -> Void
     @State private var editing: PointAward?
 
-    private var recorded: Bool {
-        point.strokeReviews?[player.rawValue]?.complete(won: player == point.winner) == true
-    }
-
+    private var review: StrokeReview? { point.strokeReviews?[player.rawValue] }
+    private var won: Bool { point.winner == player }
+    private var recorded: Bool { review?.complete(won: won) == true }
     private var action: String { recorded ? "改原因" : "补原因" }
 
+    private func reason(_ entry: StrokeReview) -> String {
+        guard let scene = entry.mainScenario, scene != "只记拍次" else { return entry.stroke.pickerTitle }
+        let text = ReviewStroke.sceneLabel(scene)
+        return showsStroke && !text.hasPrefix(entry.stroke.pickerTitle) ? entry.stroke.pickerTitle + " · " + text : text
+    }
+
     private var label: some View {
-        HStack(spacing: 2) {
-            if expanded && recorded {
-                Image(systemName: "pencil").font(.caption2)
-                Text(note)
+        HStack(spacing: 4) {
+            Text(won ? "得" : "失")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(won ? accent : stepInk)
+                .frame(width: 16, height: 17)
+                .background(won ? Color(red: 0.86, green: 0.93, blue: 1) : stepFill, in: RoundedRectangle(cornerRadius: 4))
+            if let review, recorded {
+                Text(reason(review)).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                if let hand = review.recordedPosition {
+                    Text(hand == .forehand ? "正手" : "反手")
+                        .font(.caption.weight(.semibold)).fixedSize()
+                        .foregroundStyle(selected ? gold : accent)
+                        .padding(.horizontal, 3).padding(.vertical, 2)
+                        .background((selected ? gold : accent).opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+                }
             } else {
-                Text(action).fontWeight(.medium).minimumScaleFactor(0.8)
+                Text("补原因").foregroundStyle(selected ? gold : steel).fixedSize()
             }
         }
-        .font(.caption).foregroundStyle(selected ? gold : accent)
-        .frame(maxWidth: .infinity, minHeight: 24, alignment: expanded ? .leading : .center)
-        .background {
-            if !recorded {
-                RoundedRectangle(cornerRadius: 5)
-                    .fill(selected ? gold.opacity(0.15) : accent.opacity(0.08))
-                    .padding(.vertical, 2)
-            }
-        }
+        .font(.caption).foregroundStyle(selected ? Color.white : accent)
+        .padding(.vertical, 2).frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
         .contentShape(Rectangle())
     }
 
