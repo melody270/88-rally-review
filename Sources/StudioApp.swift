@@ -3361,9 +3361,11 @@ private struct StudioView: View {
             .onEnded { value in
                 guard model.selection == clip, let limits = model.rallyTrimLimits(for: clip) else { return }
                 let range = limits.dragging(start: start, translation: value.translation.width, width: track)
-                model.editRallyBoundary(start: start, to: start ? range.start : range.end, for: clip.id)
+                model.editRallyBoundary(start: start, to: start ? range.start : range.end,
+                                        for: clip.id, previewAfterDrag: true)
             })
-        .help("左右拖动调整本球" + label + "，松手保存，⌘Z 撤销")
+        .help(start ? "拖动起点，松手从新起点播放本球，⌘Z 撤销" :
+                      "拖动终点，松手回放本球最后 3 秒，⌘Z 撤销")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("本球" + label)
         .accessibilityValue(formatTime(model.navigationOffset(at: start ? clip.start : clip.end), precise: true))

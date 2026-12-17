@@ -4010,7 +4010,8 @@ final class StudioModel: ObservableObject {
     }
 
     @discardableResult
-    func editRallyBoundary(start: Bool, to time: Double, for id: UUID? = nil) -> AnalysisRange? {
+    func editRallyBoundary(start: Bool, to time: Double, for id: UUID? = nil,
+                           previewAfterDrag: Bool = false) -> AnalysisRange? {
         guard let id = id ?? selectedID, let rally = rallies.first(where: { $0.id == id }),
               let limits = rallyTrimLimits(for: rally) else { return nil }
         let range = limits.moving(start: start, to: time)
@@ -4022,7 +4023,14 @@ final class StudioModel: ObservableObject {
         trimRally(rally.id, to: range)
         guard let changed = rallies.first(where: { $0.id == id }),
               changed.start != rally.start || changed.end != rally.end else { return nil }
-        seek(to: start ? changed.start : max(changed.start, changed.end - 1.0 / 60_000))
+        if previewAfterDrag, playbackReady, selectedID == id {
+            // Replay the committed cut, after neighbor and score limits have been applied.
+            let from = start ? changed.start : max(changed.start, changed.end - 3)
+            position = from
+            beginRallyPreview(changed, from: from)
+        } else {
+            seek(to: start ? changed.start : max(changed.start, changed.end - 1.0 / 60_000))
+        }
         return AnalysisRange(start: changed.start, end: changed.end)
     }
 

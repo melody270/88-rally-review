@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 @main
@@ -147,6 +148,37 @@ struct GuidedReviewSmoke {
         precondition(all.clips(for: .position(.backhand, false), side: .left) == pair + [ids[6]])
     }
 
+    private static func checkTrimPlayback(_ model: StudioModel, clip: Rally) async throws {
+        // AVPlayer delivers transport status asynchronously, including after undo.
+        func waitForPlayback(_ playing: Bool) async throws {
+            for _ in 0..<100 {
+                if model.isPlaying == playing && (model.player.rate != 0) == playing { return }
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            preconditionFailure("Playback did not reach expected state: \(playing)")
+        }
+
+        let before = model.scoreboard
+        let cuts = model.rallies
+        model.select(clip)
+        precondition(model.editRallyBoundary(start: true, to: clip.start, previewAfterDrag: true) == nil)
+        precondition(!model.isPlaying)
+        for start in [true, false] {
+            let edge = start ? clip.start + 0.1 : clip.end - 0.1
+            guard let edited = model.editRallyBoundary(start: start, to: edge, previewAfterDrag: true) else {
+                preconditionFailure("Expected a movable boundary")
+            }
+            let from = start ? edited.start : max(edited.start, edited.end - 3)
+            precondition(abs(model.position - from) < 0.0001)
+            try await waitForPlayback(true)
+            precondition(!model.isPreviewingRallies && model.selectedID == clip.id)
+            precondition(model.scoreboard == before)
+            model.undoEdit()
+            try await waitForPlayback(false)
+            precondition(model.rallies == cuts && model.scoreboard == before)
+        }
+    }
+
     // Optional fixture folders each contain a disposable qa.rallyproject and local video reference.
     static func checkProject(_ folder: URL) async throws {
         let model = StudioModel(recoveryURL: folder.appendingPathComponent("test.recovery.rallyproject"))
@@ -212,6 +244,9 @@ struct GuidedReviewSmoke {
                     precondition(model.selectedID == clip.id && model.pictureRally == other)
                     precondition(!model.quickScore(other, winner: .left))
                     precondition(model.scoreboard.awards == before && model.rallies == rallies)
+                }
+                if clip.duration > 3.5 {
+                    try await checkTrimPlayback(model, clip: clip)
                 }
                 model.seekInRally(clip, elapsed: -1)
                 precondition(model.position == clip.start)
