@@ -679,6 +679,51 @@ struct MediaSmoke {
         try check(late([weak], fences: [fence]) == [weak], "never extend past a reviewed gap")
         weak.boundariesConfirmed = true
         try check(late([weak]) == [weak], "never move a reviewed late crossing")
+        var firstPart = candidate(4.3, 7.5), secondPart = candidate(7.5, 10.2)
+        firstPart.reconstruction?.hasExchange = true
+        firstPart.reconstruction?.last = 7.45
+        secondPart.reconstruction?.hasExchange = true
+        secondPart.reconstruction?.first = 7.55
+        func netSplit(_ extra: [TimelineEvent] = [], blocked: [AnalysisRange] = []) -> [Rally] {
+            let around = [TimelineEvent(time: 7.3, kind: .net, side: .left),
+                          .init(time: 7.45, kind: .bounce, side: .left),
+                          .init(time: 7.62, kind: .crossing, side: .right)]
+            return GameAudit.consolidate([firstPart, secondPart], scopes: [scope], events: around + extra,
+                                         flights: paths, blocked: blocked)
+        }
+        try check(netSplit().first?.reconstruction?.joinedAt == 7.5,
+                  "a landing and a tracked return disprove a suspected net stop")
+        for reset in [TimelineEvent.Kind.serve, .serviceLet, .pause, .toss, .tableExit] {
+            try check(netSplit([.init(time: 7.51, kind: reset)]).count == 2,
+                      "a reset or terminal cue must keep two separate points")
+        }
+        try check(netSplit(blocked: [.init(start: 7.2, end: 7.7)]).count == 2, "protected seam")
+        secondPart.end = 15
+        let afterNet = [TimelineEvent(time: 7.3, kind: .net, side: .left),
+                        .init(time: 7.45, kind: .bounce, side: .left),
+                        .init(time: 7.62, kind: .crossing, side: .right), .init(time: 8.5, kind: .strike)]
+        let joinedTail = GameAudit.consolidate([firstPart, secondPart], scopes: [scope], events: afterNet,
+                                              flights: paths, blocked: [], coordinated: [.init(start: 6, end: 8.6)])
+        try check(joinedTail.count == 1 && joinedTail[0].start == firstPart.start &&
+                  joinedTail[0].end > 8.5 && joinedTail[0].end < 10, "joining preserves the tail review")
+        // 3.5 s tail exercises the audio-specific guard below the general 3.6 s cutoff.
+        var audio = candidate(5.6, 11.9)
+        audio.motionEnd = nil
+        audio.detectedImpacts = [6.9, 11.2]
+        audio.lastImpact = 11.2
+        audio.impulseCount = 2
+        func early(_ extra: [TimelineEvent]) -> [Rally] {
+            let cues = [TimelineEvent(time: 4.9, kind: .toss), .init(time: 7.2, kind: .strike)]
+            return GameAudit.consolidate([audio], scopes: [scope], events: cues + extra, flights: paths,
+                                         blocked: [], coordinated: [.init(start: 4.8, end: 8.3)])
+        }
+        try check((early([]).first?.start ?? 6) < 4.9 && (early([]).first?.end ?? 13) < 10,
+                  "keep the toss and discard isolated sound after the exchange")
+        try check((early([.init(time: 10.4, kind: .strike)]).first?.end ?? 13) < 10 &&
+                  early([.init(time: 10.4, kind: .impact)]).first?.end == audio.end,
+                  "a stray swing alone does not outweigh a completed exchange, preserve a later impact")
+        try check(early([.init(time: 5.2, kind: .pause)]).first?.start == audio.start,
+                  "a previous toss separated by a pause cannot extend an audio cut")
         var fragment = candidate(4.6, 6.5)
         fragment.softAudioRecovery = true
         let around = [EndingFlight(start: 2, end: 2.3, from: .left)] + paths
@@ -1983,6 +2028,37 @@ struct MediaSmoke {
         }
         try check(PointDetector.rallySignals(in: rightToLeft, table: layout)
             .contains { $0.kind == .crossing && $0.fromSide == .right }, "signed travel recognizes the opposite direction")
+
+        var clipForReplay = Rally(start: 0, end: 3.7, score: 0, impulseCount: 0)
+        let previewCue = PointDetector.finishCue(paths: [samples], table: layout, rally: clipForReplay, signals: [])
+        try check(previewCue?.kind == .unreturned && previewCue?.time == exit?.time,
+                  "a clear landing outside the predicted finish window can still locate replay")
+        let laterPass = RallySignal(time: 2.2, kind: .crossing, fromSide: .right)
+        try check(PointDetector.finishCue(paths: [samples], table: layout, rally: clipForReplay,
+                                          signals: [laterPass]) == nil,
+                  "a later crossing prevents an early exit from directing replay")
+        try check(PointDetector.finishCue(paths: [samples, rightToLeft], table: layout,
+                                          rally: clipForReplay, signals: []) == nil,
+                  "conflicting paths cannot place the final shot")
+        let beforeCue = clipForReplay.pointTime
+        clipForReplay.reviewSuggestion = .init(cue: previewCue)
+        try check(clipForReplay.finishPreview(awardTime: nil).cue == previewCue &&
+                  clipForReplay.pointTime == beforeCue && clipForReplay.reviewSuggestion?.winnerEnd == nil &&
+                  clipForReplay.reviewSuggestion?.ending == nil && clipForReplay.reviewSuggestion?.finish == nil,
+                  "playback cues cannot supply a winner, reason or point timestamp")
+        try check(clipForReplay.finishPreview(awardTime: 2.9).range.end == 3.7 &&
+                  clipForReplay.finishPreview(awardTime: 2.9).cue == nil,
+                  "the saved score anchor takes precedence over a playback cue")
+        clipForReplay.end = 7
+        clipForReplay.motionEnd = 2
+        clipForReplay.reviewSuggestion?.cue = .init(time: 6, kind: nil)
+        let extended = clipForReplay.finishPreview(awardTime: nil).range
+        try check(extended.start == 0 && extended.end == 7 && clipForReplay.pointTime == 2 &&
+                  clipForReplay.finishPreview(awardTime: 2).range.end == 3.6,
+                  "later play extends a preview without hiding the old anchor or moving a saved point")
+        clipForReplay.reviewSuggestion?.cue = previewCue
+        clipForReplay.start = 2.4
+        try check(clipForReplay.finishPreview(awardTime: nil).cue == nil, "trimmed cues cannot direct playback")
 
         let netJitter = [0.65, 0.58, 0.52, 0.50, 0.49, 0.60, 0.64, 0.67, 0.71, 0.75, 0.80].enumerated().map {
             BallSample(time: Double($0.offset) / 30, point: CGPoint(x: $0.element, y: 0.55))

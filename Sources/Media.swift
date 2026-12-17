@@ -51,6 +51,20 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var pointTime: Double {
         max(start, min(endWithoutReaction, visualEnd ?? motionEnd ?? lastImpact.map { $0 + 0.18 } ?? endWithoutReaction - 0.18))
     }
+    // Never replace the normal replay with an uncertain event. Cover both
+    // if tracking stops early or continues beyond the estimated point time.
+    func finishPreview(awardTime: Double?) -> (range: AnalysisRange, cue: RallyFinishCue?) {
+        let anchor = awardTime ?? reviewSuggestion?.ending?.time ?? reviewSuggestion?.finish
+        let moment = anchor.flatMap { (start...end).contains($0) ? $0 : nil } ?? pointTime
+        let upper = min(end, max(start + 3.2, moment + 1.6))
+        let window = AnalysisRange(start: max(start, min(moment - 2.4, upper - 3.2)), end: upper)
+        guard anchor == nil, reviewSuggestion?.restart == nil,
+              let cue = reviewSuggestion?.cue, start <= cue.time, cue.time < end else { return (window, nil) }
+        let extended = AnalysisRange(start: max(start, min(window.start, cue.time - 0.85)),
+                                     end: min(end, max(window.end, cue.time + 1.15)))
+        return (extended, cue)
+    }
+
     // Reserve reading time for automatic cues, without forcing short clips to score near the start.
     var latestDefaultScoreTime: Double { end - min(1.5, max(0, duration / 2)) }
 
@@ -131,6 +145,23 @@ struct RallyReviewSuggestion: Equatable, Codable, Sendable {
     var ending: RallyEndingEvidence?
     var observedServer: MatchSide?
     var verifiedNet: Bool?
+    var cue: RallyFinishCue?
+}
+
+// Kept separate from finish, which is used by score and reason inference.
+// A nil kind means only the last exchange was visible.
+struct RallyFinishCue: Equatable, Codable, Sendable {
+    let time: Double
+    let kind: RallyEndingEvidence.Kind?
+
+    var label: String {
+        switch kind {
+        case .net: "看网前"
+        case .long: "看出界"
+        case .unreturned: "看落台"
+        case nil: "看最后过网"
+        }
+    }
 }
 
 struct RallyEndingEvidence: Equatable, Codable, Sendable {

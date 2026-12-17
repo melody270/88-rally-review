@@ -3141,7 +3141,7 @@ private struct StudioView: View {
 
     @ViewBuilder private func reviewSuggestionControls(_ suggestion: RallyReviewSuggestion, for rally: Rally) -> some View {
         let award = model.scoreboard.award(for: rally)
-        let moment = suggestion.finish ?? (award?.automatic == false ? award?.time : nil) ?? rally.pointTime
+        let preview = rally.finishPreview(awardTime: award?.time)
         HStack(spacing: 4) {
             if let exchange = suggestion.exchange, rally.highlightReview != false {
                 Button {
@@ -3152,11 +3152,11 @@ private struct StudioView: View {
                 .help("回看这一球的多拍相持片段")
             }
             Button {
-                model.playPreview(from: max(rally.start, moment - 2.2), to: min(rally.end, moment + 0.60))
+                model.previewFinish(rally)
             } label: {
-                Label(suggestion.finish == nil ? "看末段" : "看得失分", systemImage: "play")
+                Label(preview.cue?.label ?? (suggestion.finish == nil ? "看末段" : "看得失分"), systemImage: "play")
             }
-            .help(suggestion.lastCrossing.map { "最后可见过网 · " + $0.rawValue } ?? "只回看这一球的末段")
+            .help(preview.cue != nil ? "仅定位疑似末拍，得分方和原因待核对" : suggestion.lastCrossing.map { "最后可见过网 · " + $0.rawValue } ?? "只回看这一球的末段")
         }
         .buttonStyle(RallyReviewButtonStyle())
         if award?.automatic != false {
@@ -5474,7 +5474,10 @@ private struct QuickPointPanel: View {
                 Button("稍后", action: skip)
             }
             HStack {
-                Button("重播末拍") { model.previewFinish(clip) }
+                Button(clip.finishPreview(awardTime: board.award(for: clip)?.time).cue?.label ?? "重播末拍") {
+                    model.previewFinish(clip)
+                }
+                .help("定位末拍回看，不修改记分")
                 Button("慢放 0.5×") { model.previewFinish(clip, rate: 0.5) }
                 Button("看整球") { model.preview(clip) }
                 Spacer()

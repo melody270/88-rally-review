@@ -23,7 +23,7 @@ struct ServiceStartRepair: Codable, Equatable, Sendable {
 /// Evidence used for the last automatic cut. Older projects have no explanation.
 struct RallyExplanation: Codable, Equatable, Sendable {
     let existence: String
-    let start: String
+    var start: String
     var end: String
     var outcome: String
     let transitions: [String]
@@ -1296,6 +1296,25 @@ enum RallyPhaseReview {
             }
         }
 
+        // An audio-only cut can begin after the toss and run on into
+        // unrelated sounds. Follow the same uninterrupted movement into
+        // a multi-shot exchange, never back through a reset or earlier play.
+        let audioExchange = proof.qualification == nil && proof.endingReview == nil &&
+            clip.motionEnd == nil && !clip.detectedImpacts.isEmpty && run.returned &&
+            run.flights.count >= 3 && !previousPlay && (0...2.4).contains(run.first - start)
+        if audioExchange, let bout = active.last(where: {
+            (0...1.5).contains(start - $0.start) && $0.end >= run.first && $0.end - $0.start >= 1.5
+        }), let earlyToss = events.last(where: {
+            $0.kind == .toss && $0.time < start && abs($0.time - bout.start) <= 0.6
+        }) {
+            let proposed = max(lower, min(bout.start, earlyToss.time) - 0.45)
+            if !events.contains(where: { proposed <= $0.time && $0.time < run.first &&
+                (terminal($0) || [.pause, .serve, .serviceLet, .crossing].contains($0.kind)) }) {
+                start = min(start, proposed)
+                proof.start = "按连续动作补回抛球准备"
+            }
+        }
+
         // Inspect the actual last exchange, even when it straddles the cut.
         // Reaction padding is still added once by the normal export pipeline.
         let finish = nearby.first { $0.time >= run.last - 0.15 && terminal($0) }
@@ -1315,7 +1334,12 @@ enum RallyPhaseReview {
             proof.requiresReview = true
             proof.hasExchange = false
             proof.cutNotes = (proof.cutNotes ?? []) + ["声音在前，过网在后，短球结尾待核对。"]
-        } else if proof.endingReview == nil, !followingPlay, fullTail > 3.6, clip.duration >= 7.0,
+        } else if proof.endingReview == nil, !followingPlay,
+           clip.end - (audioExchange ? start : clip.start) >= 7.0,
+           fullTail > 3.6 || (audioExchange && fullTail > 3 &&
+               !bouts.contains { $0.end > last + 0.75 } &&
+               !local.contains { $0.time > last + 0.75 &&
+                   ([.impact, .crossing, .bounce].contains($0.kind) || ($0.kind == .strike && start == clip.start)) }),
            !local.contains(where: { $0.time > last + 0.75 && $0.kind == .serve }),
            !active.contains(where: { $0.end > last + 1.5 }),
            run.returned || finish != nil || !active.isEmpty {

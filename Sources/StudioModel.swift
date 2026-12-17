@@ -318,6 +318,18 @@ struct GameAudit {
                 result.append(clip)
                 continue
             }
+            // Joined cuts are deliberately excluded from the phase pass.
+            // Check a long second half before joining so pickup time cannot
+            // bypass the normal out-point check. The seam stays fixed.
+            if clip.duration >= 7, !coordinated.isEmpty || !reaches.isEmpty,
+               observations[observations.firstIndex(atOrAfter: clip.start - 0.35, by: \.time)...]
+                    .prefix(while: { $0.time <= clip.start }).contains(where: { $0.kind == .net }),
+               let checked = RallyPhaseReview.refine([clip], scopes: [.init(start: clip.start, end: clip.end)],
+                    observations: observations, paths: paths, blocked: blocked, movement: coordinated + reaches).first,
+               checked.start == clip.start, checked.end < clip.end, let revised = checked.reconstruction {
+                clip = checked
+                proof = revised
+            }
             result.removeLast()
             var joined = head
             let detail = "相邻检测片段之间没有新发球，已接回同一段。请检查交界处。"
@@ -759,6 +771,21 @@ struct GameAudit {
            first.start - prior.end < 0.25,
            tracks.contains(where: { isReturn(first, $0) }),
            nearby.contains(where: { $0.kind == .strike && $0.time >= first.start }) {
+            return true
+        }
+        // A net *candidate* immediately followed by a landing and a
+        // tracked return can be a missed crossing. A fresh toss, actual
+        // stoppage or second terminal signal still breaks the exchange.
+        if a.hasExchange == true, b.hasExchange == true, tail.start - head.end <= 0.12,
+           abs(a.last - seam) <= 0.25, abs(b.first - seam) <= 0.25,
+           let net = nearby.last(where: { $0.kind == .net }), let side = net.side,
+           (0...0.35).contains(seam - net.time),
+           !nearby.contains(where: { [.serve, .toss, .pause, .long, .tableExit, .doubleBounce, .serviceLet].contains($0.kind) ||
+               ($0.kind == .net && $0.id != net.id) }),
+           nearby.contains(where: { $0.kind == .bounce && $0.side == side && (0...0.3).contains($0.time - net.time) }),
+           let pass = tracks.first(where: { $0.start >= seam }), pass.start - seam <= 0.3,
+           nearby.contains(where: { $0.kind == .crossing && $0.side == pass.from && abs($0.time - pass.start) <= 0.25 }),
+           tracks.contains(where: { $0.start - seam <= 1.15 && isReturn(pass, $0) }) {
             return true
         }
         // The fast pass sometimes splits a rally at a brief loss of the ball.
@@ -4919,12 +4946,9 @@ final class StudioModel: ObservableObject {
 
     func previewFinish(_ clip: Rally, rate: Float? = nil) {
         guard operation == nil, let current = rallies.first(where: { $0.id == clip.id }) else { return }
-        let moment = scoreboard.award(for: current)?.time ?? current.reviewSuggestion?.ending?.time ??
-            current.reviewSuggestion?.finish ?? current.pointTime
-        let end = min(current.end, max(current.start + 3.2, moment + 1.6))
-        let start = max(current.start, min(moment - 2.4, end - 3.2))
-        locate(current, at: start)
-        playPreview(from: start, to: end, rate: rate)
+        let window = current.finishPreview(awardTime: scoreboard.award(for: current)?.time).range
+        locate(current, at: window.start)
+        playPreview(from: window.start, to: window.end, rate: rate)
     }
 
     // Score and approve this cut as one undoable action. Do not duplicate

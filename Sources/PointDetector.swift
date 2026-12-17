@@ -809,7 +809,9 @@ enum PointDetector {
             let regions = initial.exchangeBounds.isEmpty ? initial.playerBounds : initial.exchangeBounds
             let video = try readVideo(asset, track: track, start: rally.start, end: rally.end,
                                       search: initial.searchBounds, transform: transform,
-                                      exchangePlayers: regions, sampleSize: automaticReview ? 1100 : 680, netReview: net)
+                                      exchangePlayers: regions, sampleSize: automaticReview ? 1100 : 680,
+                                      transientStart: automaticReview || refinePointReasons ? rally.end - 3.6 : nil,
+                                      netReview: net)
             let layout = net?.layout ?? initial
             let traced = video.traces.flatMap { rallySignals(in: $0, table: layout) }
             let signals = (traced + additionalCrossings(in: video.flights, table: layout, existing: traced))
@@ -894,11 +896,15 @@ enum PointDetector {
                 verified = combined
                 ending = combined
             }
+            let cue = (automaticReview || refinePointReasons) && restart == nil &&
+                verified == nil && finish == nil && ending == nil
+                ? finishCue(paths: video.traces + video.flights + video.transients,
+                            table: layout, rally: rally, signals: signals) : nil
             results[rally.id] = RallyReviewSuggestion(exchange: exchange, finish: verified?.time ?? finish?.time,
                                                        winnerEnd: verified?.winner ?? finish?.winner, lastCrossing: verified == nil ? stroke : nil,
                                                        restart: restart, fastPasses: fastPasses, deepReturn: deepReturn,
                                                        ending: ending, observedServer: serves.count == 1 ? serves.first : nil,
-                                                       verifiedNet: verified == nil ? nil : true)
+                                                       verifiedNet: verified == nil ? nil : true, cue: cue)
             completed += rally.duration
             await progress(completed / total)
         }
@@ -930,6 +936,52 @@ enum PointDetector {
             }
         }
         return result
+    }
+
+    // For playback only. A visible path can locate the last shot even
+    // when neither the return nor the winner can be established.
+    static func finishCue(paths: [[BallSample]], table: TableLayout, rally: Rally,
+                          signals: [RallySignal]) -> RallyFinishCue? {
+        let lower = max(rally.start, rally.end - 3.4)
+        let upper = rally.end
+        guard upper > lower else { return nil }
+        var passes: [(time: Double, side: MatchSide)] = []
+        var terminals: [RallyEndingEvidence] = []
+        for path in paths where path.count >= 6 {
+            guard let last = path.last, last.time >= lower, let first = path.first, first.time < upper else { continue }
+            let offset = passes.count
+            for i in 2..<(path.count - 2) {
+                let time = path[i].time
+                guard lower <= time, time < upper,
+                      let side = crossingSide(in: path, at: i, table: table) else { continue }
+                let span = path[(i - 2)...(i + 2)]
+                let direction: CGFloat = side == .left ? 1 : -1
+                guard direction * table.travel(from: path[i - 2].point, to: path[i + 2].point) >= table.length * 0.13,
+                      zip(span, span.dropFirst()).allSatisfy({ a, b in
+                          b.time - a.time <= 0.12 && direction * table.travel(from: a.point, to: b.point) > 0
+                      }) else { continue }
+                passes.append((time, side))
+            }
+            if let e = terminalEvidence(in: path, table: table, from: lower, through: upper),
+               e.kind == .net || passes[offset...].contains(where: {
+                   $0.side == e.hitter && (0.06...0.85).contains(e.time - $0.time)
+               }) {
+                terminals.append(e)
+            }
+        }
+        let observed = signals.filter { $0.kind == .crossing && lower <= $0.time && $0.time < upper }
+        if let end = terminals.max(by: { $0.time < $1.time }),
+           !passes.contains(where: { $0.time > end.time + 0.18 }),
+           !observed.contains(where: { $0.time > end.time + 0.18 }),
+           terminals.allSatisfy({ end.time - $0.time > 0.35 || ($0.kind == end.kind && $0.hitter == end.hitter) }) {
+            return RallyFinishCue(time: end.time, kind: end.kind)
+        }
+        guard let last = passes.max(by: { $0.time < $1.time }),
+              !observed.contains(where: { $0.time > last.time + 0.18 }),
+              !passes.contains(where: { last.time - $0.time < 0.14 && $0.side != last.side }),
+              passes.contains(where: { $0.side != last.side && (0.20...1.20).contains(last.time - $0.time) })
+        else { return nil }
+        return RallyFinishCue(time: last.time, kind: nil)
     }
 
     static func terminalEvidence(in samples: [BallSample], table: TableLayout, from start: Double,
@@ -4202,7 +4254,8 @@ enum PointDetector {
         _ asset: AVURLAsset, track: AVAssetTrack, start: Double, end: Double,
         search: CGRect, transform: DisplayTransform, players: [CGRect] = [],
         exchangePlayers: [CGRect] = [], fartherExchangePlayers: [CGRect] = [], receiverReach: CGRect? = nil, trackBall: Bool = true,
-        motionInterval: Double = PlayerMotion.interval, sampleSize: Int = 680, recoveryTable: TableLayout? = nil, netReview: NetReview? = nil
+        motionInterval: Double = PlayerMotion.interval, sampleSize: Int = 680, recoveryTable: TableLayout? = nil,
+        transientStart: Double? = nil, netReview: NetReview? = nil
     ) throws -> (traces: [[BallSample]], flights: [[BallSample]], movement: [PlayerMotion], exchangeMotion: [PlayerMotion],
                  fartherExchangeMotion: [PlayerMotion], reachMotion: [PlayerMotion], transients: [[BallSample]], obstructions: [Double]) {
         let reader = try AVAssetReader(asset: asset)
@@ -4272,7 +4325,7 @@ enum PointDetector {
                                            sourceBounds: sourceBounds)
                 tracks.add(spots.dots, at: time)
                 flights.add(spots.dots + spots.streaks, at: time)
-                if recoveryTable != nil {
+                if recoveryTable != nil || time >= (transientStart ?? .infinity) {
                     if let older, older.width == gray.width, older.height == gray.height {
                         transientTracks.add(previous.transientDots(before: older, after: gray, transform: transform,
                                                                  sourceBounds: sourceBounds), at: lastTime)
