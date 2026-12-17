@@ -241,7 +241,7 @@ private struct StudioView: View {
     @State private var showingBoardSettings = false
     @State private var previousTool: EditorPane = .rallies
     @State private var timelineSelection: AnalysisRange?
-    @State private var mergeConfirmation: UUID?
+    @State private var mergeConfirmation: Set<UUID>?
     @State private var deletion: RallyDeletion?
 
     private struct RallyDeletion {
@@ -636,14 +636,14 @@ private struct StudioView: View {
         .confirmationDialog("合并这两个已计分回合？", isPresented: Binding(
             get: { mergeConfirmation != nil },
             set: { if !$0 { mergeConfirmation = nil } }
-        ), titleVisibility: .visible, presenting: mergeConfirmation) { id in
+        ), titleVisibility: .visible, presenting: mergeConfirmation) { ids in
             Button("合并并保留后段得分", role: .destructive) {
-                if model.selectedID == id { model.mergeSelectionWithNext() }
+                finishRallyMerge(ids, discardEarlierPoint: true)
                 mergeConfirmation = nil
             }
             Button("取消", role: .cancel) { mergeConfirmation = nil }
         } message: { _ in
-            Text("合并后只保留后段的判分和比分记录。")
+            Text("两段各有一分。继续会删除前段的得分和原因，保留后段的记分。")
         }
         .confirmationDialog("重新分析会替换自动检测的候选回合", isPresented: $confirmReanalysis) {
             Button("重新分析") { model.analyze(quickHighlights: quickOnReanalysis) }
@@ -811,10 +811,27 @@ private struct StudioView: View {
         }
     }
 
-    private func requestRallyMerge() {
-        guard model.canMergeSelection else { return }
-        if model.mergeDiscardsConfirmedPoint { mergeConfirmation = model.selectedID }
-        else { model.mergeSelectionWithNext() }
+    private func requestRallyMerge(_ selected: Set<UUID>? = nil) {
+        let ids = selected ?? model.mergeSelectionIDs
+        guard model.mergePair(ids) != nil else { return }
+        if model.mergeDiscardsConfirmedPoint(ids) { mergeConfirmation = ids }
+        else { finishRallyMerge(ids) }
+    }
+
+    private func finishRallyMerge(_ ids: Set<UUID>, discardEarlierPoint: Bool = false) {
+        guard let joined = model.mergeRallies(ids, discardEarlierPoint: discardEarlierPoint) else { return }
+        exportPicks = nil
+        pictureDraft = nil
+        videoPad = nil
+        revealNewRally()
+        model.preview(joined)
+    }
+
+    @ViewBuilder private func mergePickedButton(_ ids: Set<UUID>) -> some View {
+        if ids.count == 2 && model.mergePair(ids) != nil {
+            Button("合并为一球") { requestRallyMerge(ids) }
+                .fixedSize().help("保留第一段起点和第二段终点，接回中间画面并回放")
+        }
     }
 
     private func importDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -1486,7 +1503,7 @@ private struct StudioView: View {
             resizableTrack($editTrackHeight, initial: 84, minimum: 66, availableHeight: availableHeight) { height in
                 RallyEditTimeline(model: model, trackHeight: height, selectedRange: $timelineSelection,
                                   foldedClock: foldedClock, reviewing: guided != nil, quickAdd: quickAddRally,
-                                  requestDeletion: requestDeletion, requestMerge: { requestRallyMerge() }) {
+                                  requestDeletion: requestDeletion, requestMerge: { requestRallyMerge($0) }) {
                     revealNewRally()
                 }.id(model.source)
             }
@@ -2330,17 +2347,25 @@ private struct StudioView: View {
     }
 
     private func exportPickerBar(_ picks: Set<UUID>, available: Set<UUID>) -> some View {
-        let chosen = picks.intersection(available)
-        let all = !available.isEmpty && chosen == available
+        let canExport = picks.isSubset(of: available)
+        let all = !available.isEmpty && picks == available
         return HStack(spacing: 6) {
             Button("退出") { exportPicks = nil }.help("退出多选，清除本次临时选择")
             Button(all ? "清空" : "全选") { exportPicks = all ? [] : available }
                 .disabled(available.isEmpty).help("只选择列表中可导出的回合")
             Spacer(minLength: 0)
-            Button { model.toggleRallyPreview(ids: chosen) } label: {
-                Label("连播", systemImage: "play.fill")
-            }.disabled(chosen.isEmpty || !model.playbackReady)
-            pickedExportButton(chosen)
+            mergePickedButton(picks)
+            if let pair = model.mergePair(picks) {
+                Button {
+                    model.previewTimelineRange(AnalysisRange(start: pair.first.start, end: max(pair.first.end, pair.second.end)))
+                } label: { Label("试看", systemImage: "play.fill") }
+                .help("连同中间的画面一起预览，不修改剪点")
+            } else {
+                Button { model.toggleRallyPreview(ids: picks) } label: {
+                    Label("连播", systemImage: "play.fill")
+                }.disabled(picks.isEmpty || !canExport || !model.playbackReady)
+            }
+            pickedExportButton(picks).disabled(!canExport)
         }
         .controlSize(.small).padding(.horizontal, 9).padding(.vertical, 5)
         .disabled(model.operation != nil)
@@ -2366,13 +2391,13 @@ private struct StudioView: View {
                 if enabled {
                     Text(formatTime(model.navigationOffset(at: clip.start))).monospacedDigit()
                     Text(String(format: "%.1f 秒", clip.duration)).foregroundStyle(steel).fixedSize()
-                } else { Text(clip.excludedAsDuplicate ? "已排除" : "需先核对剪点").fixedSize() }
+                } else { Text(clip.excludedAsDuplicate ? "已排除" : "导出前需核对").fixedSize() }
             }
             .font(.callout).padding(.horizontal, 7).frame(maxWidth: .infinity, minHeight: 30)
             .background(picked ? gold.opacity(0.33) : canvas, in: RoundedRectangle(cornerRadius: 5))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).disabled(!enabled)
+        .buttonStyle(.plain).disabled(clip.excludedAsDuplicate || !model.includesRally(clip))
         .accessibilityValue(picked ? "已选" : "未选")
     }
 
@@ -2513,7 +2538,7 @@ private struct StudioView: View {
             if let exportPicks {
                 let available = Set(rows.compactMap { model.canExportRally($0.element) ? $0.element.id : nil })
                 exportPickerBar(exportPicks, available: available)
-                Text("点选回合，按时间合并为一个 MP4 · 不改成片勾选")
+                Text("选相邻两段可合并为一球 · 导出不改成片勾选")
                     .font(.caption).foregroundStyle(steel).padding(.horizontal, 10).padding(.bottom, 5)
             } else {
                 HStack(spacing: 5) {
@@ -2535,6 +2560,7 @@ private struct StudioView: View {
                         .fixedSize()
                         .disabled(!canInclude || !model.playbackReady)
                         .help("播放在这个列表中多选的片段")
+                        mergePickedButton(picked)
                         pickedExportButton(picked)
                         Button(role: .destructive) { requestDeletion(picked) } label: {
                             Image(systemName: "trash").foregroundStyle(pointRed)
@@ -3016,6 +3042,7 @@ private struct StudioView: View {
             Button(rally.included ? "从成片移除" : "加入成片") { model.toggle(rally.id) }
                 .disabled(!model.canExportRally(rally))
             if selectedRallyIDs.count > 1, selectedRallyIDs.contains(rally.id) {
+                mergePickedButton(selectedRallyIDs)
                 Button("合并导出所选 \(selectedRallyIDs.count) 段…") { exportPicked(selectedRallyIDs) }
             }
             Button("仅导出此回合…") { model.requestExport(.combined, ids: [rally.id]) }
@@ -7979,7 +8006,7 @@ private struct RallyEditTimeline: View {
     let reviewing: Bool
     let quickAdd: () -> Void
     let requestDeletion: (Set<UUID>) -> Void
-    let requestMerge: () -> Void
+    let requestMerge: (Set<UUID>) -> Void
     let revealAddedRally: () -> Void
     @State private var pinchStart: Double?
     @State private var activeScore: ScoreMarker.ID?
@@ -8251,7 +8278,7 @@ private struct RallyEditTimeline: View {
                     Button { model.previewTimelineRange(selectedRange) } label: {
                         Label("预览", systemImage: "play.fill")
                     }
-                    Button("添加为回合") { addSelection(selectedRange) }.disabled(!model.canInsertRally(in: selectedRange)).help("A 添加选段并确认剪点，不能跨局或覆盖已有回合").buttonStyle(.borderedProminent)
+                    rangeAction(selectedRange).buttonStyle(.borderedProminent)
                     Menu("导出") { exportButtons(for: selectedRange) }
                     removeEnclosedButton(selectedRange)
                     Button { self.selectedRange = nil } label: { Image(systemName: "xmark") }
@@ -8343,7 +8370,7 @@ private struct RallyEditTimeline: View {
                     Button("定位出点") { model.locateRallyEdge(start: false) }
                     Divider()
                     Button("延长片尾 0.5 秒") { model.extendSelectionReaction() }.disabled(!model.canExtendSelectionReaction)
-                    Button("合并下一段") { requestMerge() }.disabled(!model.canMergeSelection)
+                    Button("合并下一段") { requestMerge(model.mergeSelectionIDs) }.disabled(!model.canMergeSelection)
                 } label: {
                     Image(systemName: "ellipsis.circle").accessibilityLabel("更多剪辑工具")
                 }
@@ -8590,7 +8617,7 @@ private struct RallyEditTimeline: View {
                 .contentShape(Rectangle())
                 .gesture(railDrag(rail, selectsRange: foldedClock == nil))
                 .contextMenu { if foldedClock == nil { timelineMenu() } }
-                .help(foldedClock == nil ? "拖回合行空白处框选，按 Delete 删除框内完整回合，也可添加或导出" : "拖动播放线浏览回合")
+                .help(foldedClock == nil ? "框选两个完整回合可合并为一球，按 Delete 删除框内完整回合，也可添加或导出" : "拖动播放线浏览回合")
                 .position(x: rail.width / 2, y: rail.rallyY)
                 .accessibilityHidden(true)
             if let selectedRange, rail.sourceOffset(selectedRange.end) > rail.range.start,
@@ -8691,6 +8718,18 @@ private struct RallyEditTimeline: View {
         }
     }
 
+    @ViewBuilder private func rangeAction(_ range: AnalysisRange) -> some View {
+        let ids = model.rallyIDs(inside: range)
+        if ids.count == 2 {
+            Button("合并为一球") { requestMerge(ids) }
+                .disabled(model.mergePair(ids) == nil)
+                .help("合并同一局内相邻的两个完整回合，保留中间画面并回放")
+        } else {
+            Button("添加为回合") { addSelection(range) }
+                .disabled(!model.canInsertRally(in: range)).help("A 添加选段并确认剪点，不能跨局或覆盖已有回合")
+        }
+    }
+
     @ViewBuilder private func removeEnclosedButton(_ range: AnalysisRange) -> some View {
         let ids = model.rallyIDs(inside: range)
         if !ids.isEmpty {
@@ -8702,7 +8741,7 @@ private struct RallyEditTimeline: View {
 
     @ViewBuilder private func timelineMenu(clip: Rally? = nil) -> some View {
         if let selectedRange {
-            Button("添加为回合") { addSelection(selectedRange) }.disabled(!model.canInsertRally(in: selectedRange)).help("A 添加选段并确认剪点，不能跨局或覆盖已有回合")
+            rangeAction(selectedRange)
             Button("预览所选时间段") { model.previewTimelineRange(selectedRange) }
             Divider()
             exportButtons(for: selectedRange)

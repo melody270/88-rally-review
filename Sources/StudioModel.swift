@@ -1396,19 +1396,32 @@ final class StudioModel: ObservableObject {
         guard let selection, !selection.excludedAsDuplicate, operation == nil else { return false }
         return position - selection.start >= Rally.minimumLength && selection.end - position >= Rally.minimumLength
     }
-    var canMergeSelection: Bool {
-        guard operation == nil, let current = selection, let next = adjacentRally(offset: 1),
-              !current.excludedAsDuplicate, !next.excludedAsDuplicate else { return false }
-        let sameGame = scoreboard.gameID(at: current.pointTime) == scoreboard.gameID(at: next.pointTime)
-        let sameSelection = analysisRanges.isEmpty || analysisRanges.contains {
-            $0.start <= current.start && max(current.end, next.end) <= $0.end
-        }
-        return sameGame && sameSelection
+    var mergeSelectionIDs: Set<UUID> {
+        guard let selection, let next = adjacentRally(offset: 1) else { return [] }
+        return [selection.id, next.id]
     }
 
-    var mergeDiscardsConfirmedPoint: Bool {
-        guard let current = selection, let next = adjacentRally(offset: 1) else { return false }
-        return scoreboard.award(for: current)?.automatic == false && scoreboard.award(for: next)?.automatic == false
+    var canMergeSelection: Bool { mergePair(mergeSelectionIDs) != nil }
+
+    // Resolve against the full timeline. A filtered list may hide a third rally between the two.
+    func mergePair(_ ids: Set<UUID>) -> (first: Rally, second: Rally)? {
+        guard operation == nil, ids.count == 2,
+              let index = rallies.firstIndex(where: { ids.contains($0.id) }),
+              rallies.indices.contains(index + 1) else { return nil }
+        let first = rallies[index], second = rallies[index + 1]
+        let end = max(first.end, second.end)
+        guard ids.contains(second.id), first.start < second.start,
+              !first.excludedAsDuplicate, !second.excludedAsDuplicate,
+              !scoreboard.isNonPoint(first), !scoreboard.isNonPoint(second),
+              scoreboard.gameID(at: first.start) == scoreboard.gameID(at: end.nextDown),
+              analysisRanges.isEmpty || analysisRanges.contains(where: { $0.start <= first.start && end <= $0.end }),
+              !scoreboard.hasManualPoint(from: first.start, to: end) else { return nil }
+        return (first, second)
+    }
+
+    func mergeDiscardsConfirmedPoint(_ ids: Set<UUID>) -> Bool {
+        guard let pair = mergePair(ids) else { return false }
+        return scoreboard.isConfirmed(pair.first) && scoreboard.isConfirmed(pair.second)
     }
 
     var frameStep: Double {
@@ -1923,7 +1936,7 @@ final class StudioModel: ObservableObject {
             (analysisRanges.isEmpty || analysisRanges.contains { $0.start <= range.start && range.end <= $0.end })
     }
 
-    private func includesRally(_ rally: Rally) -> Bool {
+    func includesRally(_ rally: Rally) -> Bool {
         containsSourceRange(AnalysisRange(start: rally.start, end: rally.end))
     }
 
@@ -4171,27 +4184,35 @@ final class StudioModel: ObservableObject {
     }
 
     func mergeSelectionWithNext(confirmCut: Bool = false) {
-        guard canMergeSelection, let current = selection, var next = adjacentRally(offset: 1) else { return }
-        if confirmCut, joinedNeighbor(for: current) == nil { return }
+        if confirmCut {
+            guard let selection, joinedNeighbor(for: selection) != nil else { return }
+        }
+        mergeRallies(mergeSelectionIDs)
+    }
+
+    @discardableResult
+    func mergeRallies(_ ids: Set<UUID>, discardEarlierPoint: Bool = false) -> Rally? {
+        guard let pair = mergePair(ids), discardEarlierPoint || !mergeDiscardsConfirmedPoint(ids) else { return nil }
+        pausePlayback()
+        let current = pair.first
+        var next = pair.second
         let nextID = next.id
-        let earlierAward = scoreboard.award(for: current)
-        let laterAward = scoreboard.award(for: next)
         next.observedServeSide = current.observedServeSide
         next.serveFramesReviewed = current.serveFramesReviewed
-        next.serverOverride = current.serverOverride
-        next.serviceRunOffset = current.serviceRunOffset
-        next.serviceRunRevision = current.serviceRunRevision
-        next.serveReceiveNote = current.serveReceiveNote
+        if current.serverOverride != nil {
+            next.serverOverride = current.serverOverride
+            next.serviceRunOffset = current.serviceRunOffset
+            next.serviceRunRevision = current.serviceRunRevision
+        }
+        next.serveReceiveNote = current.serveReceiveNote ?? next.serveReceiveNote
         next.start = current.start
         next.end = max(current.end, next.end)
         next.included = current.included || next.included
         next.timingEdited = true
-        next.boundariesConfirmed = confirmCut ? true : nil
-        if confirmCut {
-            next.detectedImpacts = (current.detectedImpacts + next.detectedImpacts).sorted()
-            next.impulseCount += current.impulseCount
-            next.reconstruction = nil
-        }
+        next.boundariesConfirmed = true
+        next.detectedImpacts = (current.detectedImpacts + next.detectedImpacts).sorted()
+        next.impulseCount += current.impulseCount
+        next.reconstruction = nil
         next.suggestedLossStage = nil
         next.reviewSuggestion = nil
         if next.lossStage == nil { next.lossStage = current.lossStage }
@@ -4200,18 +4221,14 @@ final class StudioModel: ObservableObject {
         if next.framing == nil { next.framing = current.framing }
         if next.clipSpeed == nil { next.clipSpeed = current.clipSpeed }
         recordEdit {
-            scoreboard.removeReview(for: current)
-            if let earlierAward, !earlierAward.automatic, laterAward?.automatic != false {
-                scoreboard.setWinner(earlierAward.winner, for: next, automatic: false)
-            } else {
-                scoreboard.updateReviewTime(for: next)
-            }
+            scoreboard.mergeReviews(from: current, into: next)
             rallies.removeAll { $0.id == current.id || $0.id == nextID }
             rallies.append(next)
             rallies.sort { $0.start < $1.start }
             selectedID = nextID
         }
-        status = "已和下一段合成一个回合。"
+        status = "已合并为一球，⌘Z 可撤销。"
+        return next
     }
 
     func reviewHighlight(_ id: UUID, as highlight: Bool?) {

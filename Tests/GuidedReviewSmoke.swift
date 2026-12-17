@@ -184,6 +184,43 @@ struct GuidedReviewSmoke {
         }
     }
 
+    private static func checkMerge(_ model: StudioModel, first: Rally, second: Rally, other: Rally) {
+        let saved = model.rallies
+        let board = model.scoreboard
+        let ids: Set<UUID> = [second.id, first.id]
+        let span = AnalysisRange(start: first.start, end: second.end)
+        precondition(model.rallyIDs(inside: span) == ids)
+        precondition(model.mergeRallies([first.id, other.id]) == nil)
+        precondition(model.mergeRallies(ids.union([other.id])) == nil)
+        model.select(other)
+        guard let joined = model.mergeRallies(ids) else { preconditionFailure("merge selected pair") }
+        precondition(model.selection == joined && joined.start == first.start && joined.end == second.end)
+        precondition(joined.isBoundaryConfirmed && joined.timingEdited)
+        precondition(model.rallies.filter { $0.id != joined.id } == saved.filter { !ids.contains($0.id) })
+        precondition(model.scoreboard == board)
+        model.undoEdit()
+        precondition(model.rallies == saved && model.scoreboard == board)
+        for clip in [first, second] {
+            model.select(clip)
+            let winner = board.markedPlayer ?? .left
+            let reason = StrokeReview(stroke: .third, scenario: "拉球得分", position: .backhand)
+            precondition(model.quickScore(clip, winner: winner, reason: reason))
+            model.moveRallyScore(clip, to: clip.start + 0.4)
+            let scored = model.scoreboard
+            let old = scored.award(for: clip)!
+            precondition(old.timingEdited && old.strokeReviews != nil)
+            let merged = model.mergeRallies(ids)!
+            let kept = model.scoreboard.award(for: merged)!
+            precondition(kept.time == old.time && kept.winner == old.winner && kept.timingEdited)
+            precondition(kept.strokeReviews == old.strokeReviews && model.scoreboard.awards.count == scored.awards.count)
+            model.undoEdit()
+            precondition(model.scoreboard == scored)
+            model.undoEdit()
+            model.undoEdit()
+            precondition(model.scoreboard == board && model.rallies == saved)
+        }
+    }
+
     // Optional fixture folders each contain a disposable qa.rallyproject and local video reference.
     static func checkProject(_ folder: URL) async throws {
         let model = StudioModel(recoveryURL: folder.appendingPathComponent("test.recovery.rallyproject"))
@@ -196,6 +233,15 @@ struct GuidedReviewSmoke {
         if !model.showingEditor { model.continueEditing() }
         let before = model.scoreboard.awards
         let rallies = model.rallies
+        let firstThree = Array(model.visibleRallies.prefix(3))
+        if firstThree.count == 3 {
+            if firstThree.allSatisfy({ model.isPadCandidate($0) }) {
+                checkMerge(model, first: firstThree[0], second: firstThree[1], other: firstThree[2])
+            } else if firstThree.prefix(2).allSatisfy({ model.scoreboard.isConfirmed($0) }) {
+                precondition(model.mergeRallies(Set(firstThree.prefix(2).map(\.id))) == nil)
+                precondition(model.scoreboard.awards == before && model.rallies == rallies)
+            }
+        }
         var pending = 0, reasons = 0, previews = 0
         for game in model.selectedGames {
             model.showReviewGame(game.id)

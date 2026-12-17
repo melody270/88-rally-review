@@ -336,7 +336,7 @@ struct InitiativeReview: Equatable, Codable, Sendable {
 }
 
 struct PointAward: Equatable, Identifiable, Codable, Sendable {
-    let id: UUID
+    fileprivate(set) var id: UUID
     var time: Double
     let winner: MatchSide
     let automatic: Bool
@@ -987,6 +987,17 @@ struct Scoreboard: Equatable, Codable, Sendable {
 
     mutating func removeAward(_ id: UUID) {
         awards.removeAll { $0.id == id }
+    }
+
+    // Preserve the original timestamp and every annotation, including source and timing flags.
+    mutating func mergeReviews(from first: Rally, into second: Rally) {
+        if let prior = award(for: first), let later = award(for: second) {
+            if !prior.automatic && later.automatic { removeAward(second.id) }
+        }
+        if award(for: second) == nil, let index = awards.firstIndex(where: { $0.id == first.id }) {
+            awards[index].id = second.id
+        }
+        removeReview(for: first)
     }
 
     mutating func removeReview(for rally: Rally) {
