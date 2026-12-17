@@ -43,6 +43,8 @@ struct RallyExplanation: Codable, Equatable, Sendable {
     var serviceStartRepair: ServiceStartRepair?
     var trajectoryGaps: [AnalysisRange]?
     var reactionEndLimit: Double?
+    // Extra context for a weak finish, never an award or a new point.
+    var followThroughEnd: Double?
     var recoveredReturn: Bool?
     var joinedAt: Double?
 }

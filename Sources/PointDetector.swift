@@ -399,6 +399,18 @@ extension PlayerMotion {
     // Require sustained motion at both ends. Do not smooth across missing
     // frames (camera shake or an obstruction) or across game boundaries.
     static func coordinated(_ samples: [Self], minimum: Double = 0.055) -> [AnalysisRange] {
+        intervals(samples) { $0 >= minimum && $1 >= minimum }
+    }
+
+    // Preserve the ends separately. Taking the maximum would connect one
+    // player's follow-through to the other player's next preparation.
+    static func individualMotion(_ samples: [Self]) -> [AnalysisRange] {
+        let near = intervals(samples) { near, _ in near >= 0.08 }
+        let far = intervals(samples) { _, far in far >= 0.08 }
+        return (near + far).sorted { $0.start < $1.start }
+    }
+
+    private static func intervals(_ samples: [Self], active: (Double, Double) -> Bool) -> [AnalysisRange] {
         var result: [AnalysisRange] = []
         var start: Double?
         var last = 0.0
@@ -413,8 +425,8 @@ extension PlayerMotion {
             if i > 0 && time - samples[i - 1].time > 0.25 { finish() }
             let window = samples[max(0, i - 3)...min(samples.count - 1, i + 3)]
             guard window.count >= 4, window.last!.time - window.first!.time <= 0.65,
-                  window.reduce(0.0, { $0 + $1.near }) >= minimum * Double(window.count),
-                  window.reduce(0.0, { $0 + $1.far }) >= minimum * Double(window.count) else { continue }
+                  active(window.reduce(0.0, { $0 + $1.near }) / Double(window.count),
+                         window.reduce(0.0, { $0 + $1.far }) / Double(window.count)) else { continue }
             if time - last > 0.38 { finish() }
             if start == nil { start = time }
             last = time
@@ -3643,7 +3655,7 @@ enum PointDetector {
     static func scanTimelineEvents(
         _ url: URL, duration: Double, ranges: [AnalysisRange], gameStarts: [Double],
         table: TableLayout, turns: Int, progress: @escaping @Sendable (Double) async -> Void
-    ) async throws -> (events: [TimelineEvent], flights: [EndingFlight], coordinated: [AnalysisRange], reaches: [AnalysisRange]) {
+    ) async throws -> (events: [TimelineEvent], flights: [EndingFlight], coordinated: [AnalysisRange], reaches: [AnalysisRange], individual: [AnalysisRange]) {
         let asset = AVURLAsset(url: url)
         guard let video = try await asset.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
         let (size, orientation) = try await video.load(.naturalSize, .preferredTransform)
@@ -3657,6 +3669,7 @@ enum PointDetector {
         var flights: [EndingFlight] = []
         var coordinated: [AnalysisRange] = []
         var reaches: [AnalysisRange] = []
+        var individual: [AnalysisRange] = []
         for scope in scopes {
             var start = scope.start
             var candidates: [TimelineEvent] = []
@@ -3701,6 +3714,7 @@ enum PointDetector {
                 start = end
             }
             coordinated += PlayerMotion.coordinated(checks)
+            individual += PlayerMotion.individualMotion(checks)
             reaches += PlayerMotion.coordinated(inside, minimum: 0.045)
             // Players can retreat outside the close zones during a long exchange.
             // Wider motion can corroborate continuity, but never starts a point alone.
@@ -3723,7 +3737,7 @@ enum PointDetector {
                 }
             }
         }
-        return (events.sorted { $0.time < $1.time }, EndingFlight.coalesced(flights), coordinated, reaches)
+        return (events.sorted { $0.time < $1.time }, EndingFlight.coalesced(flights), coordinated, reaches, individual)
     }
 
     // A separate track uses highlights visible in the middle of three frames only.

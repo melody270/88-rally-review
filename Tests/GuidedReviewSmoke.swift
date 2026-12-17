@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 struct GuidedReviewSmoke {
     static func main() async throws {
+        checkUncertainReturn()
         checkBrokenTracks()
         checkCharts()
         try checkFrequency()
@@ -60,6 +61,40 @@ struct GuidedReviewSmoke {
         print("Guided review and chart checks passed")
     }
 
+    static func checkUncertainReturn() {
+        let lone = (0..<50).map { i in
+            PlayerMotion(time: Double(i) / 10, near: i <= 14 ? 0.15 : 0, far: (24...38).contains(i) ? 0.2 : 0)
+        }
+        let response = PlayerMotion.individualMotion(lone)
+        precondition(PlayerMotion.coordinated(lone).isEmpty && response.count == 2)
+        precondition(GameAudit.followThrough(after: 1.6, before: 5, motion: response) == response.last?.end)
+        precondition(GameAudit.followThrough(after: 1.6, before: 3, motion: response) == nil)
+        precondition(GameAudit.followThrough(after: 1.6, before: 5, motion: [response[1]]) == nil)
+        precondition(GameAudit.followThrough(after: 1.6, before: 5, motion: [response[0], .init(start: 3.5, end: 4.4)]) == nil)
+
+        var proof = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [],
+                                     first: 1, last: 2.2, requiresReview: true)
+        let lights: [EndingFlight] = [.init(start: 1, end: 1.25, from: .right), .init(start: 2, end: 2.2, from: .left)]
+        let pass = TimelineEvent(time: 1.1, kind: .crossing, side: .right)
+        func reject(_ events: [TimelineEvent], tracks: [EndingFlight] = lights, activity: Double = 1) -> Bool {
+            GameAudit.lacksReturnEvidence(proof, events: events, flights: tracks,
+                motion: [.init(start: activity, end: activity + 1.5)])
+        }
+        precondition(reject([pass, .init(time: 1.2, kind: .bounce)]))
+        precondition(!reject([pass, .init(time: 2, kind: .strike, side: .left)]))
+        precondition(!reject([pass, .init(time: 2.05, kind: .impact)]))
+        precondition(!reject([pass, .init(time: 2.1, kind: .crossing, side: .left)]))
+
+        proof.hasExchange = true
+        let reversal = [pass, TimelineEvent(time: 1.7, kind: .crossing, side: .left)]
+        precondition(reject(reversal, tracks: [], activity: 2.6))
+        precondition(!reject(reversal, tracks: [], activity: 1.6))
+        precondition(!reject(reversal, activity: 2.6))
+        precondition(!reject(reversal + [.init(time: 2.1, kind: .bounce)], tracks: [], activity: 2.6))
+        precondition(!reject(reversal + [.init(time: 1.1, kind: .strike, side: .left),
+                                        .init(time: 1.7, kind: .strike, side: .right)], tracks: [], activity: 2.6))
+    }
+
     static func checkBrokenTracks() {
         let scope = AnalysisRange(start: 0, end: 90)
         let noise = (0..<22).map { TimelineEvent(time: Double($0), kind: .crossing, side: .left) }
@@ -94,6 +129,30 @@ struct GuidedReviewSmoke {
         var fixed = joined[0]
         fixed.timingEdited = true
         precondition(run(evidence, clips: [fixed]) == [fixed])
+
+        // A loud burst well before the players move must not become
+        // another point when the original exchange has already been kept.
+        let movementOnly = [AnalysisRange(start: 49, end: 50.3)]
+        func recovery(_ first: Double) -> [Rally] {
+            let hits: [TimelineEvent] = [
+                .init(time: first, kind: .impact), .init(time: first + 0.24, kind: .impact),
+                .init(time: 49.5, kind: .strike, side: .left), .init(time: 50.6, kind: .crossing, side: .left)
+            ]
+            return GameAudit.consolidate([], scopes: [scope], events: noise + hits, flights: [track],
+                                         blocked: [], coordinated: movementOnly, reaches: movementOnly)
+        }
+        precondition(recovery(47.6).isEmpty && recovery(48.9).count == 1)
+
+        let sound = Rally(start: 54, end: 57, score: 0, impulseCount: 2, lastImpact: 56.2,
+            detectedImpacts: [55, 56.2], reconstruction: .init(existence: "", start: "", end: "", outcome: "",
+                transitions: [], first: 54, last: 56.2))
+        let conflicting = [EndingFlight(start: 55.1, end: 55.4, from: .left)]
+        let onePass = [TimelineEvent(time: 55, kind: .crossing, side: .right)]
+        let saved = AnalysisRange(start: 57.3, end: 62)
+        precondition(run(onePass, blocked: [saved], clips: [sound], extra: conflicting).isEmpty)
+        precondition(run(onePass, clips: [sound], extra: conflicting).count == 1)
+        precondition(run(onePass + [.init(time: 55.5, kind: .bounce)], blocked: [saved],
+                         clips: [sound], extra: conflicting).count == 1)
 
         // Two clips on opposite sides of an occlusion. Neither the earlier
         // motion nor a sound on its own is sufficient to remove the seam.
