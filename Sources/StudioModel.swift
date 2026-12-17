@@ -3730,6 +3730,27 @@ final class StudioModel: ObservableObject {
         beginRallyPreview(rally)
     }
 
+    // Keep scrubbing and playback on the same side of a shared cut.
+    func seekInRally(_ clip: Rally, elapsed: Double) {
+        guard playbackReady, operation == nil, selection == clip, elapsed.isFinite else { return }
+        seek(to: max(clip.start, min(clip.start + elapsed, rallyPreviewEnd(clip).seconds)))
+    }
+
+    func atRallyEnd(_ clip: Rally) -> Bool {
+        time(position) >= rallyPreviewEnd(clip)
+    }
+
+    func toggleRallyPlayback(_ clip: Rally) {
+        guard playbackReady, operation == nil, selection == clip else { return }
+        if isPreviewingRallies {
+            toggleRallySequencePlayback()
+        } else if player.timeControlStatus != .paused || previewRequest != nil || previewEnd != nil {
+            pausePlayback()
+        } else {
+            beginRallyPreview(clip, from: atRallyEnd(clip) ? nil : position)
+        }
+    }
+
     func previewRange(_ range: AnalysisRange) {
         focusedRangeStart = range.id
         playPreview(from: range.start, to: range.end)
@@ -5947,7 +5968,13 @@ final class StudioModel: ObservableObject {
         let seconds = clock.seconds
         guard source != nil, seconds.isFinite else { return }
         if finishPreviewIfReached(clock) { return }
-        position = boundedSourceTime(seconds)
+        // AVPlayer returns the quantized seek time. The exact same tick can
+        // be a few microseconds before the stored cut and hide the score controls.
+        if let clip = selection, clock == time(clip.start) {
+            position = boundedSourceTime(clip.start)
+        } else {
+            position = boundedSourceTime(seconds)
+        }
         if player.rate > 0, previewRequest == nil, (previewEnd == nil || continuingThroughRanges),
            showingEditor, editorPane != .scope,
            let clip = rally(at: position), clip.id != selectedID {

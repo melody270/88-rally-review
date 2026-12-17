@@ -198,6 +198,23 @@ struct GuidedReviewSmoke {
                     precondition(!model.quickScore(other, winner: .left))
                     precondition(model.scoreboard.awards == before && model.rallies == rallies)
                 }
+                model.seekInRally(clip, elapsed: -1)
+                precondition(model.position == clip.start)
+                try await Task.sleep(for: .milliseconds(250))
+                precondition(model.pictureRally == clip)
+                model.seekInRally(clip, elapsed: clip.duration + 1)
+                precondition(model.position < clip.end && clip.end - model.position < 0.001)
+                precondition(model.pictureRally == clip && model.atRallyEnd(clip))
+                model.seekInRally(clip, elapsed: clip.duration / 2)
+                precondition(!model.atRallyEnd(clip))
+                precondition(abs(model.position - (clip.start + clip.end) / 2) < 0.001)
+                model.select(clip)
+                if let other = model.visibleRallies.first(where: { $0.id != clip.id }) {
+                    model.seekInRally(other, elapsed: 1)
+                    model.toggleRallyPlayback(other)
+                    precondition(model.position == clip.start && model.selection == clip)
+                }
+                precondition(model.rallies == rallies && model.scoreboard.awards == before)
                 model.previewFinish(clip)
                 if model.canScrollTrim(clip), clip.duration > 1 {
                     precondition(model.scrollTrim(clip, start: true, frames: 2))
