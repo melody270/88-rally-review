@@ -251,6 +251,13 @@ struct RallyTrimLimits {
         return AnalysisRange(start: min(range.start, cue), end: max(range.end, min(original.end, cue + 0.09)))
     }
 
+    // Measure every update against the original track, even as the handles move.
+    func dragging(start: Bool, translation: Double, width: Double) -> AnalysisRange {
+        guard width.isFinite, width > 0 else { return original }
+        let edge = start ? original.start : original.end
+        return moving(start: start, to: edge + translation * original.duration / width)
+    }
+
     func moving(start: Bool, to time: Double) -> AnalysisRange {
         guard time.isFinite else { return original }
         let minimum = min(Rally.minimumLength, original.duration)

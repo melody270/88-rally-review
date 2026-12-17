@@ -6,6 +6,7 @@ struct GuidedReviewSmoke {
     static func main() async throws {
         checkCharts()
         try checkFrequency()
+        checkInlineTrim()
         for won in [true, false] {
             var pins = ReasonPins(data: Data())
             let defaults = pins.entries(won: won, side: .left)
@@ -50,6 +51,20 @@ struct GuidedReviewSmoke {
             try await checkProject(URL(fileURLWithPath: folder, isDirectory: true))
         }
         print("Guided review and chart checks passed")
+    }
+
+    static func checkInlineTrim() {
+        let original = AnalysisRange(start: 20, end: 26)
+        let limits = RallyTrimLimits(original: original, available: AnalysisRange(start: 18, end: 27), scoreTime: 24)
+        func drag(_ start: Bool, _ distance: Double) -> AnalysisRange {
+            limits.dragging(start: start, translation: distance, width: 300)
+        }
+        precondition(drag(true, -50) == AnalysisRange(start: 19, end: 26))
+        precondition(drag(false, 25) == AnalysisRange(start: 20, end: 26.5))
+        precondition(drag(true, -500).start == 18 && drag(false, 500).end == 27)
+        precondition(drag(true, 500).start == 24 && drag(false, -500).end > 24)
+        precondition(drag(true, 0) == original && drag(false, 0) == original)
+        precondition(limits.dragging(start: true, translation: 3, width: 0) == original)
     }
 
     static func checkFrequency() throws {
