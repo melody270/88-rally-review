@@ -6129,3 +6129,85 @@ extension StudioModel {
         return true
     }
 }
+
+// The slots are user preferences, never project or score data. Keep separate
+// layouts for each column and perspective (both can describe the losing side).
+struct ReasonPins {
+    private var slots: [String: [StrokeReview]]
+
+    init(data: Data) {
+        slots = (try? JSONDecoder().decode([String: [StrokeReview]].self, from: data)) ?? [:]
+    }
+
+    var data: Data { (try? JSONEncoder().encode(slots)) ?? Data() }
+
+    private func key(_ won: Bool, _ side: MatchSide) -> String {
+        side.rawValue + (won ? ".won" : ".lost")
+    }
+
+    static func catalog(won: Bool) -> [StrokeReview] {
+        ReviewStroke.stages(won: won).flatMap { stroke -> [StrokeReview] in
+            let options = stroke.selectableScenarios(won: won)
+            if options.isEmpty { return [StrokeReview(stroke: stroke)] }
+            return options.map { StrokeReview(stroke: stroke, scenario: $0) }
+        }
+    }
+
+    func entries(won: Bool, side: MatchSide) -> [StrokeReview] {
+        if let saved = slots[key(won, side)], saved.count == 4,
+           saved.allSatisfy({ $0.complete(won: won) && ReviewStroke.stages(won: won).contains($0.stroke) }) {
+            return saved
+        }
+        return won ? [
+            StrokeReview(stroke: .serve, scenario: "对方接发出界"),
+            StrokeReview(stroke: .serve, scenario: "对方接发下网"),
+            StrokeReview(stroke: .third, scenario: "拉球得分"),
+            StrokeReview(stroke: .receive, scenario: "对方第三板抢攻失误")
+        ] : [
+            StrokeReview(stroke: .receive, scenario: "接发出界"),
+            StrokeReview(stroke: .receive, scenario: "接发下网"),
+            StrokeReview(stroke: .third, scenario: "搓球失误"),
+            StrokeReview(stroke: .third, scenario: "拉球失误")
+        ]
+    }
+
+    mutating func replace(_ index: Int, with entry: StrokeReview, won: Bool, side: MatchSide) {
+        var list = entries(won: won, side: side)
+        guard list.indices.contains(index), Self.catalog(won: won).contains(entry) else { return }
+        if let old = list.firstIndex(of: entry) { list.swapAt(index, old) }
+        else { list[index] = entry }
+        slots[key(won, side)] = list
+    }
+}
+
+extension StudioModel {
+    func isPadCandidate(_ clip: Rally) -> Bool {
+        clipMode == .allRallies && operation == nil && !clip.excludedAsDuplicate &&
+            !scoreboard.isConfirmed(clip) && !scoreboard.hasManualPoint(in: clip) &&
+            scoreboard.gameID(at: clip.pointTime) == reviewGame.id &&
+            selectedSpans(for: reviewGame).contains { $0.start <= clip.start && clip.end <= $0.end }
+    }
+
+    // A proposed point is only actionable for the live, selected cut. When
+    // footage is disputed, the operator must choose a side explicitly.
+    func padSuggestion(for clip: Rally) -> (winner: MatchSide, reason: StrokeReview?)? {
+        guard selection == clip, isPadCandidate(clip), !needsRallyConfirmation(clip),
+              clip.reconstruction?.joinedAt == nil, !hasUnresolvedReturn(clip),
+              let winner = suggestedRallyWinner(clip) else { return nil }
+        let turn = scoreboard.serviceTurns(in: rallies(in: reviewGame))[clip.id]
+        guard turn?.conflictsWithOpeningOrder != true else { return nil }
+        return (winner, suggestedPointReason(for: clip, winner: winner, turn: turn))
+    }
+
+    func canScrollTrim(_ clip: Rally) -> Bool {
+        selection == clip && editorPane == .rallies && isPadCandidate(clip) &&
+            !clip.keepsTimingOnAnalysis && scoreboard.award(for: clip) == nil
+    }
+
+    @discardableResult
+    func scrollTrim(_ clip: Rally, start: Bool, frames: Int) -> Bool {
+        guard frames != 0, canScrollTrim(clip) else { return false }
+        let time = (start ? clip.start : clip.end) + Double(frames) * frameStep
+        return editRallyBoundary(start: start, to: time, for: clip.id) != nil
+    }
+}

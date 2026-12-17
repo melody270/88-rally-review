@@ -5,6 +5,19 @@ import Foundation
 struct GuidedReviewSmoke {
     static func main() async throws {
         checkCharts()
+        for won in [true, false] {
+            var pins = ReasonPins(data: Data())
+            let defaults = pins.entries(won: won, side: .left)
+            precondition(defaults.count == 4 && defaults.allSatisfy { $0.complete(won: won) })
+            let choice = StrokeReview(stroke: .fourth, scenario: won ? "擦边得分" : "对方擦网得分")
+            pins.replace(1, with: choice, won: won, side: .left)
+            let loaded = ReasonPins(data: pins.data)
+            precondition(loaded.entries(won: won, side: .left)[1] == choice)
+            precondition(loaded.entries(won: won, side: .right) == defaults)
+            pins.replace(0, with: choice, won: won, side: .left)
+            precondition(pins.entries(won: won, side: .left)[1] == defaults[0])
+        }
+
         let id = UUID()
         let gap = GuidedReview.Step.coverage(CoverageFinding(kind: .gap, range: AnalysisRange(start: 1, end: 4)))
         let point = GuidedReview.Step.score(id, whole: true)
@@ -103,10 +116,31 @@ struct GuidedReviewSmoke {
                 model.pausePlayback()
                 model.editorPane = .rallies
                 precondition(!model.quickScore(clip, winner: .left))
+                precondition(model.padSuggestion(for: clip) == nil)
+                precondition(!model.canScrollTrim(clip))
+                precondition(!model.scrollTrim(clip, start: true, frames: 2))
                 previews += 1
             }
             if let clip = model.quickPoints(in: game).first {
                 model.previewFinish(clip)
+                if model.canScrollTrim(clip), clip.duration > 1 {
+                    precondition(model.scrollTrim(clip, start: true, frames: 2))
+                    precondition(abs((model.selection?.start ?? 0) - clip.start - 2 * model.frameStep) < 0.0001)
+                    precondition(!model.scrollTrim(clip, start: true, frames: 1))
+                    precondition(!model.canScrollTrim(model.selection!))
+                    model.undoEdit()
+                    precondition(model.selection == clip)
+                    print("edge nudge and undo passed")
+                }
+                let proposal = model.padSuggestion(for: clip)
+                if folder.lastPathComponent == "suggest" { precondition(proposal?.winner == .left) }
+                if ["restart", "conflict"].contains(folder.lastPathComponent) { precondition(proposal == nil) }
+                if let proposal {
+                    precondition(model.quickScore(clip, winner: proposal.winner, reason: proposal.reason))
+                    precondition(model.scoreboard.award(for: clip)?.winner == proposal.winner)
+                    model.undoEdit()
+                    print("suggestion passed")
+                }
                 precondition(model.quickScore(clip, winner: .right))
                 precondition(!model.guidedSteps(in: game).contains { $0.rallyID == clip.id })
                 precondition(!model.quickScore(clip, winner: .left))
