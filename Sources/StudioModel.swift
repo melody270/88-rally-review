@@ -708,6 +708,19 @@ struct GameAudit {
                                 checkFinish: !crosses && !landing)
             }
             result.sort { $0.start < $1.start }
+            let edges = MotionBoundaries(events: Array(events), tracks: tracks, outer: outer, inner: inner,
+                                         individual: individual.filter { scope.start <= $0.start && $0.end <= scope.end })
+            let snapshot = result
+            for i in snapshot.indices {
+                let clip = snapshot[i]
+                guard scope.start <= clip.start, clip.end <= scope.end, !fenced(clip.start, clip.end) else { continue }
+                let previous = i > 0 ? snapshot[i - 1].end : scope.start
+                let next = i + 1 < snapshot.count ? snapshot[i + 1].start : scope.end
+                let floor = fences.lazy.map(\.end).filter { $0 <= clip.start }.max() ?? scope.start
+                let ceiling = fences.lazy.map(\.start).filter { $0 >= clip.end }.min() ?? scope.end
+                let bounds = AnalysisRange(start: max(scope.start, previous, floor), end: min(scope.end, next, ceiling))
+                result[i] = edges.refine(clip, within: bounds)
+            }
         }
         return result
     }

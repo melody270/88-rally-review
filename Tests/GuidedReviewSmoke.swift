@@ -95,7 +95,52 @@ struct GuidedReviewSmoke {
                                         .init(time: 1.7, kind: .strike, side: .right)], tracks: [], activity: 2.6))
     }
 
+    static func checkMotionBoundaries() {
+        let zone = AnalysisRange(start: 2, end: 5)
+        let proof = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [],
+                                     first: 2, last: 5, requiresReview: true)
+        let raw = Rally(start: 1, end: 5.65, score: 0, impulseCount: 0, motionEnd: 5, reconstruction: proof)
+        func refine(_ clip: Rally, _ evidence: [TimelineEvent] = [], until: Double = 9) -> Rally {
+            MotionBoundaries(events: evidence, tracks: [], outer: [zone], inner: [zone], individual: [zone])
+                .refine(clip, within: .init(start: 0, end: until))
+        }
+        let stopped = refine(raw)
+        precondition(stopped.end == 5 && stopped.reconstruction?.reactionEndLimit == 5)
+        precondition(stopped.pointTime == raw.pointTime)
+        precondition(refine(raw, [.init(time: 4.9, kind: .crossing)]).end == raw.end)
+        var joined = raw
+        joined.reconstruction?.joinedAt = 3
+        let pass = [TimelineEvent(time: 5, kind: .crossing)]
+        precondition(refine(joined, pass).end == joined.end)
+        joined.reactionStart = 5.1
+        precondition(refine(joined, pass).end == joined.endWithoutReaction)
+        var locked = raw
+        locked.boundariesConfirmed = true
+        precondition(refine(locked) == locked)
+        locked.boundariesConfirmed = nil
+        locked.timingEdited = true
+        precondition(refine(locked) == locked)
+        var short = raw
+        short.end = 3.5
+        short.motionEnd = 3
+        short.reconstruction?.last = 3
+        short.reconstruction?.hasExchange = true
+        let play: [TimelineEvent] = [.init(time: 3.3, kind: .impact), .init(time: 3.9, kind: .crossing),
+                                     .init(time: 4.2, kind: .strike)]
+        let longer = refine(short, play)
+        precondition(longer.reconstruction?.followThroughEnd == 5 && longer.pointTime == 3)
+        precondition(refine(short, play, until: 4.4).reconstruction?.followThroughEnd == nil)
+        precondition(refine(short, play + [.init(time: 4.5, kind: .serve)]).reconstruction?.followThroughEnd == nil)
+        precondition(refine(short, [.init(time: 3.3, kind: .impact)]).reconstruction?.followThroughEnd == nil)
+        var late = short
+        late.reconstruction?.hasExchange = false
+        let setup: [TimelineEvent] = [.init(time: 0.5, kind: .strike), .init(time: 1.4, kind: .impact)]
+        precondition(refine(late, setup).start < 0.5)
+        precondition(refine(late, setup + [.init(time: 0.8, kind: .tableExit)]).start == 1)
+    }
+
     static func checkBrokenTracks() {
+        checkMotionBoundaries()
         let scope = AnalysisRange(start: 0, end: 90)
         let noise = (0..<22).map { TimelineEvent(time: Double($0), kind: .crossing, side: .left) }
         let evidence: [TimelineEvent] = [

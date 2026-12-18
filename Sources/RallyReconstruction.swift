@@ -1387,3 +1387,147 @@ enum RallyPhaseReview {
         return coverage + (run.returned ? 0.8 : 0) + Double(run.flights.count) * 0.15
     }
 }
+
+/// In a poorly tracked game a movement window can include the recovery after
+/// a point. Keep the scoring anchor separate from both visible cut edges.
+struct MotionBoundaries {
+    let events: [TimelineEvent]
+    let tracks: [EndingFlight]
+    let outer: [AnalysisRange]
+    let inner: [AnalysisRange]
+    let individual: [AnalysisRange]
+
+    func refine(_ raw: Rally, within bounds: AnalysisRange) -> Rally {
+        guard !raw.keepsTimingOnAnalysis, !raw.excludedAsDuplicate, !raw.visualVerified,
+              bounds.start <= raw.start, raw.end <= bounds.end,
+              var proof = raw.reconstruction, proof.serviceStartRepair == nil,
+              proof.endingReview == nil, proof.continuation == nil, proof.nextService == nil,
+              let last = raw.motionEnd, last == raw.pointTime,
+              raw.start <= proof.first, proof.first < last else { return raw }
+        var clip = raw
+        let limit = min(bounds.end, proof.reactionEndLimit ?? bounds.end)
+        let lower = max(bounds.start, raw.start - 1.7)
+        let local = Array(events[events.firstIndex(atOrAfter: lower, by: \.time)...]
+            .prefix { $0.time < min(limit, last + 3) })
+        let flights = tracks[tracks.firstIndex(atOrAfter: raw.start, by: \.start)...]
+            .prefix { $0.start < min(limit, last + 1) }.filter { $0.end <= limit }
+        if let proposed = preparation(raw, proof, local, flights), proposed < last - Rally.minimumLength,
+           max(bounds.start, proposed) != raw.start {
+            let start = max(bounds.start, proposed)
+            clip.start = start
+            if start > raw.start {
+                clip.detectedImpacts.removeAll { $0 < start }
+                clip.impulseCount = clip.detectedImpacts.count
+                clip.lastImpact = clip.detectedImpacts.last
+            }
+            let note = start < raw.start ? "迎球动作前已有击球和声音，补回准备" : "前段动作与主桌球路断开，从重新准备开始"
+            proof.start = note
+            proof.cutNotes = (proof.cutNotes ?? []) + [note]
+        }
+        if proof.followThroughEnd == nil {
+            if let end = continuation(last, proof, local, limit) {
+                proof.followThroughEnd = end
+                proof.reactionEndLimit = min(limit, local.first { $0.time > end && Self.stops.contains($0.kind) }?.time ?? limit)
+                proof.cutNotes = (proof.cutNotes ?? []) + ["球路中断后仍有连续动作和过网证据，保留收尾画面"]
+            } else if let end = recoveryLimit(last, proof, local, flights), last <= end, end < limit {
+                let cap = proof.joinedAt == nil ? end : max(raw.endWithoutReaction, end)
+                clip.end = min(clip.end, cap)
+                if let reaction = clip.reactionStart { clip.reactionStart = min(reaction, clip.end) }
+                proof.reactionEndLimit = cap
+                proof.cutNotes = (proof.cutNotes ?? []) + ["末段已包含回位动作，限制额外留白"]
+            }
+        }
+        clip.reconstruction = proof
+        return clip
+    }
+
+    private static let stops: Set<TimelineEvent.Kind> = [.serve, .serviceLet, .net, .tableExit, .long, .doubleBounce, .pause]
+
+    private func preparation(_ clip: Rally, _ proof: RallyExplanation, _ local: [TimelineEvent],
+                             _ flights: [EndingFlight]) -> Double? {
+        let start = clip.start, first = proof.first
+        guard proof.joinedAt == nil, proof.requiresReview == true else { return nil }
+        if proof.hasExchange == false, first - start <= 1.5,
+           let hit = local.last(where: { $0.kind == .strike && $0.time < start && $0.time >= start - 1 }),
+           local.contains(where: { $0.kind == .impact && start <= $0.time && $0.time < first }),
+           !local.contains(where: { $0.time >= hit.time - 0.7 && $0.time < first && Self.stops.contains($0.kind) }) {
+            return hit.time - 0.7
+        }
+        let head = local.filter { start <= $0.time && $0.time < first }
+        guard !head.contains(where: { $0.kind == .serve || $0.kind == .toss }),
+              let flight = flights.first, flight.start < proof.last else { return nil }
+        // Discard a detached motion burst only if the players reset before the
+        // tracked exchange. A long uninterrupted serve keeps its full lead-in.
+        if let ready = inner.last(where: { $0.start <= flight.start && flight.start <= $0.end }),
+           let previous = inner.last(where: { start < $0.end && $0.end < ready.start }),
+           ready.start - previous.end >= 1, ready.start - start > 2.5,
+           !local.contains(where: { start <= $0.time && $0.time < ready.start && [.toss, .serve].contains($0.kind) }) {
+            if head.contains(where: { Self.stops.contains($0.kind) }) ||
+                !local.contains(where: { start <= $0.time && $0.time < ready.start && $0.kind == .impact }) {
+                return max(previous.end, ready.start - 2)
+            }
+        }
+        if proof.hasExchange == nil, let ready = outer.first(where: { start <= $0.start && $0.start <= flight.start }),
+           ready.start - start > 1.5,
+           !local.contains(where: { start <= $0.time && $0.time < ready.start &&
+               [.impact, .crossing, .serve, .toss, .bounce].contains($0.kind) }) {
+            return ready.start - 1
+        }
+        return nil
+    }
+
+    private func continuation(_ last: Double, _ proof: RallyExplanation, _ local: [TimelineEvent],
+                              _ limit: Double) -> Double? {
+        guard proof.hasExchange == true, proof.requiresReview == true else { return nil }
+        let tail = local.filter { $0.time > last }
+        func supported(_ end: Double) -> Bool {
+            (1.2...3).contains(end - last) && end < limit &&
+                !tail.contains { $0.time <= end && Self.stops.contains($0.kind) }
+        }
+        if let a = outer.first(where: { $0.start <= last && last < $0.end }),
+           let b = inner.first(where: { $0.start <= last && last < $0.end }) {
+            let end = min(a.end, b.end)
+            let kinds = Set(tail.filter { $0.time <= end }.map(\.kind))
+            if supported(end), kinds.isSuperset(of: [.crossing, .strike, .impact]) { return end }
+        }
+        // One player can stop first. Require an actual landing cue near a
+        // pass and a subsequent reversal while the other player is moving.
+        if let motion = individual.first(where: { $0.start < last && supported($0.end) }),
+           let pass = tail.first(where: { $0.kind == .crossing && $0.side != nil && $0.time < motion.end }),
+           tail.contains(where: { $0.kind == .bounce && $0.side == pass.side?.opposite && abs($0.time - pass.time) <= 0.25 }),
+           tail.contains(where: { $0.kind == .crossing && $0.side == pass.side?.opposite &&
+               $0.time > pass.time + 0.2 && $0.time <= motion.end }) {
+            return motion.end
+        }
+        return nil
+    }
+
+    private func recoveryLimit(_ last: Double, _ proof: RallyExplanation, _ local: [TimelineEvent],
+                               _ flights: [EndingFlight]) -> Double? {
+        let recent = local.filter { $0.time >= last - 0.75 }
+        let endOfMovement = outer.first { abs($0.end - last) <= 0.35 }
+        if proof.hasExchange == nil {
+            // A joined rally keeps the entire second fragment. Only suppress
+            // extra padding if its last cue is an unsupported pass.
+            if proof.joinedAt != nil, recent.contains(where: { $0.kind == .crossing && abs($0.time - last) < 0.2 }),
+               !flights.contains(where: { $0.start < last }),
+               !recent.contains(where: { [.impact, .strike, .bounce].contains($0.kind) }) { return last }
+            if endOfMovement != nil, inner.contains(where: { abs($0.end - last) <= 0.35 }),
+               !recent.contains(where: { $0.time <= last + 0.35 && [.crossing, .bounce].contains($0.kind) }),
+               !flights.contains(where: { $0.start <= last && $0.end > last - 0.75 }) { return last }
+        }
+        if proof.hasExchange == false, proof.requiresReview == true,
+           !individual.isEmpty, !individual.contains(where: { $0.start <= last && $0.end >= last - 0.5 }),
+           let final = flights.last(where: { $0.start <= last }), abs(final.end - last) < 0.2,
+           let previous = flights.last(where: { $0.end < final.start }), previous.from == final.from,
+           !recent.contains(where: { $0.kind == .crossing || $0.kind == .impact }) { return last }
+        guard proof.hasExchange == true, let stop = endOfMovement,
+              !flights.contains(where: { $0.start > last && $0.start < last + 0.8 }),
+              !recent.contains(where: { $0.time > last && $0.kind == .crossing }) else { return nil }
+        if recent.contains(where: { $0.kind == .bounce && abs($0.time - last) <= 0.2 }),
+           recent.contains(where: { $0.kind == .impact && abs($0.time - last) <= 0.4 }) {
+            return max(last, stop.end) + 0.3
+        }
+        return recent.first { $0.kind == .toss && $0.time >= max(stop.end, last) && $0.time < last + 0.8 }?.time
+    }
+}
