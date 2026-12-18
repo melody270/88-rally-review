@@ -95,7 +95,67 @@ struct GuidedReviewSmoke {
                                         .init(time: 1.7, kind: .strike, side: .right)], tracks: [], activity: 2.6))
     }
 
+    static func checkExchangeCutReview() {
+        let range = AnalysisRange(start: 0, end: 60)
+        let passes = (0..<24).map { TimelineEvent(time: Double($0) * 0.3, kind: .crossing, side: .left) }
+        let flights = passes.map { EndingFlight(start: $0.time, end: $0.time + 0.15, from: .left) }
+        func clip(_ s: Double, _ e: Double) -> Rally {
+            let p = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [],
+                                     first: s + 1, last: e - 1.2, requiresReview: true)
+            return Rally(start: s, end: e, score: 0, impulseCount: 0, motionEnd: e - 1.2, reconstruction: p)
+        }
+        func run(_ clips: [Rally], _ marks: [TimelineEvent], _ tracks: [EndingFlight], _ movement: [AnalysisRange],
+                 blocked: [AnalysisRange] = [], reaction: Double = 1.2, individual: [AnalysisRange] = []) -> [Rally] {
+            ExchangeCutReview.refine(clips, scopes: [range], events: passes + marks, tracks: flights + tracks,
+                                     paired: movement, individual: individual, blocked: blocked, reaction: reaction)
+        }
+        let one = clip(10, 15)
+        let serve = [EndingFlight(start: 11, end: 11.4, from: .left)]
+        let early = [AnalysisRange(start: 10.3, end: 13.7)]
+        let revised = run([one], [], serve, early)[0]
+        precondition(revised.start < one.start && revised.pointTime == one.pointTime)
+        precondition(run([one], [], serve, early, blocked: [.init(start: 9, end: 9.9)])[0].start >= 9.9)
+        var saved = one
+        saved.timingEdited = true
+        precondition(run([saved], [], serve, early) == [saved])
+        let head = clip(20, 23), tail = clip(23, 28)
+        let pair = [EndingFlight(start: 22, end: 22.4, from: .left),
+                    EndingFlight(start: 22.7, end: 23.1, from: .right)]
+        let moving = [AnalysisRange(start: 21, end: 24)]
+        let hit = [TimelineEvent(time: 22.6, kind: .strike)]
+        let joined = run([head, tail], hit, pair, moving)
+        precondition(joined.count == 1 && joined[0].pointTime == tail.pointTime && joined[0].end == tail.end)
+        for kind in [TimelineEvent.Kind.serve, .pause, .serviceLet, .tableExit, .net] {
+            precondition(run([head, tail], hit + [.init(time: 23, kind: kind)], pair, moving).count == 2)
+        }
+        let spaced = [one, clip(32, 37)]
+        let toss = [TimelineEvent(time: 21.9, kind: .toss)]
+        let recovered = run(spaced, toss, pair, moving)
+        precondition(recovered.count == 3 && !recovered[1].included && recovered[1].reconstruction?.requiresReview == true)
+        precondition(run(spaced, [], pair, moving).count == 2)
+        precondition(run(spaced, toss, pair, moving, blocked: [.init(start: 22, end: 22.1)]).count == 2)
+        let short = clip(40, 44)
+        let single = [EndingFlight(start: 42, end: 42.4, from: .left)]
+        precondition(run([short], [], single, [])[0].end > short.end)
+        precondition(run([short], [], single, [], reaction: 0)[0].end == short.end)
+
+        // A new movement after a break is not a continuation of the old rally.
+        let paths = [11.0, 12, 13].map { EndingFlight(start: $0, end: $0 + 0.2, from: .left) }
+        let late = paths.map { TimelineEvent(time: $0.start, kind: .crossing) } + [
+            TimelineEvent(time: 15.4, kind: .strike), TimelineEvent(time: 15.5, kind: .softImpact),
+            TimelineEvent(time: 16.2, kind: .strike), TimelineEvent(time: 16.3, kind: .softImpact)
+        ]
+        let longer = run([one], late, paths, [])[0]
+        precondition(longer.end > one.end && longer.pointTime == one.pointTime)
+        precondition(run([one], late, paths, [], individual: [.init(start: 15.9, end: 19)])[0].end == one.end)
+        precondition(run([one], late, paths, [], blocked: [.init(start: 15.1, end: 16)])[0].end <= 15.1)
+        precondition(!ExchangeCutReview.hasFlightSupport(passes, tracks: []))
+        precondition(ExchangeCutReview.hasFlightSupport(passes, tracks: flights))
+        precondition(run([head, saved, tail], hit, pair, moving, blocked: [.init(start: 22, end: 24)]).count == 3)
+    }
+
     static func checkMotionBoundaries() {
+        checkExchangeCutReview()
         let zone = AnalysisRange(start: 2, end: 5)
         let proof = RallyExplanation(existence: "", start: "", end: "", outcome: "", transitions: [],
                                      first: 2, last: 5, requiresReview: true)

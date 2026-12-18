@@ -1531,3 +1531,281 @@ struct MotionBoundaries {
         return recent.first { $0.kind == .toss && $0.time >= max(stop.end, last) && $0.time < last + 0.8 }?.time
     }
 }
+
+/// Review the joins and outer edges of automatic candidates using the
+/// independent motion windows. Never use a confirmed score as a prediction.
+enum ExchangeCutReview {
+    // Both passes use the same partition. With over two thirds of observed
+    // crossings untracked, only the separate broken-track review is eligible.
+    static func hasFlightSupport(_ passes: [TimelineEvent], tracks: [EndingFlight]) -> Bool {
+        var cursor = 0
+        let supported = passes.count { pass in
+            while cursor < tracks.count && tracks[cursor].end < pass.time - 0.2 { cursor += 1 }
+            return cursor < tracks.count && tracks[cursor].start <= pass.time + 0.2
+        }
+        return !passes.isEmpty && supported * 3 >= passes.count
+    }
+
+    static func refine(_ cuts: [Rally], scopes: [AnalysisRange], events: [TimelineEvent],
+                       tracks: [EndingFlight], paired: [AnalysisRange], individual: [AnalysisRange],
+                       blocked: [AnalysisRange], reaction: Double) -> [Rally] {
+        let observations = events.filter { $0.status == .observed }.sorted { $0.time < $1.time }
+        let paths = tracks.sorted { $0.start < $1.start }
+        let fences = blocked + observations.filter { $0.kind == .serviceLet }.map {
+            AnalysisRange(start: $0.time, end: $0.time.nextUp)
+        }
+        var result = cuts.sorted { $0.start < $1.start }
+        for scope in scopes {
+            let local = observations[observations.firstIndex(atOrAfter: scope.start, by: \.time)...]
+                .prefix { $0.time < scope.end }
+            let flights = paths[paths.firstIndex(atOrAfter: scope.start, by: \.start)...]
+                .prefix { $0.start < scope.end }.filter { $0.end <= scope.end }
+            let passes = local.filter { $0.kind == .crossing }
+            // The broken-track pass has its own motion-based edge policy.
+            guard passes.count >= 20, !flights.isEmpty else { continue }
+            guard hasFlightSupport(passes, tracks: flights) else { continue }
+            let game = ExchangeWindow(scope: scope, events: Array(local), tracks: flights,
+                motion: paired.filter { $0.start >= scope.start && $0.end <= scope.end },
+                individual: individual.filter { $0.start >= scope.start && $0.end <= scope.end },
+                fences: fences.filter { $0.end > scope.start && $0.start < scope.end }, reaction: reaction)
+            result = game.review(result)
+        }
+        return result
+    }
+}
+
+private struct ExchangeWindow {
+    let scope: AnalysisRange
+    let events: [TimelineEvent]
+    let tracks: [EndingFlight]
+    let motion: [AnalysisRange]
+    let individual: [AnalysisRange]
+    let fences: [AnalysisRange]
+    let reaction: Double
+
+    private func editable(_ cut: Rally) -> Bool {
+        guard scope.start <= cut.start, cut.end <= scope.end, !cut.keepsTimingOnAnalysis,
+              !cut.excludedAsDuplicate, !cut.visualVerified, let p = cut.reconstruction,
+              !fences.contains(where: { $0.start < cut.end && cut.start < $0.end }) else { return false }
+        return p.joinedAt == nil && p.endingReview == nil && p.continuation == nil &&
+            p.serviceStartRepair == nil && p.followThroughEnd == nil
+    }
+
+    private func signals(_ lo: Double, _ hi: Double) -> [TimelineEvent] {
+        Array(events[events.firstIndex(atOrAfter: lo, by: \.time)...].prefix { $0.time < hi })
+    }
+
+    private func flights(_ lo: Double, _ hi: Double) -> [EndingFlight] {
+        Array(tracks[tracks.firstIndex(atOrAfter: lo, by: \.start)...].prefix { $0.start < hi })
+    }
+
+    func review(_ cuts: [Rally]) -> [Rally] {
+        var result: [Rally] = []
+        for (index, raw) in cuts.enumerated() {
+            guard editable(raw), var proof = raw.reconstruction else { result.append(raw); continue }
+            let lower = max(scope.start, result.last?.end ?? scope.start,
+                            fences.lazy.map(\.end).filter { $0 <= raw.start }.max() ?? scope.start)
+            let next = index + 1 < cuts.count ? cuts[index + 1].start : scope.end
+            let upper = min(scope.end, next, proof.nextService ?? next, proof.reactionEndLimit ?? next,
+                            fences.lazy.map(\.start).filter { $0 >= raw.end }.min() ?? scope.end)
+            guard lower <= raw.start, upper >= raw.end else { result.append(raw); continue }
+            var clip = raw
+            // Consider the final visible length, including the configured tail
+            // once. The normal editor pass only extends to this same anchor.
+            clip.extendForReaction(to: min(upper, raw.pointTime + reaction))
+            if let head = result.last, editable(head), let merged = join(head, clip) {
+                result[result.count - 1] = merged
+                continue
+            }
+            let s = clip.start, e = clip.end, duration = clip.duration
+            let local = signals(max(lower, s - 1.6), min(upper, e + 2.7))
+            func has(_ kinds: Set<TimelineEvent.Kind>, _ a: Double, _ b: Double) -> Bool {
+                local.contains { kinds.contains($0.kind) && a <= $0.time && $0.time <= b }
+            }
+            let ball = flights(s, e - 0.35)
+            let firstPass = local.first { $0.kind == .crossing && $0.time >= s && $0.time < e }?.time ?? .infinity
+            let first = min(firstPass, ball.first?.start ?? .infinity)
+            let moving = motion.filter { min(e, $0.end) - max(s, $0.start) >= 0.5 }
+            let active = moving.max {
+                min(e, $0.end) - max(s, $0.start) < min(e, $1.end) - max(s, $1.start)
+            }
+            let onset = active?.start ?? .infinity
+            let reset: Set<TimelineEvent.Kind> = [.net, .serve, .pause, .tableExit, .long, .doubleBounce]
+            var lead = 0.0
+            if !has(reset, s - 1.6, s), duration < 7, onset < s + 0.55, first <= s + 1.8 {
+                lead = 1.15
+            } else if !has(reset, s - 0.8, s), duration >= 3.4, duration < 6.5,
+                      active != nil || has([.activity], s - 1, s + 1) {
+                if first <= s + 1.4 && !ball.isEmpty {
+                    lead = 0.45
+                } else if duration < 5, firstPass < e, has([.impact], s + 0.3, s + 1.3) {
+                    lead = 0.6
+                }
+            }
+            if has([.activity], s, s + 0.4), first < s + 2, duration < 8,
+               !has([.toss, .serve, .pause], s - 1, s) { lead = max(lead, 0.5) }
+            if lead > 0 {
+                clip.start = max(lower, s - lead)
+                if clip.start < s { proof.start = "入点附近已有双方动作或快速过网，补回发球准备" }
+            } else if duration > 8.5, ball.count >= 2, ball[1].start - ball[0].end > 1.3,
+                      !has([.serve, .toss, .impact], s, ball[0].end), ball[1].start < clip.pointTime {
+                let ready = min(s + 2.7, ball[1].start - 1.65)
+                if ready > s && ready <= clip.pointTime - 1 {
+                    clip.start = ready
+                    proof.start = "前段孤立轨迹和后续对打间有停顿，从再次准备开始"
+                }
+            } else if duration >= 6, active != nil, first >= s + 3.5, first < s + 6,
+                      !has([.impact, .toss, .serve, .bounce], s, s + 3), proof.first >= s + 1.6 {
+                clip.start = max(s, min(s + 1.6, clip.pointTime - 1))
+                proof.start = "前段无抛球或触球佐证，从主桌重新准备开始"
+            }
+            if clip.start > s {
+                clip.detectedImpacts.removeAll { $0 < clip.start }
+                if let last = clip.lastImpact, last < clip.start { clip.lastImpact = clip.detectedImpacts.last }
+                clip.impulseCount = clip.detectedImpacts.count
+            }
+
+            if reaction > 0 {
+                let tail = e - clip.pointTime
+                let quiet = !has([.impact], e - 1, e + 0.15)
+                let settled = active.map { $0.end <= e - 1.8 } == true
+                let lost = ball.last.map { $0.end < e - 2 } == true
+                let padded = tail > 2.3 && !has([.crossing], clip.pointTime, e) &&
+                    !has([.activity], s - 1.6, e) && upper > e
+                // A continuing exchange can outlast the last tracked ball. Multiple
+                // soft contacts and swings are useful only after established play.
+                let extra = local.filter { $0.time >= e }
+                let continuation = duration >= 4.5 && upper - e >= 3 && ball.count >= 3 &&
+                    !individual.contains(where: { e < $0.start && $0.start <= e + 2.7 }) &&
+                    local.count(where: { $0.time < e && $0.kind == .crossing }) >= 3 &&
+                    local.count(where: { $0.time < e && $0.kind == .impact }) <= 1 &&
+                    !extra.contains(where: { reset.contains($0.kind) || $0.kind == .serviceLet }) &&
+                    extra.count(where: { $0.kind == .strike }) >= 2 &&
+                    extra.count(where: { $0.kind == .softImpact }) >= 2
+                let short = duration <= 4.5 && upper - e > 1 && !ball.isEmpty &&
+                    local.count(where: { $0.time < e && $0.kind == .crossing }) < 2
+                if continuation, let swing = extra.last(where: { $0.kind == .strike }) {
+                    clip.extendForReaction(to: min(upper, e + 2.6, swing.time + reaction))
+                    proof.end = "连续对打后仍有击球声和挥拍动作，补回收尾"
+                } else if short && !has(reset, e - 0.2, e + 0.35) {
+                    clip.extendForReaction(to: e + min(0.5, reaction))
+                    proof.end = "短球只有局部球路，补留末拍反应"
+                } else if quiet && (padded || (duration > 6 && tail < 1.8 && (settled || lost) &&
+                    !has([.crossing], e - 1.4, e))) {
+                    clip.end = max(clip.pointTime, e - min(0.4, reaction))
+                    if let start = clip.reactionStart { clip.reactionStart = min(start, clip.end) }
+                    proof.reactionEndLimit = clip.end
+                    proof.end = "末段过网和声音中断，收短回位留白"
+                } else if duration < 5.25, onset < s + 1.5, let active, active.end > e - 1.4,
+                          ball.count >= 2, !has([.impact, .serve, .pause], clip.pointTime, e + 0.3) {
+                    clip.extendForReaction(to: min(upper, e + min(0.45, reaction)))
+                    if clip.end > e { proof.end = "短回合末段仍有双方动作，保留收拍画面" }
+                }
+            }
+            if clip.start != s { proof.cutNotes = (proof.cutNotes ?? []) + [proof.start] }
+            if clip.end != e { proof.cutNotes = (proof.cutNotes ?? []) + [proof.end] }
+            clip.reconstruction = proof
+            // Reframing by itself must never shift the point inferred from the last contact.
+            result.append(clip.pointTime == raw.pointTime ? clip : raw)
+        }
+        return recover(result)
+    }
+
+    private func join(_ head: Rally, _ tail: Rally) -> Rally? {
+        guard tail.start - head.end <= 0.12, head.end <= tail.start, tail.duration >= 4,
+              var proof = head.reconstruction, let second = tail.reconstruction,
+              proof.nextService == nil, head.motionEnd != nil, tail.motionEnd != nil || tail.lastImpact != nil,
+              !fences.contains(where: { $0.start < tail.end && head.start < $0.end }) else { return nil }
+        let lo = head.pointTime - 0.5, hi = tail.start + 1.3
+        let marks = signals(lo, hi)
+        guard !marks.contains(where: { [.serve, .serviceLet, .pause, .net, .tableExit, .long, .doubleBounce].contains($0.kind) }) else { return nil }
+        let paths = tracks.filter { $0.end >= lo && $0.start <= hi }
+        let reversed = zip(paths, paths.dropFirst()).contains { a, b in
+            a.from != b.from && b.start - a.start >= 0.16 && b.start - a.end <= 1
+        }
+        let moving = motion.contains { $0.end >= head.end - 0.1 && $0.start <= tail.start + 0.1 }
+        guard reversed, marks.contains(where: { $0.kind == .strike }),
+              (head.duration < 4 && (moving || paths.count >= 3)) || (moving && paths.count >= 5) else { return nil }
+        var joined = head
+        joined.end = tail.end
+        joined.motionEnd = tail.pointTime
+        joined.reactionStart = tail.endWithoutReaction
+        joined.detectedImpacts = Array(Set(head.detectedImpacts + tail.detectedImpacts)).sorted()
+        joined.impulseCount = joined.detectedImpacts.count
+        joined.lastImpact = joined.detectedImpacts.last
+        joined.isHighlightCandidate = head.isHighlightCandidate || tail.isHighlightCandidate
+        proof.joinedAt = tail.start
+        proof.last = second.last
+        proof.end = second.end
+        proof.outcome = second.outcome
+        proof.hasExchange = true
+        proof.nextService = second.nextService
+        proof.reactionEndLimit = second.reactionEndLimit
+        proof.requiresReview = true
+        let note = "剪点附近仍有反向球路和击球动作，未见新发球，接回后半段"
+        proof.cutNotes = (proof.cutNotes ?? []) + [note] + (second.cutNotes ?? [])
+        proof.decisions = (proof.decisions ?? []) + [.init(time: tail.start, title: "连续对打", detail: note,
+                                                          sources: marks.map(\.id))] + (second.decisions ?? [])
+        joined.reconstruction = proof
+        return joined
+    }
+
+    // Require two independent witnesses in unoccupied time. Recovered
+    // candidates never carry a score or an automatic inclusion decision.
+    private func recover(_ cuts: [Rally]) -> [Rally] {
+        var additions: [Rally] = []
+        for (left, right) in zip(cuts, cuts.dropFirst()) {
+            let lo = left.end, hi = right.start
+            guard editable(left), editable(right), hi - lo >= 3,
+                  !fences.contains(where: { $0.start < hi && lo < $0.end }) else { continue }
+            let marks = signals(lo, hi)
+            let paths = flights(lo, hi).filter { $0.end <= hi }
+            let actions = motion.filter { lo <= $0.start && $0.end <= hi }
+            func count(_ kinds: Set<TimelineEvent.Kind>, _ a: Double, _ b: Double) -> Int {
+                marks.count { a <= $0.time && $0.time <= b && kinds.contains($0.kind) }
+            }
+            func add(_ start: Double, _ first: Double, _ last: Double, _ limit: Double, _ note: String) {
+                let s = max(lo, start), e = min(hi, limit)
+                guard s <= first, first < last, last <= e, e - s >= 3,
+                      !additions.contains(where: { $0.start < e && s < $0.end }),
+                      count([.serve, .serviceLet, .net, .long, .doubleBounce, .tableExit], s, e) == 0 else { return }
+                let ids = marks.filter { s <= $0.time && $0.time <= e }.map(\.id)
+                let proof = RallyExplanation(existence: note, start: "主桌动作前", end: "最后一段连续动作后",
+                    outcome: "待判分", transitions: [note], first: first, last: last, requiresReview: true,
+                    decisions: [.init(time: first, title: "空档复查", detail: note, sources: ids)], reactionEndLimit: e)
+                additions.append(Rally(start: s, end: e, score: 0, impulseCount: 0, isHighlightCandidate: false,
+                                       included: false, motionEnd: last, reconstruction: proof))
+            }
+            for (a, b) in zip(paths, paths.dropFirst()) {
+                let s = a.start, e = b.end
+                guard b.start - s >= 0.25, b.start >= a.end - 0.1, e - s <= 2,
+                      !paths.contains(where: { $0.start != s && $0.start != b.start &&
+                          s - 1.5 <= $0.start && $0.start <= e + 1.5 }),
+                      count([.toss], s - 0.5, e + 0.7) > 0, count([.pause], s, e) == 0 else { continue }
+                let response = actions.filter { $0.start < e + 0.4 && $0.end > s - 0.25 }
+                let reversal = a.from != b.from && (!response.isEmpty || count([.strike], s - 0.25, e + 0.25) >= 3)
+                let audible = !response.isEmpty && b.start - s >= 0.8 && count([.impact], s, e) > 0 &&
+                    count([.strike], s - 1, e + 1) >= 2
+                guard reversal || audible else { continue }
+                let last = max(e, response.map(\.end).max() ?? e)
+                guard last - e < 1.5 else { continue }
+                add(s - 1.4, s, last, last + 0.25 + reaction, "空档内有抛球和连续球路，击球或双方动作相符")
+            }
+            for action in actions where action.duration >= 1.2 {
+                let s = action.start, e = action.end
+                guard count([.activity], s - 0.7, s + 0.3) > 0, count([.toss], s - 0.9, s + 0.15) > 0,
+                      count([.pause], e - 0.25, e + 0.4) > 0,
+                      paths.count(where: { s - 0.6 <= $0.start && $0.start <= e + 0.4 }) <= 1 else { continue }
+                let swings = count([.strike], s, e)
+                if swings >= 2 {
+                    add(s - 1, s, e, e + min(0.4, reaction), "抛球后双方连续动作与多次击球同步减弱")
+                } else if count([.impact, .softImpact], e - 0.3, e + 0.3) > 0,
+                          count([.strike], e, e + 2.5) >= 2,
+                          let last = marks.last(where: { $0.kind == .strike && e <= $0.time && $0.time <= e + 2.5 }) {
+                    add(s - 1, s, last.time, last.time + reaction, "双方动作减弱后还有击球声和跟进动作")
+                }
+            }
+        }
+        return (cuts + additions).sorted { $0.start < $1.start }
+    }
+}

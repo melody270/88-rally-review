@@ -436,14 +436,7 @@ struct GameAudit {
             guard passes.count >= 20 else { continue }
             let tracks = paths[paths.firstIndex(atOrAfter: scope.start, by: \.start)...]
                 .prefix { $0.start < scope.end }.filter { $0.end <= scope.end }
-            var cursor = 0
-            let supported = passes.count { pass in
-                while cursor < tracks.count && tracks[cursor].end < pass.time - 0.2 { cursor += 1 }
-                return cursor < tracks.count && tracks[cursor].start <= pass.time + 0.2
-            }
-            // Only substitute motion evidence when over two thirds of the
-            // observed passes have no associated flight.
-            guard !tracks.isEmpty, supported * 3 < passes.count else { continue }
+            guard !tracks.isEmpty, !ExchangeCutReview.hasFlightSupport(passes, tracks: tracks) else { continue }
             let outer = coordinated.filter { scope.start <= $0.start && $0.end <= scope.end }
             let inner = reaches.filter { scope.start <= $0.start && $0.end <= scope.end }.sorted { $0.start < $1.start }
             guard !outer.isEmpty, !inner.isEmpty else { continue }
@@ -3664,6 +3657,8 @@ final class StudioModel: ObservableObject {
         pausePlayback()
         let length = duration
         let setting = sensitivity
+        let tailSeconds = reactionSeconds
+        let removed = rejectedRallies.map { AnalysisRange(start: $0.start, end: $0.end) }
         let gap = rallyGap
         let gameStarts = scoreboard.gameStarts
         let openingServes = scoreboard.games.compactMap(\.openingServeTime)
@@ -3768,10 +3763,15 @@ final class StudioModel: ObservableObject {
                         }
                         let retainedRanges = retained.map { AnalysisRange(start: $0.time, end: $0.time.nextUp) }
                         let cutScopes = analysisScopes(duration: length, ranges: visualRanges, gameStarts: gameStarts)
+                        let protected = savedCuts + reviewedGaps + serviceLets + exclusions + retainedRanges
+                        let paired = observed.coordinated ?? []
+                        let individual = observed.individual ?? []
                         candidates = GameAudit.consolidate(candidates, scopes: cutScopes, events: evidence,
-                            flights: flights, blocked: savedCuts + reviewedGaps + serviceLets + exclusions + retainedRanges,
-                            coordinated: observed.coordinated ?? [], reaches: observed.reaches ?? [],
-                            individual: observed.individual ?? [])
+                            flights: flights, blocked: protected, coordinated: paired,
+                            reaches: observed.reaches ?? [], individual: individual)
+                        candidates = ExchangeCutReview.refine(candidates, scopes: cutScopes, events: evidence,
+                            tracks: flights, paired: paired, individual: individual, blocked: protected + removed,
+                            reaction: tailSeconds)
                         observed.isolatedImpacts = ignored.isEmpty ? nil : ignored
                         scan = observed
                     }
