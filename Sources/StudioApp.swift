@@ -263,25 +263,43 @@ private struct StudioView: View {
     private struct RallyDeletion {
         let ids: Set<UUID>
         let confirmed: Set<UUID>
+        let junction: StudioModel.TwoRallyPreview?
+        let number: Int?
+
+        var title: String {
+            if let number { return "删除第 \(number) 球？" }
+            return "删除选中的 \(ids.count) 个回合？"
+        }
     }
 
-    private func requestDeletion(_ ids: Set<UUID>) {
+    private func requestDeletion(_ ids: Set<UUID>, junction: StudioModel.JunctionReview? = nil) {
         guard !ids.isEmpty, model.operation == nil else { return }
         model.pausePlayback()
-        if ids.count == 1, let clip = model.rallies.first(where: { ids.contains($0.id) }),
-           model.canRepairCoverage(clip), model.scoreboard.award(for: clip) == nil,
-           !model.scoreboard.hasManualPoint(in: clip), clip.highlightReview == nil,
-           clip.starRating == nil, clip.labelColor == nil, clip.framing == nil,
-           clip.serveReceiveNote == nil, clip.serverOverride == nil, clip.lossStage == nil {
-            deleteRallies(ids)
-            return
-        }
         let confirmed = Set(model.scoreboard.awards.lazy.filter { !$0.automatic && ids.contains($0.id) }.map(\.id))
-        deletion = RallyDeletion(ids: ids, confirmed: confirmed)
+        let number = junction.map { $0.groups[$0.index].number + (ids.contains($0.draft.clip.id) ? 0 : 1) }
+        let batch = RallyDeletion(ids: ids, confirmed: confirmed, junction: junction?.draft, number: number)
+        if ids.count == 1, let clip = model.rallies.first(where: { ids.contains($0.id) }),
+           model.canDeleteImmediately(clip) {
+            deleteRallies(batch, confirmed: false)
+        } else {
+            deletion = batch
+        }
     }
 
-    private func deleteRallies(_ ids: Set<UUID>) {
-        model.deleteRallies(ids)
+    private func deleteRallies(_ batch: RallyDeletion, confirmed: Bool) {
+        if let pair = batch.junction {
+            guard splitDraft == nil, let review = betweenDraft?.review, review.draft == pair,
+                  let id = batch.ids.first, let result = review.deleting(id, in: model, confirmed: confirmed) else { return }
+            revealNewRally()
+            if let resumed = result.review {
+                showJunction(resumed)
+            } else {
+                betweenDraft = nil
+                model.select(result.survivor)
+            }
+        } else {
+            model.deleteRallies(batch.ids)
+        }
         timelineSelection = nil
         selectedRallyIDs = []
         rallySelectionAnchor = nil
@@ -637,18 +655,29 @@ private struct StudioView: View {
 
     var body: some View {
         calibratedWorkspace
-            .confirmationDialog("删除选中的 \(deletion?.ids.count ?? 0) 个回合？", isPresented: Binding(
+            .confirmationDialog(deletion?.title ?? "删除回合？", isPresented: Binding(
                 get: { deletion != nil }, set: { if !$0 { deletion = nil } }
             ), titleVisibility: .visible, presenting: deletion) { batch in
                 let unscored = batch.ids.subtracting(batch.confirmed)
                 if !batch.confirmed.isEmpty && !unscored.isEmpty {
-                    Button("只删除未确认比分的 \(unscored.count) 球") { deleteRallies(unscored) }
+                    Button("只删除未确认比分的 \(unscored.count) 球") {
+                        deleteRallies(RallyDeletion(ids: unscored, confirmed: [], junction: nil, number: nil), confirmed: true)
+                    }
                 }
                 Button(batch.confirmed.isEmpty ? "删除 \(batch.ids.count) 个回合" : "连同 \(batch.confirmed.count) 条已确认比分一起删除",
-                       role: .destructive) { deleteRallies(batch.ids) }
+                       role: .destructive) { deleteRallies(batch, confirmed: true) }
                 Button("取消", role: .cancel) { deletion = nil }
             } message: { batch in
-                Text("涉及 \(batch.confirmed.count) 条已确认比分。原录像不变，可按 ⌘Z 一次撤销。")
+                if let pair = batch.junction {
+                    let award = batch.ids.contains(pair.clip.id) ? pair.award : pair.followingAward
+                    if award != nil {
+                        Text("这球的得分、记分时间和原因会一起删除。其他回合不变，可撤销。")
+                    } else {
+                        Text("将移除这球和它的剪辑标记，原录像和其他回合不变。可撤销。")
+                    }
+                } else {
+                    Text("涉及 \(batch.confirmed.count) 条已确认比分。原录像不变，可按 ⌘Z 一次撤销。")
+                }
             }
     }
 
@@ -1600,7 +1629,7 @@ private struct StudioView: View {
             resizableTrack($editTrackHeight, initial: 84, minimum: 66, availableHeight: availableHeight) { height in
                 RallyEditTimeline(model: model, trackHeight: height, selectedRange: $timelineSelection,
                                   foldedClock: foldedClock, reviewing: guided != nil, quickAdd: quickAddRally,
-                                  requestDeletion: requestDeletion, requestMerge: { requestRallyMerge($0) }, requestSplit: beginSplit) {
+                                  requestDeletion: { requestDeletion($0) }, requestMerge: { requestRallyMerge($0) }, requestSplit: beginSplit) {
                     revealNewRally()
                 }.id(model.source)
             }
@@ -2975,7 +3004,7 @@ private struct StudioView: View {
             return
         }
         betweenDraft = nil
-        model.selectedID = draft.previousID
+        model.selectedID = draft.previousID.flatMap { id in model.rallies.contains { $0.id == id } ? id : nil }
         model.seek(to: draft.previousTime)
     }
 
@@ -3174,13 +3203,22 @@ private struct StudioView: View {
                 } else if group.checked {
                     Label("已确认", systemImage: "checkmark").foregroundStyle(steel)
                 }
-                Button(draft.hasChanges ? "还原" : "撤销", action: restoreJunction)
-                    .disabled(!draft.hasChanges && !review.canUndo)
+                if review.canUndoDeletion {
+                    Button("撤销删除") {
+                        var restored = review
+                        if restored.undoDeletion(in: model) { showJunction(restored) }
+                    }
+                } else {
+                    Button(draft.hasChanges ? "还原" : "撤销", action: restoreJunction)
+                        .disabled(!draft.hasChanges && !review.canUndo)
+                }
                 Button(review.pending == nil ? "退出" : "放弃草稿并退出", action: cancelBetweenPreview)
                     .help("保留已确认的剪点，丢弃本次未确认的调整")
             }
             .font(.callout).controlSize(.small)
-            PairTrimRail(model: model, draft: draft, split: beginJunctionSplit) { updated, first in
+            PairTrimRail(model: model, draft: draft, split: beginJunctionSplit, remove: { id in
+                requestDeletion([id], junction: review)
+            }) { updated, first in
                 adjustSplit(updated, first: first, preview: true)
             }
             HStack(spacing: 8) {
@@ -6979,6 +7017,7 @@ private struct PairTrimRail: View {
     @ObservedObject var model: StudioModel
     let draft: StudioModel.TwoRallyPreview
     var split: ((Bool) -> Void)? = nil
+    var remove: ((UUID) -> Void)? = nil
     let commit: (StudioModel.TwoRallyPreview, Bool) -> Void
     private struct Drag {
         let first: Bool
@@ -6992,6 +7031,7 @@ private struct PairTrimRail: View {
         let clip = preview.clip
         VStack(spacing: 2) {
             HStack {
+                if let remove { deleteButton(clip, first: true, remove: remove) }
                 if let split { splitButton(first: true, split: split) }
                 Text("前球终点 \(stamp(preview.firstEnd))")
                 Spacer()
@@ -7001,6 +7041,7 @@ private struct PairTrimRail: View {
                 Spacer()
                 Text("后球起点 \(stamp(preview.secondStart))")
                 if let split { splitButton(first: false, split: split) }
+                if let remove, let next = draft.following { deleteButton(next, first: false, remove: remove) }
             }
             .font(.caption.monospacedDigit()).foregroundStyle(accent)
             GeometryReader { proxy in
@@ -7031,6 +7072,15 @@ private struct PairTrimRail: View {
             }
             .frame(minWidth: 200, minHeight: 28, maxHeight: 28)
         }
+    }
+
+    private func deleteButton(_ clip: Rally, first: Bool, remove: @escaping (UUID) -> Void) -> some View {
+        let title = first ? "删前球" : "删后球"
+        return Button(role: .destructive) { remove(clip.id) } label: {
+            Label(title, systemImage: "trash").foregroundStyle(Color.red)
+        }
+        .controlSize(.small).fixedSize()
+        .help(model.canDeleteImmediately(clip) ? "删除误剪，继续预览相邻回合，可撤销" : "这球有记分或编辑记录，确认后才会删除")
     }
 
     private func splitButton(first: Bool, split: @escaping (Bool) -> Void) -> some View {

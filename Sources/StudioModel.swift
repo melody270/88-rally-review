@@ -1834,6 +1834,8 @@ final class StudioModel: ObservableObject {
         private(set) var groups: [Group]
         private(set) var index: Int
         private var previous: (index: Int, checked: Bool, edit: EditSnapshot?)?
+        private var deletion: (groups: [Group], index: Int, edit: EditSnapshot)?
+        var canUndoDeletion: Bool { deletion != nil }
 
         init(groups: [Group], index: Int) {
             self.groups = groups
@@ -1842,7 +1844,7 @@ final class StudioModel: ObservableObject {
 
         var draft: TwoRallyPreview {
             get { groups[index].draft }
-            set { groups[index].draft = newValue }
+            set { groups[index].draft = newValue; deletion = nil }
         }
         var canUndo: Bool { previous != nil }
         var pending: Int? { groups.firstIndex { $0.draft.hasChanges } }
@@ -1897,10 +1899,41 @@ final class StudioModel: ObservableObject {
             return true
         }
 
+        @MainActor
+        func deleting(_ id: UUID, in model: StudioModel, confirmed: Bool = false)
+            -> (survivor: Rally, review: Self?)? {
+            guard model.selectedID == nil, model.isCurrentPair(draft), let next = draft.following,
+                  id == draft.clip.id || id == next.id,
+                  let offset = model.visibleRallies.firstIndex(where: { $0.id == id }) else { return nil }
+            let removed = id == draft.clip.id ? draft.clip : next
+            let survivor = id == draft.clip.id ? next : draft.clip
+            guard confirmed || model.canDeleteImmediately(removed) else { return nil }
+            model.deleteRallies([id])
+            let rebuilt = rebuiltGroups(in: model, removing: id)
+            // Prefer the new seam. At a boundary stay with the surviving rally.
+            guard let target = rebuilt.firstIndex(where: { $0.number == offset })
+                    ?? rebuilt.firstIndex(where: { $0.draft.clip.id == survivor.id || $0.draft.following?.id == survivor.id })
+                    ?? rebuilt.indices.min(by: { abs(rebuilt[$0].number - offset) < abs(rebuilt[$1].number - offset) })
+            else { return (survivor, nil) }
+            var review = Self(groups: rebuilt, index: target)
+            if let edit = model.undoStack.last { review.deletion = (groups, index, edit) }
+            return (survivor, review)
+        }
+
+        @MainActor
+        mutating func undoDeletion(in model: StudioModel) -> Bool {
+            guard let deletion, model.canUndo, model.undoStack.last == deletion.edit,
+                  model.isCurrentPair(draft) else { return false }
+            model.undoEdit()
+            self = Self(groups: deletion.groups, index: deletion.index)
+            return true
+        }
+
         // Carry outer drafts over by identity, never by a shifted row number.
         @MainActor
-        func resuming(after result: Rally, splitting split: TwoRallyPreview? = nil, in model: StudioModel) -> Self? {
-            let merged = split == nil && result.id == draft.following?.id
+        private func rebuiltGroups(in model: StudioModel, result: Rally? = nil,
+                                   splitting split: TwoRallyPreview? = nil, removing removed: UUID? = nil) -> [Group] {
+            let merged = split == nil && result?.id == draft.following?.id
             let rows = model.visibleRallies
             let byFirst = Dictionary(uniqueKeysWithValues: groups.map { ($0.draft.clip.id, $0) })
             var rebuilt: [Group] = []
@@ -1910,14 +1943,29 @@ final class StudioModel: ObservableObject {
                 var group = Group(number: offset + 1, draft: fresh)
                 // A merge keeps the second ID but the first start, including
                 // any pending left neighbour's proposed adjustment to that start.
-                let oldLeft = left.id == result.id ? (split?.clip.id ?? left.id) : left.id
-                let oldRight = right.id == result.id ? (split?.clip.id ?? (merged ? draft.clip.id : right.id)) : right.id
+                let oldLeft = left.id == result?.id ? (split?.clip.id ?? left.id) : left.id
+                let oldRight = right.id == result?.id ? (split?.clip.id ?? (merged ? draft.clip.id : right.id)) : right.id
                 if let old = byFirst[oldLeft], old.draft.following?.id == oldRight {
                     group.checked = old.checked
                     group.draft = retainingEdges(of: old.draft, on: fresh)
+                } else if let removed {
+                    // The two surviving handles were in different groups before deletion.
+                    if let before = byFirst[left.id]?.draft, before.following?.id == removed {
+                        group.draft = group.draft.moving(first: true, to: before.firstEnd)
+                    }
+                    if let after = byFirst[removed]?.draft, after.following?.id == right.id {
+                        group.draft = group.draft.moving(first: false, to: after.secondStart)
+                    }
                 }
                 rebuilt.append(group)
             }
+            return rebuilt
+        }
+
+        @MainActor
+        func resuming(after result: Rally, splitting split: TwoRallyPreview? = nil, in model: StudioModel) -> Self? {
+            let rebuilt = rebuiltGroups(in: model, result: result, splitting: split)
+            let merged = split == nil && result.id == draft.following?.id
             if let split {
                 let firstID = split.originalIsFirst ? split.clip.id : result.id
                 let secondID = split.originalIsFirst ? result.id : split.clip.id
@@ -1939,6 +1987,7 @@ final class StudioModel: ObservableObject {
                   isLast || model.isCurrentPair(groups[index + 1].draft) else { return false }
             let changed = draft.hasChanges
             if changed && !model.confirmJunction(draft, continuing: true) { return false }
+            deletion = nil
             previous = (index, groups[index].checked, changed ? model.undoStack.last : nil)
             groups[index].checked = true
             if changed { refreshEdges(in: model) }
@@ -5000,6 +5049,13 @@ final class StudioModel: ObservableObject {
     // Touching the edge of a neighboring band must not delete that rally.
     func rallyIDs(inside range: AnalysisRange) -> Set<UUID> {
         Set(rallies.lazy.filter { range.start <= $0.start && $0.end <= range.end }.map(\.id))
+    }
+
+    func canDeleteImmediately(_ clip: Rally) -> Bool {
+        canRepairCoverage(clip) && scoreboard.award(for: clip) == nil &&
+            !scoreboard.hasManualPoint(in: clip) && clip.highlightReview == nil &&
+            clip.starRating == nil && clip.labelColor == nil && clip.framing == nil &&
+            clip.serveReceiveNote == nil && clip.serverOverride == nil && clip.lossStage == nil
     }
 
     func deleteSelection() {

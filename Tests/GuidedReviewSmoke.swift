@@ -529,6 +529,47 @@ struct GuidedReviewSmoke {
         print("Junction insert, merge, preserved neighbouring draft, score protection and undo passed")
     }
 
+    private static func checkJunctionDeletion(_ model: StudioModel, groups: [StudioModel.JunctionReview.Group]) {
+        let saved = model.rallies, board = model.scoreboard
+        let first = groups[0].draft, second = groups[1].draft
+        let gap = AnalysisRange(start: first.firstEnd, end: first.secondStart)
+        let base = StudioModel.JunctionReview(groups: groups, index: 0)
+        precondition(base.deleting(second.following!.id, in: model) == nil)
+        if first.award != nil { precondition(base.deleting(first.clip.id, in: model) == nil) }
+        precondition(model.rallies == saved && model.scoreboard == board)
+        precondition(model.addManual(in: gap, from: base))
+        let added = model.selection!
+        model.selectedID = nil
+        let inserted = model.rallies
+        for side in [0, 1] {
+            var review = base.resuming(after: added, in: model)!
+            review.draft = review.draft.moving(first: true, to: first.firstEnd - 0.1)
+            precondition(review.move(to: 1, in: model))
+            review.draft = review.draft.moving(first: false, to: first.secondStart + 0.1)
+            precondition(review.move(to: 2, in: model))
+            review.draft = review.draft.moving(first: false, to: second.secondStart - 0.1)
+            precondition(review.move(to: side, in: model))
+            var resumed = review.deleting(added.id, in: model, confirmed: true)!.review!
+            precondition(review.deleting(added.id, in: model, confirmed: true) == nil)
+            precondition(model.rallies == saved && model.scoreboard == board && model.selectedID == nil)
+            precondition(resumed.index == 0 && resumed.draft.clip == first.clip && resumed.draft.following == first.following)
+            precondition(resumed.draft.firstEnd == first.firstEnd - 0.1 && resumed.draft.secondStart == first.secondStart + 0.1)
+            precondition(resumed.groups[1].draft == review.groups[2].draft)
+            precondition(resumed.move(to: 1, in: model) && resumed.undoDeletion(in: model))
+            precondition(resumed.index == side && resumed.draft == review.draft && !resumed.undoDeletion(in: model))
+            precondition(model.rallies == inserted && model.scoreboard == board)
+        }
+        model.undoEdit()
+        model.selectedID = nil
+        // Explicit confirmation on the disposable copy only. No other score may move.
+        var edge = base.deleting(first.clip.id, in: model, confirmed: true)!.review!
+        precondition(edge.draft == second && edge.groups[edge.index].number == 1)
+        precondition(model.scoreboard.awards == board.awards.filter { $0.id != first.clip.id })
+        precondition(edge.undoDeletion(in: model))
+        precondition(model.rallies == saved && model.scoreboard == board)
+        print("Both deletion buttons, new seam, drafts, first edge, score guard, stale deletion and undo passed")
+    }
+
     private static func checkSplitInsideReview(_ model: StudioModel, groups: [StudioModel.JunctionReview.Group]) {
         let saved = model.rallies, board = model.scoreboard
         // Split the same scored rally from either adjacent group, with both
@@ -583,6 +624,7 @@ struct GuidedReviewSmoke {
         defer { model.selectedID = oldID }
         var review = StudioModel.JunctionReview(groups: groups, index: 0)
         let a = groups[0].draft, b = groups[1].draft
+        checkJunctionDeletion(model, groups: groups)
         checkSplitInsideReview(model, groups: groups)
         checkJunctionRepair(model, groups: groups)
         let undoBefore = model.canUndo
