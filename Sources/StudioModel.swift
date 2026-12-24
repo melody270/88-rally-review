@@ -1856,23 +1856,50 @@ final class StudioModel: ObservableObject {
             return true
         }
 
+        private func retainingEdges(of old: TwoRallyPreview, on fresh: TwoRallyPreview) -> TwoRallyPreview {
+            guard old.hasChanges else { return fresh }
+            // Move the outermost handle first when both edges have moved past the old gap.
+            if old.firstEnd > fresh.secondStart {
+                return fresh.moving(first: false, to: old.secondStart).moving(first: true, to: old.firstEnd)
+            }
+            return fresh.moving(first: true, to: old.firstEnd).moving(first: false, to: old.secondStart)
+        }
+
         @MainActor
         private mutating func refreshEdges(in model: StudioModel) {
             for i in max(0, index - 1)...min(groups.count - 1, index + 1) {
                 let old = groups[i].draft
                 guard let following = old.following,
                       let fresh = model.junctionPreview([old.clip.id, following.id]) else { continue }
-                if i == index || !old.hasChanges {
-                    groups[i].draft = fresh
-                } else {
-                    // Move the outermost handle first. Both draft edges can sit
-                    // entirely to the right or left of the original gap.
-                    let rightFirst = old.firstEnd > fresh.secondStart
-                    groups[i].draft = fresh
-                        .moving(first: !rightFirst, to: rightFirst ? old.secondStart : old.firstEnd)
-                        .moving(first: rightFirst, to: rightFirst ? old.firstEnd : old.secondStart)
-                }
+                groups[i].draft = i == index ? fresh : retainingEdges(of: old, on: fresh)
             }
+        }
+
+        // Insert and merge both return to the full list. Carry over drafts by
+        // identity, never by the row number that just shifted.
+        @MainActor
+        func resuming(after result: Rally, in model: StudioModel) -> Self? {
+            let merged = result.id == draft.following?.id
+            let rows = model.visibleRallies
+            let byFirst = Dictionary(uniqueKeysWithValues: groups.map { ($0.draft.clip.id, $0) })
+            var rebuilt: [Group] = []
+            for (offset, pair) in zip(rows, rows.dropFirst()).enumerated() {
+                let (left, right) = pair
+                guard let fresh = model.junctionPreview([left.id, right.id]) else { continue }
+                var group = Group(number: offset + 1, draft: fresh)
+                // A merge keeps the second ID but the first start, including
+                // any pending left neighbour's proposed adjustment to that start.
+                let oldRight = merged && right.id == result.id ? draft.clip.id : right.id
+                if let old = byFirst[left.id], old.draft.following?.id == oldRight {
+                    group.checked = old.checked
+                    group.draft = retainingEdges(of: old.draft, on: fresh)
+                }
+                rebuilt.append(group)
+            }
+            let preferred = merged ? result.id : draft.clip.id
+            guard let target = rebuilt.firstIndex(where: { $0.draft.clip.id == preferred })
+                    ?? rebuilt.firstIndex(where: { $0.draft.following?.id == result.id }) else { return nil }
+            return Self(groups: rebuilt, index: target)
         }
 
         @MainActor
@@ -4509,6 +4536,25 @@ final class StudioModel: ObservableObject {
             (analysisRanges.isEmpty || analysisRanges.contains { $0.start <= range.start && range.end <= $0.end })
     }
 
+    func insertionGap(for review: JunctionReview) -> AnalysisRange? {
+        let pair = review.draft
+        let gap = AnalysisRange(start: pair.firstEnd, end: pair.secondStart)
+        guard let next = pair.following, isCurrentPair(pair), canUseTimelineRange(gap),
+              !conflictsWithScore(pair), review.fitsNeighbours(pair, at: review.index),
+              !rallies.contains(where: { $0.id != pair.clip.id && $0.id != next.id &&
+                  !$0.excludedAsDuplicate && $0.start < gap.end && gap.start < $0.end }) else { return nil }
+        return gap
+    }
+
+    @discardableResult
+    func addManual(in range: AnalysisRange, from review: JunctionReview) -> Bool {
+        guard let gap = insertionGap(for: review), range.start >= gap.start, range.end <= gap.end,
+              canUseTimelineRange(range) else { return false }
+        insertManual(in: range, confirmed: true, junction: review.draft)
+        status = "已补入一球，⌘Z 可撤销。"
+        return true
+    }
+
     @discardableResult
     func addManual(in range: AnalysisRange) -> Bool {
         guard canInsertRally(in: range) else { return false }
@@ -4550,11 +4596,12 @@ final class StudioModel: ObservableObject {
         status = "已补入片段。拖动剪点即可确认，也可直接点「确认完整」。"
     }
 
-    private func insertManual(in bounds: AnalysisRange, confirmed: Bool = false) {
+    private func insertManual(in bounds: AnalysisRange, confirmed: Bool = false, junction: TwoRallyPreview? = nil) {
         setFoldedRallyTimeline(false)
         let rally = Rally(start: bounds.start, end: bounds.end, score: 0, impulseCount: 0,
                           boundariesConfirmed: confirmed ? true : nil)
         recordEdit {
+            if let junction { applyJunctionEdges(junction) }
             rallies.append(rally)
             rallies.sort { $0.start < $1.start }
             editorPane = .rallies
@@ -4718,14 +4765,20 @@ final class StudioModel: ObservableObject {
             scoreboard.hasManualPoint(from: min(draft.secondStart, following.start), to: max(draft.secondStart, following.start))
     }
 
+    // Call inside the same undo step as the action that confirms these cuts.
+    private func applyJunctionEdges(_ draft: TwoRallyPreview) {
+        guard let following = draft.following, let index = rallies.firstIndex(where: { $0.id == draft.clip.id }) else { return }
+        if draft.firstEnd != draft.clip.end { applyManualBounds(draft.first, at: index) }
+        if draft.secondStart != following.start { applyManualBounds(draft.second, at: index + 1) }
+    }
+
     @discardableResult
     func confirmJunction(_ draft: TwoRallyPreview, continuing: Bool = false) -> Bool {
         guard let following = draft.following, draft.hasChanges, isCurrentPair(draft),
-              !conflictsWithScore(draft), let index = rallies.firstIndex(where: { $0.id == draft.clip.id }) else { return false }
+              !conflictsWithScore(draft) else { return false }
         pausePlayback()
         recordEdit {
-            if draft.firstEnd != draft.clip.end { applyManualBounds(draft.first, at: index) }
-            if draft.secondStart != following.start { applyManualBounds(draft.second, at: index + 1) }
+            applyJunctionEdges(draft)
             selectedID = continuing ? nil : following.id
         }
         if !continuing { seek(to: draft.secondStart) }

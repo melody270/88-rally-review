@@ -490,6 +490,45 @@ struct GuidedReviewSmoke {
         print("Split gap playback, score conflict, stale draft, manual points on both sides, undo passed")
     }
 
+    private static func checkJunctionRepair(_ model: StudioModel, groups: [StudioModel.JunctionReview.Group]) {
+        let saved = model.rallies, board = model.scoreboard
+        var review = StudioModel.JunctionReview(groups: groups, index: 1)
+        let first = groups[0].draft, next = groups[1].draft
+        review.draft = next.moving(first: true, to: next.firstEnd + 0.1)
+        precondition(review.move(to: 0, in: model))
+        let gap = AnalysisRange(start: first.firstEnd, end: first.secondStart)
+        precondition(model.insertionGap(for: review) == gap)
+        precondition(!model.addManual(in: AnalysisRange(start: gap.start - 0.1, end: gap.end), from: review))
+        precondition(model.rallies == saved && model.scoreboard == board)
+        review.draft = first.moving(first: true, to: gap.end)
+        precondition(model.insertionGap(for: review) == nil && !model.addManual(in: gap, from: review))
+        review.draft = first.moving(first: true, to: gap.start + 0.1)
+        let bounds = AnalysisRange(start: gap.start + 0.15, end: gap.end - 0.1)
+        precondition(model.addManual(in: bounds, from: review))
+        let added = model.selection!
+        precondition(added.start == bounds.start && added.end == bounds.end && model.scoreboard == board)
+        precondition(model.rallies.count == saved.count + 1 && !model.addManual(in: bounds, from: review))
+        let repaired = review.resuming(after: added, in: model)!
+        precondition(repaired.draft.clip.id == first.clip.id && repaired.draft.following == added)
+        precondition(repaired.draft.firstEnd == gap.start + 0.1)
+        precondition(repaired.groups[2].draft == review.groups[1].draft)
+        let ids: Set<UUID> = [added.id, next.clip.id]
+        let joined = model.mergeRallies(ids)!
+        precondition(joined.start == added.start && joined.end == next.clip.end && model.scoreboard == board)
+        var second = repaired
+        precondition(second.move(to: 1, in: model) == false) // Old pair no longer exists.
+        model.undoEdit()
+        precondition(second.move(to: 1, in: model))
+        let merged = model.mergeRallies(ids)!
+        let continued = second.resuming(after: merged, in: model)!
+        precondition(continued.draft.clip == merged && continued.draft.firstEnd == next.firstEnd + 0.1)
+        precondition(continued.draft.hasChanges && model.scoreboard == board)
+        model.undoEdit()
+        model.undoEdit()
+        precondition(model.rallies == saved && model.scoreboard == board)
+        print("Junction insert, merge, preserved neighbouring draft, score protection and undo passed")
+    }
+
     private static func checkJunctionReview(_ model: StudioModel, rows: [Rally]) {
         let saved = model.rallies, board = model.scoreboard
         let groups = zip(rows, rows.dropFirst()).enumerated().compactMap { index, pair -> StudioModel.JunctionReview.Group? in
@@ -502,6 +541,7 @@ struct GuidedReviewSmoke {
         defer { model.selectedID = oldID }
         var review = StudioModel.JunctionReview(groups: groups, index: 0)
         let a = groups[0].draft, b = groups[1].draft
+        checkJunctionRepair(model, groups: groups)
         let undoBefore = model.canUndo
         precondition(!review.move(to: -1, in: model))
         precondition(review.confirm(in: model) && review.index == 1 && review.groups[0].checked)

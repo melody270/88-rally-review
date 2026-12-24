@@ -249,6 +249,7 @@ private struct StudioView: View {
         let previousTime: Double
         var bounds: AnalysisRange
         var review: StudioModel.JunctionReview?
+        var returnReview: StudioModel.JunctionReview?
         var junction: StudioModel.TwoRallyPreview? { review?.draft }
     }
     @State private var betweenDraft: BetweenDraft?
@@ -720,9 +721,11 @@ private struct StudioView: View {
 
     private func quickAddRally() {
         if let draft = betweenDraft {
-            guard draft.merge == nil, draft.junction == nil, model.addManual(in: draft.bounds) else { return }
-            betweenDraft = nil
-            revealNewRally()
+            guard draft.merge == nil, draft.junction == nil else { return }
+            if let review = draft.returnReview {
+                guard model.addManual(in: draft.bounds, from: review) else { return }
+            } else if !model.addManual(in: draft.bounds) { return }
+            finishBetweenEdit(draft.returnReview, result: model.selection)
             return
         }
         let added = timelineSelection.map { model.addManual(in: $0) } ?? model.addManual()
@@ -761,7 +764,7 @@ private struct StudioView: View {
             case 49: toggleBetweenPreview(draft.bounds)
             case 0, 36, 76:
                 // A merge requires an explicit click, never an add-rally shortcut.
-                if draft.merge == nil { quickAddRally() }
+                if draft.merge == nil && draft.returnReview?.draft.hasChanges != true { quickAddRally() }
             case 123, 124:
                 let delta = modifiers.contains(.shift) ? 1 : model.frameStep
                 model.seek(to: min(draft.gap.end, max(draft.gap.start, model.position + (key == 123 ? -delta : delta))))
@@ -891,13 +894,24 @@ private struct StudioView: View {
         if let preview = betweenDraft?.merge {
             guard preview.ids == ids, model.mergePreview(ids) == preview else { return }
         }
+        let review = betweenDraft?.returnReview
+        if let review, !model.isCurrentPair(review.draft) { return }
         guard let joined = model.mergeRallies(ids, discardEarlierPoint: discardEarlierPoint) else { return }
-        betweenDraft = nil
         exportPicks = nil
         pictureDraft = nil
         videoPad = nil
+        finishBetweenEdit(review, result: joined, merged: true)
+    }
+
+    private func finishBetweenEdit(_ review: StudioModel.JunctionReview?, result: Rally?, merged: Bool = false) {
+        betweenDraft = nil
         revealNewRally()
-        model.preview(joined)
+        guard let result else { return }
+        if let resumed = review?.resuming(after: result, in: model) {
+            showJunction(resumed)
+        } else if merged {
+            model.preview(result)
+        }
     }
 
     @ViewBuilder private func mergePickedButton(_ ids: Set<UUID>) -> some View {
@@ -2917,20 +2931,23 @@ private struct StudioView: View {
     }
 
     private func beginBetweenPreview(_ gap: AnalysisRange, after: Int, merge: StudioModel.MergePreview? = nil,
-                                     review: StudioModel.JunctionReview? = nil) {
+                                     review: StudioModel.JunctionReview? = nil,
+                                     returningTo origin: StudioModel.JunctionReview? = nil) {
         let junction = review?.draft
         guard model.playbackReady else { return }
         if let junction {
             guard model.isCurrentPair(junction) else { return }
         } else if let merge {
             guard model.mergePreview(merge.ids) == merge else { return }
+        } else if let origin {
+            guard model.insertionGap(for: origin) == gap else { return }
         } else if !model.canInsertRally(in: gap) { return }
         if junction == nil && betweenDraft?.junction == nil && betweenDraft?.gap == gap && betweenDraft?.merge == merge {
             model.previewTimelineRange(betweenDraft?.bounds ?? gap)
             return
         }
         let draft = BetweenDraft(gap: gap, merge: merge, after: after, previousID: betweenDraft?.previousID ?? model.selectedID,
-                             previousTime: betweenDraft?.previousTime ?? model.position, bounds: gap, review: review)
+                             previousTime: betweenDraft?.previousTime ?? model.position, bounds: gap, review: review, returnReview: origin)
         checkingCuts = nil
         guided = nil
         detailID = nil
@@ -2951,6 +2968,10 @@ private struct StudioView: View {
 
     private func cancelBetweenPreview() {
         guard let draft = betweenDraft else { return }
+        if let review = draft.returnReview, model.isCurrentPair(review.draft) {
+            showJunction(review)
+            return
+        }
         betweenDraft = nil
         model.selectedID = draft.previousID
         model.seek(to: draft.previousTime)
@@ -3096,6 +3117,30 @@ private struct StudioView: View {
         .help("只切换预览，未确认的调整会暂存到退出调衔接为止")
     }
 
+    private func junctionRepairButtons(_ review: StudioModel.JunctionReview) -> some View {
+        let pair = review.draft
+        let number = review.groups[review.index].number
+        let gap = model.insertionGap(for: review)
+        let merge = pair.following.flatMap { model.mergePreview([pair.clip.id, $0.id]) }
+        return HStack(spacing: 5) {
+            Button {
+                if let gap { beginBetweenPreview(gap, after: number, returningTo: review) }
+            } label: {
+                Label("补球", systemImage: "plus")
+            }
+            .disabled(gap == nil)
+            .help(gap == nil ? "两球之间需留出空档，并保留原记分点" : "播放这段空档，拖动两端选出漏球")
+            Button {
+                if let merge { beginBetweenPreview(merge.span, after: number, merge: merge, returningTo: review) }
+            } label: {
+                Label("合并", systemImage: "arrow.triangle.merge")
+            }
+            .disabled(merge == nil)
+            .help(merge == nil ? "两球间有独立记分点，不能合并" : "接回中间画面，预览后再确认合并")
+        }
+        .fixedSize()
+    }
+
     private func junctionControls(_ review: StudioModel.JunctionReview) -> some View {
         let draft = review.draft
         let group = review.groups[review.index]
@@ -3117,6 +3162,8 @@ private struct StudioView: View {
                 splitButton(draft, .junction, "看衔接")
                     .help("跳过空档，预览前球末尾和后球开头各 3 秒")
                 splitButton(draft, .both, "连看两球")
+                Divider().frame(height: 14)
+                junctionRepairButtons(review)
                 Spacer(minLength: 0)
                 if conflict || !fits {
                     Text(conflict ? "请保留原记分点" : "与邻组草稿冲突").foregroundStyle(amberInk)
@@ -3247,10 +3294,11 @@ private struct StudioView: View {
                     Text("两球均已记分，合并只保留后一分").font(.caption).foregroundStyle(amberInk)
                 }
                 Spacer(minLength: 0)
-                Button("取消", action: cancelBetweenPreview)
+                Button(betweenDraft?.returnReview == nil ? "取消" : "返回调衔接", action: cancelBetweenPreview)
                 Button("确认合并") { requestRallyMerge(preview.ids) }
                     .buttonStyle(.borderedProminent).tint(accent)
-                    .disabled(model.mergePreview(preview.ids) != preview)
+                    .disabled(model.mergePreview(preview.ids) != preview ||
+                              betweenDraft?.returnReview.map { !model.isCurrentPair($0.draft) } == true)
             }
         }
         .disabled(model.operation != nil || !model.playbackReady)
@@ -3258,6 +3306,8 @@ private struct StudioView: View {
 
     private func gapControls(_ draft: BetweenDraft) -> some View {
         let bounds = draft.bounds
+        let editsCuts = draft.returnReview?.draft.hasChanges == true
+        let canAdd = draft.returnReview.map { model.insertionGap(for: $0) == draft.gap } ?? model.canInsertRally(in: bounds)
         return VStack(spacing: 5) {
             GapTrimRail(model: model, gap: draft.gap, bounds: bounds, sourceClock: showsSourceClock) { range in
                 guard betweenDraft?.gap == draft.gap else { return }
@@ -3271,10 +3321,10 @@ private struct StudioView: View {
                 Button("看结尾") { model.playPreview(from: max(bounds.start, bounds.end - 3), to: bounds.end) }
                 Text("\(bounds.duration, specifier: "%.2f") 秒").monospacedDigit().foregroundStyle(steel)
                 Spacer(minLength: 0)
-                Button("取消", action: cancelBetweenPreview)
-                Button(action: quickAddRally) { Label("加入回合", systemImage: "plus") }
+                Button(draft.returnReview == nil ? "取消" : "返回调衔接", action: cancelBetweenPreview)
+                Button(action: quickAddRally) { Label(editsCuts ? "应用剪点并补球" : "加入回合", systemImage: "plus") }
                     .buttonStyle(.borderedProminent).tint(accent)
-                    .disabled(!model.canInsertRally(in: bounds))
+                    .disabled(!canAdd)
             }
         }
         .disabled(model.operation != nil || !model.playbackReady)
