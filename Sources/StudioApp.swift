@@ -3204,7 +3204,13 @@ private struct StudioView: View {
                     Label("已确认", systemImage: "checkmark").foregroundStyle(steel)
                 }
                 if let action = review.undoableAction {
-                    Button(action == .deletion ? "撤销删除" : (action == .score ? "撤销记分" : "撤销原因")) {
+                    let undoTitle = switch action {
+                    case .deletion: "撤销删除"
+                    case .score: "撤销记分"
+                    case .reason: "撤销原因"
+                    case .server: "撤销换发"
+                    }
+                    Button(undoTitle) {
                         var restored = review
                         if restored.undoLastAction(in: model) { showJunction(restored) }
                     }
@@ -3222,10 +3228,11 @@ private struct StudioView: View {
                 adjustSplit(updated, first: first, preview: true)
             }
             if let next = draft.following {
+                let turns = model.scoreboard.serviceTurns(in: model.rallies(in: model.reviewGame))
                 HStack(spacing: 10) {
-                    junctionPoint(draft, clip: draft.clip, number: group.number, first: true)
+                    junctionPoint(draft, clip: draft.clip, number: group.number, first: true, turn: turns[draft.clip.id])
                     Divider().frame(height: 20)
-                    junctionPoint(draft, clip: next, number: group.number + 1, first: false)
+                    junctionPoint(draft, clip: next, number: group.number + 1, first: false, turn: turns[next.id])
                 }
             }
             HStack(spacing: 8) {
@@ -3245,10 +3252,16 @@ private struct StudioView: View {
         }
     }
 
-    private func junctionPoint(_ pair: StudioModel.TwoRallyPreview, clip: Rally, number: Int, first: Bool) -> some View {
+    private func junctionPoint(_ pair: StudioModel.TwoRallyPreview, clip: Rally, number: Int,
+                               first: Bool, turn: Scoreboard.ServiceTurn?) -> some View {
         let part: StudioModel.TwoRallyPreview.Playback = first ? .first : .second
-        return JunctionPointControl(model: model, pair: pair, clip: clip, number: number, first: first,
+        return JunctionPointControl(model: model, pair: pair, clip: clip, number: number, first: first, turn: turn,
             playing: model.isPlaying && splitPlayback == part, play: { playSplit(pair, part: part) },
+            changeServer: { side, lastServe in
+                guard splitDraft == nil, var review = betweenDraft?.review, review.draft == pair,
+                      review.changeServer(side, for: clip.id, lastServe: lastServe, in: model) else { return }
+                betweenDraft?.review = review
+            },
             save: { original, choice, reason in
                 guard splitDraft == nil, var review = betweenDraft?.review, review.draft == original,
                       review.recordPoint(choice, reason: reason, in: model) else {
@@ -7404,8 +7417,10 @@ private struct JunctionPointControl: View {
     let clip: Rally
     let number: Int
     let first: Bool
+    let turn: Scoreboard.ServiceTurn?
     let playing: Bool
     let play: () -> Void
+    let changeServer: (MatchSide?, Bool) -> Void
     let save: (StudioModel.TwoRallyPreview, PicturePointDraft, StrokeReview?) -> Void
 
     private struct Choice: Identifiable {
@@ -7419,6 +7434,60 @@ private struct JunctionPointControl: View {
     private var point: PointAward? { first ? pair.award : pair.followingAward }
     private func name(_ side: MatchSide) -> String {
         model.scoreboard.lineupName(side, in: model.reviewGame)
+    }
+
+    private var serviceRule: RaceService { model.scoreboard.serviceRule(for: model.reviewGame) }
+
+    @ViewBuilder private var serverChoices: some View {
+        Section(serviceRule == .manual ? "只改本球" : "从本球起 · " + serviceRule.label) {
+            ForEach([MatchSide.left, .right], id: \.self) { side in
+                Button(name(side) + "发球") { changeServer(side, false) }
+            }
+        }
+        if serviceRule.rawValue > 1 {
+            Section("本轮最后一发 · 下一球换人") {
+                ForEach([MatchSide.left, .right], id: \.self) { side in
+                    Button(name(side) + "发最后一球") { changeServer(side, true) }
+                }
+            }
+        }
+        if turn?.supersedesEarlierEdit != true, clip.serverOverride != nil || clip.serveReceiveNote?.server != nil {
+            Button("取消这次更正") { changeServer(nil, false) }
+        }
+    }
+
+    private func serverButton(_ turn: Scoreboard.ServiceTurn) -> some View {
+        let server = name(turn.player)
+        let order: Int? = serviceRule.rawValue > 1 ? turn.numberInRun : nil
+        let detail = order.map { "第 \($0) 发" } ?? ""
+        let title = "\(server)发球 \(detail)"
+        let hint = serviceRule == .manual ? "只改本球" : "从这球起" + serviceRule.label
+        let help = "\(title) · 点击换成\(name(turn.player.opposite))，\(hint)。右键查看更多选项"
+        return Button { changeServer(turn.player.opposite, false) } label: {
+            HStack(spacing: 2) {
+                ServicePaddle()
+                Text(server).lineLimit(1).truncationMode(.middle)
+                Text(detail.isEmpty ? "发球" : detail).foregroundStyle(steel).fixedSize()
+            }
+            .font(.caption.weight(.semibold)).foregroundStyle(accent)
+            .padding(.horizontal, 5).frame(height: 25)
+            .background(gold.opacity(0.18), in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text("\(label)，\(title)"))
+        .help(help)
+        .contextMenu { serverChoices }
+    }
+
+    @ViewBuilder private var serverControl: some View {
+        if let turn {
+            serverButton(turn)
+        } else {
+            Menu("选发球人") { serverChoices }
+                .controlSize(.small)
+                .accessibilityLabel(label + "，选发球人")
+        }
     }
 
     private func choose(_ winner: MatchSide) {
@@ -7475,6 +7544,7 @@ private struct JunctionPointControl: View {
                     .font(.callout.bold()).foregroundStyle(accent).frame(minHeight: 25).contentShape(Rectangle())
             }
             .buttonStyle(.plain).fixedSize().help("单独回看第 \(number) 球")
+            serverControl.frame(maxWidth: 112).layoutPriority(1)
             if let point, !point.automatic {
                 recorded(point)
             } else if model.scoreboard.hasManualPoint(in: clip) {

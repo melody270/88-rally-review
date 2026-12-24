@@ -529,6 +529,59 @@ struct GuidedReviewSmoke {
         print("Junction insert, merge, preserved neighbouring draft, score protection and undo passed")
     }
 
+    private static func checkJunctionService(_ model: StudioModel, groups: [StudioModel.JunctionReview.Group]) {
+        let saved = model.rallies, board = model.scoreboard
+        let rows = model.visibleRallies
+        let target = rows[1]
+        let initial = board.serviceTurns(in: rows)
+        let newServer = initial[target.id]?.player.opposite ?? .right
+        for side in [0, 1] {
+            var review = StudioModel.JunctionReview(groups: groups, index: 0)
+            review.draft = review.draft.moving(first: false, to: target.start - 0.1)
+            precondition(review.move(to: 1, in: model))
+            review.draft = review.draft.moving(first: true, to: target.end + 0.1)
+            precondition(review.move(to: side, in: model))
+            var stale = review
+            precondition(!review.changeServer(newServer, for: rows[side == 0 ? 2 : 0].id, in: model))
+            precondition(review.changeServer(newServer, for: target.id, in: model))
+            precondition(!stale.changeServer(.left, for: target.id, in: model))
+            let updated = model.visibleRallies
+            let turns = model.scoreboard.serviceTurns(in: updated)
+            precondition(updated[1].serverOverride == newServer && turns[target.id]?.player == newServer)
+            precondition(initial[rows[0].id]?.player == turns[rows[0].id]?.player)
+            precondition(model.rallies.filter { $0.id != target.id } == saved.filter { $0.id != target.id })
+            precondition(updated[1].start == target.start && updated[1].end == target.end && model.scoreboard == board)
+            precondition(review.index == side && review.groups[0].draft.secondStart == target.start - 0.1)
+            precondition(review.groups[1].draft.firstEnd == target.end + 0.1 && model.selectedID == nil)
+            precondition(review.move(to: 1 - side, in: model) && review.undoLastAction(in: model))
+            precondition(review.index == side && review.draft == stale.draft && model.rallies == saved)
+        }
+
+        // Arrange a downstream correction first. An earlier, newer edit must
+        // re-anchor the run without rewriting the later rally or its score.
+        let game = model.reviewGame
+        for rule in [RaceService.everyTwo, .eachPoint, .manual] {
+            let changed = game.serviceRule != rule
+            model.setServiceRule(rule, for: game)
+            var review = StudioModel.JunctionReview(groups: groups, index: 0)
+            precondition(review.changeServer(.right, for: target.id, in: model))
+            let later = model.visibleRallies[1]
+            precondition(review.changeServer(.left, for: rows[0].id, in: model))
+            let turns = model.scoreboard.serviceTurns(in: model.visibleRallies)
+            precondition(turns[rows[0].id]?.player == .left && model.visibleRallies[1] == later)
+            precondition(turns[target.id]?.player == (rule == .everyTwo ? .left : .right))
+            if rule != .manual {
+                precondition(turns[rows[2].id]?.player == (rule == .everyTwo ? .right : .left))
+                precondition(turns[target.id]?.supersedesEarlierEdit == true)
+            }
+            precondition(review.undoLastAction(in: model))
+            model.undoEdit()
+            if changed { model.undoEdit() }
+            precondition(model.rallies == saved && model.scoreboard == board)
+        }
+        print("Junction server on either side, two/one/manual rotation, later overrides, drafts and undo passed")
+    }
+
     private static func checkJunctionScoring(_ model: StudioModel, groups: [StudioModel.JunctionReview.Group]) {
         let saved = model.rallies, board = model.scoreboard
         let base = StudioModel.JunctionReview(groups: groups, index: 0)
@@ -677,6 +730,7 @@ struct GuidedReviewSmoke {
         defer { model.selectedID = oldID }
         var review = StudioModel.JunctionReview(groups: groups, index: 0)
         let a = groups[0].draft, b = groups[1].draft
+        checkJunctionService(model, groups: groups)
         checkJunctionScoring(model, groups: groups)
         checkJunctionDeletion(model, groups: groups)
         checkSplitInsideReview(model, groups: groups)

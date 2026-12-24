@@ -1834,7 +1834,7 @@ final class StudioModel: ObservableObject {
         private(set) var groups: [Group]
         private(set) var index: Int
         private var previous: (index: Int, checked: Bool, edit: EditSnapshot?)?
-        enum Action { case deletion, score, reason }
+        enum Action { case deletion, score, reason, server }
         private var lastAction: (kind: Action, groups: [Group], index: Int, edit: EditSnapshot)?
         var undoableAction: Action? { lastAction?.kind }
 
@@ -1930,6 +1930,32 @@ final class StudioModel: ObservableObject {
             return true
         }
 
+        // A correction belongs to this rally alone. The scoreboard projects
+        // every later turn from the full game, including rows hidden by a filter.
+        @MainActor
+        mutating func changeServer(_ player: MatchSide?, for id: UUID, lastServe: Bool = false,
+                                   in model: StudioModel) -> Bool {
+            guard model.selectedID == nil, model.clipMode == .allRallies, model.isCurrentPair(draft),
+                  let next = draft.following, id == draft.clip.id || id == next.id else { return false }
+            let clip = id == draft.clip.id ? draft.clip : next
+            guard model.scoreboard.gameID(at: clip.pointTime) == model.reviewGame.id,
+                  !model.scoreboard.isNoServeSegment(clip),
+                  player != nil || clip.serverOverride != nil || clip.serveReceiveNote?.server != nil else { return false }
+            let rule = model.scoreboard.serviceRule(for: model.reviewGame)
+            let offset = lastServe ? max(0, rule.rawValue - 1) : 0
+            model.setServer(player, for: clip, offset: offset)
+            rememberEdit(.server, in: model)
+            return true
+        }
+
+        @MainActor
+        private mutating func rememberEdit(_ kind: Action, in model: StudioModel) {
+            guard let edit = model.undoStack.last else { return }
+            lastAction = (kind, groups, index, edit)
+            previous = nil
+            refreshEdges(in: model, preserveCurrent: true)
+        }
+
         // Score by the chosen rally's identity, independent of the moving playhead.
         // A shared rally appears in two pairs. Refresh both without applying their trims.
         @MainActor
@@ -1949,11 +1975,7 @@ final class StudioModel: ObservableObject {
                 guard model.applyQuickScore(clip, winner: choice.winner, reason: reason, inferReason: false) else { return false }
                 kind = .score
             }
-            if model.scoreboard.award(for: clip) != point, let edit = model.undoStack.last {
-                lastAction = (kind, groups, index, edit)
-                previous = nil
-                refreshEdges(in: model, preserveCurrent: true)
-            }
+            if model.scoreboard.award(for: clip) != point { rememberEdit(kind, in: model) }
             return true
         }
 
