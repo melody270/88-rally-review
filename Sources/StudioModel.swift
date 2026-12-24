@@ -1752,6 +1752,10 @@ final class StudioModel: ObservableObject {
         let clip: Rally
         let cut: Double
         let award: PointAward?
+        private(set) var firstEnd: Double
+        private(set) var secondStart: Double
+
+        enum Playback { case first, second, both }
 
         init?(clip: Rally, cut: Double, award: PointAward?) {
             guard !clip.excludedAsDuplicate, cut.isFinite,
@@ -1759,12 +1763,31 @@ final class StudioModel: ObservableObject {
             self.clip = clip
             self.cut = cut
             self.award = award
+            firstEnd = cut
+            secondStart = cut
         }
 
-        var first: AnalysisRange { AnalysisRange(start: clip.start, end: cut) }
-        var second: AnalysisRange { AnalysisRange(start: cut, end: clip.end) }
-        // Recorded score markers use half-open clip intervals, even at the exact seam.
-        var originalIsFirst: Bool { award.map { $0.time < cut } ?? (clip.pointTime <= cut) }
+        var first: AnalysisRange { AnalysisRange(start: clip.start, end: firstEnd) }
+        var second: AnalysisRange { AnalysisRange(start: secondStart, end: clip.end) }
+        var skipped: Double { secondStart - firstEnd }
+
+        func moving(first: Bool, to time: Double) -> Self {
+            guard time.isFinite else { return self }
+            var next = self
+            if first {
+                next.firstEnd = min(secondStart, max(clip.start + Rally.minimumLength, time))
+            } else {
+                next.secondStart = max(firstEnd, min(clip.end - Rally.minimumLength, time))
+            }
+            return next
+        }
+
+        // A saved marker must survive inside one of the two half-open intervals.
+        var removesPoint: Bool {
+            guard let time = award?.time else { return false }
+            return firstEnd <= time && time < secondStart
+        }
+        var originalIsFirst: Bool { award.map { $0.time < firstEnd } ?? (clip.pointTime <= firstEnd) }
     }
 
     func splitPreview(at cut: Double) -> SplitPreview? {
@@ -4543,11 +4566,25 @@ final class StudioModel: ObservableObject {
         }
     }
 
-    func previewSplit(_ draft: SplitPreview, first: Bool) {
-        guard playbackReady, splitPreview(at: draft.cut) == draft else { return }
-        let range = first ? draft.first : draft.second
+    func isCurrentSplit(_ draft: SplitPreview) -> Bool {
+        operation == nil && selection == draft.clip && scoreboard.award(for: draft.clip) == draft.award
+    }
+
+    func previewSplit(_ draft: SplitPreview, part: SplitPreview.Playback, nearEdge: Bool = false) {
+        guard playbackReady, isCurrentSplit(draft) else { return }
         pausePlayback()
-        beginPreview(from: range.start, to: rallyPreviewEnd(at: range.end))
+        // Keep the source ID for playback speed and selection. Neither piece enters the edit yet.
+        previewRallyID = draft.clip.id
+        if part == .both && draft.skipped > 0 {
+            var next = draft.clip
+            next.start = draft.secondStart
+            remainingPreviewRallies = [next]
+        }
+        let start = part == .second ? draft.secondStart : draft.clip.start
+        let end = part == .second || (part == .both && draft.skipped == 0) ? draft.clip.end : draft.firstEnd
+        let from = nearEdge && part == .first ? max(start, end - 3) : start
+        let to = nearEdge && part == .second ? min(end, start + 3) : end
+        beginPreview(from: from, to: rallyPreviewEnd(at: to))
     }
 
     func splitSelection() {
@@ -4564,14 +4601,15 @@ final class StudioModel: ObservableObject {
     @discardableResult
     func confirmSplit(_ draft: SplitPreview) -> Bool {
         // Playback moved the playhead. Commit only the cut and score the user previewed.
-        guard splitPreview(at: draft.cut) == draft else { return false }
+        guard isCurrentSplit(draft), !draft.removesPoint else { return false }
         applySplit(draft, confirmed: true)
         return true
     }
 
     private func applySplit(_ draft: SplitPreview, confirmed: Bool) {
         pausePlayback()
-        let parts = splitParts(of: draft.clip, at: draft.cut, originalIsFirst: draft.originalIsFirst, confirmed: confirmed)
+        let parts = splitParts(of: draft.clip, at: draft.firstEnd, secondStart: draft.secondStart,
+                               originalIsFirst: draft.originalIsFirst, confirmed: confirmed)
         let target = confirmed && draft.award != nil ? parts.added : parts.second
         recordEdit {
             rallies.removeAll { $0.id == draft.clip.id }
@@ -4585,8 +4623,9 @@ final class StudioModel: ObservableObject {
         status = "已拆成两个回合 · ⌘Z 撤销"
     }
 
-    private func splitParts(of rally: Rally, at cut: Double, originalIsFirst: Bool? = nil,
-                            confirmed: Bool = false) -> (original: Rally, added: Rally, second: Rally) {
+    private func splitParts(of rally: Rally, at cut: Double, secondStart: Double? = nil,
+                            originalIsFirst: Bool? = nil, confirmed: Bool = false) -> (original: Rally, added: Rally, second: Rally) {
+        let restart = secondStart ?? cut
         let pointIsInFirst = originalIsFirst ?? (rally.pointTime <= cut)
         var original = rally
         if original.reconstruction?.joinedAt != nil { original.reconstruction = nil }
@@ -4595,12 +4634,12 @@ final class StudioModel: ObservableObject {
         original.suggestedLossStage = nil
         original.reviewSuggestion = nil
         if pointIsInFirst { original.end = cut } else {
-            original.start = cut; original.observedServeSide = nil; original.serveFramesReviewed = nil; original.serverOverride = nil
+            original.start = restart; original.observedServeSide = nil; original.serveFramesReviewed = nil; original.serverOverride = nil
             original.serviceRunOffset = nil
             original.serviceRunRevision = nil
             original.serveReceiveNote = nil
         }
-        let added = Rally(start: pointIsInFirst ? cut : rally.start,
+        let added = Rally(start: pointIsInFirst ? restart : rally.start,
                           end: pointIsInFirst ? rally.end : cut,
                           score: 0, impulseCount: 0, framing: rally.framing, included: rally.included, timingEdited: true,
                           serverOverride: pointIsInFirst ? nil : rally.serverOverride,

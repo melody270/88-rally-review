@@ -427,9 +427,18 @@ struct GuidedReviewSmoke {
         precondition(draft.second == AnalysisRange(start: 13, end: 18))
         precondition(draft.originalIsFirst && clip.pointTime > draft.cut)
         precondition(!StudioModel.SplitPreview(clip: clip, cut: 12, award: point)!.originalIsFirst)
+        let trimmed = draft.moving(first: true, to: 12).moving(first: false, to: 15)
+        precondition(trimmed.removesPoint && trimmed.skipped == 3)
+        precondition(trimmed.first.end == 12 && trimmed.second.start == 15)
+        precondition(trimmed.moving(first: true, to: 16).firstEnd == 15)
+        let touching = trimmed.moving(first: false, to: 10)
+        precondition(touching.skipped == 0 && !touching.removesPoint && !touching.originalIsFirst)
+        precondition(trimmed.moving(first: true, to: 9).firstEnd == clip.start + Rally.minimumLength)
+        precondition(trimmed.moving(first: false, to: 20).secondStart == clip.end - Rally.minimumLength)
+        precondition(trimmed.moving(first: true, to: .nan) == trimmed)
     }
 
-    private static func checkSplit(_ model: StudioModel, clip: Rally, other: Rally) {
+    private static func checkSplit(_ model: StudioModel, clip: Rally, other: Rally) async throws {
         let saved = model.rallies
         let board = model.scoreboard
         let cut = clip.start + clip.duration / 2
@@ -438,10 +447,28 @@ struct GuidedReviewSmoke {
         model.select(other)
         precondition(!model.confirmSplit(draft))
         model.select(clip)
+        let playback = draft.moving(first: true, to: clip.start + 0.8).moving(first: false, to: clip.end - 0.8)
+        model.previewSplit(playback, part: .both)
+        var sawFirst = false, sawSecond = false
+        for _ in 0..<300 {
+            try await Task.sleep(for: .milliseconds(20))
+            let time = model.player.currentTime().seconds
+            if model.player.rate > 0 {
+                precondition(time < playback.firstEnd || time >= playback.secondStart - 0.001)
+                if time < playback.firstEnd { sawFirst = true }
+                else { sawSecond = true }
+            } else if sawSecond { break }
+        }
+        precondition(sawFirst && sawSecond && abs(model.player.currentTime().seconds - clip.end) < 0.01)
+        precondition(model.rallies == saved && model.scoreboard == board && model.selection == clip)
         for first in [true, false] {
             model.moveRallyScore(clip, to: cut + (first ? -0.4 : 0.4))
             let adjusted = model.scoreboard
-            let preview = model.splitPreview(at: cut)!
+            let initial = model.splitPreview(at: cut)!
+            let conflict = initial.moving(first: true, to: cut - 0.6).moving(first: false, to: cut + 0.6)
+            precondition(conflict.removesPoint && !model.confirmSplit(conflict))
+            precondition(model.rallies == saved && model.scoreboard == adjusted)
+            let preview = initial.moving(first: true, to: cut - 0.2).moving(first: false, to: cut + 0.2)
             precondition(preview.originalIsFirst == first)
             if adjusted != board { precondition(!model.confirmSplit(draft)) }
             model.seek(to: clip.end - 0.1)
@@ -450,8 +477,8 @@ struct GuidedReviewSmoke {
             let added = model.selection!
             precondition(kept.isBoundaryConfirmed && added.isBoundaryConfirmed && added.id != clip.id)
             let pair = [kept, added].sorted { $0.start < $1.start }
-            precondition(pair[0].start == clip.start && pair[0].end == cut)
-            precondition(pair[1].start == cut && pair[1].end == clip.end)
+            precondition(pair[0].start == clip.start && pair[0].end == cut - 0.2)
+            precondition(pair[1].start == cut + 0.2 && pair[1].end == clip.end)
             precondition((kept == pair[0]) == first && model.scoreboard == adjusted)
             precondition(model.rallies.filter { $0.id != added.id && $0.id != clip.id } == saved.filter { $0.id != clip.id })
             model.undoEdit()
@@ -459,7 +486,7 @@ struct GuidedReviewSmoke {
             if adjusted != board { model.undoEdit() }
             precondition(model.rallies == saved && model.scoreboard == board)
         }
-        print("Split preview, stale draft, manual points on both sides, undo passed")
+        print("Split gap playback, score conflict, stale draft, manual points on both sides, undo passed")
     }
 
     private static func checkMergePreview() {
@@ -534,7 +561,7 @@ struct GuidedReviewSmoke {
             if let clip = firstThree.first(where: {
                 $0.duration > 2 && $0.isBoundaryConfirmed && model.scoreboard.award(for: $0)?.automatic == false
             }), let other = firstThree.first(where: { $0.id != clip.id }) {
-                checkSplit(model, clip: clip, other: other)
+                try await checkSplit(model, clip: clip, other: other)
             }
             if firstThree.allSatisfy({ model.isPadCandidate($0) }) {
                 checkMerge(model, first: firstThree[0], second: firstThree[1], other: firstThree[2])

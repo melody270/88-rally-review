@@ -252,6 +252,7 @@ private struct StudioView: View {
     @State private var betweenDraft: BetweenDraft?
     @State private var splitDraft: StudioModel.SplitPreview?
     @State private var splitFirst = true
+    @State private var splitPlayback: StudioModel.SplitPreview.Playback = .first
     @State private var mergeConfirmation: Set<UUID>?
     @State private var deletion: RallyDeletion?
 
@@ -463,8 +464,8 @@ private struct StudioView: View {
         .onChange(of: canUsePointPad) {
             if !canUsePointPad { videoPad = nil; editingPins = false }
         }
-        .onChange(of: splitDraft.map { model.splitPreview(at: $0.cut) != $0 }) {
-            if let draft = splitDraft, model.splitPreview(at: draft.cut) != draft { splitDraft = nil }
+        .onChange(of: splitDraft.map { model.isCurrentSplit($0) }) { _, valid in
+            if valid == false { splitDraft = nil }
         }
         .onChange(of: model.selectedID) { _, id in
             if id != nil { betweenDraft = nil }
@@ -739,8 +740,11 @@ private struct StudioView: View {
         if let draft = splitDraft {
             switch key {
             case 53: cancelSplit()
-            case 49: playSplit(draft, first: splitFirst)
-            case 123, 124: moveSplit(draft, to: draft.cut + (key == 123 ? -model.frameStep : model.frameStep))
+            case 49: playSplit(draft, part: splitPlayback)
+            case 123, 124:
+                let edge = splitFirst ? draft.firstEnd : draft.secondStart
+                let updated = draft.moving(first: splitFirst, to: edge + (key == 123 ? -model.frameStep : model.frameStep))
+                adjustSplit(updated, first: splitFirst, preview: false)
             default: return false
             }
             return true
@@ -2969,7 +2973,8 @@ private struct StudioView: View {
         betweenDraft = nil
         splitDraft = draft
         splitFirst = true
-        model.previewSplit(draft, first: true)
+        splitPlayback = .first
+        model.previewSplit(draft, part: .first)
     }
 
     private func cancelSplit() {
@@ -2978,43 +2983,44 @@ private struct StudioView: View {
         model.seek(to: draft.cut)
     }
 
-    private func moveSplit(_ draft: StudioModel.SplitPreview, to cut: Double) {
-        guard let updated = model.splitPreview(at: cut), updated.clip == draft.clip else { return }
+    private func adjustSplit(_ updated: StudioModel.SplitPreview, first: Bool, preview: Bool) {
+        guard splitDraft?.clip == updated.clip, model.isCurrentSplit(updated) else { return }
         splitDraft = updated
-        model.seek(to: cut)
+        splitFirst = first
+        splitPlayback = first ? .first : .second
+        if preview { model.previewSplit(updated, part: splitPlayback, nearEdge: true) }
+        else { model.seek(to: first ? updated.firstEnd - 1 / 60_000 : updated.secondStart) }
     }
 
-    private func playSplit(_ draft: StudioModel.SplitPreview, first: Bool) {
-        if model.isPlaying && splitFirst == first { model.pausePlayback(); return }
-        splitFirst = first
-        model.previewSplit(draft, first: first)
+    private func playSplit(_ draft: StudioModel.SplitPreview, part: StudioModel.SplitPreview.Playback) {
+        if model.isPlaying && splitPlayback == part { model.pausePlayback(); return }
+        if part != .both { splitFirst = part == .first }
+        splitPlayback = part
+        model.previewSplit(draft, part: part)
+    }
+
+    private func splitButton(_ draft: StudioModel.SplitPreview, _ part: StudioModel.SplitPreview.Playback,
+                             _ title: String) -> some View {
+        let playing = model.isPlaying && splitPlayback == part
+        return Button { playSplit(draft, part: part) } label: {
+            Label(playing ? "暂停" : title, systemImage: playing ? "pause.fill" : "play.fill")
+        }
     }
 
     private func splitControls(_ draft: StudioModel.SplitPreview) -> some View {
-        let clip = draft.clip
-        let lower = clip.start + Rally.minimumLength, upper = clip.end - Rally.minimumLength
-        return VStack(spacing: 5) {
-            HStack {
-                Label("拆分第 \(rallyNumber(clip)) 球", systemImage: "scissors").fontWeight(.semibold)
-                if lower < upper {
-                    Slider(value: Binding(get: { draft.cut }, set: { moveSplit(draft, to: $0) }), in: lower...upper)
-                        .accessibilityLabel("拆分位置").help("拖动调整拆分位置，左右方向键逐帧微调")
-                }
-                Text("拆分点 \(formatTime(draft.first.duration, precise: true)) / \(formatTime(clip.duration))").monospacedDigit()
+        VStack(spacing: 5) {
+            SplitTrimRail(model: model, draft: draft) { updated, first in
+                adjustSplit(updated, first: first, preview: true)
             }
-            .font(.callout).foregroundStyle(accent)
-            HStack(spacing: 8) {
-                ForEach([true, false], id: \.self) { first in
-                    let playing = model.isPlaying && splitFirst == first
-                    Button { playSplit(draft, first: first) } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: playing ? "pause.fill" : "play.fill")
-                            Text((playing ? "暂停" : "预览") + (first ? "前球" : "后球"))
-                            Text("\(first ? draft.first.duration : draft.second.duration, specifier: "%.1f") 秒").monospacedDigit()
-                        }
-                    }
-                }
-                if draft.award != nil {
+            HStack(spacing: 7) {
+                splitButton(draft, .first, "预览前球")
+                splitButton(draft, .second, "预览后球")
+                splitButton(draft, .both, "连看两球")
+                    .help("跳过中间空档，从前球开始播放到后球结束")
+                if draft.removesPoint {
+                    Label("空档含记分点，请缩短空档", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.bold()).foregroundStyle(amberInk)
+                } else if draft.award != nil {
                     Text(draft.originalIsFirst ? "原记分留在前球" : "原记分留在后球").font(.caption).foregroundStyle(steel)
                 }
                 Spacer(minLength: 0)
@@ -3025,7 +3031,7 @@ private struct StudioView: View {
                     revealNewRally()
                 }
                 .buttonStyle(.borderedProminent).tint(accent)
-                .disabled(model.splitPreview(at: draft.cut) != draft)
+                .disabled(draft.removesPoint || !model.isCurrentSplit(draft))
             }
         }
     }
@@ -6663,6 +6669,85 @@ private struct CutReviewPanel: View {
 }
 
 // Keep the track fixed to the whole gap. The draft never edits either neighboring rally.
+private struct SplitTrimRail: View {
+    @ObservedObject var model: StudioModel
+    let draft: StudioModel.SplitPreview
+    let commit: (StudioModel.SplitPreview, Bool) -> Void
+    private struct Drag {
+        let first: Bool
+        let preview: StudioModel.SplitPreview
+    }
+    @GestureState private var drag: Drag?
+    private let handleWidth: CGFloat = 62
+
+    var body: some View {
+        let preview = drag?.preview ?? draft
+        let clip = preview.clip
+        VStack(spacing: 2) {
+            HStack {
+                Text("前球终点 \(formatTime(preview.first.duration, precise: true))")
+                Spacer()
+                Text(preview.skipped > 0 ? String(format: "跳过 %.2f 秒", preview.skipped) : "向两侧拖动，去掉空档")
+                    .foregroundStyle(preview.skipped > 0 ? amberInk : steel)
+                Spacer()
+                Text("后球起点 \(formatTime(preview.secondStart - clip.start, precise: true))")
+            }
+            .font(.caption.monospacedDigit()).foregroundStyle(accent)
+            GeometryReader { proxy in
+                let width = max(1, proxy.size.width - 2 * handleWidth)
+                let scale = width / clip.duration
+                let left = preview.first.duration * scale
+                let right = (preview.secondStart - clip.start) * scale
+                let cursor = min(width, max(0, (model.position - clip.start) * scale))
+                ZStack(alignment: .leading) {
+                    Capsule().fill(accent.opacity(0.25)).frame(height: 6)
+                    Rectangle().fill(gold.opacity(0.45)).frame(width: max(0, right - left), height: 22)
+                        .offset(x: handleWidth + left)
+                    Rectangle().fill(accent).frame(width: 2, height: 26).offset(x: handleWidth + cursor - 1)
+                    // Handles face away from the gap so both remain draggable at a shared seam.
+                    handle(first: true, scale: scale).offset(x: left)
+                    handle(first: false, scale: scale).offset(x: handleWidth + right)
+                    if let point = preview.award, clip.start <= point.time, point.time < clip.end {
+                        Image(systemName: "diamond.fill").font(.caption2).foregroundStyle(amberInk)
+                            .background(.white, in: Circle()).allowsHitTesting(false)
+                            .position(x: handleWidth + (point.time - clip.start) * scale, y: 14)
+                            .accessibilityLabel("原记分点")
+                    }
+                }
+                .frame(width: proxy.size.width, height: 28, alignment: .leading)
+            }
+            .frame(minWidth: 200, minHeight: 28, maxHeight: 28)
+        }
+    }
+
+    private func handle(first: Bool, scale: Double) -> some View {
+        let active = drag?.first == first
+        let edge = first ? draft.firstEnd : draft.secondStart
+        func moved(_ value: DragGesture.Value) -> StudioModel.SplitPreview {
+            draft.moving(first: first, to: edge + value.translation.width / scale)
+        }
+        return Text(first ? "‹ 前球终" : "后球起 ›").font(.caption.bold())
+            .foregroundStyle(active ? accent : gold)
+            .frame(width: handleWidth, height: 26)
+            .background(active ? gold : accent, in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($drag) { value, state, _ in state = Drag(first: first, preview: moved(value)) }
+                .onChanged { value in
+                    let next = moved(value)
+                    model.seek(to: first ? next.firstEnd - 1 / 60_000 : next.secondStart)
+                }
+                .onEnded { value in commit(moved(value), first) })
+            .help(first ? "拖动前球终点，松手回看最后 3 秒" : "拖动后球起点，松手预览开头 3 秒")
+            .accessibilityLabel(first ? "前球终点" : "后球起点")
+            .accessibilityValue(formatTime(edge - draft.clip.start, precise: true))
+            .accessibilityAdjustableAction { direction in
+                let step = direction == .increment ? model.frameStep : -model.frameStep
+                commit(draft.moving(first: first, to: edge + step), first)
+            }
+    }
+}
+
 private struct GapTrimRail: View {
     @ObservedObject var model: StudioModel
     let gap: AnalysisRange
