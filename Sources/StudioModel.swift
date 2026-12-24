@@ -1813,6 +1813,102 @@ final class StudioModel: ObservableObject {
         var originalIsFirst: Bool { award.map { $0.time < firstEnd } ?? (clip.pointTime <= firstEnd) }
     }
 
+    // A review is scoped to the pairs offered by the current list. Browsing never
+    // touches the project, even when the user leaves several unfinished trims.
+    struct JunctionReview {
+        struct Group {
+            let number: Int
+            var draft: TwoRallyPreview
+            var checked = false
+        }
+        private(set) var groups: [Group]
+        private(set) var index: Int
+        private var previous: (index: Int, checked: Bool, edit: EditSnapshot?)?
+
+        init(groups: [Group], index: Int) {
+            self.groups = groups
+            self.index = index
+        }
+
+        var draft: TwoRallyPreview {
+            get { groups[index].draft }
+            set { groups[index].draft = newValue }
+        }
+        var canUndo: Bool { previous != nil }
+        var pending: Int? { groups.firstIndex { $0.draft.hasChanges } }
+        var isLast: Bool { index == groups.count - 1 }
+        var finished: Bool { isLast && groups[index].checked && !draft.hasChanges }
+
+        @MainActor
+        mutating func move(to target: Int, in model: StudioModel) -> Bool {
+            guard groups.indices.contains(target), model.isCurrentPair(groups[target].draft) else { return false }
+            index = target
+            return true
+        }
+
+        // A shared rally's other edge might still be a draft. Never shorten
+        // that draft silently when committing or undoing its neighbour.
+        func fitsNeighbours(_ pair: TwoRallyPreview, at i: Int) -> Bool {
+            if i > 0, groups[i - 1].draft.following?.id == pair.clip.id,
+               pair.firstEnd - groups[i - 1].draft.secondStart < Rally.minimumLength - 0.000001 { return false }
+            if i + 1 < groups.count, groups[i + 1].draft.clip.id == pair.following?.id,
+               groups[i + 1].draft.firstEnd - pair.secondStart < Rally.minimumLength - 0.000001 { return false }
+            return true
+        }
+
+        @MainActor
+        private mutating func refreshEdges(in model: StudioModel) {
+            for i in max(0, index - 1)...min(groups.count - 1, index + 1) {
+                let old = groups[i].draft
+                guard let following = old.following,
+                      let fresh = model.junctionPreview([old.clip.id, following.id]) else { continue }
+                if i == index || !old.hasChanges {
+                    groups[i].draft = fresh
+                } else {
+                    // Move the outermost handle first. Both draft edges can sit
+                    // entirely to the right or left of the original gap.
+                    let rightFirst = old.firstEnd > fresh.secondStart
+                    groups[i].draft = fresh
+                        .moving(first: !rightFirst, to: rightFirst ? old.secondStart : old.firstEnd)
+                        .moving(first: rightFirst, to: rightFirst ? old.firstEnd : old.secondStart)
+                }
+            }
+        }
+
+        @MainActor
+        mutating func confirm(in model: StudioModel) -> Bool {
+            guard model.isCurrentPair(draft), !model.conflictsWithScore(draft),
+                  fitsNeighbours(draft, at: index),
+                  isLast || model.isCurrentPair(groups[index + 1].draft) else { return false }
+            let changed = draft.hasChanges
+            if changed && !model.confirmJunction(draft, continuing: true) { return false }
+            previous = (index, groups[index].checked, changed ? model.undoStack.last : nil)
+            groups[index].checked = true
+            if changed { refreshEdges(in: model) }
+            if !isLast { index += 1 }
+            return true
+        }
+
+        @MainActor
+        mutating func undo(in model: StudioModel) -> Bool {
+            guard let previous, model.isCurrentPair(groups[previous.index].draft) else { return false }
+            if let edit = previous.edit {
+                let pair = groups[previous.index].draft
+                guard model.canUndo, model.undoStack.last == edit,
+                      let first = edit.rallies.first(where: { $0.id == pair.clip.id }),
+                      let second = edit.rallies.first(where: { $0.id == pair.following?.id }),
+                      let original = TwoRallyPreview(first: first, second: second, board: edit.scoreboard),
+                      fitsNeighbours(original, at: previous.index) else { return false }
+                model.undoEdit()
+            }
+            index = previous.index
+            groups[index].checked = previous.checked
+            refreshEdges(in: model)
+            self.previous = nil
+            return true
+        }
+    }
+
     func splitPreview(at cut: Double) -> TwoRallyPreview? {
         guard operation == nil, let selection else { return nil }
         return TwoRallyPreview(clip: selection, cut: cut, award: scoreboard.award(for: selection))
@@ -4623,16 +4719,16 @@ final class StudioModel: ObservableObject {
     }
 
     @discardableResult
-    func confirmJunction(_ draft: TwoRallyPreview) -> Bool {
+    func confirmJunction(_ draft: TwoRallyPreview, continuing: Bool = false) -> Bool {
         guard let following = draft.following, draft.hasChanges, isCurrentPair(draft),
               !conflictsWithScore(draft), let index = rallies.firstIndex(where: { $0.id == draft.clip.id }) else { return false }
         pausePlayback()
         recordEdit {
             if draft.firstEnd != draft.clip.end { applyManualBounds(draft.first, at: index) }
             if draft.secondStart != following.start { applyManualBounds(draft.second, at: index + 1) }
-            selectedID = following.id
+            selectedID = continuing ? nil : following.id
         }
-        seek(to: draft.secondStart)
+        if !continuing { seek(to: draft.secondStart) }
         status = "已调整两球衔接 · ⌘Z 撤销"
         return true
     }

@@ -454,7 +454,8 @@ struct GuidedReviewSmoke {
             try await Task.sleep(for: .milliseconds(20))
             let time = model.player.currentTime().seconds
             if model.player.rate > 0 {
-                precondition(time < playback.firstEnd || time >= playback.secondStart - 0.001)
+                precondition(time < playback.firstEnd || time >= playback.secondStart - 0.001,
+                             "Unexpected playback at \(time) in gap \(playback.firstEnd)...\(playback.secondStart)")
                 if time < playback.firstEnd { sawFirst = true }
                 else { sawSecond = true }
             } else if sawSecond { break }
@@ -487,6 +488,64 @@ struct GuidedReviewSmoke {
             precondition(model.rallies == saved && model.scoreboard == board)
         }
         print("Split gap playback, score conflict, stale draft, manual points on both sides, undo passed")
+    }
+
+    private static func checkJunctionReview(_ model: StudioModel, rows: [Rally]) {
+        let saved = model.rallies, board = model.scoreboard
+        let groups = zip(rows, rows.dropFirst()).enumerated().compactMap { index, pair -> StudioModel.JunctionReview.Group? in
+            guard let pair = model.junctionPreview([pair.0.id, pair.1.id]) else { return nil }
+            return .init(number: index + 1, draft: pair)
+        }
+        guard groups.count == 2, groups.allSatisfy({ $0.draft.skipped > 0.5 }) else { return }
+        let oldID = model.selectedID
+        model.selectedID = nil
+        defer { model.selectedID = oldID }
+        var review = StudioModel.JunctionReview(groups: groups, index: 0)
+        let a = groups[0].draft, b = groups[1].draft
+        let undoBefore = model.canUndo
+        precondition(!review.move(to: -1, in: model))
+        precondition(review.confirm(in: model) && review.index == 1 && review.groups[0].checked)
+        precondition(model.canUndo == undoBefore && model.rallies == saved && model.scoreboard == board)
+        precondition(!review.move(to: 2, in: model))
+        review.draft = b.moving(first: true, to: b.firstEnd + 0.1)
+        precondition(review.move(to: 0, in: model))
+        precondition(review.groups[1].draft.hasChanges && model.rallies == saved)
+        if let time = a.award?.time, time > a.clip.start + Rally.minimumLength {
+            review.draft = a.moving(first: true, to: time)
+            precondition(!review.confirm(in: model) && review.index == 0 && model.rallies == saved)
+        }
+        review.draft = a.moving(first: true, to: a.firstEnd + 0.2).moving(first: false, to: a.secondStart - 0.2)
+        precondition(review.confirm(in: model) && review.index == 1 && model.selectedID == nil)
+        precondition(review.draft.clip.start == a.secondStart - 0.2 && review.draft.firstEnd == b.firstEnd + 0.1)
+        precondition(model.isCurrentPair(review.draft) && model.scoreboard == board)
+        precondition(model.rallies.first { $0.id == b.clip.id }?.end == b.firstEnd)
+        precondition(review.move(to: 0, in: model) && !review.draft.hasChanges)
+        precondition(review.undo(in: model) && review.index == 0 && review.groups[1].draft.clip == b.clip)
+        precondition(model.rallies == saved && model.scoreboard == board)
+        precondition(review.move(to: 1, in: model) && review.confirm(in: model))
+        precondition(review.index == 1 && review.groups[1].checked && !review.draft.hasChanges)
+        precondition(review.groups[0].draft.end == b.firstEnd + 0.1)
+        precondition(model.scoreboard == board && review.undo(in: model))
+        precondition(model.rallies == saved && model.scoreboard == board)
+        // Both handles may move past the old gap. Committing the previous
+        // group must not silently clamp the later group's pending end.
+        var shifted = StudioModel.JunctionReview(groups: groups, index: 1)
+        let moved = b.moving(first: false, to: b.secondStart + 0.4)
+            .moving(first: true, to: b.secondStart + 0.2)
+        shifted.draft = moved
+        precondition(shifted.move(to: 0, in: model))
+        shifted.draft = a.moving(first: false, to: a.secondStart - 0.2)
+        precondition(shifted.confirm(in: model) && shifted.draft.firstEnd == moved.firstEnd)
+        precondition(shifted.draft.secondStart == moved.secondStart && model.scoreboard == board)
+        shifted.draft = model.junctionPreview([rows[1].id, rows[2].id])!
+        precondition(shifted.undo(in: model) && model.rallies == saved && model.scoreboard == board)
+        var short = StudioModel.JunctionReview(groups: groups, index: 1)
+        short.draft = b.moving(first: true, to: b.clip.start + Rally.minimumLength)
+        precondition(short.move(to: 0, in: model))
+        short.draft = a.moving(first: false, to: b.clip.start + 0.1)
+        precondition(!short.fitsNeighbours(short.draft, at: 0) && !short.confirm(in: model))
+        precondition(model.rallies == saved && model.scoreboard == board)
+        print("Continuous junction review passed:", saved.count, "rallies,", board.awards.count, "awards")
     }
 
     private static func checkJunction(_ model: StudioModel, rows: [Rally]) {
@@ -597,6 +656,7 @@ struct GuidedReviewSmoke {
         let rallies = model.rallies
         let firstThree = Array(model.visibleRallies.prefix(3))
         if firstThree.count == 3 {
+            checkJunctionReview(model, rows: firstThree)
             checkJunction(model, rows: firstThree)
             if let clip = firstThree.first(where: {
                 $0.duration > 2 && $0.isBoundaryConfirmed && model.scoreboard.award(for: $0)?.automatic == false
