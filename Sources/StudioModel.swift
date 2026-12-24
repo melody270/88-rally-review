@@ -1754,16 +1754,18 @@ final class StudioModel: ObservableObject {
         let award: PointAward?
         let following: Rally?
         let followingAward: PointAward?
+        private(set) var splitNeighbourID: UUID?
         private(set) var firstEnd: Double
         private(set) var secondStart: Double
 
         enum Playback { case first, second, both, junction }
 
-        init?(clip: Rally, cut: Double, award: PointAward?) {
+        init?(clip: Rally, cut: Double, award: PointAward?, splitNeighbourID: UUID? = nil) {
             guard !clip.excludedAsDuplicate, cut.isFinite,
                   cut >= clip.start + Rally.minimumLength, cut <= clip.end - Rally.minimumLength else { return nil }
             self.clip = clip
             self.cut = cut
+            self.splitNeighbourID = splitNeighbourID
             self.award = award
             following = nil
             followingAward = nil
@@ -1797,6 +1799,14 @@ final class StudioModel: ObservableObject {
             } else {
                 next.secondStart = max(firstEnd, min(end - Rally.minimumLength, time))
             }
+            return next
+        }
+
+        func placingCut(at time: Double) -> Self {
+            guard following == nil, time.isFinite else { return self }
+            var next = self
+            next.firstEnd = min(clip.end - Rally.minimumLength, max(clip.start + Rally.minimumLength, time))
+            next.secondStart = next.firstEnd
             return next
         }
 
@@ -1875,11 +1885,22 @@ final class StudioModel: ObservableObject {
             }
         }
 
-        // Insert and merge both return to the full list. Carry over drafts by
-        // identity, never by the row number that just shifted.
+        // Splitting commits only the internal cut. Neither outer draft may be
+        // silently clamped or applied when the two new rallies are created.
+        func fitsSplit(_ split: TwoRallyPreview) -> Bool {
+            let id = split.clip.id
+            for group in groups where group.draft.hasChanges {
+                let edge = group.draft
+                if edge.clip.id == id, edge.firstEnd - split.secondStart < Rally.minimumLength { return false }
+                if edge.following?.id == id, split.firstEnd - edge.secondStart < Rally.minimumLength { return false }
+            }
+            return true
+        }
+
+        // Carry outer drafts over by identity, never by a shifted row number.
         @MainActor
-        func resuming(after result: Rally, in model: StudioModel) -> Self? {
-            let merged = result.id == draft.following?.id
+        func resuming(after result: Rally, splitting split: TwoRallyPreview? = nil, in model: StudioModel) -> Self? {
+            let merged = split == nil && result.id == draft.following?.id
             let rows = model.visibleRallies
             let byFirst = Dictionary(uniqueKeysWithValues: groups.map { ($0.draft.clip.id, $0) })
             var rebuilt: [Group] = []
@@ -1889,12 +1910,21 @@ final class StudioModel: ObservableObject {
                 var group = Group(number: offset + 1, draft: fresh)
                 // A merge keeps the second ID but the first start, including
                 // any pending left neighbour's proposed adjustment to that start.
-                let oldRight = merged && right.id == result.id ? draft.clip.id : right.id
-                if let old = byFirst[left.id], old.draft.following?.id == oldRight {
+                let oldLeft = left.id == result.id ? (split?.clip.id ?? left.id) : left.id
+                let oldRight = right.id == result.id ? (split?.clip.id ?? (merged ? draft.clip.id : right.id)) : right.id
+                if let old = byFirst[oldLeft], old.draft.following?.id == oldRight {
                     group.checked = old.checked
                     group.draft = retainingEdges(of: old.draft, on: fresh)
                 }
                 rebuilt.append(group)
+            }
+            if let split {
+                let firstID = split.originalIsFirst ? split.clip.id : result.id
+                let secondID = split.originalIsFirst ? result.id : split.clip.id
+                guard let seam = rebuilt.firstIndex(where: {
+                    $0.draft.clip.id == firstID && $0.draft.following?.id == secondID
+                }) else { return nil }
+                return Self(groups: rebuilt, index: seam)
             }
             let preferred = merged ? result.id : draft.clip.id
             guard let target = rebuilt.firstIndex(where: { $0.draft.clip.id == preferred })
@@ -1939,6 +1969,16 @@ final class StudioModel: ObservableObject {
     func splitPreview(at cut: Double) -> TwoRallyPreview? {
         guard operation == nil, let selection else { return nil }
         return TwoRallyPreview(clip: selection, cut: cut, award: scoreboard.award(for: selection))
+    }
+
+    func splitPreview(in review: JunctionReview, first: Bool, at playhead: Double) -> TwoRallyPreview? {
+        let pair = review.draft
+        guard let next = pair.following, isCurrentPair(pair) else { return nil }
+        let clip = first ? pair.clip : next
+        let inside = playhead >= clip.start + Rally.minimumLength && playhead <= clip.end - Rally.minimumLength
+        return TwoRallyPreview(clip: clip, cut: inside ? playhead : clip.start + clip.duration / 2,
+                               award: first ? pair.award : pair.followingAward,
+                               splitNeighbourID: first ? next.id : pair.clip.id)
     }
 
     var canSplitSelection: Bool { splitPreview(at: position) != nil }
@@ -4754,12 +4794,18 @@ final class StudioModel: ObservableObject {
             return scoreboard.award(for: pair.first) == draft.award &&
                 scoreboard.award(for: pair.second) == draft.followingAward
         }
+        if let other = draft.splitNeighbourID {
+            guard selectedID == nil, let pair = adjacentPair([draft.clip.id, other]) else { return false }
+            return (pair.first == draft.clip || pair.second == draft.clip) && scoreboard.award(for: draft.clip) == draft.award
+        }
         return operation == nil && selection == draft.clip && scoreboard.award(for: draft.clip) == draft.award
     }
 
     func conflictsWithScore(_ draft: TwoRallyPreview) -> Bool {
         if draft.removesPoint { return true }
-        guard let following = draft.following else { return false }
+        guard let following = draft.following else {
+            return scoreboard.hasManualPoint(from: draft.firstEnd, to: draft.secondStart)
+        }
         // Standalone timeline markers have no rally ID. Do not move either edge past one.
         return scoreboard.hasManualPoint(from: min(draft.firstEnd, draft.clip.end), to: max(draft.firstEnd, draft.clip.end)) ||
             scoreboard.hasManualPoint(from: min(draft.secondStart, following.start), to: max(draft.secondStart, following.start))
@@ -4819,12 +4865,23 @@ final class StudioModel: ObservableObject {
     @discardableResult
     func confirmSplit(_ draft: TwoRallyPreview) -> Bool {
         // Playback moved the playhead. Commit only the cut and score the user previewed.
-        guard draft.following == nil, isCurrentPair(draft), !draft.removesPoint else { return false }
+        guard draft.following == nil, draft.splitNeighbourID == nil,
+              isCurrentPair(draft), !conflictsWithScore(draft) else { return false }
         applySplit(draft, confirmed: true)
         return true
     }
 
-    private func applySplit(_ draft: TwoRallyPreview, confirmed: Bool) {
+    func confirmSplit(_ split: TwoRallyPreview, in review: JunctionReview) -> JunctionReview? {
+        guard let other = split.splitNeighbourID, let next = review.draft.following,
+              Set([split.clip.id, other]) == Set([review.draft.clip.id, next.id]),
+              isCurrentPair(review.draft), isCurrentPair(split),
+              !conflictsWithScore(split), review.fitsSplit(split) else { return nil }
+        let added = applySplit(split, confirmed: true, continuing: true)
+        return review.resuming(after: added, splitting: split, in: self)
+    }
+
+    @discardableResult
+    private func applySplit(_ draft: TwoRallyPreview, confirmed: Bool, continuing: Bool = false) -> Rally {
         pausePlayback()
         let parts = splitParts(of: draft.clip, at: draft.firstEnd, secondStart: draft.secondStart,
                                originalIsFirst: draft.originalIsFirst, confirmed: confirmed)
@@ -4834,11 +4891,12 @@ final class StudioModel: ObservableObject {
             rallies.append(contentsOf: [parts.original, parts.added])
             if scoreboard.isNonPoint(parts.original) { scoreboard.updateReviewTime(for: parts.original) }
             rallies.sort { $0.start < $1.start }
-            selectedID = target.id
+            selectedID = continuing ? nil : target.id
             reviewGameStart = scoreboard.gameID(at: target.pointTime)
         }
-        if confirmed { seek(to: target.start) }
+        if confirmed && !continuing { seek(to: target.start) }
         status = "已拆成两个回合 · ⌘Z 撤销"
+        return parts.added
     }
 
     private func splitParts(of rally: Rally, at cut: Double, secondStart: Double? = nil,

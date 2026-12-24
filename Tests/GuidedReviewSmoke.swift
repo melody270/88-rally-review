@@ -529,6 +529,48 @@ struct GuidedReviewSmoke {
         print("Junction insert, merge, preserved neighbouring draft, score protection and undo passed")
     }
 
+    private static func checkSplitInsideReview(_ model: StudioModel, groups: [StudioModel.JunctionReview.Group]) {
+        let saved = model.rallies, board = model.scoreboard
+        // Split the same scored rally from either adjacent group, with both
+        // outer trims pending. Only the internal seam should be committed.
+        for first in [false, true] {
+            var review = StudioModel.JunctionReview(groups: groups, index: 0)
+            review.draft = review.draft.moving(first: false, to: review.draft.secondStart - 0.12)
+            precondition(review.move(to: 1, in: model))
+            review.draft = review.draft.moving(first: true, to: review.draft.firstEnd + 0.14)
+            if !first { precondition(review.move(to: 0, in: model)) }
+            let clip = groups[1].draft.clip
+            guard clip.duration > 1 else { return }
+            let cut = clip.start + clip.duration / 2
+            let split = model.splitPreview(in: review, first: first, at: cut)!
+            precondition(split.clip == clip && split.cut == cut && model.isCurrentPair(split))
+            precondition(!model.confirmSplit(split))
+            let moved = split.placingCut(at: clip.start + 0.45)
+            precondition(moved.firstEnd == moved.secondStart && moved.firstEnd == clip.start + 0.45)
+            if let time = split.award?.time, time > clip.start + 0.25, time < clip.end - 0.25 {
+                let conflict = split.placingCut(at: time).moving(first: false, to: time + 0.05)
+                precondition(model.confirmSplit(conflict, in: review) == nil)
+            }
+            precondition(model.rallies == saved && model.scoreboard == board && model.selectedID == nil)
+            let resumed = model.confirmSplit(split, in: review)!
+            precondition(model.confirmSplit(split, in: review) == nil)
+            precondition(resumed.index == 1 && model.isCurrentPair(resumed.draft))
+            precondition(resumed.draft.clip.start == clip.start && resumed.draft.end == clip.end)
+            precondition(resumed.draft.firstEnd == cut && resumed.draft.secondStart == cut)
+            precondition(resumed.groups[0].draft.secondStart == clip.start - 0.12)
+            precondition(resumed.groups[2].draft.firstEnd == clip.end + 0.14)
+            precondition(model.rallies.count == saved.count + 1 && model.scoreboard == board)
+            precondition(model.rallies.filter { ![resumed.draft.clip.id, resumed.draft.following!.id].contains($0.id) }
+                == saved.filter { $0.id != clip.id })
+            if let point = split.award {
+                precondition((point.time < cut ? resumed.draft.award : resumed.draft.followingAward) == point)
+            }
+            model.undoEdit()
+            precondition(model.rallies == saved && model.scoreboard == board)
+        }
+        print("Front and back splits, adjacent drafts, score ownership, stale protection and undo passed")
+    }
+
     private static func checkJunctionReview(_ model: StudioModel, rows: [Rally]) {
         let saved = model.rallies, board = model.scoreboard
         let groups = zip(rows, rows.dropFirst()).enumerated().compactMap { index, pair -> StudioModel.JunctionReview.Group? in
@@ -541,6 +583,7 @@ struct GuidedReviewSmoke {
         defer { model.selectedID = oldID }
         var review = StudioModel.JunctionReview(groups: groups, index: 0)
         let a = groups[0].draft, b = groups[1].draft
+        checkSplitInsideReview(model, groups: groups)
         checkJunctionRepair(model, groups: groups)
         let undoBefore = model.canUndo
         precondition(!review.move(to: -1, in: model))

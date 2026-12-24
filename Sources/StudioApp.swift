@@ -1462,10 +1462,10 @@ private struct StudioView: View {
                      attachmentAnchor: .point(padAnchor)) {
                 if let clip = videoPad { videoPanel(clip) }
             }
-            if let review = betweenDraft?.review {
-                junctionControls(review)
-            } else if let draft = splitDraft {
+            if let draft = splitDraft {
                 pairControls(draft)
+            } else if let review = betweenDraft?.review {
+                junctionControls(review)
             } else if let draft = betweenDraft {
                 if let preview = draft.merge {
                     mergeControls(preview)
@@ -2923,6 +2923,7 @@ private struct StudioView: View {
     }
 
     private func betweenTitle(_ draft: BetweenDraft) -> String {
+        if let number = splittingNumber { return "拆分第 \(number) 球 · 确认后继续调衔接" }
         if draft.junction != nil { return "调衔接 · 第 \(draft.after) 和 \(draft.after + 1) 球" }
         if draft.merge != nil { return "预览合并 · 第 \(draft.after) 和 \(draft.after + 1) 球" }
         if draft.after == 0 { return "开局补球" }
@@ -2968,6 +2969,7 @@ private struct StudioView: View {
 
     private func cancelBetweenPreview() {
         guard let draft = betweenDraft else { return }
+        splitDraft = nil
         if let review = draft.returnReview, model.isCurrentPair(review.draft) {
             showJunction(review)
             return
@@ -3047,7 +3049,7 @@ private struct StudioView: View {
             guard let index = review.groups.firstIndex(where: {
                 $0.draft.clip.id == target.clip.id && $0.draft.following?.id == target.following?.id
             }) else { return }
-            if review.index == index { playSplit(review.draft, part: .junction); return }
+            if review.index == index && splitDraft == nil { playSplit(review.draft, part: .junction); return }
             guard review.move(to: index, in: model) else { return }
             showJunction(review)
         } else {
@@ -3178,7 +3180,7 @@ private struct StudioView: View {
                     .help("保留已确认的剪点，丢弃本次未确认的调整")
             }
             .font(.callout).controlSize(.small)
-            PairTrimRail(model: model, draft: draft) { updated, first in
+            PairTrimRail(model: model, draft: draft, split: beginJunctionSplit) { updated, first in
                 adjustSplit(updated, first: first, preview: true)
             }
             HStack(spacing: 8) {
@@ -3198,6 +3200,31 @@ private struct StudioView: View {
         }
     }
 
+    private var splittingNumber: Int? {
+        guard let split = splitDraft, let active = betweenDraft, let pair = active.junction else { return nil }
+        return active.after + (split.clip.id == pair.clip.id ? 0 : 1)
+    }
+
+    private func beginJunctionSplit(first: Bool) {
+        guard model.playbackReady, let review = betweenDraft?.review,
+              let draft = model.splitPreview(in: review, first: first, at: model.position) else { return }
+        splitDraft = draft
+        splitFirst = true
+        splitPlayback = .junction
+        model.previewPair(draft, part: .junction)
+    }
+
+    private func finishSplit(_ draft: StudioModel.TwoRallyPreview) {
+        if let review = betweenDraft?.review {
+            guard let resumed = model.confirmSplit(draft, in: review) else { return }
+            revealNewRally()
+            showJunction(resumed)
+        } else if model.confirmSplit(draft) {
+            splitDraft = nil
+            revealNewRally()
+        }
+    }
+
     private func beginSplit() {
         guard model.playbackReady, pictureDraft == nil, let draft = model.splitPreview(at: model.position) else { return }
         betweenDraft = nil
@@ -3208,7 +3235,11 @@ private struct StudioView: View {
     }
 
     private func cancelSplit() {
-        if betweenDraft?.junction != nil { cancelBetweenPreview(); return }
+        if let review = betweenDraft?.review {
+            if splitDraft != nil { showJunction(review) }
+            else { cancelBetweenPreview() }
+            return
+        }
         guard let draft = splitDraft else { return }
         splitDraft = nil
         model.seek(to: draft.cut)
@@ -3242,32 +3273,32 @@ private struct StudioView: View {
 
     private func pairControls(_ draft: StudioModel.TwoRallyPreview) -> some View {
         let conflict = model.conflictsWithScore(draft)
+        let fits = betweenDraft?.review?.fitsSplit(draft) ?? true
         return VStack(spacing: 5) {
             PairTrimRail(model: model, draft: draft) { updated, first in
                 adjustSplit(updated, first: first, preview: true)
             }
             HStack(spacing: 7) {
+                if let number = splittingNumber {
+                    Text("拆第 \(number) 球").font(.callout.bold())
+                }
                 splitButton(draft, .first, "预览前球")
                 splitButton(draft, .second, "预览后球")
                 splitButton(draft, .both, "连看两球")
                     .help("跳过中间空档，从前球开始播放到后球结束")
-                if conflict {
-                    Label("空档含记分点，请缩短空档", systemImage: "exclamationmark.triangle.fill")
+                if conflict || !fits {
+                    Label(conflict ? "请保留原记分点" : "与邻组草稿冲突", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption.bold()).foregroundStyle(amberInk)
                 } else if draft.award != nil {
                     Text(draft.originalIsFirst ? "原记分留在前球" : "原记分留在后球").font(.caption).foregroundStyle(steel)
                 }
                 Spacer(minLength: 0)
-                Button("取消", action: cancelSplit)
-                Button("确认拆分") {
-                    if model.confirmSplit(draft) {
-                        splitDraft = nil
-                        revealNewRally()
-                    }
-                }
+                Button(splittingNumber == nil ? "取消" : "返回调衔接", action: cancelSplit)
+                Button("确认拆分") { finishSplit(draft) }
                 .buttonStyle(.borderedProminent).tint(accent)
-                .disabled(conflict || !model.isCurrentPair(draft))
+                .disabled(conflict || !fits || !model.isCurrentPair(draft))
             }
+            .controlSize(.small)
         }
     }
 
@@ -6947,6 +6978,7 @@ private struct JunctionThumbnail: View {
 private struct PairTrimRail: View {
     @ObservedObject var model: StudioModel
     let draft: StudioModel.TwoRallyPreview
+    var split: ((Bool) -> Void)? = nil
     let commit: (StudioModel.TwoRallyPreview, Bool) -> Void
     private struct Drag {
         let first: Bool
@@ -6960,12 +6992,15 @@ private struct PairTrimRail: View {
         let clip = preview.clip
         VStack(spacing: 2) {
             HStack {
+                if let split { splitButton(first: true, split: split) }
                 Text("前球终点 \(stamp(preview.firstEnd))")
                 Spacer()
-                Text(preview.skipped > 0 ? String(format: "跳过 %.2f 秒", preview.skipped) : "向两侧拖动，去掉空档")
+                Text(preview.skipped > 0 ? String(format: "跳过 %.2f 秒", preview.skipped) :
+                        (draft.splitNeighbourID == nil ? "向两侧拖动，去掉空档" : "拖动轨道定拆点 · 分开两端去空档"))
                     .foregroundStyle(preview.skipped > 0 ? amberInk : steel)
                 Spacer()
                 Text("后球起点 \(stamp(preview.secondStart))")
+                if let split { splitButton(first: false, split: split) }
             }
             .font(.caption.monospacedDigit()).foregroundStyle(accent)
             GeometryReader { proxy in
@@ -6985,6 +7020,9 @@ private struct PairTrimRail: View {
                             .position(x: handleWidth + (point.time - clip.start) * scale, y: 14)
                             .accessibilityLabel("原记分点")
                     }
+                    if draft.splitNeighbourID != nil {
+                        cutTrack(width: width, scale: scale)
+                    }
                     // Keep both handles readable even when the marker is at the cut.
                     handle(first: true, scale: scale).offset(x: left)
                     handle(first: false, scale: scale).offset(x: handleWidth + right)
@@ -6993,6 +7031,29 @@ private struct PairTrimRail: View {
             }
             .frame(minWidth: 200, minHeight: 28, maxHeight: 28)
         }
+    }
+
+    private func splitButton(first: Bool, split: @escaping (Bool) -> Void) -> some View {
+        let clip = first ? draft.clip : draft.following
+        return Button { split(first) } label: {
+            Label(first ? "拆前球" : "拆后球", systemImage: "scissors")
+        }
+        .controlSize(.small).fixedSize()
+        .disabled((clip?.duration ?? 0) < 2 * Rally.minimumLength)
+        .help("从播放点或回合中间开始，拖动拆点，预览后确认")
+    }
+
+    private func cutTrack(width: CGFloat, scale: Double) -> some View {
+        func placed(_ value: DragGesture.Value) -> StudioModel.TwoRallyPreview {
+            draft.placingCut(at: draft.clip.start + value.location.x / scale)
+        }
+        return Color.clear.frame(width: width, height: 28).contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($drag) { value, state, _ in state = Drag(first: true, preview: placed(value)) }
+                .onChanged { value in model.seek(to: placed(value).firstEnd) }
+                .onEnded { value in commit(placed(value), true) })
+            .offset(x: handleWidth)
+            .help("点击或拖动定位拆分处，再分别拖动前球终点和后球起点")
     }
 
     private func stamp(_ time: Double) -> String {
