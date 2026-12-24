@@ -529,6 +529,59 @@ struct GuidedReviewSmoke {
         print("Junction insert, merge, preserved neighbouring draft, score protection and undo passed")
     }
 
+    private static func checkJunctionScoring(_ model: StudioModel, groups: [StudioModel.JunctionReview.Group]) {
+        let saved = model.rallies, board = model.scoreboard
+        let base = StudioModel.JunctionReview(groups: groups, index: 0)
+        let gap = AnalysisRange(start: base.draft.firstEnd, end: base.draft.secondStart)
+        precondition(model.addManual(in: gap, from: base))
+        let clip = model.selection!, inserted = model.rallies
+        model.selectedID = nil
+        let player = board.markedPlayer ?? .left
+        let lost = StrokeReview(stroke: .third, scenario: "拉球失误", position: .backhand)
+        let won = StrokeReview(stroke: .third, scenario: "拉球得分", position: .forehand)
+        for side in [0, 1] {
+            var review = base.resuming(after: clip, in: model)!
+            review.draft = review.draft.moving(first: true, to: gap.start - 0.1)
+            precondition(review.move(to: 1, in: model))
+            review.draft = review.draft.moving(first: false, to: gap.end + 0.1)
+            precondition(review.move(to: side, in: model))
+            let original = review
+            let winner = side == 0 || board.markedPlayer == nil ? player.opposite : player
+            let reason = winner == player ? won : lost
+            let choice = PicturePointDraft(clipID: clip.id, winner: winner, player: player)
+            let wrong = PicturePointDraft(clipID: clip.id, winner: winner.opposite, player: board.markedPlayer ?? winner)
+            precondition(!review.recordPoint(choice, reason: winner == player ? lost : won, in: model))
+            precondition(review.recordPoint(choice, reason: side == 0 ? nil : reason, in: model))
+            guard let point = model.scoreboard.award(for: clip) else { preconditionFailure() }
+            precondition(model.selectedID == nil && model.rallies == inserted && review.index == side)
+            precondition(point.winner == winner && !point.automatic && model.scoreboard.awards.count == board.awards.count + 1)
+            precondition(point.strokeReviews?[player.rawValue] == (side == 0 ? nil : reason))
+            precondition(review.groups[0].draft.followingAward == point && review.groups[1].draft.award == point)
+            precondition(review.groups[0].draft.firstEnd == gap.start - 0.1 && review.groups[1].draft.secondStart == gap.end + 0.1)
+            var stale = original
+            precondition(!stale.recordPoint(choice, reason: reason, in: model))
+            precondition(!review.recordPoint(wrong, reason: nil, in: model))
+            precondition(!review.recordPoint(choice, reason: nil, in: model))
+            let edited = reason.atPosition(.forehand)
+            if side == 0 {
+                precondition(review.recordPoint(choice, reason: edited, in: model))
+                let changed = model.scoreboard.award(for: clip)!
+                precondition(changed.time == point.time && changed.winner == point.winner)
+                precondition(changed.strokeReviews?[player.rawValue] == edited && model.rallies == inserted)
+                precondition(review.undoLastAction(in: model) && model.scoreboard.award(for: clip) == point)
+                model.undoEdit()
+            } else {
+                precondition(review.move(to: 0, in: model) && review.undoLastAction(in: model))
+                precondition(review.index == side && review.draft == original.draft)
+            }
+            precondition(model.rallies == inserted && model.scoreboard == board && model.selectedID == nil)
+        }
+        model.undoEdit()
+        model.selectedID = nil
+        precondition(model.rallies == saved && model.scoreboard == board)
+        print("Junction scoring on both sides, reasons, hands, score time, stale protection, drafts and undo passed")
+    }
+
     private static func checkJunctionDeletion(_ model: StudioModel, groups: [StudioModel.JunctionReview.Group]) {
         let saved = model.rallies, board = model.scoreboard
         let first = groups[0].draft, second = groups[1].draft
@@ -555,8 +608,8 @@ struct GuidedReviewSmoke {
             precondition(resumed.index == 0 && resumed.draft.clip == first.clip && resumed.draft.following == first.following)
             precondition(resumed.draft.firstEnd == first.firstEnd - 0.1 && resumed.draft.secondStart == first.secondStart + 0.1)
             precondition(resumed.groups[1].draft == review.groups[2].draft)
-            precondition(resumed.move(to: 1, in: model) && resumed.undoDeletion(in: model))
-            precondition(resumed.index == side && resumed.draft == review.draft && !resumed.undoDeletion(in: model))
+            precondition(resumed.move(to: 1, in: model) && resumed.undoLastAction(in: model))
+            precondition(resumed.index == side && resumed.draft == review.draft && !resumed.undoLastAction(in: model))
             precondition(model.rallies == inserted && model.scoreboard == board)
         }
         model.undoEdit()
@@ -565,7 +618,7 @@ struct GuidedReviewSmoke {
         var edge = base.deleting(first.clip.id, in: model, confirmed: true)!.review!
         precondition(edge.draft == second && edge.groups[edge.index].number == 1)
         precondition(model.scoreboard.awards == board.awards.filter { $0.id != first.clip.id })
-        precondition(edge.undoDeletion(in: model))
+        precondition(edge.undoLastAction(in: model))
         precondition(model.rallies == saved && model.scoreboard == board)
         print("Both deletion buttons, new seam, drafts, first edge, score guard, stale deletion and undo passed")
     }
@@ -624,6 +677,7 @@ struct GuidedReviewSmoke {
         defer { model.selectedID = oldID }
         var review = StudioModel.JunctionReview(groups: groups, index: 0)
         let a = groups[0].draft, b = groups[1].draft
+        checkJunctionScoring(model, groups: groups)
         checkJunctionDeletion(model, groups: groups)
         checkSplitInsideReview(model, groups: groups)
         checkJunctionRepair(model, groups: groups)

@@ -1834,8 +1834,9 @@ final class StudioModel: ObservableObject {
         private(set) var groups: [Group]
         private(set) var index: Int
         private var previous: (index: Int, checked: Bool, edit: EditSnapshot?)?
-        private var deletion: (groups: [Group], index: Int, edit: EditSnapshot)?
-        var canUndoDeletion: Bool { deletion != nil }
+        enum Action { case deletion, score, reason }
+        private var lastAction: (kind: Action, groups: [Group], index: Int, edit: EditSnapshot)?
+        var undoableAction: Action? { lastAction?.kind }
 
         init(groups: [Group], index: Int) {
             self.groups = groups
@@ -1844,7 +1845,7 @@ final class StudioModel: ObservableObject {
 
         var draft: TwoRallyPreview {
             get { groups[index].draft }
-            set { groups[index].draft = newValue; deletion = nil }
+            set { groups[index].draft = newValue; lastAction = nil }
         }
         var canUndo: Bool { previous != nil }
         var pending: Int? { groups.firstIndex { $0.draft.hasChanges } }
@@ -1878,12 +1879,12 @@ final class StudioModel: ObservableObject {
         }
 
         @MainActor
-        private mutating func refreshEdges(in model: StudioModel) {
+        private mutating func refreshEdges(in model: StudioModel, preserveCurrent: Bool = false) {
             for i in max(0, index - 1)...min(groups.count - 1, index + 1) {
                 let old = groups[i].draft
                 guard let following = old.following,
                       let fresh = model.junctionPreview([old.clip.id, following.id]) else { continue }
-                groups[i].draft = i == index ? fresh : retainingEdges(of: old, on: fresh)
+                groups[i].draft = i == index && !preserveCurrent ? fresh : retainingEdges(of: old, on: fresh)
             }
         }
 
@@ -1916,16 +1917,43 @@ final class StudioModel: ObservableObject {
                     ?? rebuilt.indices.min(by: { abs(rebuilt[$0].number - offset) < abs(rebuilt[$1].number - offset) })
             else { return (survivor, nil) }
             var review = Self(groups: rebuilt, index: target)
-            if let edit = model.undoStack.last { review.deletion = (groups, index, edit) }
+            if let edit = model.undoStack.last { review.lastAction = (.deletion, groups, index, edit) }
             return (survivor, review)
         }
 
         @MainActor
-        mutating func undoDeletion(in model: StudioModel) -> Bool {
-            guard let deletion, model.canUndo, model.undoStack.last == deletion.edit,
+        mutating func undoLastAction(in model: StudioModel) -> Bool {
+            guard let lastAction, model.canUndo, model.undoStack.last == lastAction.edit,
                   model.isCurrentPair(draft) else { return false }
             model.undoEdit()
-            self = Self(groups: deletion.groups, index: deletion.index)
+            self = Self(groups: lastAction.groups, index: lastAction.index)
+            return true
+        }
+
+        // Score by the chosen rally's identity, independent of the moving playhead.
+        // A shared rally appears in two pairs. Refresh both without applying their trims.
+        @MainActor
+        mutating func recordPoint(_ choice: PicturePointDraft, reason: StrokeReview?, in model: StudioModel) -> Bool {
+            guard model.selectedID == nil, model.clipMode == .allRallies,
+                  model.isCurrentPair(draft), let next = draft.following,
+                  choice.clipID == draft.clip.id || choice.clipID == next.id,
+                  choice.player == (model.scoreboard.markedPlayer ?? choice.winner.opposite) else { return false }
+            let clip = choice.clipID == draft.clip.id ? draft.clip : next
+            let point = model.scoreboard.award(for: clip)
+            let kind: Action
+            if let point, !point.automatic {
+                guard point.winner == choice.winner, let reason,
+                      model.editPointReason(reason, for: point, player: choice.player) else { return false }
+                kind = .reason
+            } else {
+                guard model.applyQuickScore(clip, winner: choice.winner, reason: reason, inferReason: false) else { return false }
+                kind = .score
+            }
+            if model.scoreboard.award(for: clip) != point, let edit = model.undoStack.last {
+                lastAction = (kind, groups, index, edit)
+                previous = nil
+                refreshEdges(in: model, preserveCurrent: true)
+            }
             return true
         }
 
@@ -1987,7 +2015,7 @@ final class StudioModel: ObservableObject {
                   isLast || model.isCurrentPair(groups[index + 1].draft) else { return false }
             let changed = draft.hasChanges
             if changed && !model.confirmJunction(draft, continuing: true) { return false }
-            deletion = nil
+            lastAction = nil
             previous = (index, groups[index].checked, changed ? model.undoStack.last : nil)
             groups[index].checked = true
             if changed { refreshEdges(in: model) }
@@ -5772,7 +5800,12 @@ final class StudioModel: ObservableObject {
     @discardableResult
     func quickScore(_ clip: Rally, winner: MatchSide, reason: StrokeReview? = nil,
                     inferReason: Bool = true) -> Bool {
-        guard operation == nil, selectedID == clip.id, clipMode == .allRallies,
+        guard selectedID == clip.id else { return false }
+        return applyQuickScore(clip, winner: winner, reason: reason, inferReason: inferReason)
+    }
+
+    private func applyQuickScore(_ clip: Rally, winner: MatchSide, reason: StrokeReview?, inferReason: Bool) -> Bool {
+        guard operation == nil, clipMode == .allRallies,
               let index = rallies.firstIndex(where: { $0.id == clip.id }),
               rallies[index] == clip, quickPoints(in: reviewGame).contains(clip) else { return false }
         let player = scoreboard.markedPlayer ?? winner.opposite

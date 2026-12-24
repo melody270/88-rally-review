@@ -3203,10 +3203,10 @@ private struct StudioView: View {
                 } else if group.checked {
                     Label("已确认", systemImage: "checkmark").foregroundStyle(steel)
                 }
-                if review.canUndoDeletion {
-                    Button("撤销删除") {
+                if let action = review.undoableAction {
+                    Button(action == .deletion ? "撤销删除" : (action == .score ? "撤销记分" : "撤销原因")) {
                         var restored = review
-                        if restored.undoDeletion(in: model) { showJunction(restored) }
+                        if restored.undoLastAction(in: model) { showJunction(restored) }
                     }
                 } else {
                     Button(draft.hasChanges ? "还原" : "撤销", action: restoreJunction)
@@ -3220,6 +3220,13 @@ private struct StudioView: View {
                 requestDeletion([id], junction: review)
             }) { updated, first in
                 adjustSplit(updated, first: first, preview: true)
+            }
+            if let next = draft.following {
+                HStack(spacing: 10) {
+                    junctionPoint(draft, clip: draft.clip, number: group.number, first: true)
+                    Divider().frame(height: 20)
+                    junctionPoint(draft, clip: next, number: group.number + 1, first: false)
+                }
             }
             HStack(spacing: 8) {
                 junctionNeighbour(review, previous: true)
@@ -3236,6 +3243,21 @@ private struct StudioView: View {
                 junctionNeighbour(review, previous: false)
             }
         }
+    }
+
+    private func junctionPoint(_ pair: StudioModel.TwoRallyPreview, clip: Rally, number: Int, first: Bool) -> some View {
+        let part: StudioModel.TwoRallyPreview.Playback = first ? .first : .second
+        return JunctionPointControl(model: model, pair: pair, clip: clip, number: number, first: first,
+            playing: model.isPlaying && splitPlayback == part, play: { playSplit(pair, part: part) },
+            save: { original, choice, reason in
+                guard splitDraft == nil, var review = betweenDraft?.review, review.draft == original,
+                      review.recordPoint(choice, reason: reason, in: model) else {
+                    model.errorMessage = "无法记分，请核对当前回合、记分点和得分方。"
+                    return
+                }
+                betweenDraft?.review = review
+            })
+            .id(clip.id)
     }
 
     private var splittingNumber: Int? {
@@ -7349,9 +7371,9 @@ private struct RallyReasonCell: View {
     }
 
     private func editor(_ original: PointAward) -> some View {
-        RallyReasonEditor(number: number, point: original, player: player,
-            name: model.scoreboard.lineupName(player, in: model.reviewGame),
-            ranked: model.reasonFrequency.ranked(won: original.winner == player),
+        RallyReasonEditor(number: number, winner: original.winner, existing: original.strokeReviews?[player.rawValue],
+            player: player, name: model.scoreboard.lineupName(player, in: model.reviewGame),
+            ranked: model.reasonFrequency.ranked(won: original.winner == player), scoreOnly: nil,
             save: { reason in
                 if !model.editPointReason(reason, for: original, player: player) {
                     model.errorMessage = "该球记录已变化，请重新打开原因。"
@@ -7376,24 +7398,117 @@ private struct RallyReasonCell: View {
     }
 }
 
+private struct JunctionPointControl: View {
+    let model: StudioModel
+    let pair: StudioModel.TwoRallyPreview
+    let clip: Rally
+    let number: Int
+    let first: Bool
+    let playing: Bool
+    let play: () -> Void
+    let save: (StudioModel.TwoRallyPreview, PicturePointDraft, StrokeReview?) -> Void
+
+    private struct Choice: Identifiable {
+        let pair: StudioModel.TwoRallyPreview
+        let draft: PicturePointDraft
+        var id: UUID { draft.clipID }
+    }
+    @State private var editing: Choice?
+
+    private var label: String { (first ? "前球 " : "后球 ") + String(number) }
+    private var point: PointAward? { first ? pair.award : pair.followingAward }
+    private func name(_ side: MatchSide) -> String {
+        model.scoreboard.lineupName(side, in: model.reviewGame)
+    }
+
+    private func choose(_ winner: MatchSide) {
+        model.pausePlayback()
+        let player = model.scoreboard.markedPlayer ?? winner.opposite
+        editing = Choice(pair: pair, draft: PicturePointDraft(clipID: clip.id, winner: winner, player: player))
+    }
+
+    private func winnerButton(_ side: MatchSide) -> some View {
+        let title = name(side) + " +1"
+        return Button(title) { choose(side) }
+            .buttonStyle(RallyReviewButtonStyle(emphasized: side == .left, guidance: side == .right))
+            .accessibilityLabel(label + "，" + title)
+            .help("选得失分原因和手位，或只记分")
+    }
+
+    private func recorded(_ point: PointAward) -> some View {
+        let player = model.pointReasonPlayer(for: point)
+        let entry = point.strokeReviews?[player.rawValue]
+        let note = entry.map { $0.reasonLabel ?? $0.stroke.pickerTitle } ?? "补原因"
+        let winner = name(point.winner) + " +1"
+        let action = (point.winner == player ? "得 · " : "失 · ") + note
+        return Button { choose(point.winner) } label: {
+            HStack(spacing: 5) {
+                Text(winner).fontWeight(.semibold).foregroundStyle(point.winner == .left ? accent : amberInk)
+                Text(action).foregroundStyle(steel)
+                Image(systemName: "pencil")
+            }
+            .lineLimit(1).truncationMode(.middle)
+        }
+        .buttonStyle(RallyReviewButtonStyle())
+        .accessibilityLabel(label + "，" + winner + "，" + action)
+        .help(winner + "，" + name(player) + action + "。只改原因和手位，保留原记分时间")
+    }
+
+    private func editor(_ choice: Choice) -> some View {
+        let draft = choice.draft
+        let existing = first ? choice.pair.award : choice.pair.followingAward
+        func finish(_ entry: StrokeReview?) {
+            editing = nil
+            save(choice.pair, draft, entry)
+        }
+        return RallyReasonEditor(number: String(number), winner: draft.winner,
+            existing: existing?.winner == draft.winner ? existing?.strokeReviews?[draft.player.rawValue] : nil,
+            player: draft.player, name: name(draft.player), ranked: model.reasonFrequency.ranked(won: draft.won),
+            scoreOnly: existing?.automatic == false ? nil : { finish(nil) },
+            save: { finish($0) }, close: { editing = nil })
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Button(action: play) {
+                Label(label, systemImage: playing ? "pause.fill" : "play.fill")
+                    .font(.callout.bold()).foregroundStyle(accent).frame(minHeight: 25).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).fixedSize().help("单独回看第 \(number) 球")
+            if let point, !point.automatic {
+                recorded(point)
+            } else if model.scoreboard.hasManualPoint(in: clip) {
+                Text("已有独立记分点").font(.caption).foregroundStyle(steel).frame(maxWidth: .infinity)
+            } else {
+                winnerButton(.left)
+                winnerButton(.right)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .popover(item: $editing, arrowEdge: .top) { editor($0) }
+    }
+}
+
 private struct RallyReasonEditor: View {
     let number: String
-    let point: PointAward
+    let winner: MatchSide
+    let existing: StrokeReview?
     let player: MatchSide
     let name: String
     let ranked: [StrokeReview]
+    let scoreOnly: (() -> Void)?
     let save: (StrokeReview) -> Void
     let close: () -> Void
     @AppStorage("review.reasonPins.v1") private var pins = Data()
     @State private var catalog = false
     @State private var pending: StrokeReview?
 
-    private var won: Bool { point.winner == player }
+    private var won: Bool { winner == player }
     private var title: String { "第" + number + "球 · " + name + (won ? "得分" : "失分") }
 
     private var choices: [StrokeReview] {
-        var entries = ReasonPins(data: pins).entries(won: won, side: point.winner, ranked: ranked)
-        if let existing = point.strokeReviews?[player.rawValue], existing.complete(won: won) {
+        var entries = ReasonPins(data: pins).entries(won: won, side: winner, ranked: ranked)
+        if let existing, existing.complete(won: won) {
             let current = StrokeReview(stroke: existing.stroke, scenario: existing.mainScenario)
             entries.removeAll { $0 == current }
             entries.insert(current, at: 0)
@@ -7402,7 +7517,6 @@ private struct RallyReasonEditor: View {
     }
 
     private func option(_ entry: StrokeReview) -> some View {
-        let existing = point.strokeReviews?[player.rawValue]
         let current = existing?.stroke == entry.stroke && existing?.mainScenario == entry.mainScenario
         let supportsHand = entry.mainScenario.map(ReviewStroke.supportsPosition) == true
         return HStack(spacing: 5) {
@@ -7437,6 +7551,9 @@ private struct RallyReasonEditor: View {
             HStack {
                 Text(title).font(.headline).lineLimit(1)
                 Spacer()
+                if let scoreOnly {
+                    Button("只记分", action: scoreOnly).fixedSize().controlSize(.small)
+                }
                 Button("全部原因") { catalog = true }
                     .fixedSize().controlSize(.small)
                     .popover(isPresented: $catalog) {
