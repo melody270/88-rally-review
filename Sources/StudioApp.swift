@@ -3229,10 +3229,11 @@ private struct StudioView: View {
             }
             if let next = draft.following {
                 let turns = model.scoreboard.serviceTurns(in: model.rallies(in: model.reviewGame))
+                let changes = model.scoreboard.allChanges
                 HStack(spacing: 10) {
-                    junctionPoint(draft, clip: draft.clip, number: group.number, first: true, turn: turns[draft.clip.id])
-                    Divider().frame(height: 20)
-                    junctionPoint(draft, clip: next, number: group.number + 1, first: false, turn: turns[next.id])
+                    junctionPoint(draft, clip: draft.clip, number: group.number, first: true, turn: turns[draft.clip.id], changes: changes)
+                    Divider().frame(height: 48)
+                    junctionPoint(draft, clip: next, number: group.number + 1, first: false, turn: turns[next.id], changes: changes)
                 }
             }
             HStack(spacing: 8) {
@@ -3253,9 +3254,10 @@ private struct StudioView: View {
     }
 
     private func junctionPoint(_ pair: StudioModel.TwoRallyPreview, clip: Rally, number: Int,
-                               first: Bool, turn: Scoreboard.ServiceTurn?) -> some View {
+                               first: Bool, turn: Scoreboard.ServiceTurn?, changes: [ScoreCue]) -> some View {
         let part: StudioModel.TwoRallyPreview.Playback = first ? .first : .second
         return JunctionPointControl(model: model, pair: pair, clip: clip, number: number, first: first, turn: turn,
+            endScore: model.scoreboard.rallyEndScore(for: clip, changes: changes),
             playing: model.isPlaying && splitPlayback == part, play: { playSplit(pair, part: part) },
             changeServer: { side, lastServe in
                 guard splitDraft == nil, var review = betweenDraft?.review, review.draft == pair,
@@ -7418,6 +7420,7 @@ private struct JunctionPointControl: View {
     let number: Int
     let first: Bool
     let turn: Scoreboard.ServiceTurn?
+    let endScore: Scoreboard.RallyEndScore
     let playing: Bool
     let play: () -> Void
     let changeServer: (MatchSide?, Bool) -> Void
@@ -7537,7 +7540,43 @@ private struct JunctionPointControl: View {
             save: { finish($0) }, close: { editing = nil })
     }
 
-    var body: some View {
+    private var scoreLabel: String {
+        switch endScore.status {
+        case .recorded: "球后比分"
+        case .missing: "未记分"
+        case .pending: "待确认"
+        case .letServe: "重发球"
+        case .nonPoint: "不计分"
+        }
+    }
+
+    private var resultRow: some View {
+        let left = name(endScore.first)
+        let right = name(endScore.first.opposite)
+        let pending = endScore.status == .missing || endScore.status == .pending
+        let summary = "\(label)，\(scoreLabel)，\(left) \(endScore.digits) \(right)"
+        return HStack(spacing: 7) {
+            Text(scoreLabel)
+                .font(.caption.bold()).foregroundStyle(pending ? amberInk : steel)
+                .padding(.horizontal, 5).frame(height: 19)
+                .background(pending ? gold.opacity(0.32) : .clear, in: RoundedRectangle(cornerRadius: 4))
+                .fixedSize()
+            Text(left).frame(maxWidth: .infinity, alignment: .trailing)
+            Text(endScore.digits)
+                .font(.body.bold().monospacedDigit()).foregroundStyle(gold)
+                .padding(.horizontal, 8).frame(minWidth: 54, minHeight: 22)
+                .background(accent, in: RoundedRectangle(cornerRadius: 5))
+                .fixedSize()
+            Text(right).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .lineLimit(1).truncationMode(.middle)
+        .font(.callout.weight(.semibold)).foregroundStyle(accent)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(summary)
+        .help(summary + (pending ? "。显示截至本球结束时记分牌上的比分" : ""))
+    }
+
+    private var actions: some View {
         HStack(spacing: 5) {
             Button(action: play) {
                 Label(label, systemImage: playing ? "pause.fill" : "play.fill")
@@ -7553,6 +7592,13 @@ private struct JunctionPointControl: View {
                 winnerButton(.left)
                 winnerButton(.right)
             }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 3) {
+            resultRow
+            actions
         }
         .frame(maxWidth: .infinity)
         .popover(item: $editing, arrowEdge: .top) { editor($0) }

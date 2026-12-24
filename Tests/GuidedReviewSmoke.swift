@@ -9,6 +9,7 @@ struct GuidedReviewSmoke {
         checkBrokenTracks()
         checkCharts()
         try checkFrequency()
+        checkRallyEndScores()
         checkInlineTrim()
         checkMergePreview()
         checkSplitPreview()
@@ -582,6 +583,39 @@ struct GuidedReviewSmoke {
         print("Junction server on either side, two/one/manual rotation, later overrides, drafts and undo passed")
     }
 
+    private static func checkRallyEndScores() {
+        let a = Rally(start: 10, end: 14, score: 0, impulseCount: 2)
+        let b = Rally(start: 14, end: 18, score: 0, impulseCount: 2)
+        var board = Scoreboard(format: .raceTo60, onlyConfirmedPoints: true)
+        board.games.append(GameMark(start: 9, resumePoints: GamePoints(left: 20, right: 18)))
+        board.games.append(GameMark(start: 18, resumePoints: GamePoints(left: 30, right: 25)))
+        func result(_ clip: Rally) -> Scoreboard.RallyEndScore {
+            board.rallyEndScore(for: clip, changes: board.allChanges)
+        }
+        board.setWinner(.right, for: b, automatic: false)
+        let before = result(b)
+        precondition(result(a).status == .missing && before.digits == "0:1")
+        board.setWinner(.left, for: a, automatic: false)
+        precondition(result(a).digits == "1:0" && result(b).digits == "1:1")
+        board.setWinner(.left, for: b, automatic: false)
+        precondition(result(a).digits == "1:0" && result(b).digits == "2:0")
+        board.toggleStripOrder(in: 9, at: 14)
+        precondition(result(a).first == .left && result(b).first == .right && result(b).digits == "0:2")
+        board.removeAward(a.id)
+        board.setWinner(.right, for: a, automatic: true)
+        precondition(result(a).status == .pending && result(a).digits == "0:0")
+        board.onlyConfirmedPoints = false
+        precondition(result(a).digits == "0:1" && result(a).status == .pending)
+        board.markServiceLet(a)
+        precondition(result(a).status == .letServe && result(a).digits == "0:0")
+        board = Scoreboard()
+        board.openingScore = MatchScore(left: 3, right: 2)
+        board.adjustPoint(for: .right, by: 1, at: 14)
+        precondition(result(a).digits == "3:2" && result(a).status == .missing)
+        precondition(result(b).digits == "3:3" && result(b).status == .recorded)
+        print("Junction scores, backfill, swaps, new segments, manual points, pending and lets passed")
+    }
+
     private static func checkJunctionScoring(_ model: StudioModel, groups: [StudioModel.JunctionReview.Group]) {
         let saved = model.rallies, board = model.scoreboard
         let base = StudioModel.JunctionReview(groups: groups, index: 0)
@@ -599,6 +633,8 @@ struct GuidedReviewSmoke {
             review.draft = review.draft.moving(first: false, to: gap.end + 0.1)
             precondition(review.move(to: side, in: model))
             let original = review
+            let unscored = board.rallyEndScore(for: clip, changes: board.allChanges)
+            precondition(unscored.status == .missing)
             let winner = side == 0 || board.markedPlayer == nil ? player.opposite : player
             let reason = winner == player ? won : lost
             let choice = PicturePointDraft(clipID: clip.id, winner: winner, player: player)
@@ -607,6 +643,8 @@ struct GuidedReviewSmoke {
             precondition(review.recordPoint(choice, reason: side == 0 ? nil : reason, in: model))
             guard let point = model.scoreboard.award(for: clip) else { preconditionFailure() }
             precondition(model.selectedID == nil && model.rallies == inserted && review.index == side)
+            let updated = model.scoreboard.rallyEndScore(for: clip, changes: model.scoreboard.allChanges)
+            precondition(updated.status == .recorded && updated.digits != unscored.digits)
             precondition(point.winner == winner && !point.automatic && model.scoreboard.awards.count == board.awards.count + 1)
             precondition(point.strokeReviews?[player.rawValue] == (side == 0 ? nil : reason))
             precondition(review.groups[0].draft.followingAward == point && review.groups[1].draft.award == point)
@@ -628,6 +666,7 @@ struct GuidedReviewSmoke {
                 precondition(review.index == side && review.draft == original.draft)
             }
             precondition(model.rallies == inserted && model.scoreboard == board && model.selectedID == nil)
+            precondition(model.scoreboard.rallyEndScore(for: clip, changes: model.scoreboard.allChanges) == unscored)
         }
         model.undoEdit()
         model.selectedID = nil

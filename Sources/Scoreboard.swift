@@ -639,6 +639,30 @@ struct Scoreboard: Equatable, Codable, Sendable {
         return MatchScore(left: max(0, local.left), right: max(0, local.right))
     }
 
+    struct RallyEndScore: Equatable {
+        enum Status { case recorded, missing, pending, letServe, nonPoint }
+        let first: MatchSide
+        let digits: String
+        let status: Status
+    }
+
+    func rallyEndScore(for clip: Rally, changes: [ScoreCue]) -> RallyEndScore {
+        // The end is exclusive. An adjacent point, strip switch or new game
+        // at that exact time belongs to the next clip.
+        let time = clip.end.nextDown
+        let score = displayScore(at: time, changes: changes)
+        let swapped = stripIsSwapped(at: time, score: score)
+        let status: RallyEndScore.Status
+        if isServiceLet(clip) { status = .letServe }
+        else if isNonPoint(clip) { status = .nonPoint }
+        else if hasManualPoint(in: clip) { status = .recorded }
+        else if let point = award(for: clip) { status = point.automatic ? .pending : .recorded }
+        else { status = .missing }
+        return RallyEndScore(first: swapped ? .right : .left,
+                             digits: swapped ? "\(score.right):\(score.left)" : "\(score.left):\(score.right)",
+                             status: status)
+    }
+
     var displayCues: [ScoreCue] {
         let timeline = buildTimeline()
         guard format.pointTarget != nil else { return timeline.manual }
