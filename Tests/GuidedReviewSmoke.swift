@@ -420,13 +420,13 @@ struct GuidedReviewSmoke {
         let clip = Rally(start: 10, end: 18, score: 0, impulseCount: 0)
         let point = PointAward(id: clip.id, time: 12, winner: .left, automatic: false, timingEdited: true)
         for cut in [10, 10.1, 17.9, 18, Double.nan] {
-            precondition(StudioModel.SplitPreview(clip: clip, cut: cut, award: point) == nil)
+            precondition(StudioModel.TwoRallyPreview(clip: clip, cut: cut, award: point) == nil)
         }
-        let draft = StudioModel.SplitPreview(clip: clip, cut: 13, award: point)!
+        let draft = StudioModel.TwoRallyPreview(clip: clip, cut: 13, award: point)!
         precondition(draft.first == AnalysisRange(start: 10, end: 13))
         precondition(draft.second == AnalysisRange(start: 13, end: 18))
         precondition(draft.originalIsFirst && clip.pointTime > draft.cut)
-        precondition(!StudioModel.SplitPreview(clip: clip, cut: 12, award: point)!.originalIsFirst)
+        precondition(!StudioModel.TwoRallyPreview(clip: clip, cut: 12, award: point)!.originalIsFirst)
         let trimmed = draft.moving(first: true, to: 12).moving(first: false, to: 15)
         precondition(trimmed.removesPoint && trimmed.skipped == 3)
         precondition(trimmed.first.end == 12 && trimmed.second.start == 15)
@@ -448,7 +448,7 @@ struct GuidedReviewSmoke {
         precondition(!model.confirmSplit(draft))
         model.select(clip)
         let playback = draft.moving(first: true, to: clip.start + 0.8).moving(first: false, to: clip.end - 0.8)
-        model.previewSplit(playback, part: .both)
+        model.previewPair(playback, part: .both)
         var sawFirst = false, sawSecond = false
         for _ in 0..<300 {
             try await Task.sleep(for: .milliseconds(20))
@@ -487,6 +487,45 @@ struct GuidedReviewSmoke {
             precondition(model.rallies == saved && model.scoreboard == board)
         }
         print("Split gap playback, score conflict, stale draft, manual points on both sides, undo passed")
+    }
+
+    private static func checkJunction(_ model: StudioModel, rows: [Rally]) {
+        let first = rows[0], second = rows[1]
+        let ids: Set<UUID> = [first.id, second.id]
+        precondition(model.junctionPreview([first.id, rows[2].id]) == nil)
+        guard let draft = model.junctionPreview(ids), draft.skipped > 0.5 else { return }
+        let saved = model.rallies, board = model.scoreboard
+        precondition(!draft.hasChanges && !model.confirmJunction(draft))
+        if let point = draft.award, point.time > first.start + Rally.minimumLength {
+            let conflict = draft.moving(first: true, to: point.time)
+            precondition(model.conflictsWithScore(conflict) && !model.confirmJunction(conflict))
+        }
+        if let point = draft.followingAward, point.time + 0.2 < second.end {
+            let conflict = draft.moving(first: false, to: point.time + 0.1)
+            precondition(model.conflictsWithScore(conflict) && !model.confirmJunction(conflict))
+        }
+        let trimmed = draft.moving(first: true, to: first.end + 0.2).moving(first: false, to: second.start - 0.2)
+        precondition(!model.confirmSplit(trimmed))
+        precondition(model.rallies == saved && model.scoreboard == board)
+        guard !model.conflictsWithScore(trimmed) else { return }
+        precondition(model.confirmJunction(trimmed))
+        precondition(!model.confirmJunction(trimmed))
+        precondition(model.rallies.map(\.id) == saved.map(\.id) && model.scoreboard == board)
+        precondition(model.rallies.filter { !ids.contains($0.id) } == saved.filter { !ids.contains($0.id) })
+        let pair = model.rallies.filter { ids.contains($0.id) }
+        precondition(pair[0].start == first.start && pair[0].end == first.end + 0.2)
+        precondition(pair[1].start == second.start - 0.2 && pair[1].end == second.end)
+        precondition(pair.allSatisfy { $0.isBoundaryConfirmed && $0.timingEdited })
+        model.undoEdit()
+        precondition(model.rallies == saved && model.scoreboard == board)
+        let touching = draft.moving(first: true, to: second.end)
+        precondition(touching.firstEnd == second.start && touching.skipped == 0)
+        if !model.conflictsWithScore(touching) {
+            precondition(model.confirmJunction(touching) && model.selection == second)
+            model.undoEdit()
+            precondition(model.rallies == saved && model.scoreboard == board)
+        }
+        print("Junction trim, independent scores, stale draft, shared seam and undo passed")
     }
 
     private static func checkMergePreview() {
@@ -558,6 +597,7 @@ struct GuidedReviewSmoke {
         let rallies = model.rallies
         let firstThree = Array(model.visibleRallies.prefix(3))
         if firstThree.count == 3 {
+            checkJunction(model, rows: firstThree)
             if let clip = firstThree.first(where: {
                 $0.duration > 2 && $0.isBoundaryConfirmed && model.scoreboard.award(for: $0)?.automatic == false
             }), let other = firstThree.first(where: { $0.id != clip.id }) {

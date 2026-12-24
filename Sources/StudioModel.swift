@@ -1748,14 +1748,16 @@ final class StudioModel: ObservableObject {
     }
 
     var selection: Rally? { rallies.first { $0.id == selectedID } }
-    struct SplitPreview: Equatable {
+    struct TwoRallyPreview: Equatable {
         let clip: Rally
         let cut: Double
         let award: PointAward?
+        let following: Rally?
+        let followingAward: PointAward?
         private(set) var firstEnd: Double
         private(set) var secondStart: Double
 
-        enum Playback { case first, second, both }
+        enum Playback { case first, second, both, junction }
 
         init?(clip: Rally, cut: Double, award: PointAward?) {
             guard !clip.excludedAsDuplicate, cut.isFinite,
@@ -1763,12 +1765,28 @@ final class StudioModel: ObservableObject {
             self.clip = clip
             self.cut = cut
             self.award = award
+            following = nil
+            followingAward = nil
             firstEnd = cut
             secondStart = cut
         }
 
+        init?(first: Rally, second: Rally, board: Scoreboard) {
+            guard first.end <= second.start, first.duration >= Rally.minimumLength - 0.000001,
+                  second.duration >= Rally.minimumLength - 0.000001 else { return nil }
+            clip = first
+            following = second
+            award = board.award(for: first)
+            followingAward = board.award(for: second)
+            cut = first.end
+            firstEnd = first.end
+            secondStart = second.start
+        }
+
+        var end: Double { following?.end ?? clip.end }
+        var hasChanges: Bool { firstEnd != clip.end || secondStart != following?.start }
         var first: AnalysisRange { AnalysisRange(start: clip.start, end: firstEnd) }
-        var second: AnalysisRange { AnalysisRange(start: secondStart, end: clip.end) }
+        var second: AnalysisRange { AnalysisRange(start: secondStart, end: end) }
         var skipped: Double { secondStart - firstEnd }
 
         func moving(first: Bool, to time: Double) -> Self {
@@ -1777,22 +1795,27 @@ final class StudioModel: ObservableObject {
             if first {
                 next.firstEnd = min(secondStart, max(clip.start + Rally.minimumLength, time))
             } else {
-                next.secondStart = max(firstEnd, min(clip.end - Rally.minimumLength, time))
+                next.secondStart = max(firstEnd, min(end - Rally.minimumLength, time))
             }
             return next
         }
 
         // A saved marker must survive inside one of the two half-open intervals.
         var removesPoint: Bool {
+            if following != nil {
+                // Existing points stay with their own rally, even when the gap is closed.
+                return award.map { $0.time >= firstEnd } == true ||
+                    followingAward.map { $0.time < secondStart } == true
+            }
             guard let time = award?.time else { return false }
             return firstEnd <= time && time < secondStart
         }
         var originalIsFirst: Bool { award.map { $0.time < firstEnd } ?? (clip.pointTime <= firstEnd) }
     }
 
-    func splitPreview(at cut: Double) -> SplitPreview? {
+    func splitPreview(at cut: Double) -> TwoRallyPreview? {
         guard operation == nil, let selection else { return nil }
-        return SplitPreview(clip: selection, cut: cut, award: scoreboard.award(for: selection))
+        return TwoRallyPreview(clip: selection, cut: cut, award: scoreboard.award(for: selection))
     }
 
     var canSplitSelection: Bool { splitPreview(at: position) != nil }
@@ -1805,7 +1828,7 @@ final class StudioModel: ObservableObject {
     var canMergeSelection: Bool { mergePair(mergeSelectionIDs) != nil }
 
     // Resolve against the full timeline. A filtered list may hide a third rally between the two.
-    func mergePair(_ ids: Set<UUID>) -> (first: Rally, second: Rally)? {
+    private func adjacentPair(_ ids: Set<UUID>) -> (first: Rally, second: Rally)? {
         guard operation == nil, ids.count == 2,
               let index = rallies.firstIndex(where: { ids.contains($0.id) }),
               rallies.indices.contains(index + 1) else { return nil }
@@ -1815,9 +1838,19 @@ final class StudioModel: ObservableObject {
               !first.excludedAsDuplicate, !second.excludedAsDuplicate,
               !scoreboard.isNonPoint(first), !scoreboard.isNonPoint(second),
               scoreboard.gameID(at: first.start) == scoreboard.gameID(at: end.nextDown),
-              analysisRanges.isEmpty || analysisRanges.contains(where: { $0.start <= first.start && end <= $0.end }),
-              !scoreboard.hasManualPoint(from: first.start, to: end) else { return nil }
+              analysisRanges.isEmpty || analysisRanges.contains(where: { $0.start <= first.start && end <= $0.end }) else { return nil }
         return (first, second)
+    }
+
+    func mergePair(_ ids: Set<UUID>) -> (first: Rally, second: Rally)? {
+        guard let pair = adjacentPair(ids),
+              !scoreboard.hasManualPoint(from: pair.first.start, to: max(pair.first.end, pair.second.end)) else { return nil }
+        return pair
+    }
+
+    func junctionPreview(_ ids: Set<UUID>) -> TwoRallyPreview? {
+        guard let pair = adjacentPair(ids) else { return nil }
+        return TwoRallyPreview(first: pair.first, second: pair.second, board: scoreboard)
     }
 
     struct MergePreview: Equatable {
@@ -4553,36 +4586,72 @@ final class StudioModel: ObservableObject {
               bounds.duration >= min(Rally.minimumLength, duration) - 0.000001,
               bounds.start != rallies[index].start || bounds.end != rallies[index].end else { return }
         recordEdit {
-            rallies[index].start = bounds.start
-            rallies[index].end = bounds.end
-            rallies[index].timingEdited = true
-            // A committed manual cut is the boundary review. Stay on this rally.
-            rallies[index].boundariesConfirmed = true
-            rallies[index].suggestedLossStage = nil
-            rallies[index].reviewSuggestion = nil
+            applyManualBounds(bounds, at: index)
             if scoreboard.isNonPoint(rallies[index]) { scoreboard.updateReviewTime(for: rallies[index]) }
             if id == selectedID { reviewGameStart = scoreboard.gameID(at: rallies[index].pointTime) }
             rallies.sort { $0.start < $1.start }
         }
     }
 
-    func isCurrentSplit(_ draft: SplitPreview) -> Bool {
-        operation == nil && selection == draft.clip && scoreboard.award(for: draft.clip) == draft.award
+    // Called inside recordEdit so both edges can be committed as a single undo step.
+    private func applyManualBounds(_ bounds: AnalysisRange, at index: Int) {
+        rallies[index].start = bounds.start
+        rallies[index].end = bounds.end
+        rallies[index].timingEdited = true
+        // A committed manual cut is the boundary review. Stay on this rally.
+        rallies[index].boundariesConfirmed = true
+        rallies[index].suggestedLossStage = nil
+        rallies[index].reviewSuggestion = nil
     }
 
-    func previewSplit(_ draft: SplitPreview, part: SplitPreview.Playback, nearEdge: Bool = false) {
-        guard playbackReady, isCurrentSplit(draft) else { return }
+    func isCurrentPair(_ draft: TwoRallyPreview) -> Bool {
+        if let following = draft.following {
+            guard let pair = adjacentPair([draft.clip.id, following.id]),
+                  pair.first == draft.clip, pair.second == following else { return false }
+            return scoreboard.award(for: pair.first) == draft.award &&
+                scoreboard.award(for: pair.second) == draft.followingAward
+        }
+        return operation == nil && selection == draft.clip && scoreboard.award(for: draft.clip) == draft.award
+    }
+
+    func conflictsWithScore(_ draft: TwoRallyPreview) -> Bool {
+        if draft.removesPoint { return true }
+        guard let following = draft.following else { return false }
+        // Standalone timeline markers have no rally ID. Do not move either edge past one.
+        return scoreboard.hasManualPoint(from: min(draft.firstEnd, draft.clip.end), to: max(draft.firstEnd, draft.clip.end)) ||
+            scoreboard.hasManualPoint(from: min(draft.secondStart, following.start), to: max(draft.secondStart, following.start))
+    }
+
+    @discardableResult
+    func confirmJunction(_ draft: TwoRallyPreview) -> Bool {
+        guard let following = draft.following, draft.hasChanges, isCurrentPair(draft),
+              !conflictsWithScore(draft), let index = rallies.firstIndex(where: { $0.id == draft.clip.id }) else { return false }
         pausePlayback()
-        // Keep the source ID for playback speed and selection. Neither piece enters the edit yet.
-        previewRallyID = draft.clip.id
-        if part == .both && draft.skipped > 0 {
-            var next = draft.clip
+        recordEdit {
+            if draft.firstEnd != draft.clip.end { applyManualBounds(draft.first, at: index) }
+            if draft.secondStart != following.start { applyManualBounds(draft.second, at: index + 1) }
+            selectedID = following.id
+        }
+        seek(to: draft.secondStart)
+        status = "已调整两球衔接 · ⌘Z 撤销"
+        return true
+    }
+
+    func previewPair(_ draft: TwoRallyPreview, part: TwoRallyPreview.Playback, nearEdge: Bool = false) {
+        guard playbackReady, isCurrentPair(draft) else { return }
+        pausePlayback()
+        previewRallyID = part == .second ? (draft.following ?? draft.clip).id : draft.clip.id
+        let connected = part == .both || part == .junction
+        let queueSecond = connected && (draft.skipped > 0 || draft.following != nil)
+        if queueSecond {
+            var next = draft.following ?? draft.clip
             next.start = draft.secondStart
+            if part == .junction { next.end = min(next.end, next.start + 3) }
             remainingPreviewRallies = [next]
         }
         let start = part == .second ? draft.secondStart : draft.clip.start
-        let end = part == .second || (part == .both && draft.skipped == 0) ? draft.clip.end : draft.firstEnd
-        let from = nearEdge && part == .first ? max(start, end - 3) : start
+        let end = part == .second || (connected && !queueSecond) ? draft.end : draft.firstEnd
+        let from = part == .junction || (nearEdge && part == .first) ? max(start, end - 3) : start
         let to = nearEdge && part == .second ? min(end, start + 3) : end
         beginPreview(from: from, to: rallyPreviewEnd(at: to))
     }
@@ -4599,14 +4668,14 @@ final class StudioModel: ObservableObject {
     }
 
     @discardableResult
-    func confirmSplit(_ draft: SplitPreview) -> Bool {
+    func confirmSplit(_ draft: TwoRallyPreview) -> Bool {
         // Playback moved the playhead. Commit only the cut and score the user previewed.
-        guard isCurrentSplit(draft), !draft.removesPoint else { return false }
+        guard draft.following == nil, isCurrentPair(draft), !draft.removesPoint else { return false }
         applySplit(draft, confirmed: true)
         return true
     }
 
-    private func applySplit(_ draft: SplitPreview, confirmed: Bool) {
+    private func applySplit(_ draft: TwoRallyPreview, confirmed: Bool) {
         pausePlayback()
         let parts = splitParts(of: draft.clip, at: draft.firstEnd, secondStart: draft.secondStart,
                                originalIsFirst: draft.originalIsFirst, confirmed: confirmed)
@@ -6459,7 +6528,13 @@ final class StudioModel: ObservableObject {
             player.pause()
             previewEnd = nil
             player.currentItem?.forwardPlaybackEndTime = .invalid
-            beginRallyPreview(next, from: seam.map { max(next.start, $0.seconds) })
+            if isPreviewingRallies {
+                beginRallyPreview(next, from: seam.map { max(next.start, $0.seconds) })
+            } else {
+                // Draft playback must not select a row and dismiss the editing controls.
+                previewRallyID = next.id
+                beginPreview(from: next.start, to: rallyPreviewEnd(next))
+            }
         } else if usesSelectionClock, continuingThroughRanges,
                   let next = analysisRanges.first(where: { time($0.start) >= end }) {
             playPreview(from: next.start, to: next.end, continueRanges: true)
