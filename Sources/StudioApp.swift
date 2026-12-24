@@ -250,6 +250,8 @@ private struct StudioView: View {
         var bounds: AnalysisRange
     }
     @State private var betweenDraft: BetweenDraft?
+    @State private var splitDraft: StudioModel.SplitPreview?
+    @State private var splitFirst = true
     @State private var mergeConfirmation: Set<UUID>?
     @State private var deletion: RallyDeletion?
 
@@ -388,6 +390,7 @@ private struct StudioView: View {
         }
         .onChange(of: model.analysisRanges) {
             betweenDraft = nil
+            splitDraft = nil
             guided = nil
             exportPicks = nil
             timelineSelection = nil
@@ -404,13 +407,14 @@ private struct StudioView: View {
         }
         .onChange(of: model.editorPane) {
             betweenDraft = nil
+            splitDraft = nil
             if model.editorPane != .rallies { guided = nil; videoPad = nil; editingPins = false }
             exportPicks = nil
             if model.editorPane == .scope { timelineSelection = nil }
         }
-        .onChange(of: model.operation) { if model.operation != nil { guided = nil; betweenDraft = nil } }
-        .onChange(of: model.clipMode) { guided = nil; betweenDraft = nil }
-        .onChange(of: exportPicks != nil) { if exportPicks != nil { betweenDraft = nil } }
+        .onChange(of: model.operation) { if model.operation != nil { guided = nil; betweenDraft = nil; splitDraft = nil } }
+        .onChange(of: model.clipMode) { guided = nil; betweenDraft = nil; splitDraft = nil }
+        .onChange(of: exportPicks != nil) { if exportPicks != nil { betweenDraft = nil; splitDraft = nil } }
     }
 
     private var exportPresentations: some View {
@@ -459,6 +463,9 @@ private struct StudioView: View {
         .onChange(of: canUsePointPad) {
             if !canUsePointPad { videoPad = nil; editingPins = false }
         }
+        .onChange(of: splitDraft.map { model.splitPreview(at: $0.cut) != $0 }) {
+            if let draft = splitDraft, model.splitPreview(at: draft.cut) != draft { splitDraft = nil }
+        }
         .onChange(of: model.selectedID) { _, id in
             if id != nil { betweenDraft = nil }
             if videoPad?.id != id { videoPad = nil }
@@ -472,6 +479,7 @@ private struct StudioView: View {
         }
         .onChange(of: model.reviewGame.id) { _, id in
             betweenDraft = nil
+            splitDraft = nil
             if checkingCuts != id { checkingCuts = nil }
             exportPicks = nil
             if guided?.game != id { guided = nil }
@@ -513,6 +521,7 @@ private struct StudioView: View {
         }
         .onChange(of: model.currentProjectHistoryID) {
             betweenDraft = nil
+            splitDraft = nil
             guided = nil
             exportPicks = nil
             checkingCuts = nil
@@ -527,6 +536,7 @@ private struct StudioView: View {
         .onChange(of: model.page) {
             if !model.showingEditor {
                 betweenDraft = nil
+                splitDraft = nil
                 exportPicks = nil
                 checkingCuts = nil
                 guided = nil
@@ -726,6 +736,15 @@ private struct StudioView: View {
               projectRename == nil, montageRequest == nil, mergeConfirmation == nil, deletion == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
               model.pendingScoreExport == nil, model.operation == nil else { return false }
         let rallyTools = model.showingEditor && model.editorPane == .rallies && coverageReview == nil && !showingSequence
+        if let draft = splitDraft {
+            switch key {
+            case 53: cancelSplit()
+            case 49: playSplit(draft, first: splitFirst)
+            case 123, 124: moveSplit(draft, to: draft.cut + (key == 123 ? -model.frameStep : model.frameStep))
+            default: return false
+            }
+            return true
+        }
         if let draft = betweenDraft, rallyTools {
             switch key {
             case 53: cancelBetweenPreview()
@@ -807,7 +826,7 @@ private struct StudioView: View {
             else { return false }
         case 1:
             guard rallyTools, model.canSplitSelection else { return false }
-            model.splitSelection()
+            beginSplit()
         case 51, 117:
             if let range = timelineSelection {
                 let ids = model.rallyIDs(inside: range)
@@ -1350,7 +1369,7 @@ private struct StudioView: View {
                             Label(inFocus ? "退出专注" : "专注", systemImage: inFocus ? "arrow.down.right.and.arrow.up.left" : "viewfinder")
                         }.controlSize(.small).fixedSize().help("专注本局连续复盘，Esc 退出专注")
                     }
-                    if betweenDraft == nil && !inFocus && (model.editorPane == .rallies || model.isPreviewingRallies) {
+                    if splitDraft == nil && betweenDraft == nil && !inFocus && (model.editorPane == .rallies || model.isPreviewingRallies) {
                         Button { model.toggleRallyPreview() } label: {
                             Label(model.isRallyPreviewPaused ? "继续连播" : model.isPreviewingRallies ? "暂停连播" : "连播勾选",
                                   systemImage: model.isRallyPreviewPaused ? "play.fill" : model.isPreviewingRallies ? "pause.fill" : "play.rectangle.on.rectangle")
@@ -1388,7 +1407,7 @@ private struct StudioView: View {
                     PlayerSurface(player: model.player,
                                   scoreboard: model.showingEditor && model.scoreboard.enabled ? model.scoreboard : nil,
                                   score: model.liveScore, sourceTime: model.position, rallies: model.rallies,
-                                  showControls: betweenDraft == nil && foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
+                                  showControls: splitDraft == nil && betweenDraft == nil && foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
                 }
                 if let reason = model.playbackFailure {
                     ContentUnavailableView(
@@ -1419,7 +1438,9 @@ private struct StudioView: View {
                      attachmentAnchor: .point(padAnchor)) {
                 if let clip = videoPad { videoPanel(clip) }
             }
-            if let draft = betweenDraft {
+            if let draft = splitDraft {
+                splitControls(draft)
+            } else if let draft = betweenDraft {
                 if let preview = draft.merge {
                     mergeControls(preview)
                 } else {
@@ -1553,7 +1574,7 @@ private struct StudioView: View {
             resizableTrack($editTrackHeight, initial: 84, minimum: 66, availableHeight: availableHeight) { height in
                 RallyEditTimeline(model: model, trackHeight: height, selectedRange: $timelineSelection,
                                   foldedClock: foldedClock, reviewing: guided != nil, quickAdd: quickAddRally,
-                                  requestDeletion: requestDeletion, requestMerge: { requestRallyMerge($0) }) {
+                                  requestDeletion: requestDeletion, requestMerge: { requestRallyMerge($0) }, requestSplit: beginSplit) {
                     revealNewRally()
                 }.id(model.source)
             }
@@ -2891,6 +2912,7 @@ private struct StudioView: View {
         timelineSelection = nil
         selectedRallyIDs = []
         rallySelectionAnchor = nil
+        splitDraft = nil
         betweenDraft = draft
         model.selectedID = nil
         model.previewTimelineRange(gap)
@@ -2940,6 +2962,72 @@ private struct StudioView: View {
         }
         .font(.caption.weight(.medium)).foregroundStyle(steel)
         .buttonStyle(.plain).disabled(!model.playbackReady)
+    }
+
+    private func beginSplit() {
+        guard model.playbackReady, pictureDraft == nil, let draft = model.splitPreview(at: model.position) else { return }
+        betweenDraft = nil
+        splitDraft = draft
+        splitFirst = true
+        model.previewSplit(draft, first: true)
+    }
+
+    private func cancelSplit() {
+        guard let draft = splitDraft else { return }
+        splitDraft = nil
+        model.seek(to: draft.cut)
+    }
+
+    private func moveSplit(_ draft: StudioModel.SplitPreview, to cut: Double) {
+        guard let updated = model.splitPreview(at: cut), updated.clip == draft.clip else { return }
+        splitDraft = updated
+        model.seek(to: cut)
+    }
+
+    private func playSplit(_ draft: StudioModel.SplitPreview, first: Bool) {
+        if model.isPlaying && splitFirst == first { model.pausePlayback(); return }
+        splitFirst = first
+        model.previewSplit(draft, first: first)
+    }
+
+    private func splitControls(_ draft: StudioModel.SplitPreview) -> some View {
+        let clip = draft.clip
+        let lower = clip.start + Rally.minimumLength, upper = clip.end - Rally.minimumLength
+        return VStack(spacing: 5) {
+            HStack {
+                Label("拆分第 \(rallyNumber(clip)) 球", systemImage: "scissors").fontWeight(.semibold)
+                if lower < upper {
+                    Slider(value: Binding(get: { draft.cut }, set: { moveSplit(draft, to: $0) }), in: lower...upper)
+                        .accessibilityLabel("拆分位置").help("拖动调整拆分位置，左右方向键逐帧微调")
+                }
+                Text("拆分点 \(formatTime(draft.first.duration, precise: true)) / \(formatTime(clip.duration))").monospacedDigit()
+            }
+            .font(.callout).foregroundStyle(accent)
+            HStack(spacing: 8) {
+                ForEach([true, false], id: \.self) { first in
+                    let playing = model.isPlaying && splitFirst == first
+                    Button { playSplit(draft, first: first) } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: playing ? "pause.fill" : "play.fill")
+                            Text((playing ? "暂停" : "预览") + (first ? "前球" : "后球"))
+                            Text("\(first ? draft.first.duration : draft.second.duration, specifier: "%.1f") 秒").monospacedDigit()
+                        }
+                    }
+                }
+                if draft.award != nil {
+                    Text(draft.originalIsFirst ? "原记分留在前球" : "原记分留在后球").font(.caption).foregroundStyle(steel)
+                }
+                Spacer(minLength: 0)
+                Button("取消", action: cancelSplit)
+                Button("确认拆分") {
+                    guard model.confirmSplit(draft) else { return }
+                    splitDraft = nil
+                    revealNewRally()
+                }
+                .buttonStyle(.borderedProminent).tint(accent)
+                .disabled(model.splitPreview(at: draft.cut) != draft)
+            }
+        }
     }
 
     private func mergeControls(_ preview: StudioModel.MergePreview) -> some View {
@@ -3509,7 +3597,10 @@ private struct StudioView: View {
 
     private func listTools(_ clip: Rally?) -> some View {
         HStack(spacing: 6) {
-            if betweenDraft != nil {
+            if splitDraft != nil {
+                Text("预览后在画面下方确认拆分").foregroundStyle(steel)
+                Spacer()
+            } else if betweenDraft != nil {
                 Text(betweenDraft?.merge == nil ? "在画面下方拖动起点和终点" : "预览后在画面下方确认合并").foregroundStyle(steel)
                 Spacer()
             } else if let clip {
@@ -3529,7 +3620,7 @@ private struct StudioView: View {
                 Text("选择回合开始复盘").font(.caption).foregroundStyle(steel)
                 Spacer()
             }
-            if betweenDraft == nil { addRallyButton }
+            if splitDraft == nil && betweenDraft == nil { addRallyButton }
         }
         .padding(8).font(.caption).controlSize(.small).disabled(model.operation != nil)
     }
@@ -3619,6 +3710,10 @@ private struct StudioView: View {
                 }
             }
             .lineLimit(1).minimumScaleFactor(0.78).frame(width: 82, alignment: .trailing)
+            Button(action: beginSplit) { Label("拆分", systemImage: "scissors") }
+                .controlSize(.small).fixedSize()
+                .disabled(!model.canSplitSelection || pictureDraft != nil || trim != nil)
+                .help("拖动本球进度到两球之间，点拆分预览，确认后才保存")
         }
         .font(.caption.monospacedDigit())
     }
@@ -3639,7 +3734,7 @@ private struct StudioView: View {
                     .controlSize(.small).tint(accent)
                     .frame(width: right - left, height: 26)
                     .background(canvas).offset(x: left)
-                    .accessibilityLabel("本球进度").help("拖动查看本球，不改变剪点")
+                    .accessibilityLabel("本球进度").help("拖到两球之间，点「拆分」预览前后两球")
                 if !clip.excludedAsDuplicate {
                     pictureHandle(clip, start: true, track: track).offset(x: left - handle)
                     pictureHandle(clip, start: false, track: track).offset(x: right)
@@ -3833,7 +3928,7 @@ private struct StudioView: View {
     }
 
     private var canUsePointPad: Bool {
-        betweenDraft == nil && model.showingEditor && model.clipMode == .allRallies && model.editorPane == .rallies &&
+        splitDraft == nil && betweenDraft == nil && model.showingEditor && model.clipMode == .allRallies && model.editorPane == .rallies &&
         model.operation == nil && model.playbackReady && coverageReview == nil && !showingSequence &&
         checkingCuts == nil && exportPicks == nil && selectedRallyIDs.count <= 1 && timelineSelection == nil
     }
@@ -4295,7 +4390,7 @@ private struct StudioView: View {
                         Button("尾巴 +0.5 秒") { model.extendSelectionReaction() }
                             .disabled(!model.canExtendSelectionReaction)
                             .help("多保留半秒表情和原声，直到下一球、分局或选段结尾")
-                        Button("从播放点拆分") { model.splitSelection() }.disabled(!model.canSplitSelection)
+                        Button("从播放点拆分") { beginSplit() }.disabled(!model.canSplitSelection)
                     }
                 }
                 .padding(.top, 5)
@@ -8701,6 +8796,7 @@ private struct RallyEditTimeline: View {
     let quickAdd: () -> Void
     let requestDeletion: (Set<UUID>) -> Void
     let requestMerge: (Set<UUID>) -> Void
+    let requestSplit: () -> Void
     let revealAddedRally: () -> Void
     @State private var pinchStart: Double?
     @State private var activeScore: ScoreMarker.ID?
@@ -9047,7 +9143,7 @@ private struct RallyEditTimeline: View {
                     .help("把播放线设为出点（O）")
                     .disabled(!model.canSetRallyEdgeAtPlayhead(start: false))
                 Button {
-                    model.splitSelection()
+                    requestSplit()
                 } label: { Label("拆分", systemImage: "scissors") }
                     .help("从播放线拆分（S）").disabled(!model.canSplitSelection)
                 Button("微调") { showingTrimTools.toggle() }
