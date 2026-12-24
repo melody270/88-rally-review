@@ -1775,6 +1775,25 @@ final class StudioModel: ObservableObject {
         return (first, second)
     }
 
+    struct MergePreview: Equatable {
+        let ids: Set<UUID>
+        let span: AnalysisRange
+        let junction: AnalysisRange
+
+        init(first: Rally, second: Rally) {
+            ids = [first.id, second.id]
+            span = AnalysisRange(start: first.start, end: max(first.end, second.end))
+            // Include the intervening footage exactly once, even for touching or overlapping cuts.
+            junction = AnalysisRange(start: max(span.start, min(first.end, second.start) - 1.5),
+                                     end: min(span.end, max(first.end, second.start) + 1.5))
+        }
+    }
+
+    func mergePreview(_ ids: Set<UUID>) -> MergePreview? {
+        guard let pair = mergePair(ids) else { return nil }
+        return MergePreview(first: pair.first, second: pair.second)
+    }
+
     func mergeDiscardsConfirmedPoint(_ ids: Set<UUID>) -> Bool {
         guard let pair = mergePair(ids) else { return false }
         return scoreboard.isConfirmed(pair.first) && scoreboard.isConfirmed(pair.second)

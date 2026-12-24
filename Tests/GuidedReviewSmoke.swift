@@ -10,6 +10,7 @@ struct GuidedReviewSmoke {
         checkCharts()
         try checkFrequency()
         checkInlineTrim()
+        checkMergePreview()
         for won in [true, false] {
             var pins = ReasonPins(data: Data())
             let defaults = pins.entries(won: won, side: .left)
@@ -414,12 +415,30 @@ struct GuidedReviewSmoke {
         }
     }
 
+    private static func checkMergePreview() {
+        let first = Rally(start: 10, end: 14, score: 0, impulseCount: 0)
+        for start in [13.5, 14, 17] {
+            let second = Rally(start: start, end: 20, score: 0, impulseCount: 0)
+            let preview = StudioModel.MergePreview(first: first, second: second)
+            precondition(preview.ids == [first.id, second.id])
+            precondition(preview.span == AnalysisRange(start: 10, end: 20))
+            precondition(preview.junction.start == min(start, 14) - 1.5)
+            precondition(preview.junction.end == max(start, 14) + 1.5)
+        }
+        let tail = Rally(start: 13.7, end: 13.95, score: 0, impulseCount: 0)
+        let overlap = StudioModel.MergePreview(first: first, second: tail)
+        precondition(overlap.junction.end == 14 && overlap.span.end == 14)
+    }
+
     private static func checkMerge(_ model: StudioModel, first: Rally, second: Rally, other: Rally) {
         let saved = model.rallies
         let board = model.scoreboard
         let ids: Set<UUID> = [second.id, first.id]
         let span = AnalysisRange(start: first.start, end: second.end)
         precondition(model.rallyIDs(inside: span) == ids)
+        precondition(model.mergePreview([first.id, other.id]) == nil)
+        precondition(model.mergePreview(ids)?.span == span)
+        precondition(model.rallies == saved && model.scoreboard == board)
         precondition(model.mergeRallies([first.id, other.id]) == nil)
         precondition(model.mergeRallies(ids.union([other.id])) == nil)
         model.select(other)
