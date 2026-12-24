@@ -684,6 +684,8 @@ struct Scoreboard: Equatable, Codable, Sendable {
         let source: String
         var conflictsWithOpeningOrder = false
         var supersedesEarlierEdit = false
+        // Display only. This is never stored on a rally or in a score entry.
+        var numberInRun: Int?
     }
 
     func serviceRule(for game: GameMark) -> RaceService {
@@ -744,7 +746,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         var score = changes.last { $0.time >= mark.start && $0.time < first.start }?.score ?? opening
         var manual = manualEntries.drop { $0.time < max(mark.start, first.start) }
         var pending = 0
-        var parity: [UUID: Bool] = [:]
+        var parity: [UUID: (reversed: Bool, number: Int?)] = [:]
         var anchors = Set<MatchSide>()
         var correction: ServiceAnchor?
         for rally in rallies {
@@ -791,15 +793,20 @@ struct Scoreboard: Equatable, Codable, Sendable {
                 turns[rally.id] = ServiceTurn(player: direct, source: explicit != nil ? "手动确认" : (rally.serveFramesReviewed == true ? "画面核对" : "画面识别"))
                 if pending == 0 && canInfer { anchors.insert(reversed ? direct.opposite : direct) }
             }
-            if correction == nil && pending == 0 && canInfer { parity[rally.id] = reversed }
+            // Use the same projected point count as the server, even in a filtered list.
+            let elapsed = correction.map { max(0, total - $0.total) + $0.offset } ?? max(0, total - openingTotal)
+            let number = canInfer ? (deuce ? 1 : elapsed % max(1, rule.rawValue) + 1) : nil
+            turns[rally.id]?.numberInRun = number
+            if correction == nil && pending == 0 && canInfer { parity[rally.id] = (reversed, number) }
             if isNonPoint(rally) { continue }
             if let award = award(for: rally), !award.automatic {
                 if award.winner == .left { score.left += 1 } else { score.right += 1 }
             } else { pending += 1 }
         }
         if markedOpener == nil, anchors.count == 1, let opener = anchors.first {
-            for (id, reversed) in parity where turns[id] == nil {
-                turns[id] = ServiceTurn(player: reversed ? opener.opposite : opener, source: "按比分推算")
+            for (id, projection) in parity where turns[id] == nil {
+                turns[id] = ServiceTurn(player: projection.reversed ? opener.opposite : opener,
+                                        source: "按比分推算", numberInRun: projection.number)
             }
         }
         return turns

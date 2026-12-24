@@ -2420,6 +2420,7 @@ private struct StudioView: View {
             ? filtered.filter { ranks[$0.element.id] != nil }.sorted { ranks[$0.element.id, default: 0] < ranks[$1.element.id, default: 0] }
             : filtered
         let rowIDs = rows.map { $0.element.id }
+        let inlineGaps = listGaps(rows, gaps: review?.gaps ?? [])
         let picked = selectedRallyIDs.intersection(rowIDs)
         let canInclude = rows.contains { picked.contains($0.element.id) && model.canExportRally($0.element) }
         let risky = Set((review?.duplicates ?? []).map(\.id) + (review?.crossingBoundary ?? []).map(\.id))
@@ -2514,7 +2515,7 @@ private struct StudioView: View {
             }
             if let review, !model.rallies.isEmpty {
                 let opening = model.openingCoverageGap(for: model.reviewGame)
-                if let gap = opening ?? review.gaps.first(where: { $0.duration >= 24 }) {
+                if let gap = opening ?? review.gaps.first(where: { $0.duration >= 24 && !inlineGaps.values.contains($0) }) {
                     Button {
                         model.previewCoverageGap(gap, in: model.reviewGame)
                     } label: {
@@ -2629,7 +2630,11 @@ private struct StudioView: View {
             } else {
                 if exportPicks == nil, model.clipMode == .allRallies {
                     let board = model.scoreboard
-                    let label = board.markedPlayer.map { board.lineupName($0, in: model.reviewGame) + "得失分点" } ?? "得失分点"
+                    if let clip = model.selection, let index = model.visibleRallies.firstIndex(where: { $0.id == clip.id }),
+                       rowIDs.contains(clip.id), picked.count <= 1 {
+                        serviceHeader(clip, number: index + 1, turn: turns[clip.id])
+                    }
+                    let label = board.markedPlayer.map { board.lineupName($0, in: model.reviewGame) + "得失分" } ?? "得失分原因"
                     rallyColumns("回合", note: label, symbol: nil) { side in
                         Text(board.lineupName(side, in: model.reviewGame))
                     }
@@ -2637,12 +2642,12 @@ private struct StudioView: View {
                         .padding(.horizontal, 6).padding(.vertical, 3)
                 }
                 GeometryReader { geometry in
-                    let list = rallyRows(rows, ids: rowIDs, risky: risky, turns: turns, ranks: ranks)
+                    let list = rallyRows(rows, ids: rowIDs, risky: risky, turns: turns, ranks: ranks, gaps: inlineGaps)
                     if simpleReview, exportPicks == nil, selectedRallyIDs.count <= 1 {
                         VStack(spacing: 0) {
                             list.frame(maxHeight: .infinity)
                             Divider()
-                            listTools(model.selection.flatMap { rowIDs.contains($0.id) ? $0 : nil }, turns: turns)
+                            listTools(model.selection.flatMap { rowIDs.contains($0.id) ? $0 : nil })
                         }
                     } else if exportPicks == nil, let rally = model.selection, rowIDs.contains(rally.id) {
                         let rowHeight: CGFloat = model.clipMode == .highlights ? 43 : 30
@@ -2724,7 +2729,7 @@ private struct StudioView: View {
                 }
             }
             Spacer(minLength: 0)
-            if showsLegend {
+            if showsLegend && !simpleReview {
                 HStack(spacing: 2) {
                     servicePaddle
                     Text("发球")
@@ -2756,8 +2761,67 @@ private struct StudioView: View {
         showMatchReviewAfterCoverage = false
     }
 
+    private func serviceHeader(_ clip: Rally, number: Int, turn: Scoreboard.ServiceTurn?) -> some View {
+        let board = model.scoreboard
+        let game = model.reviewGame
+        let rule = board.serviceRule(for: game)
+        return HStack(spacing: 6) {
+            Text("第 \(number) 球").fontWeight(.semibold).fixedSize()
+            Divider().frame(height: 14)
+            if board.isNoServeSegment(clip) || clip.excludedAsDuplicate {
+                Text("无发球").foregroundStyle(steel)
+            } else {
+                if turn != nil { servicePaddle }
+                RallyServerMenu(model: model, game: game, clip: clip, turn: turn)
+                    .fontWeight(.semibold).frame(maxWidth: 136, alignment: .leading)
+                if let order = turn?.numberInRun, rule.rawValue > 1 {
+                    Text("第 \(order) 发").foregroundStyle(steel).fixedSize()
+                }
+            }
+            Spacer(minLength: 0)
+            Menu(rule.label) { ServiceRuleOptions(model: model, game: game) }
+                .fixedSize().help("本" + board.unit + "换发规则")
+        }
+        .font(.callout).foregroundStyle(accent).controlSize(.small)
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .overlay(alignment: .bottom) { Divider() }
+        .disabled(model.operation != nil)
+    }
+
+    // Only show unreviewed gaps between consecutive visible rallies. A filtered
+    // list must never present the hidden points as missing footage.
+    private func listGaps(_ rows: [(offset: Int, element: Rally)], gaps: [AnalysisRange]) -> [UUID: AnalysisRange] {
+        guard exportPicks == nil, !gaps.isEmpty else { return [:] }
+        var result: [UUID: AnalysisRange] = [:]
+        for (a, b) in zip(rows, rows.dropFirst()) where b.offset == a.offset + 1 {
+            result[a.element.id] = gaps.first {
+                $0.duration >= 15 && $0.start >= a.element.end && $0.end <= b.element.start
+            }
+        }
+        return result
+    }
+
+    private func gapButton(_ gap: AnalysisRange) -> some View {
+        Button {
+            timelineSelection = nil
+            model.previewCoverageGap(gap, in: model.reviewGame)
+        } label: {
+            HStack(spacing: 6) {
+                Rectangle().fill(line).frame(height: 1)
+                Image(systemName: "play.fill")
+                Text("空档 \(gap.duration, specifier: "%.1f") 秒　查看补球").fixedSize()
+                Rectangle().fill(line).frame(height: 1)
+            }
+            .font(.caption.weight(.medium)).foregroundStyle(amberInk)
+            .padding(.vertical, 5).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(!model.playbackReady)
+        .help("只回看这段空档，拖选想保留的范围后点「选段加球」")
+    }
+
     private func rallyRows(_ rows: [(offset: Int, element: Rally)], ids: [UUID], risky: Set<UUID>,
-                           turns: [UUID: Scoreboard.ServiceTurn], ranks: [UUID: Int]) -> some View {
+                           turns: [UUID: Scoreboard.ServiceTurn], ranks: [UUID: Int],
+                           gaps: [UUID: AnalysisRange]) -> some View {
         ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(spacing: 2) {
@@ -2772,6 +2836,7 @@ private struct StudioView: View {
                                     turn: turns[rally.id], rowIDs: ids)
                             }
                         }.id(rally.id)
+                        if let gap = gaps[rally.id] { gapButton(gap) }
                     }
                 }
                 .padding(.horizontal, 6)
@@ -2857,6 +2922,7 @@ private struct StudioView: View {
                 cell(.left).frame(width: narrowRallyList ? nil : 48).frame(maxWidth: narrowRallyList ? .infinity : nil)
                 cell(.right).frame(width: narrowRallyList ? nil : 48).frame(maxWidth: narrowRallyList ? .infinity : nil)
                 if !narrowRallyList {
+                    Spacer().frame(width: 4)
                     if editable, let point, let selectRow {
                         reasonCell(point, number: index, note: note, selected: selected, selectRow: selectRow)
                     } else {
@@ -2918,18 +2984,7 @@ private struct StudioView: View {
         .help(included ? "从成片移除" : eligible ? "加入成片" : "先核对该片段，再加入成片")
     }
 
-    private var servicePaddle: some View {
-        Canvas { context, size in
-            context.translateBy(x: size.width / 2, y: size.height / 2)
-            context.rotate(by: .degrees(34))
-            let handle = Path(roundedRect: CGRect(x: -1.5, y: 2, width: 3, height: 6), cornerRadius: 1)
-            let head = Path(ellipseIn: CGRect(x: -5.3, y: -7.5, width: 10.6, height: 12))
-            context.stroke(handle, with: .color(amberInk), lineWidth: 1.4)
-            context.stroke(head, with: .color(amberInk), lineWidth: 1.4)
-            context.fill(handle, with: .color(gold))
-            context.fill(head, with: .color(gold))
-        }.frame(width: 18, height: 18)
-    }
+    private var servicePaddle: some View { ServicePaddle() }
 
     private func highlightRow(_ rally: Rally, number: Int, rank: Int?, rowIDs: [UUID]) -> some View {
         let confirmed = rally.highlightReview == true
@@ -2986,7 +3041,7 @@ private struct StudioView: View {
 
     private func row(_ rally: Rally, number: Int, needsReview: Bool, turn: Scoreboard.ServiceTurn?, rowIDs: [UUID]) -> some View {
         let board = model.scoreboard
-        func name(_ side: MatchSide) -> String { side == .left ? board.leftName : board.rightName }
+        func name(_ side: MatchSide) -> String { board.lineupName(side, in: model.reviewGame) }
         let award = board.award(for: rally)
         let noServe = board.isNoServeSegment(rally)
         let server = noServe ? "无发球" : turn.map { name($0.player) } ?? "待识别"
@@ -3032,7 +3087,13 @@ private struct StudioView: View {
                          confirm: confirm, choosingWinner: selected && step == .winner && !rally.excludedAsDuplicate,
                          selected: selected, selectRow: { selectRallyRow(rally, in: rowIDs) }) { side in
                 HStack(spacing: 2) {
-                    servicePaddle.opacity(turn?.player == side ? 1 : 0).allowsHitTesting(false)
+                    if turn?.player == side, !noServe {
+                        RallyServerMenu(model: model, game: model.reviewGame, clip: rally, turn: turn, paddleOnly: true)
+                            .accessibilityLabel("第 \(number) 球，\(name(side))发球，点此更正")
+                            .allowsHitTesting(selectedRallyIDs.count <= 1)
+                    } else {
+                        Color.clear.frame(width: 18, height: 18).allowsHitTesting(false)
+                    }
                     rallyScoreCell(rally, side: side, name: name(side), award: award, suggestion: suggestion,
                                    selected: selected, step: step)
                 }
@@ -3267,16 +3328,18 @@ private struct StudioView: View {
         detailID == nil && !model.visibleRallies.isEmpty
     }
 
-    private func listTools(_ clip: Rally?, turns: [UUID: Scoreboard.ServiceTurn]) -> some View {
+    private func listTools(_ clip: Rally?) -> some View {
         HStack(spacing: 6) {
             if let clip {
+                if !narrowRallyList {
+                    servicePaddle
+                    Text("发球")
+                    pointBadge("+1")
+                    Text("得分")
+                }
+                Spacer(minLength: 0)
                 if model.isPadCandidate(clip) {
-                    RallyServerMenu(model: model, game: model.reviewGame, clip: clip, turn: turns[clip.id])
                     NonPointMenu(model: model, clip: clip) { advancePad(after: clip) }
-                } else {
-                    Text(model.scoreboard.isNonPoint(clip) ? "不计分" : "第 \(rallyNumber(clip)) 球")
-                        .font(.caption).foregroundStyle(steel)
-                    Spacer(minLength: 0)
                 }
                 Button("完整编辑") { detailID = clip.id }
                     .fixedSize().help("查看剪点、发球、得失分原因和 GIF / MP4")
@@ -3286,7 +3349,7 @@ private struct StudioView: View {
             }
             addRallyButton
         }
-        .padding(8).controlSize(.small).disabled(model.operation != nil)
+        .padding(8).font(.caption).controlSize(.small).disabled(model.operation != nil)
     }
 
     private func rallyNumber(_ clip: Rally) -> Int {
@@ -6322,11 +6385,27 @@ private struct CutReviewPanel: View {
     }
 }
 
+private struct ServicePaddle: View {
+    var body: some View {
+        Canvas { context, size in
+            context.translateBy(x: size.width / 2, y: size.height / 2)
+            context.rotate(by: .degrees(34))
+            let handle = Path(roundedRect: CGRect(x: -1.5, y: 2, width: 3, height: 6), cornerRadius: 1)
+            let head = Path(ellipseIn: CGRect(x: -5.3, y: -7.5, width: 10.6, height: 12))
+            context.stroke(handle, with: .color(amberInk), lineWidth: 1.4)
+            context.stroke(head, with: .color(amberInk), lineWidth: 1.4)
+            context.fill(handle, with: .color(gold))
+            context.fill(head, with: .color(gold))
+        }.frame(width: 18, height: 18)
+    }
+}
+
 private struct RallyServerMenu: View {
     @ObservedObject var model: StudioModel
     let game: GameMark
     let clip: Rally
     let turn: Scoreboard.ServiceTurn?
+    var paddleOnly = false
 
     var body: some View {
         let board = model.scoreboard
@@ -6364,10 +6443,20 @@ private struct RallyServerMenu: View {
             Button("从画面识别本局发球方") { model.identifyServers() }
                 .disabled(model.scoringTable == nil || model.operation != nil)
         } label: {
-            Text(turn.map { board.lineupName($0.player, in: game) + "发球" } ??
-                 (rule == .manual ? "本球发球方" : "选本局首发")).lineLimit(1)
+            if paddleOnly {
+                Text(" ")
+            } else {
+                Text(turn.map { board.lineupName($0.player, in: game) + "发球" } ??
+                     (rule == .manual ? "本球发球方" : "选本局首发")).lineLimit(1)
+            }
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(paddleOnly ? .hidden : .automatic)
+        .frame(width: paddleOnly ? 18 : nil, height: paddleOnly ? 22 : nil)
+        .overlay {
+            // AppKit omits custom Canvas content in a menu's native label.
+            if paddleOnly { ServicePaddle().allowsHitTesting(false) }
+        }
         .help(rule == .manual ? "仅更改本球发球方" : (turn?.source ?? "可选首发") + " · 更正后本" + board.unit + "从这球起自动换发")
     }
 }

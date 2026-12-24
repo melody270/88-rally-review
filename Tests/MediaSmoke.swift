@@ -21,6 +21,13 @@ struct MediaSmoke {
             try await checkGIFSpeed()
             return
         }
+        if CommandLine.arguments.dropFirst().elementsEqual(["--service"]) {
+            try checkServiceRotation()
+            try checkServiceCorrections()
+            try checkLegacyServiceOrder()
+            print("Service checks passed")
+            return
+        }
         try checkTeamLineups()
         try checkSegmentScoreDisplay()
         try checkScoreLeadTime()
@@ -1101,11 +1108,18 @@ struct MediaSmoke {
         board.moveAward(for: clips[0], to: 0.35)
         let awards = board.awards
         func order() -> [MatchSide?] { board.serviceSpans(for: clips).map(\.player) }
+        func numbers() -> [Int?] {
+            let turns = board.serviceTurns(in: clips)
+            return clips.map { turns[$0.id]?.numberInRun }
+        }
+        try check(numbers() == [1,2,1,2,1,2,1,2], "pending rallies retain the full service order")
         clips[1].serverOverride = .right
         clips[1].serviceRunOffset = 0
         try check(order() == [.left, .right, .right, .left, .left, .right, .right, .left],
                   "restart two-serve rotation at a manual correction on an even-numbered point")
+        try check(numbers() == [1,1,2,1,2,1,2,1], "correction starts a fresh pair")
         clips[1].serviceRunOffset = 1
+        try check(numbers() == [1,2,1,2,1,2,1,2], "last serve correction preserves offset")
         try check(order() == [.left, .right, .left, .left, .right, .right, .left, .left],
                   "a correction marked as the second serve gives the next point to the opponent")
         clips[1].serviceRunOffset = 0
@@ -1121,10 +1135,14 @@ struct MediaSmoke {
         board.games[0].serviceRule = .eachPoint
         try check(order() == [.left, .right, .left, .right, .right, .left, .right, .left],
                   "changing to one serve recalculates all intervals")
+        try check(numbers().allSatisfy { $0 == 1 }, "single serve rules")
         board.markServiceLet(clips[4])
         clips[6].excludedAsDuplicate = true
         try check(order() == [.left, .right, .left, .right, .right, .right, nil, .left],
                   "a let keeps the server and a duplicate consumes no serve")
+        board.games[0].serviceRule = .everyTwo
+        try check(numbers() == [1,1,2,1,1,1,nil,2], "lets and duplicates consume no serve")
+        board.games[0].serviceRule = .eachPoint
         let decoded = try JSONDecoder().decode([Rally].self, from: JSONEncoder().encode(clips))
         let later = Rally(start: 21, end: 22, score: 0, impulseCount: 0)
         try check(board.serviceSpans(for: decoded + [later]).map(\.player) == order() + [.right] && board.awards == awards,
@@ -1132,12 +1150,14 @@ struct MediaSmoke {
         board.games[0].openingServer = nil
         try check(order()[0] == nil && order()[2] == .left, "a midgame anchor only projects forward without an opener")
         board.games[0].serviceRule = .manual
+        try check(numbers().allSatisfy { $0 == nil }, "manual mode should not invent a serve number")
         try check(order()[1] == .right && order()[2] == nil, "manual mode has no automatic continuation")
         board.games[0].serviceRule = .everyTwo
         board.openingScore = MatchScore(left: 9, right: 9)
         try check(Array(order().prefix(4)) == [nil, .right, .right, .left],
                   "a pending point at 9-10 cannot establish deuce")
         board.setWinner(.left, for: clips[1], automatic: false)
+        try check(numbers()[2] == 1 && numbers()[3] == 1, "confirmed deuce uses one serve per turn")
         try check(Array(order().prefix(4)) == [nil, .right, .left, .right],
                   "confirmed deuce switches to single serves after a correction")
 
