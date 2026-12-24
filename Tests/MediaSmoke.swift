@@ -37,6 +37,7 @@ struct MediaSmoke {
         try checkLegacyServiceOrder()
         try checkCutReview()
         try checkJoinedCuts()
+        try checkGapTrim()
         try checkRallyEvidence()
         try checkCoordinatedMovement()
         try checkSparseExchanges()
@@ -993,6 +994,22 @@ struct MediaSmoke {
         try check(checkCuts([head, late], [.init(time: 7, kind: .softImpact)], distant).count == 1 &&
                   checkCuts([head, late], [.init(time: 7, kind: .impact)], distant).count == 2,
                   "weak trailing sound alone cannot open a fresh rally")
+    }
+
+    static func checkGapTrim() throws {
+        let gap = AnalysisRange(start: 100, end: 120)
+        let full = RallyTrimLimits(original: gap, available: gap)
+        let first = full.dragging(start: true, translation: 50, width: 200, trackDuration: gap.duration)
+        let trim = RallyTrimLimits(original: first, available: gap)
+        let second = trim.dragging(start: false, translation: -40, width: 200, trackDuration: gap.duration)
+        try check(second == AnalysisRange(start: 105, end: 116),
+                  "both handles use the full gap scale after the first trim")
+        let short = RallyTrimLimits(original: second, available: gap)
+        try check(short.dragging(start: true, translation: -300, width: 200, trackDuration: gap.duration).start == gap.start &&
+                  short.dragging(start: false, translation: 300, width: 200, trackDuration: gap.duration).end == gap.end,
+                  "gap selection cannot extend into either neighbor")
+        try check(short.dragging(start: true, translation: 300, width: 200, trackDuration: gap.duration).duration >= Rally.minimumLength - 1e-9,
+                  "crossing handles keeps a playable selection")
     }
 
     static func checkJoinedCuts() throws {

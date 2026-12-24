@@ -241,6 +241,14 @@ private struct StudioView: View {
     @State private var showingBoardSettings = false
     @State private var previousTool: EditorPane = .rallies
     @State private var timelineSelection: AnalysisRange?
+    private struct GapDraft {
+        let gap: AnalysisRange
+        let after: Int
+        let previousID: UUID?
+        let previousTime: Double
+        var bounds: AnalysisRange
+    }
+    @State private var gapDraft: GapDraft?
     @State private var mergeConfirmation: Set<UUID>?
     @State private var deletion: RallyDeletion?
 
@@ -378,6 +386,7 @@ private struct StudioView: View {
             }
         }
         .onChange(of: model.analysisRanges) {
+            gapDraft = nil
             guided = nil
             exportPicks = nil
             timelineSelection = nil
@@ -393,12 +402,14 @@ private struct StudioView: View {
             }
         }
         .onChange(of: model.editorPane) {
+            gapDraft = nil
             if model.editorPane != .rallies { guided = nil; videoPad = nil; editingPins = false }
             exportPicks = nil
             if model.editorPane == .scope { timelineSelection = nil }
         }
-        .onChange(of: model.operation) { if model.operation != nil { guided = nil } }
-        .onChange(of: model.clipMode) { guided = nil }
+        .onChange(of: model.operation) { if model.operation != nil { guided = nil; gapDraft = nil } }
+        .onChange(of: model.clipMode) { guided = nil; gapDraft = nil }
+        .onChange(of: exportPicks != nil) { if exportPicks != nil { gapDraft = nil } }
     }
 
     private var exportPresentations: some View {
@@ -448,6 +459,7 @@ private struct StudioView: View {
             if !canUsePointPad { videoPad = nil; editingPins = false }
         }
         .onChange(of: model.selectedID) { _, id in
+            if id != nil { gapDraft = nil }
             if videoPad?.id != id { videoPad = nil }
             if pictureDraft?.clipID != id { pictureDraft = nil }
             padPosition = nil
@@ -458,6 +470,7 @@ private struct StudioView: View {
             if let step = guided?.current, step.rallyID != id { guided = nil }
         }
         .onChange(of: model.reviewGame.id) { _, id in
+            gapDraft = nil
             if checkingCuts != id { checkingCuts = nil }
             exportPicks = nil
             if guided?.game != id { guided = nil }
@@ -498,6 +511,7 @@ private struct StudioView: View {
             }, close: { showingMatchReview = false })
         }
         .onChange(of: model.currentProjectHistoryID) {
+            gapDraft = nil
             guided = nil
             exportPicks = nil
             checkingCuts = nil
@@ -511,6 +525,7 @@ private struct StudioView: View {
         }
         .onChange(of: model.page) {
             if !model.showingEditor {
+                gapDraft = nil
                 exportPicks = nil
                 checkingCuts = nil
                 guided = nil
@@ -686,6 +701,12 @@ private struct StudioView: View {
     }
 
     private func quickAddRally() {
+        if let draft = gapDraft {
+            guard model.addManual(in: draft.bounds) else { return }
+            gapDraft = nil
+            revealNewRally()
+            return
+        }
         let added = timelineSelection.map { model.addManual(in: $0) } ?? model.addManual()
         if added { revealNewRally() }
     }
@@ -704,6 +725,18 @@ private struct StudioView: View {
               projectRename == nil, montageRequest == nil, mergeConfirmation == nil, deletion == nil, !confirmReanalysis, !confirmFullHighlightIndex, model.errorMessage == nil,
               model.pendingScoreExport == nil, model.operation == nil else { return false }
         let rallyTools = model.showingEditor && model.editorPane == .rallies && coverageReview == nil && !showingSequence
+        if let draft = gapDraft, rallyTools {
+            switch key {
+            case 53: cancelGap()
+            case 49: toggleGapPreview(draft.bounds)
+            case 0, 36, 76: quickAddRally()
+            case 123, 124:
+                let delta = modifiers.contains(.shift) ? 1 : model.frameStep
+                model.seek(to: min(draft.gap.end, max(draft.gap.start, model.position + (key == 123 ? -delta : delta))))
+            default: return false
+            }
+            return true
+        }
         if exportPicks != nil {
             if key == 53 { exportPicks = nil; return true }
             guard [49, 123, 124].contains(key) else { return false }
@@ -1307,7 +1340,7 @@ private struct StudioView: View {
                             Label(inFocus ? "退出专注" : "专注", systemImage: inFocus ? "arrow.down.right.and.arrow.up.left" : "viewfinder")
                         }.controlSize(.small).fixedSize().help("专注本局连续复盘，Esc 退出专注")
                     }
-                    if !inFocus && (model.editorPane == .rallies || model.isPreviewingRallies) {
+                    if gapDraft == nil && !inFocus && (model.editorPane == .rallies || model.isPreviewingRallies) {
                         Button { model.toggleRallyPreview() } label: {
                             Label(model.isRallyPreviewPaused ? "继续连播" : model.isPreviewingRallies ? "暂停连播" : "连播勾选",
                                   systemImage: model.isRallyPreviewPaused ? "play.fill" : model.isPreviewingRallies ? "pause.fill" : "play.rectangle.on.rectangle")
@@ -1345,7 +1378,7 @@ private struct StudioView: View {
                     PlayerSurface(player: model.player,
                                   scoreboard: model.showingEditor && model.scoreboard.enabled ? model.scoreboard : nil,
                                   score: model.liveScore, sourceTime: model.position, rallies: model.rallies,
-                                  showControls: foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
+                                  showControls: gapDraft == nil && foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
                 }
                 if let reason = model.playbackFailure {
                     ContentUnavailableView(
@@ -1376,7 +1409,9 @@ private struct StudioView: View {
                      attachmentAnchor: .point(padAnchor)) {
                 if let clip = videoPad { videoPanel(clip) }
             }
-            if model.source != nil {
+            if let draft = gapDraft {
+                gapControls(draft)
+            } else if model.source != nil {
                 if simpleReview, canUsePointPad {
                     if let clip = model.selection { pictureControls(clip) }
                     else { pictureGapControls }
@@ -2420,7 +2455,7 @@ private struct StudioView: View {
             ? filtered.filter { ranks[$0.element.id] != nil }.sorted { ranks[$0.element.id, default: 0] < ranks[$1.element.id, default: 0] }
             : filtered
         let rowIDs = rows.map { $0.element.id }
-        let inlineGaps = listGaps(rows, gaps: review?.gaps ?? [])
+        let inlineGaps = listGaps(rows)
         let picked = selectedRallyIDs.intersection(rowIDs)
         let canInclude = rows.contains { picked.contains($0.element.id) && model.canExportRally($0.element) }
         let risky = Set((review?.duplicates ?? []).map(\.id) + (review?.crossingBoundary ?? []).map(\.id))
@@ -2517,7 +2552,12 @@ private struct StudioView: View {
                 let opening = model.openingCoverageGap(for: model.reviewGame)
                 if let gap = opening ?? review.gaps.first(where: { $0.duration >= 24 && !inlineGaps.values.contains($0) }) {
                     Button {
-                        model.previewCoverageGap(gap, in: model.reviewGame)
+                        if model.canInsertRally(in: gap) {
+                            beginGap(gap, after: model.visibleRallies.prefix { $0.end <= gap.start }.count)
+                        } else {
+                            gapDraft = nil
+                            model.previewCoverageGap(gap, in: model.reviewGame)
+                        }
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "exclamationmark.circle")
@@ -2630,7 +2670,12 @@ private struct StudioView: View {
             } else {
                 if exportPicks == nil, model.clipMode == .allRallies {
                     let board = model.scoreboard
-                    if let clip = model.selection, let index = model.visibleRallies.firstIndex(where: { $0.id == clip.id }),
+                    if let draft = gapDraft {
+                        Label(gapTitle(draft), systemImage: "scissors")
+                            .font(.callout.bold()).foregroundStyle(amberInk)
+                            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                            .padding(.horizontal, 10).background(gold.opacity(0.17))
+                    } else if let clip = model.selection, let index = model.visibleRallies.firstIndex(where: { $0.id == clip.id }),
                        rowIDs.contains(clip.id), picked.count <= 1 {
                         serviceHeader(clip, number: index + 1, turn: turns[clip.id])
                     }
@@ -2788,35 +2833,95 @@ private struct StudioView: View {
         .disabled(model.operation != nil)
     }
 
-    // Only show unreviewed gaps between consecutive visible rallies. A filtered
-    // list must never present the hidden points as missing footage.
-    private func listGaps(_ rows: [(offset: Int, element: Rally)], gaps: [AnalysisRange]) -> [UUID: AnalysisRange] {
-        guard exportPicks == nil, !gaps.isEmpty else { return [:] }
+    // Never treat filtered-out rallies, unselected footage or game breaks as an editable gap.
+    private func listGaps(_ rows: [(offset: Int, element: Rally)]) -> [UUID: AnalysisRange] {
+        guard exportPicks == nil, selectedRallyIDs.count <= 1, model.clipMode == .allRallies else { return [:] }
         var result: [UUID: AnalysisRange] = [:]
         for (a, b) in zip(rows, rows.dropFirst()) where b.offset == a.offset + 1 {
-            result[a.element.id] = gaps.first {
-                $0.duration >= 15 && $0.start >= a.element.end && $0.end <= b.element.start
-            }
+            let gap = AnalysisRange(start: a.element.end, end: b.element.start)
+            if model.canInsertRally(in: gap) { result[a.element.id] = gap }
         }
         return result
     }
 
-    private func gapButton(_ gap: AnalysisRange) -> some View {
-        Button {
-            timelineSelection = nil
-            model.previewCoverageGap(gap, in: model.reviewGame)
-        } label: {
+    private func gapTitle(_ draft: GapDraft) -> String {
+        if draft.after == 0 { return "开局补球" }
+        if draft.after == model.visibleRallies.count { return "末尾补球" }
+        return "第 \(draft.after) 与 \(draft.after + 1) 球之间补球"
+    }
+
+    private func beginGap(_ gap: AnalysisRange, after: Int) {
+        guard model.playbackReady, model.canInsertRally(in: gap) else { return }
+        if gapDraft?.gap == gap { return }
+        let draft = GapDraft(gap: gap, after: after, previousID: gapDraft?.previousID ?? model.selectedID,
+                             previousTime: gapDraft?.previousTime ?? model.position, bounds: gap)
+        checkingCuts = nil
+        guided = nil
+        detailID = nil
+        timelineSelection = nil
+        selectedRallyIDs = []
+        rallySelectionAnchor = nil
+        gapDraft = draft
+        model.selectedID = nil
+        model.previewTimelineRange(gap)
+    }
+
+    private func cancelGap() {
+        guard let draft = gapDraft else { return }
+        gapDraft = nil
+        model.selectedID = draft.previousID
+        model.seek(to: draft.previousTime)
+    }
+
+    private func toggleGapPreview(_ bounds: AnalysisRange) {
+        if model.isPlaying { model.pausePlayback() }
+        else { model.previewTimelineRange(bounds) }
+    }
+
+    private func gapButton(_ gap: AnalysisRange, after number: Int) -> some View {
+        let active = gapDraft?.gap == gap
+        let long = gap.duration >= 15
+        return Button { beginGap(gap, after: number) } label: {
             HStack(spacing: 6) {
                 Rectangle().fill(line).frame(height: 1)
-                Image(systemName: "play.fill")
-                Text("空档 \(gap.duration, specifier: "%.1f") 秒　查看补球").fixedSize()
+                Image(systemName: active ? "scissors" : "plus")
+                if active { Text("正在补球") }
+                else if long { Text("补球 · 空档 \(gap.duration, specifier: "%.1f") 秒") }
+                else { Text("补球") }
                 Rectangle().fill(line).frame(height: 1)
             }
-            .font(.caption.weight(.medium)).foregroundStyle(amberInk)
-            .padding(.vertical, 5).contentShape(Rectangle())
+            .font(.caption.weight(.medium)).foregroundStyle(active || long ? amberInk : steel)
+            .frame(height: long ? 22 : 16)
+            .background(active ? gold.opacity(0.2) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain).disabled(!model.playbackReady)
-        .help("只回看这段空档，拖选想保留的范围后点「选段加球」")
+        .accessibilityLabel("在第 \(number) 和 \(number + 1) 球之间补球")
+        .help("查看这段空档，在画面下方拖动起点和终点，预览后加入回合")
+    }
+
+    private func gapControls(_ draft: GapDraft) -> some View {
+        let bounds = draft.bounds
+        return VStack(spacing: 5) {
+            GapTrimRail(model: model, gap: draft.gap, bounds: bounds, sourceClock: showsSourceClock) { range in
+                guard gapDraft?.gap == draft.gap else { return }
+                gapDraft?.bounds = range
+            }
+            .id(draft.gap.start)
+            HStack(spacing: 8) {
+                Button { toggleGapPreview(bounds) } label: {
+                    Label(model.isPlaying ? "暂停" : "预览选段", systemImage: model.isPlaying ? "pause.fill" : "play.fill")
+                }
+                Button("看结尾") { model.playPreview(from: max(bounds.start, bounds.end - 3), to: bounds.end) }
+                Text("\(bounds.duration, specifier: "%.2f") 秒").monospacedDigit().foregroundStyle(steel)
+                Spacer(minLength: 0)
+                Button("取消", action: cancelGap)
+                Button(action: quickAddRally) { Label("加入回合", systemImage: "plus") }
+                    .buttonStyle(.borderedProminent).tint(accent)
+                    .disabled(!model.canInsertRally(in: bounds))
+            }
+        }
+        .disabled(model.operation != nil || !model.playbackReady)
     }
 
     private func rallyRows(_ rows: [(offset: Int, element: Rally)], ids: [UUID], risky: Set<UUID>,
@@ -2836,7 +2941,7 @@ private struct StudioView: View {
                                     turn: turns[rally.id], rowIDs: ids)
                             }
                         }.id(rally.id)
-                        if let gap = gaps[rally.id] { gapButton(gap) }
+                        if let gap = gaps[rally.id] { gapButton(gap, after: index + 1) }
                     }
                 }
                 .padding(.horizontal, 6)
@@ -3330,7 +3435,10 @@ private struct StudioView: View {
 
     private func listTools(_ clip: Rally?) -> some View {
         HStack(spacing: 6) {
-            if let clip {
+            if gapDraft != nil {
+                Text("在画面下方拖动起点和终点").foregroundStyle(steel)
+                Spacer()
+            } else if let clip {
                 if !narrowRallyList {
                     servicePaddle
                     Text("发球")
@@ -3347,7 +3455,7 @@ private struct StudioView: View {
                 Text("选择回合开始复盘").font(.caption).foregroundStyle(steel)
                 Spacer()
             }
-            addRallyButton
+            if gapDraft == nil { addRallyButton }
         }
         .padding(8).font(.caption).controlSize(.small).disabled(model.operation != nil)
     }
@@ -3651,7 +3759,7 @@ private struct StudioView: View {
     }
 
     private var canUsePointPad: Bool {
-        model.showingEditor && model.clipMode == .allRallies && model.editorPane == .rallies &&
+        gapDraft == nil && model.showingEditor && model.clipMode == .allRallies && model.editorPane == .rallies &&
         model.operation == nil && model.playbackReady && coverageReview == nil && !showingSequence &&
         checkingCuts == nil && exportPicks == nil && selectedRallyIDs.count <= 1 && timelineSelection == nil
     }
@@ -6382,6 +6490,92 @@ private struct CutReviewPanel: View {
             Text("只核对剪点，确认后自动播放下一段").font(.caption2).foregroundStyle(steel)
         }
         .controlSize(.small).padding(9)
+    }
+}
+
+// Keep the track fixed to the whole gap. The draft never edits either neighboring rally.
+private struct GapTrimRail: View {
+    @ObservedObject var model: StudioModel
+    let gap: AnalysisRange
+    let bounds: AnalysisRange
+    let sourceClock: Bool
+    let commit: (AnalysisRange) -> Void
+    private struct Drag {
+        let start: Bool
+        let range: AnalysisRange
+    }
+    @GestureState private var drag: Drag?
+    private let handleWidth: CGFloat = 34
+
+    var body: some View {
+        let range = drag?.range ?? bounds
+        HStack(spacing: 8) {
+            Text(stamp(range.start))
+            GeometryReader { proxy in
+                let width = max(1, proxy.size.width - 2 * handleWidth)
+                let scale = width / gap.duration
+                let left = (range.start - gap.start) * scale
+                let right = (range.end - gap.start) * scale
+                let cursor = min(width, max(0, (model.position - gap.start) * scale))
+                ZStack(alignment: .leading) {
+                    Capsule().fill(line).frame(height: 5)
+                    Rectangle().fill(gold.opacity(0.32)).frame(width: right - left, height: 24)
+                        .offset(x: handleWidth + left)
+                    Rectangle().fill(accent).frame(width: 2, height: 26)
+                        .offset(x: handleWidth + cursor - 1)
+                    Color.clear.contentShape(Rectangle()).frame(width: width).offset(x: handleWidth)
+                        .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                            let time = gap.start + value.location.x / scale
+                            model.seek(to: min(gap.end - 1 / 60_000, max(gap.start, time)))
+                        })
+                    handle(start: true, width: width).offset(x: left)
+                    handle(start: false, width: width).offset(x: handleWidth + right)
+                }
+                .frame(width: proxy.size.width, height: 30, alignment: .leading)
+            }
+            .frame(minWidth: 110).frame(height: 30)
+            Text(stamp(range.end))
+        }
+        .font(.callout.monospacedDigit()).foregroundStyle(accent)
+    }
+
+    private func stamp(_ time: Double) -> String {
+        formatTime(sourceClock ? time : model.navigationOffset(at: time), precise: true)
+    }
+
+    private func handle(start: Bool, width: CGFloat) -> some View {
+        let limits = RallyTrimLimits(original: bounds, available: gap)
+        let active = drag?.start == start
+        func selection(_ value: DragGesture.Value) -> AnalysisRange {
+            limits.dragging(start: start, translation: value.translation.width, width: width, trackDuration: gap.duration)
+        }
+        return Text(start ? "起点" : "终点").font(.caption.bold())
+            .foregroundStyle(active ? accent : gold)
+            .frame(width: handleWidth, height: 28)
+            .background(active ? gold : accent, in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($drag) { value, state, _ in
+                    state = Drag(start: start, range: selection(value))
+                }
+                // Seek in gesture order. A deferred view update can otherwise pause
+                // the preview after the mouse has already been released.
+                .onChanged { value in
+                    let range = selection(value)
+                    model.seek(to: start ? range.start : range.end - 1 / 60_000)
+                }
+                .onEnded { value in finish(selection(value), start: start) })
+            .accessibilityLabel(start ? "补球起点" : "补球终点")
+            .accessibilityValue(stamp(start ? bounds.start : bounds.end))
+            .accessibilityAdjustableAction { direction in
+                let step = direction == .increment ? model.frameStep : -model.frameStep
+                finish(limits.moving(start: start, to: (start ? bounds.start : bounds.end) + step), start: start)
+            }
+    }
+
+    private func finish(_ range: AnalysisRange, start: Bool) {
+        commit(range)
+        model.playPreview(from: start ? range.start : max(range.start, range.end - 3), to: range.end)
     }
 }
 

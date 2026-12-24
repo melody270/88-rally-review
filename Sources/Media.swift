@@ -252,10 +252,10 @@ struct RallyTrimLimits {
     }
 
     // Measure every update against the original track, even as the handles move.
-    func dragging(start: Bool, translation: Double, width: Double) -> AnalysisRange {
+    func dragging(start: Bool, translation: Double, width: Double, trackDuration: Double? = nil) -> AnalysisRange {
         guard width.isFinite, width > 0 else { return original }
         let edge = start ? original.start : original.end
-        return moving(start: start, to: edge + translation * original.duration / width)
+        return moving(start: start, to: edge + translation * (trackDuration ?? original.duration) / width)
     }
 
     func moving(start: Bool, to time: Double) -> AnalysisRange {
