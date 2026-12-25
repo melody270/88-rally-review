@@ -4,6 +4,62 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+// Transient gesture state. Keep the unsnapped cursor separate so a slow drag
+// can leave a nearby event, and a vertical movement never changes the time.
+struct JunctionMotion {
+    let origin: Double
+    let limits: ClosedRange<Double>
+    let scale: Double // points per second
+    private var lastX: Double = 0
+    private var raw: Double
+    private(set) var time: Double
+    private(set) var divisor = 1.0
+    private(set) var event: TimelineEvent.Kind?
+
+    init(origin: Double, limits: ClosedRange<Double>, scale: Double) {
+        self.origin = origin
+        self.limits = limits
+        self.scale = scale
+        raw = origin
+        time = origin
+    }
+
+    mutating func drag(x: Double, down: Double, snap: Bool, events: [TimelineEvent]) {
+        guard x.isFinite, down.isFinite, scale > 0 else { return }
+        divisor = min(12, 1 + max(0, down - 8) / 20)
+        guard x != lastX, lastX != 0 || abs(x) >= 3 else { return }
+        if divisor > 1 && event != nil { raw = time }
+        let delta = (x - lastX) / (scale * divisor)
+        lastX = x
+        raw = min(limits.upperBound, max(limits.lowerBound, raw + delta))
+        event = nil
+        time = raw
+        guard snap, divisor == 1, abs(raw - origin) > 0.000001 else { return }
+        var distance = min(0.10, 6 / scale)
+        for candidate in events {
+            let gap = abs(candidate.time - raw)
+            guard gap <= distance, limits.contains(candidate.time),
+                  candidate.status != .excluded, candidate.status != .uncertain else { continue }
+            switch candidate.kind {
+            case .strike, .bounce, .tableExit, .long, .net, .doubleBounce, .serve, .toss:
+                distance = gap
+                event = candidate.kind
+                time = candidate.time
+            default: continue
+            }
+        }
+    }
+
+    func stepped(_ frames: Int, by step: Double) -> Double {
+        min(limits.upperBound, max(limits.lowerBound, origin + Double(frames) * step))
+    }
+
+    static func wheelDelta(horizontal: Double, vertical: Double, inverted: Bool) -> Double? {
+        guard horizontal.isFinite, abs(horizontal) > abs(vertical) else { return nil }
+        return inverted ? horizontal : -horizontal
+    }
+}
+
 @MainActor
 private final class SavePanelName: NSObject, NSOpenSavePanelDelegate {
     private let preferred: String
@@ -1831,6 +1887,7 @@ final class StudioModel: ObservableObject {
             var draft: TwoRallyPreview
             var checked = false
         }
+        private var scoreOrigins: [UUID: Double] = [:]
         private(set) var groups: [Group]
         private(set) var index: Int
         private var previous: (index: Int, checked: Bool, edit: EditSnapshot?)?
@@ -1917,6 +1974,7 @@ final class StudioModel: ObservableObject {
                     ?? rebuilt.indices.min(by: { abs(rebuilt[$0].number - offset) < abs(rebuilt[$1].number - offset) })
             else { return (survivor, nil) }
             var review = Self(groups: rebuilt, index: target)
+            review.scoreOrigins = scoreOrigins
             if let edit = model.undoStack.last { review.lastAction = (.deletion, groups, index, edit) }
             return (survivor, review)
         }
@@ -1926,7 +1984,9 @@ final class StudioModel: ObservableObject {
             guard let lastAction, model.canUndo, model.undoStack.last == lastAction.edit,
                   model.isCurrentPair(draft) else { return false }
             model.undoEdit()
+            let origins = scoreOrigins
             self = Self(groups: lastAction.groups, index: lastAction.index)
+            scoreOrigins = origins
             return true
         }
 
@@ -1957,6 +2017,7 @@ final class StudioModel: ObservableObject {
         }
 
         struct ScoreTrack: Equatable {
+            let origin: Double
             let point: PointAward
             let range: AnalysisRange
             let latest: Double
@@ -1985,7 +2046,7 @@ final class StudioModel: ObservableObject {
             }
             guard kept.duration >= Rally.minimumLength - 0.000001 else { return nil }
             let latest = min(clip.scoreTime(withinClip: clip.end), kept.scoreTime(withinClip: kept.end))
-            return ScoreTrack(point: point, range: AnalysisRange(start: kept.start, end: kept.end), latest: latest)
+            return ScoreTrack(origin: scoreOrigins[id] ?? point.time, point: point, range: AnalysisRange(start: kept.start, end: kept.end), latest: latest)
         }
 
         @MainActor
@@ -1998,6 +2059,7 @@ final class StudioModel: ObservableObject {
             let clip = id == draft.clip.id ? draft.clip : next
             guard model.scoreboard.gameID(at: clip.pointTime) == model.reviewGame.id else { return false }
             model.pausePlayback()
+            scoreOrigins[id] = track.origin
             model.moveRallyScore(clip, to: target)
             rememberEdit(.timing, in: model)
             if model.playbackReady {

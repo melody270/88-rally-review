@@ -3227,8 +3227,10 @@ private struct StudioView: View {
             PairTrimRail(model: model, draft: draft, split: beginJunctionSplit, remove: { id in
                 requestDeletion([id], junction: review)
             }) { updated, first in
+                guard activePair == draft else { return }
                 adjustSplit(updated, first: first, preview: true)
             }
+            .id(group.number)
             if let next = draft.following {
                 let turns = model.scoreboard.serviceTurns(in: model.rallies(in: model.reviewGame))
                 let changes = model.scoreboard.allChanges
@@ -7064,6 +7066,149 @@ private struct JunctionThumbnail: View {
     }
 }
 
+private let junctionSnapKey = "junction.snapToEvents"
+
+// Only the handle accepts input. The timeline behind it stays inert, including
+// when the pointer is released over another handle or the user merely clicks.
+private struct JunctionHandle: ViewModifier {
+    let model: StudioModel
+    let origin: Double
+    let limits: ClosedRange<Double>
+    let scale: Double
+    let scrub: (JunctionMotion?) -> Void
+    let commit: (Double) -> Void
+    @AppStorage(junctionSnapKey) private var snapping = true
+    @State private var motion: JunctionMotion?
+    @GestureState private var dragging = false
+
+    private var initial: JunctionMotion { JunctionMotion(origin: origin, limits: limits, scale: scale) }
+
+    private func finish(_ value: Double?) {
+        motion = nil
+        scrub(nil)
+        guard let value, abs(value - origin) > 0.000001 else { return }
+        commit(value)
+    }
+
+    func body(content: Content) -> some View {
+        content.contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                .updating($dragging) { _, active, _ in active = true }
+                .onChanged { value in
+                    guard motion != nil || abs(value.translation.width) >= 3 else { return }
+                    var next = motion ?? initial
+                    next.drag(x: value.translation.width, down: value.translation.height, snap: snapping,
+                              events: snapping ? model.timelineEvents ?? [] : [])
+                    motion = next
+                    scrub(next)
+                }
+                .onEnded { _ in finish(motion?.time) })
+            .onChange(of: dragging) { _, active in
+                if !active && motion != nil { finish(nil) }
+            }
+            .background {
+                EdgeWheel(horizontal: true) { frames, done in
+                    guard !dragging else { return }
+                    let value = initial.stepped(frames, by: model.frameStep)
+                    if done { finish(frames == 0 ? nil : value) }
+                    else if frames == 0 { scrub(nil) }
+                    else { scrub(JunctionMotion(origin: value, limits: limits, scale: scale)) }
+                }
+            }
+            .help("左右拖动，向下拉可精调并暂时跳过吸附。双指左右滑动逐帧微调，松手预览。")
+    }
+}
+
+private struct JunctionNudge: View {
+    let label: String
+    let time: Double
+    let original: Double
+    let limits: ClosedRange<Double>
+    let step: Double
+    let visible: Bool
+    let commit: (Double) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            nudge(-1)
+            Button { commit(original) } label: {
+                Image(systemName: "arrow.uturn.backward").frame(width: 19, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .disabled(!limits.contains(original) || original == time)
+            .accessibilityLabel("还原" + label)
+            .help("还原" + label + "到原位置")
+            nudge(1)
+        }
+        .font(.caption.bold()).foregroundStyle(accent).buttonStyle(.plain)
+        .opacity(visible ? 1 : 0).allowsHitTesting(visible).fixedSize()
+    }
+
+    private func nudge(_ direction: Double) -> some View {
+        let value = min(limits.upperBound, max(limits.lowerBound, time + direction * step))
+        let title = label + (direction < 0 ? "提前一帧" : "推后一帧")
+        return Button { commit(value) } label: {
+            Image(systemName: direction < 0 ? "chevron.left" : "chevron.right")
+                .frame(width: 19, height: 20).contentShape(Rectangle())
+        }
+        .disabled(value == time).accessibilityLabel(title).help(title)
+    }
+}
+
+private struct JunctionLoupe: View {
+    let model: StudioModel
+    let motion: JunctionMotion
+    var endEdge = false
+    @State private var pictures: [CGImage] = []
+    @State private var loaded: Double?
+
+    private var caption: String {
+        if let event = motion.event { return "吸附 · " + event.rawValue }
+        if motion.divisor > 1 { return String(format: "精调 1/%.1f", motion.divisor) }
+        return "前帧 · 当前 · 后帧"
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 4) {
+                ForEach(0..<3) { i in
+                    ZStack {
+                        Color.black
+                        if loaded == motion.time, pictures.indices.contains(i) {
+                            Image(decorative: pictures[i], scale: 1).resizable().scaledToFit()
+                        } else {
+                            Image(systemName: "film").foregroundStyle(.white.opacity(0.6))
+                        }
+                    }
+                    .frame(width: i == 1 ? 124 : 80, height: i == 1 ? 70 : 45)
+                    .overlay { if i == 1 { Rectangle().strokeBorder(gold, lineWidth: 2) } }
+                }
+            }
+            HStack {
+                Text(caption).foregroundStyle(gold)
+                Spacer()
+                Text(formatTime(model.navigationOffset(at: motion.time), precise: true))
+            }.font(.caption.monospacedDigit()).foregroundStyle(.white)
+        }
+        .frame(width: 292).padding(7).background(accent, in: RoundedRectangle(cornerRadius: 8))
+        .shadow(radius: 4).allowsHitTesting(false).accessibilityHidden(true)
+        .task(id: motion.time) {
+            guard let url = model.source else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(55))
+                let center = motion.time - (endEdge ? 1.0 / 60_000 : 0)
+                let frames = try await SourceScoreReader.adjacentFrames(url, turns: model.scoreboard.turns,
+                    leveling: model.scoreboard.leveling, center: center, step: model.frameStep, duration: model.duration)
+                try Task.checkCancellation()
+                pictures = frames
+                loaded = motion.time
+            } catch {
+                // The player remains the live preview when a source frame is unavailable.
+            }
+        }
+    }
+}
+
 // Keep the track fixed to the whole gap. The draft never edits either neighboring rally.
 private struct PairTrimRail: View {
     @ObservedObject var model: StudioModel
@@ -7076,21 +7221,31 @@ private struct PairTrimRail: View {
         let preview: StudioModel.TwoRallyPreview
     }
     @GestureState private var drag: Drag?
+    @State private var adjustment: (first: Bool, motion: JunctionMotion)?
+    @State private var hovering = false
+    @AppStorage(junctionSnapKey) private var snapping = true
     private let handleWidth: CGFloat = 62
 
     var body: some View {
-        let preview = drag?.preview ?? draft
+        let preview = adjustment.map { draft.moving(first: $0.first, to: $0.motion.time) } ?? drag?.preview ?? draft
+        let height: CGFloat = draft.following == nil ? 28 : 34
         let clip = preview.clip
         VStack(spacing: 2) {
-            HStack {
+            HStack(spacing: 4) {
                 if let remove { deleteButton(clip, first: true, remove: remove) }
                 if let split { splitButton(first: true, split: split) }
                 Text("前球终点 \(stamp(preview.firstEnd))")
-                Spacer()
+                if draft.following != nil { nudge(first: true) }
+                Spacer(minLength: 0)
+                if draft.following != nil {
+                    Toggle("吸附", isOn: $snapping).toggleStyle(.button).controlSize(.small).fixedSize()
+                        .help("智能吸附到附近的击球、落台或出界等事件。关闭后可自由拖动")
+                }
                 Text(preview.skipped > 0 ? String(format: "跳过 %.2f 秒", preview.skipped) :
                         (draft.splitNeighbourID == nil ? "向两侧拖动，去掉空档" : "拖动轨道定拆点 · 分开两端去空档"))
                     .foregroundStyle(preview.skipped > 0 ? amberInk : steel)
-                Spacer()
+                Spacer(minLength: 0)
+                if draft.following != nil { nudge(first: false) }
                 Text("后球起点 \(stamp(preview.secondStart))")
                 if let split { splitButton(first: false, split: split) }
                 if let remove, let next = draft.following { deleteButton(next, first: false, remove: remove) }
@@ -7110,7 +7265,7 @@ private struct PairTrimRail: View {
                     ForEach([preview.award, preview.followingAward].compactMap { $0 }) { point in
                         Image(systemName: "diamond.fill").font(.caption2).foregroundStyle(amberInk)
                             .background(.white, in: Circle()).allowsHitTesting(false)
-                            .position(x: handleWidth + (point.time - clip.start) * scale, y: 14)
+                            .position(x: handleWidth + (point.time - clip.start) * scale, y: height / 2)
                             .accessibilityLabel("原记分点")
                     }
                     if draft.splitNeighbourID != nil {
@@ -7120,9 +7275,27 @@ private struct PairTrimRail: View {
                     handle(first: true, scale: scale).offset(x: left)
                     handle(first: false, scale: scale).offset(x: handleWidth + right)
                 }
-                .frame(width: proxy.size.width, height: 28, alignment: .leading)
+                .frame(width: proxy.size.width, height: height, alignment: .leading)
+                .overlay(alignment: .leading) {
+                    if let next = draft.following {
+                        ForEach([true, false], id: \.self) { first in
+                            let old = first ? draft.clip.end : next.start
+                            if old != (first ? preview.firstEnd : preview.secondStart) {
+                                RoundedRectangle(cornerRadius: 1).fill(steel.opacity(0.75))
+                                    .frame(width: 2, height: height).allowsHitTesting(false)
+                                    .offset(x: handleWidth + (old - clip.start) * scale - 1)
+                            }
+                        }
+                    }
+                }
             }
-            .frame(minWidth: 200, minHeight: 28, maxHeight: 28)
+            .frame(minWidth: 200, minHeight: height, maxHeight: height)
+        }
+        .onHover { hovering = $0 }
+        .overlay(alignment: .bottom) {
+            if let adjustment {
+                JunctionLoupe(model: model, motion: adjustment.motion, endEdge: adjustment.first).offset(y: -60)
+            }
         }
     }
 
@@ -7162,17 +7335,51 @@ private struct PairTrimRail: View {
         formatTime(draft.following == nil ? time - draft.clip.start : model.navigationOffset(at: time), precise: true)
     }
 
-    private func handle(first: Bool, scale: Double) -> some View {
-        let active = drag?.first == first
-        let edge = first ? draft.firstEnd : draft.secondStart
-        func moved(_ value: DragGesture.Value) -> StudioModel.TwoRallyPreview {
-            draft.moving(first: first, to: edge + value.translation.width / scale)
+    private func limits(first: Bool) -> ClosedRange<Double> {
+        if first { return min(draft.clip.start + Rally.minimumLength, draft.secondStart)...draft.secondStart }
+        return draft.firstEnd...max(draft.firstEnd, draft.end - Rally.minimumLength)
+    }
+
+    private func nudge(first: Bool) -> some View {
+        JunctionNudge(label: first ? "前球终点" : "后球起点", time: first ? draft.firstEnd : draft.secondStart,
+                      original: first ? draft.clip.end : draft.following?.start ?? draft.cut,
+                      limits: limits(first: first), step: model.frameStep, visible: hovering && adjustment == nil) {
+            commit(draft.moving(first: first, to: $0), first)
         }
-        return Text(first ? "‹ 前球终" : "后球起 ›").font(.caption.bold())
+    }
+
+    private func handle(first: Bool, scale: Double) -> some View {
+        let active = (adjustment?.first ?? drag?.first) == first
+        let edge = first ? draft.firstEnd : draft.secondStart
+        let label = Text(first ? "‹ 前球终" : "后球起 ›").font(.caption.bold())
             .foregroundStyle(active ? accent : gold)
             .frame(width: handleWidth, height: 26)
             .background(active ? gold : accent, in: RoundedRectangle(cornerRadius: 5))
-            .contentShape(Rectangle())
+        return Group {
+            if draft.following != nil {
+                label.frame(height: 34)
+                    .modifier(JunctionHandle(model: model, origin: edge, limits: limits(first: first), scale: scale,
+                        scrub: { motion in
+                            adjustment = motion.map { (first, $0) }
+                            if let motion { model.seek(to: first ? motion.time - 1 / 60_000 : motion.time) }
+                        }, commit: { commit(draft.moving(first: first, to: $0), first) }))
+            } else {
+                splitHandle(label, first: first, edge: edge, scale: scale)
+            }
+        }
+        .accessibilityLabel(first ? "前球终点" : "后球起点")
+        .accessibilityValue(stamp(edge))
+        .accessibilityAdjustableAction { direction in
+            let step = direction == .increment ? model.frameStep : -model.frameStep
+            commit(draft.moving(first: first, to: edge + step), first)
+        }
+    }
+
+    private func splitHandle(_ label: some View, first: Bool, edge: Double, scale: Double) -> some View {
+        func moved(_ value: DragGesture.Value) -> StudioModel.TwoRallyPreview {
+            draft.moving(first: first, to: edge + value.translation.width / scale)
+        }
+        return label.contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .updating($drag) { value, state, _ in state = Drag(first: first, preview: moved(value)) }
                 .onChanged { value in
@@ -7181,13 +7388,8 @@ private struct PairTrimRail: View {
                 }
                 .onEnded { value in commit(moved(value), first) })
             .help(first ? "拖动前球终点，松手回看最后 3 秒" : "拖动后球起点，松手预览开头 3 秒")
-            .accessibilityLabel(first ? "前球终点" : "后球起点")
-            .accessibilityValue(stamp(edge))
-            .accessibilityAdjustableAction { direction in
-                let step = direction == .increment ? model.frameStep : -model.frameStep
-                commit(draft.moving(first: first, to: edge + step), first)
-            }
     }
+
 }
 
 private struct GapTrimRail: View {
@@ -7433,54 +7635,55 @@ private struct JunctionScoreRail: View {
     let track: StudioModel.JunctionReview.ScoreTrack
     let label: String
     let commit: (Double) -> Void
-    @GestureState private var scrubbing: Double?
+    @State private var scrubbing: JunctionMotion?
+    @State private var hovering = false
 
     var body: some View {
-        let time = scrubbing ?? track.point.time
+        let time = scrubbing?.time ?? track.point.time
         let stamp = formatTime(model.navigationOffset(at: time), precise: true)
-        return HStack(spacing: 6) {
+        let limits = track.range.start...track.latest
+        return HStack(spacing: 4) {
             Text("记分 " + stamp).font(.caption.monospacedDigit()).foregroundStyle(accent).fixedSize()
+            JunctionNudge(label: label + "记分时间", time: track.point.time, original: track.origin, limits: limits,
+                          step: model.frameStep, visible: hovering && scrubbing == nil, commit: commit)
             GeometryReader { proxy in
-                let width = max(1, proxy.size.width - 20)
-                let span = track.latest - track.range.start
-                let x = 10 + width * (track.target(time) - track.range.start) / span
+                let scale = max(1, proxy.size.width - 32) / (track.latest - track.range.start)
+                let x = 16 + (track.target(time) - track.range.start) * scale
                 ZStack(alignment: .leading) {
-                    Capsule().fill(accent.opacity(0.18)).frame(height: 4).padding(.horizontal, 10)
-                    Capsule().fill(accent).frame(width: x - 10, height: 4).offset(x: 10)
+                    Capsule().fill(accent.opacity(0.18)).frame(height: 4).padding(.horizontal, 16)
+                    Capsule().fill(accent).frame(width: x - 16, height: 4).offset(x: 16)
+                    if time != track.origin, limits.contains(track.origin) {
+                        Image(systemName: "diamond").foregroundStyle(steel).font(.system(size: 14))
+                            .position(x: 16 + (track.origin - track.range.start) * scale, y: 15)
+                            .allowsHitTesting(false)
+                    }
                     Image(systemName: "diamond.fill")
                         .font(.system(size: 15)).foregroundStyle(gold)
                         .background(Image(systemName: "diamond.fill").font(.system(size: 18)).foregroundStyle(accent))
-                        .position(x: x, y: 12)
+                        .frame(width: 32, height: 30)
+                        .modifier(JunctionHandle(model: model, origin: track.point.time, limits: limits, scale: scale,
+                            scrub: { motion in
+                                scrubbing = motion
+                                if let motion { model.seek(to: motion.time) }
+                            }, commit: commit))
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(label + "，记分时间")
+                        .accessibilityValue(stamp)
+                        .accessibilityAdjustableAction { direction in
+                            commit(track.point.time + (direction == .increment ? model.frameStep : -model.frameStep))
+                        }
+                        .position(x: x, y: 15)
                 }
-                .frame(height: 24)
-                .contentShape(Rectangle())
-                .gesture(drag(width: width, span: span))
             }
-            .frame(minWidth: 70, minHeight: 24, maxHeight: 24)
+            .frame(minWidth: 70, minHeight: 30, maxHeight: 30)
         }
-        .help("拖动菱形调整本球记分时间，松手回看记分前后各 1.5 秒")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label + "，记分时间")
-        .accessibilityValue(stamp)
-        .accessibilityAdjustableAction { direction in
-            commit(track.point.time + (direction == .increment ? model.frameStep : -model.frameStep))
+        .contentShape(Rectangle()).onHover { hovering = $0 }
+        .overlay(alignment: .bottom) {
+            if let scrubbing { JunctionLoupe(model: model, motion: scrubbing).offset(y: -34) }
         }
-    }
-
-    private func drag(width: CGFloat, span: Double) -> some Gesture {
-        func target(_ value: DragGesture.Value) -> Double {
-            let original = track.target(track.point.time)
-            let startX = 10 + width * (original - track.range.start) / span
-            let nearHandle = abs(value.startLocation.x - startX) <= 12
-            let offset = nearHandle ? startX + value.translation.width : value.location.x
-            return track.target(track.range.start + (offset - 10) * span / width)
-        }
-        return DragGesture(minimumDistance: 1)
-            .updating($scrubbing) { value, current, _ in current = target(value) }
-            .onChanged { value in model.seek(to: target(value)) }
-            .onEnded { value in commit(target(value)) }
     }
 }
+
 
 private struct JunctionPointControl: View {
     let model: StudioModel
@@ -10785,11 +10988,15 @@ private struct VideoPointMenu: NSViewRepresentable {
 // Vertical motion over a handle previews one reversible trim. Horizontal
 // scrolling still belongs to the timeline; inertial events never commit edits.
 private struct EdgeWheel: NSViewRepresentable {
+    var horizontal = false
     let change: (Int, Bool) -> Void
     func makeNSView(context: Context) -> Surface { Surface() }
-    func updateNSView(_ view: Surface, context: Context) { view.change = change }
+    func updateNSView(_ view: Surface, context: Context) { view.horizontal = horizontal; view.change = change }
 
     final class Surface: NSView {
+        var horizontal = false
+        private static weak var wheelOwner: Surface?
+        private var session: ((Int, Bool) -> Void)?
         var change: ((Int, Bool) -> Void)?
         private var monitor: Any?
         private var pending: Task<Void, Never>?
@@ -10804,26 +11011,49 @@ private struct EdgeWheel: NSViewRepresentable {
             monitor = nil
             reset()
             guard window != nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-                guard let self, let window = self.window, event.window === window, window.attachedSheet == nil,
+            monitor = NSEvent.addLocalMonitorForEvents(matching: horizontal ? [.scrollWheel, .leftMouseDown, .rightMouseDown] : .scrollWheel) { [weak self] event in
+                guard let self else { return event }
+                if self.horizontal && (event.type != .scrollWheel || event.phase.contains(.cancelled)) {
+                    self.session?(0, true)
+                    self.reset()
+                    return event
+                }
+                guard let window = self.window, event.window === window, window.attachedSheet == nil,
                       event.momentumPhase.isEmpty, event.modifierFlags.intersection([.shift,.control,.option,.command]).isEmpty,
                       window.isKeyWindow else { return event }
                 if event.phase.contains(.cancelled) { self.reset(); return event }
-                guard self.bounds.contains(self.convert(event.locationInWindow, from: nil)),
-                      abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) else { return event }
-                let delta = event.scrollingDeltaY
+                let inside = self.bounds.contains(self.convert(event.locationInWindow, from: nil))
+                let delta: Double
+                if self.horizontal {
+                    guard Self.wheelOwner == nil || Self.wheelOwner === self,
+                          event.hasPreciseScrollingDeltas, NSEvent.pressedMouseButtons == 0,
+                          self.session != nil || inside,
+                          let amount = JunctionMotion.wheelDelta(horizontal: event.scrollingDeltaX,
+                              vertical: event.scrollingDeltaY, inverted: event.isDirectionInvertedFromDevice)
+                    else { return event }
+                    Self.wheelOwner = self
+                    if self.session == nil { self.session = self.change }
+                    delta = amount
+                } else {
+                    guard inside, abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) else { return event }
+                    delta = event.scrollingDeltaY
+                }
                 guard delta.isFinite else { return event }
                 self.distance = min(90, max(-90, self.distance + delta / (event.hasPreciseScrollingDeltas ? 10 : 1)))
                 let count = Int(self.distance.rounded(.towardZero))
                 if count != self.frames {
                     self.frames = count
-                    self.change?(count, false)
+                    (self.session ?? self.change)?(count, false)
                 }
                 self.pending?.cancel()
                 self.pending = Task { @MainActor [weak self] in
                     do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
-                    guard let self, self.window?.isKeyWindow == true else { self?.reset(); return }
-                    if self.frames != 0 { self.change?(self.frames, true) }
+                    guard let self else { return }
+                    if let session = self.session {
+                        session(self.window?.isKeyWindow == true && self.window?.attachedSheet == nil ? self.frames : 0, true)
+                    } else if self.frames != 0 && self.window?.isKeyWindow == true {
+                        self.change?(self.frames, true)
+                    }
                     self.reset()
                 }
                 return nil
@@ -10833,6 +11063,8 @@ private struct EdgeWheel: NSViewRepresentable {
         private func reset() {
             pending?.cancel()
             pending = nil
+            if Self.wheelOwner === self { Self.wheelOwner = nil }
+            session = nil
             distance = 0
             frames = 0
         }

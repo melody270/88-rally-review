@@ -32,6 +32,23 @@ enum SourceScoreReader {
         return try await g.image(at:CMTime(seconds:time,preferredTimescale:600)).image
     }
 
+    // A one-frame tolerance can return the same image for all three requests.
+    static func adjacentFrames(_ url: URL, turns: Int, leveling: VideoLeveling, center: Double,
+                               step: Double, duration: Double) async throws -> [CGImage] {
+        let reader = try await generator(url, turns: turns, leveling: leveling)
+        reader.maximumSize = CGSize(width: 256, height: 256)
+        reader.requestedTimeToleranceBefore = .zero
+        reader.requestedTimeToleranceAfter = .zero
+        var frames: [CGImage] = []
+        for offset in [-1.0, 0, 1] {
+            try Task.checkCancellation()
+            let seconds = max(0, min(duration - 1.0 / 60_000, center + offset * step))
+            let instant = CMTime(seconds: seconds, preferredTimescale: 60_000)
+            frames.append(try await reader.image(at: instant).image)
+        }
+        return frames
+    }
+
     static func read(_ image: CGImage, rect: CGRect) throws -> Pair? {
         let pixels = rect.applying(CGAffineTransform(scaleX:CGFloat(image.width),y:CGFloat(image.height))).integral
         guard let crop = image.cropping(to:pixels) else { return nil }

@@ -9,6 +9,7 @@ struct GuidedReviewSmoke {
         checkBrokenTracks()
         checkCharts()
         try checkFrequency()
+        checkJunctionMotion()
         checkRallyEndScores()
         checkInlineTrim()
         checkMergePreview()
@@ -583,6 +584,33 @@ struct GuidedReviewSmoke {
         print("Junction server on either side, two/one/manual rotation, later overrides, drafts and undo passed")
     }
 
+    private static func checkJunctionMotion() {
+        var m = JunctionMotion(origin: 2, limits: 1...3, scale: 100)
+        let events = [
+            TimelineEvent(time: 2.21, kind: .strike, status: .excluded),
+            TimelineEvent(time: 2.21, kind: .tableExit, status: .uncertain),
+            TimelineEvent(time: 2.21, kind: .impact),
+            TimelineEvent(time: 2.23, kind: .bounce),
+            TimelineEvent(time: 2.24, kind: .strike)
+        ]
+        m.drag(x: 2, down: 0, snap: true, events: events)
+        precondition(m.time == 2 && m.event == nil)
+        m.drag(x: 21, down: 0, snap: true, events: events)
+        precondition(m.time == 2.23 && m.event == .bounce)
+        m.drag(x: 21, down: 88, snap: true, events: events)
+        precondition(m.time == 2.23)
+        m.drag(x: 26, down: 88, snap: true, events: events)
+        precondition(abs(m.time - 2.24) < 1e-9 && m.event == nil)
+        m.drag(x: 25, down: 0, snap: false, events: events)
+        precondition(abs(m.time - 2.23) < 1e-9 && m.event == nil)
+        m.drag(x: 130, down: 0, snap: true, events: [TimelineEvent(time: 3.01, kind: .long)])
+        precondition(m.time == 3 && m.event == nil)
+        precondition(m.stepped(1, by: 0.04) == 2.04 && m.stepped(-40, by: 0.04) == 1)
+        precondition(JunctionMotion.wheelDelta(horizontal: 3, vertical: 6, inverted: true) == nil)
+        precondition(JunctionMotion.wheelDelta(horizontal: 10, vertical: 2, inverted: false) == -10)
+        precondition(JunctionMotion.wheelDelta(horizontal: 10, vertical: 2, inverted: true) == 10)
+    }
+
     private static func checkRallyEndScores() {
         let a = Rally(start: 10, end: 14, score: 0, impulseCount: 2)
         let b = Rally(start: 14, end: 18, score: 0, impulseCount: 2)
@@ -682,6 +710,7 @@ struct GuidedReviewSmoke {
             precondition(!timing.moveScore(track, to: point.time, in: model))
             let requested = side == 0 ? clip.start + 0.1 : clip.end - 0.1
             precondition(timing.moveScore(track, to: requested, in: model))
+            precondition(timing.scoreTrack(for: clip.id)?.origin == point.time)
             let moved = model.scoreboard.award(for: clip)!
             var expected = point
             expected.time = requested
@@ -977,6 +1006,13 @@ struct GuidedReviewSmoke {
         if !model.showingEditor { model.continueEditing() }
         let before = model.scoreboard.awards
         let rallies = model.rallies
+        if let source = model.source, let clip = model.visibleRallies.first {
+            let frames = try await SourceScoreReader.adjacentFrames(source, turns: model.scoreboard.turns,
+                leveling: model.scoreboard.leveling, center: (clip.start + clip.end) / 2,
+                step: model.frameStep, duration: model.duration)
+            precondition(frames.count == 3 && frames.allSatisfy { $0.width > 0 && $0.height > 0 })
+            print("Junction loupe loaded three frames")
+        }
         let firstThree = Array(model.visibleRallies.prefix(3))
         if firstThree.count == 3 {
             checkJunctionReview(model, rows: firstThree)
