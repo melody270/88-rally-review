@@ -1473,11 +1473,12 @@ private struct StudioView: View {
                     .padding(16)
                 } else {
                     let merged = mergePlayback
-                    let board = merged?.board ?? model.scoreboard
+                    let split = splitDraft.flatMap { model.splitPlayback($0) }
+                    let board = split?.board ?? merged?.board ?? model.scoreboard
                     PlayerSurface(player: model.player,
                                   scoreboard: model.showingEditor && board.enabled ? board : nil,
                                   score: board.displayScore(at: model.position), sourceTime: model.position,
-                                  rallies: merged?.rallies ?? model.rallies,
+                                  rallies: split?.rallies ?? merged?.rallies ?? model.rallies,
                                   showControls: splitDraft == nil && betweenDraft == nil && foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
                 }
                 if let reason = model.playbackFailure {
@@ -3329,6 +3330,7 @@ private struct StudioView: View {
     }
 
     private func finishSplit(_ draft: StudioModel.TwoRallyPreview) {
+        guard splitDraft == draft else { return }
         if let review = betweenDraft?.review {
             guard let resumed = model.confirmSplit(draft, in: review) else { return }
             revealNewRally()
@@ -3385,6 +3387,58 @@ private struct StudioView: View {
         }
     }
 
+    private func previewSplitPoint(_ draft: StudioModel.TwoRallyPreview, updated: StudioModel.TwoRallyPreview) {
+        guard splitDraft == draft, model.isCurrentPair(draft),
+              let first = updated.splitOwner, let track = updated.splitScoreTrack else { return }
+        splitDraft = updated
+        splitFirst = first
+        splitPlayback = first ? .first : .second
+        playScoreWindow(track)
+    }
+
+    private func splitChoice(_ draft: StudioModel.TwoRallyPreview, first: Bool) -> some View {
+        let selected = draft.splitOwner == first
+        let title = first ? "前球" : "后球"
+        return Button {
+            previewSplitPoint(draft, updated: draft.keepingSplitPoint(first: first))
+        } label: {
+            Label(title, systemImage: selected ? "checkmark.circle.fill" : "circle")
+                .font(.callout.weight(.medium)).foregroundStyle(selected ? gold : accent)
+                .padding(.horizontal, 9).frame(height: 26)
+                .background(selected ? accent : panel, in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("原记分留在" + title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private func splitScoreControls(_ draft: StudioModel.TwoRallyPreview) -> some View {
+        if let point = draft.award {
+            HStack(spacing: 6) {
+                let name = model.scoreboard.lineupName(point.winner, in: model.reviewGame)
+                Text(name + (point.automatic ? "（待核对）" : "得分") + "留在")
+                    .font(.callout.bold()).lineLimit(1).foregroundStyle(accent)
+                splitChoice(draft, first: true)
+                splitChoice(draft, first: false)
+                if let track = draft.splitScoreTrack {
+                    JunctionScoreRail(model: model, track: track, label: draft.originalIsFirst ? "拆分前球" : "拆分后球",
+                                      relativeTo: draft.clip.start) { time in
+                        let updated = draft.movingSplitPoint(to: time)
+                        guard updated != draft else { return }
+                        previewSplitPoint(draft, updated: updated)
+                    }
+                    .id(draft.splitOwner)
+                    Button("看记分") { previewSplitPoint(draft, updated: draft) }.controlSize(.small)
+                } else {
+                    Text("原记分在空档，请选前球或后球").font(.caption.bold()).foregroundStyle(amberInk)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
     private func pairControls(_ draft: StudioModel.TwoRallyPreview) -> some View {
         let conflict = model.conflictsWithScore(draft)
         let fits = betweenDraft?.review?.fitsSplit(draft) ?? true
@@ -3394,6 +3448,7 @@ private struct StudioView: View {
                 adjustSplit(updated, first: first, preview: true)
             }
             .id(draft.clip.id)
+            splitScoreControls(draft)
             HStack(spacing: 7) {
                 if let number = splittingNumber {
                     Text("拆第 \(number) 球").font(.callout.bold())
@@ -3402,11 +3457,9 @@ private struct StudioView: View {
                 splitButton(draft, .second, "预览后球")
                 splitButton(draft, .both, "连看两球")
                     .help("跳过中间空档，从前球开始播放到后球结束")
-                if conflict || !fits {
-                    Label(conflict ? "请保留原记分点" : "与邻组草稿冲突", systemImage: "exclamationmark.triangle.fill")
+                if !draft.removesPoint && (conflict || !fits) {
+                    Label(conflict ? "空档有独立记分点" : "与邻组草稿冲突", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption.bold()).foregroundStyle(amberInk)
-                } else if draft.award != nil {
-                    Text(draft.originalIsFirst ? "原记分留在前球" : "原记分留在后球").font(.caption).foregroundStyle(steel)
                 }
                 Spacer(minLength: 0)
                 Button(splittingNumber == nil ? "取消" : "返回调衔接", action: cancelSplit)
@@ -3437,6 +3490,10 @@ private struct StudioView: View {
 
     private func previewMergePoint(_ draft: BetweenDraft) {
         guard let track = draft.scoreTrack else { return }
+        playScoreWindow(track)
+    }
+
+    private func playScoreWindow(_ track: StudioModel.JunctionReview.ScoreTrack) {
         let time = track.point.time
         model.playPreview(from: max(track.range.start, time - 1.5), to: min(track.range.end, time + 1.5))
     }
@@ -7318,11 +7375,11 @@ private struct PairTrimRail: View {
                     Rectangle().fill(gold.opacity(0.45)).frame(width: max(0, right - left), height: 22)
                         .offset(x: handleWidth + left)
                     Rectangle().fill(accent).frame(width: 2, height: 26).offset(x: handleWidth + cursor - 1)
-                    ForEach([preview.award, preview.followingAward].compactMap { $0 }) { point in
+                    ForEach([preview.splitScoreTrack?.point ?? preview.award, preview.followingAward].compactMap { $0 }) { point in
                         Image(systemName: "diamond.fill").font(.caption2).foregroundStyle(amberInk)
                             .background(.white, in: Circle()).allowsHitTesting(false)
                             .position(x: handleWidth + (point.time - clip.start) * scale, y: height / 2)
-                            .accessibilityLabel("原记分点")
+                            .accessibilityLabel(preview.splitScoreTrack == nil ? "原记分点" : "拆分记分点")
                     }
                     if draft.splitNeighbourID != nil {
                         cutTrack(width: width, scale: scale)
@@ -7823,13 +7880,15 @@ private struct JunctionScoreRail: View {
     let label: String
     var sourceClock = false
     var originalTime: Double?
+    var relativeTo: Double?
     let commit: (Double) -> Void
     @State private var scrubbing: JunctionMotion?
     @State private var hovering = false
 
     var body: some View {
         let time = scrubbing?.time ?? track.point.time
-        let stamp = formatTime(sourceClock ? time : model.navigationOffset(at: time), precise: true)
+        let displayTime = relativeTo.map { time - $0 } ?? (sourceClock ? time : model.navigationOffset(at: time))
+        let stamp = formatTime(displayTime, precise: true)
         let origin = originalTime ?? track.origin
         let limits = track.range.start...track.latest
         return HStack(spacing: 4) {
@@ -7869,7 +7928,7 @@ private struct JunctionScoreRail: View {
         }
         .contentShape(Rectangle()).onHover { hovering = $0 }
         .overlay(alignment: .bottom) {
-            if let scrubbing { JunctionLoupe(model: model, motion: scrubbing, sourceClock: sourceClock).offset(y: -34) }
+            if let scrubbing { JunctionLoupe(model: model, motion: scrubbing, timeLabel: stamp).offset(y: -34) }
         }
     }
 }

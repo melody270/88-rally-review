@@ -486,6 +486,20 @@ struct GuidedReviewSmoke {
         precondition(trimmed.moving(first: true, to: 9).firstEnd == clip.start + Rally.minimumLength)
         precondition(trimmed.moving(first: false, to: 20).secondStart == clip.end - Rally.minimumLength)
         precondition(trimmed.moving(first: true, to: .nan) == trimmed)
+        precondition(trimmed.splitScoreTrack == nil)
+        let front = trimmed.keepingSplitPoint(first: true).movingSplitPoint(to: 11.2)
+        let back = front.keepingSplitPoint(first: false).movingSplitPoint(to: 16.25)
+        precondition(front.originalIsFirst && !back.originalIsFirst && !front.removesPoint && !back.removesPoint)
+        precondition(back.keepingSplitPoint(first: true).splitScoreTrack?.point.time == 11.2)
+        precondition(front.moving(first: true, to: 10).firstEnd > 11.2)
+        precondition(back.moving(first: false, to: 18).secondStart <= 16.25)
+        precondition(front.placingCut(at: 10).firstEnd > 11.2 && back.placingCut(at: 18).secondStart <= 16.25)
+        precondition(front.movingSplitPoint(to: 17).splitScoreTrack!.point.time < front.firstEnd)
+        precondition(back.movingSplitPoint(to: 10).splitScoreTrack!.point.time == back.secondStart)
+        precondition(back.movingSplitPoint(to: .nan) == back)
+        precondition(draft.keepingSplitPoint(first: false).keepingSplitPoint(first: true).splitScoreTrack?.point == point)
+        let unscored = StudioModel.TwoRallyPreview(clip: clip, cut: 13, award: nil)!
+        precondition(unscored.keepingSplitPoint(first: false) == unscored && unscored.splitScoreTrack == nil)
     }
 
     private static func checkSplit(_ model: StudioModel, clip: Rally, other: Rally) async throws {
@@ -518,6 +532,23 @@ struct GuidedReviewSmoke {
             let initial = model.splitPreview(at: cut)!
             let conflict = initial.moving(first: true, to: cut - 0.6).moving(first: false, to: cut + 0.6)
             precondition(conflict.removesPoint && !model.confirmSplit(conflict))
+            precondition(model.rallies == saved && model.scoreboard == adjusted)
+            let relocated = conflict.keepingSplitPoint(first: !first).movingSplitPoint(to: cut + (first ? 0.7 : -0.8))
+            let track = relocated.splitScoreTrack!
+            let projected = model.splitPlayback(relocated)!
+            precondition(track.point.time >= track.range.start && track.point.time < track.range.end)
+            precondition(model.rallies == saved && model.scoreboard == adjusted)
+            precondition(model.confirmSplit(relocated))
+            precondition(model.scoreboard == projected.board && model.rallies == projected.rallies)
+            let retained = model.rallies.first { $0.id == clip.id }!
+            precondition((retained.start == clip.start) == !first)
+            precondition(model.scoreboard.award(for: retained) == track.point && track.point.timingEdited)
+            precondition(track.point.winner == initial.award!.winner && track.point.strokeReviews == initial.award!.strokeReviews)
+            precondition(model.scoreboard.award(for: model.selection!) == nil)
+            precondition(model.scoreboard.awards.filter { $0.id != clip.id } == board.awards.filter { $0.id != clip.id })
+            precondition(model.rallies.filter { $0.id != clip.id && $0.id != projected.added.id } == saved.filter { $0.id != clip.id })
+            precondition(!model.confirmSplit(relocated))
+            model.undoEdit()
             precondition(model.rallies == saved && model.scoreboard == adjusted)
             let preview = initial.moving(first: true, to: cut - 0.2).moving(first: false, to: cut + 0.2)
             precondition(preview.originalIsFirst == first)
@@ -891,6 +922,16 @@ struct GuidedReviewSmoke {
                 precondition(model.confirmSplit(conflict, in: review) == nil)
             }
             precondition(model.rallies == saved && model.scoreboard == board && model.selectedID == nil)
+            if split.award != nil {
+                let changed = split.keepingSplitPoint(first: first).movingSplitPoint(to: cut + (first ? -0.3 : 0.3))
+                let projected = model.splitPlayback(changed)!
+                let result = model.confirmSplit(changed, in: review)!
+                precondition(model.scoreboard == projected.board && model.rallies == projected.rallies)
+                precondition((first ? result.draft.award : result.draft.followingAward) == changed.splitScoreTrack?.point)
+                precondition((first ? result.draft.followingAward : result.draft.award) == nil)
+                model.undoEdit()
+                precondition(model.rallies == saved && model.scoreboard == board)
+            }
             let resumed = model.confirmSplit(split, in: review)!
             precondition(model.confirmSplit(split, in: review) == nil)
             precondition(resumed.index == 1 && model.isCurrentPair(resumed.draft))

@@ -1811,6 +1811,13 @@ final class StudioModel: ObservableObject {
         let following: Rally?
         let followingAward: PointAward?
         private(set) var splitNeighbourID: UUID?
+        private(set) var addedID: UUID?
+        private struct SplitCue: Equatable {
+            let origin: Double
+            var time: Double
+        }
+        private var chosenFirst: Bool?
+        private var cues: [Bool: SplitCue] = [:]
         private(set) var firstEnd: Double
         private(set) var secondStart: Double
 
@@ -1822,6 +1829,7 @@ final class StudioModel: ObservableObject {
             self.clip = clip
             self.cut = cut
             self.splitNeighbourID = splitNeighbourID
+            addedID = UUID()
             self.award = award
             following = nil
             followingAward = nil
@@ -1853,9 +1861,73 @@ final class StudioModel: ObservableObject {
             return first ? clip.end : following.start
         }
 
+        // Until the user picks a side, follow the original timestamp. A point in
+        // the discarded gap has no owner and cannot be silently reassigned.
+        var splitOwner: Bool? {
+            guard following == nil, let award else { return nil }
+            if let chosenFirst { return chosenFirst }
+            if clip.start <= award.time && award.time < firstEnd { return true }
+            if secondStart <= award.time && award.time < clip.end { return false }
+            return nil
+        }
+
+        var splitScoreTrack: JunctionReview.ScoreTrack? {
+            guard let owner = splitOwner, var point = award else { return nil }
+            let range = owner ? first : second
+            let cue = cues[owner]
+            if let time = cue?.time, time != point.time {
+                point.time = time
+                point.timingEdited = true
+            }
+            guard range.start <= point.time && point.time < range.end else { return nil }
+            let latest = range.end - min(0.09, range.duration / 3)
+            return .init(origin: cue?.origin ?? point.time, point: point, range: range,
+                         latest: max(point.time, latest))
+        }
+
+        func keepingSplitPoint(first owner: Bool) -> Self {
+            guard following == nil, let award else { return self }
+            var next = self
+            next.chosenFirst = owner
+            let range = owner ? first : second
+            if let cue = cues[owner], range.start <= cue.time && cue.time < range.end { return next }
+            let time: Double
+            if range.start <= award.time && award.time < range.end {
+                time = award.time
+            } else {
+                // Only an explicit switch can suggest a replacement. Prefer the
+                // last impact on this side, otherwise start at three quarters.
+                let hit = clip.detectedImpacts.last { range.start <= $0 && $0 < range.end }
+                let latest = range.end - min(0.09, range.duration / 3)
+                time = min(latest, hit.map { $0 + 0.18 } ?? (range.start + range.duration * 0.75))
+            }
+            next.cues[owner] = SplitCue(origin: time, time: time)
+            return next
+        }
+
+        func movingSplitPoint(to time: Double) -> Self {
+            guard time.isFinite, let owner = splitOwner, let track = splitScoreTrack else { return self }
+            let target = track.target(time)
+            guard target != track.point.time else { return self }
+            var next = keepingSplitPoint(first: owner)
+            next.cues[owner]?.time = target
+            return next
+        }
+
+        // Once a score has been positioned, the trim stops at the score, not vice versa.
+        private var cutLimits: ClosedRange<Double> {
+            var lower = min(firstEnd, clip.start + Rally.minimumLength)
+            var upper = max(secondStart, end - Rally.minimumLength)
+            if let owner = chosenFirst, let cue = cues[owner] {
+                if owner { lower = max(lower, min(firstEnd, cue.time + 0.09)) }
+                else { upper = min(upper, cue.time) }
+            }
+            return lower...upper
+        }
+
         func edgeRange(first: Bool) -> ClosedRange<Double> {
-            if first { return min(clip.start + Rally.minimumLength, secondStart)...secondStart }
-            return firstEnd...max(firstEnd, end - Rally.minimumLength)
+            if first { return cutLimits.lowerBound...secondStart }
+            return firstEnd...cutLimits.upperBound
         }
 
         func moving(first: Bool, to time: Double) -> Self {
@@ -1871,7 +1943,7 @@ final class StudioModel: ObservableObject {
         func placingCut(at time: Double) -> Self {
             guard following == nil, time.isFinite else { return self }
             var next = self
-            next.firstEnd = min(clip.end - Rally.minimumLength, max(clip.start + Rally.minimumLength, time))
+            next.firstEnd = min(cutLimits.upperBound, max(cutLimits.lowerBound, time))
             next.secondStart = next.firstEnd
             return next
         }
@@ -1883,10 +1955,9 @@ final class StudioModel: ObservableObject {
                 return award.map { $0.time >= firstEnd } == true ||
                     followingAward.map { $0.time < secondStart } == true
             }
-            guard let time = award?.time else { return false }
-            return firstEnd <= time && time < secondStart
+            return award != nil && splitScoreTrack == nil
         }
-        var originalIsFirst: Bool { award.map { $0.time < firstEnd } ?? (clip.pointTime <= firstEnd) }
+        var originalIsFirst: Bool { splitOwner ?? (clip.pointTime <= firstEnd) }
     }
 
     // A review is scoped to the pairs offered by the current list. Browsing never
@@ -1963,6 +2034,10 @@ final class StudioModel: ObservableObject {
                 let edge = group.draft
                 if edge.clip.id == id, edge.firstEnd - split.secondStart < Rally.minimumLength { return false }
                 if edge.following?.id == id, split.firstEnd - edge.secondStart < Rally.minimumLength { return false }
+                if let time = split.splitScoreTrack?.point.time {
+                    if edge.clip.id == id && time >= edge.firstEnd { return false }
+                    if edge.following?.id == id && time < edge.secondStart { return false }
+                }
             }
             return true
         }
@@ -5208,8 +5283,7 @@ final class StudioModel: ObservableObject {
         // Playback moved the playhead. Commit only the cut and score the user previewed.
         guard draft.following == nil, draft.splitNeighbourID == nil,
               isCurrentPair(draft), !conflictsWithScore(draft) else { return false }
-        applySplit(draft, confirmed: true)
-        return true
+        return applySplit(draft, confirmed: true) != nil
     }
 
     func confirmSplit(_ split: TwoRallyPreview, in review: JunctionReview) -> JunctionReview? {
@@ -5217,21 +5291,43 @@ final class StudioModel: ObservableObject {
               Set([split.clip.id, other]) == Set([review.draft.clip.id, next.id]),
               isCurrentPair(review.draft), isCurrentPair(split),
               !conflictsWithScore(split), review.fitsSplit(split) else { return nil }
-        let added = applySplit(split, confirmed: true, continuing: true)
+        guard let added = applySplit(split, confirmed: true, continuing: true) else { return nil }
         return review.resuming(after: added, splitting: split, in: self)
     }
 
-    @discardableResult
-    private func applySplit(_ draft: TwoRallyPreview, confirmed: Bool, continuing: Bool = false) -> Rally {
-        pausePlayback()
+    struct SplitPlayback {
+        let added: Rally
+        let second: Rally
+        let board: Scoreboard
+        let rallies: [Rally]
+    }
+
+    // Project the split onto value copies. The overlay and the undoable commit
+    // use the same two IDs, service order, score time and point annotations.
+    func splitPlayback(_ draft: TwoRallyPreview, confirmed: Bool = true) -> SplitPlayback? {
+        guard let addedID = draft.addedID, isCurrentPair(draft), !conflictsWithScore(draft) else { return nil }
         let parts = splitParts(of: draft.clip, at: draft.firstEnd, secondStart: draft.secondStart,
-                               originalIsFirst: draft.originalIsFirst, confirmed: confirmed)
+                               originalIsFirst: draft.originalIsFirst, confirmed: confirmed, addedID: addedID)
+        var board = scoreboard
+        if let track = draft.splitScoreTrack {
+            board.applySplitTime(track.point.time, to: parts.original)
+        } else if board.isNonPoint(parts.original) {
+            board.updateReviewTime(for: parts.original)
+        }
+        var clips = rallies.filter { $0.id != draft.clip.id }
+        clips.append(contentsOf: [parts.original, parts.added])
+        clips.sort { $0.start < $1.start }
+        return SplitPlayback(added: parts.added, second: parts.second, board: board, rallies: clips)
+    }
+
+    @discardableResult
+    private func applySplit(_ draft: TwoRallyPreview, confirmed: Bool, continuing: Bool = false) -> Rally? {
+        guard let parts = splitPlayback(draft, confirmed: confirmed) else { return nil }
+        pausePlayback()
         let target = confirmed && draft.award != nil ? parts.added : parts.second
         recordEdit {
-            rallies.removeAll { $0.id == draft.clip.id }
-            rallies.append(contentsOf: [parts.original, parts.added])
-            if scoreboard.isNonPoint(parts.original) { scoreboard.updateReviewTime(for: parts.original) }
-            rallies.sort { $0.start < $1.start }
+            scoreboard = parts.board
+            rallies = parts.rallies
             selectedID = continuing ? nil : target.id
             reviewGameStart = scoreboard.gameID(at: target.pointTime)
         }
@@ -5241,7 +5337,8 @@ final class StudioModel: ObservableObject {
     }
 
     private func splitParts(of rally: Rally, at cut: Double, secondStart: Double? = nil,
-                            originalIsFirst: Bool? = nil, confirmed: Bool = false) -> (original: Rally, added: Rally, second: Rally) {
+                            originalIsFirst: Bool? = nil, confirmed: Bool = false,
+                            addedID: UUID = UUID()) -> (original: Rally, added: Rally, second: Rally) {
         let restart = secondStart ?? cut
         let pointIsInFirst = originalIsFirst ?? (rally.pointTime <= cut)
         var original = rally
@@ -5256,7 +5353,7 @@ final class StudioModel: ObservableObject {
             original.serviceRunRevision = nil
             original.serveReceiveNote = nil
         }
-        let added = Rally(start: pointIsInFirst ? restart : rally.start,
+        let added = Rally(id: addedID, start: pointIsInFirst ? restart : rally.start,
                           end: pointIsInFirst ? rally.end : cut,
                           score: 0, impulseCount: 0, framing: rally.framing, included: rally.included, timingEdited: true,
                           serverOverride: pointIsInFirst ? nil : rally.serverOverride,
