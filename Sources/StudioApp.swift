@@ -241,6 +241,7 @@ private struct StudioView: View {
         let after: Int
         let previousID: UUID?
         let previousTime: Double
+        let cutReview: Double?
         var bounds: AnalysisRange
         var review: StudioModel.JunctionReview?
         var returnReview: StudioModel.JunctionReview?
@@ -904,26 +905,35 @@ private struct StudioView: View {
     }
 
     private func requestRallyMerge(_ selected: Set<UUID>? = nil) {
-        let ids = selected ?? model.mergeSelectionIDs
-        guard model.mergePair(ids) != nil else { return }
-        if model.mergeDiscardsConfirmedPoint(ids) {
+        guard let preview = model.mergePreview(selected ?? model.mergeSelectionIDs),
+              let index = model.visibleRallies.firstIndex(where: { $0.id == preview.first.id }) else { return }
+        beginBetweenPreview(preview.span, after: index + 1, merge: preview)
+    }
+
+    private func confirmRallyMerge(_ preview: StudioModel.MergePreview) {
+        guard betweenDraft?.merge == preview else { return }
+        if model.mergeDiscardsConfirmedPoint(preview.ids) {
             model.pausePlayback()
-            mergeConfirmation = ids
-        }
-        else { finishRallyMerge(ids) }
+            mergeConfirmation = preview.ids
+        } else { finishRallyMerge(preview.ids) }
     }
 
     private func finishRallyMerge(_ ids: Set<UUID>, discardEarlierPoint: Bool = false) {
-        if let preview = betweenDraft?.merge {
-            guard preview.ids == ids, model.mergePreview(ids) == preview else { return }
-        }
-        let review = betweenDraft?.returnReview
+        guard let draft = betweenDraft, let preview = draft.merge, preview.ids == ids else { return }
+        let review = draft.returnReview
         if let review, !model.isCurrentPair(review.draft) { return }
-        guard let joined = model.mergeRallies(ids, discardEarlierPoint: discardEarlierPoint) else { return }
+        guard let joined = model.confirmMerge(preview, bounds: draft.bounds, discardEarlierPoint: discardEarlierPoint) else { return }
         exportPicks = nil
         pictureDraft = nil
         videoPad = nil
-        finishBetweenEdit(review, result: joined, merged: true)
+        if draft.cutReview == model.reviewGame.id {
+            betweenDraft = nil
+            revealNewRally()
+            checkingCuts = draft.cutReview
+            continueCutReview(model.reviewGame, after: joined.start)
+        } else {
+            finishBetweenEdit(review, result: joined, merged: true)
+        }
     }
 
     private func finishBetweenEdit(_ review: StudioModel.JunctionReview?, result: Rally?, merged: Bool = false) {
@@ -940,7 +950,7 @@ private struct StudioView: View {
     @ViewBuilder private func mergePickedButton(_ ids: Set<UUID>) -> some View {
         if ids.count == 2 && model.mergePair(ids) != nil {
             Button("合并为一球") { requestRallyMerge(ids) }
-                .fixedSize().help("保留第一段起点和第二段终点，接回中间画面并回放")
+                .fixedSize().help("在画面下方调整合并范围，预览后确认")
         }
     }
 
@@ -1491,7 +1501,7 @@ private struct StudioView: View {
                 junctionControls(review)
             } else if let draft = betweenDraft {
                 if let preview = draft.merge {
-                    mergeControls(preview)
+                    mergeControls(preview, draft: draft)
                 } else {
                     gapControls(draft)
                 }
@@ -2958,20 +2968,23 @@ private struct StudioView: View {
                                      review: StudioModel.JunctionReview? = nil,
                                      returningTo origin: StudioModel.JunctionReview? = nil) {
         let junction = review?.draft
+        var track = gap
         guard model.playbackReady else { return }
         if let junction {
             guard model.isCurrentPair(junction) else { return }
         } else if let merge {
-            guard model.mergePreview(merge.ids) == merge else { return }
+            guard let available = model.mergeTrack(for: merge) else { return }
+            track = available
         } else if let origin {
             guard model.insertionGap(for: origin) == gap else { return }
         } else if !model.canInsertRally(in: gap) { return }
-        if junction == nil && betweenDraft?.junction == nil && betweenDraft?.gap == gap && betweenDraft?.merge == merge {
+        if junction == nil && betweenDraft?.junction == nil && betweenDraft?.gap == track && betweenDraft?.merge == merge {
             model.previewTimelineRange(betweenDraft?.bounds ?? gap)
             return
         }
-        let draft = BetweenDraft(gap: gap, merge: merge, after: after, previousID: betweenDraft?.previousID ?? model.selectedID,
-                             previousTime: betweenDraft?.previousTime ?? model.position, bounds: gap, review: review, returnReview: origin)
+        let draft = BetweenDraft(gap: track, merge: merge, after: after, previousID: betweenDraft?.previousID ?? model.selectedID,
+                             previousTime: betweenDraft?.previousTime ?? model.position,
+                             cutReview: merge == nil ? nil : checkingCuts, bounds: gap, review: review, returnReview: origin)
         checkingCuts = nil
         guided = nil
         detailID = nil
@@ -2998,6 +3011,7 @@ private struct StudioView: View {
             return
         }
         betweenDraft = nil
+        if let game = draft.cutReview { checkingCuts = game }
         model.selectedID = draft.previousID.flatMap { id in model.rallies.contains { $0.id == id } ? id : nil }
         model.seek(to: draft.previousTime)
     }
@@ -3390,33 +3404,38 @@ private struct StudioView: View {
         }
     }
 
-    private func mergeControls(_ preview: StudioModel.MergePreview) -> some View {
-        let span = preview.span
-        let elapsed = min(span.duration, max(0, model.position - span.start))
+    private func draftTrimRail(_ draft: BetweenDraft) -> some View {
+        DraftTrimRail(model: model, track: draft.gap, bounds: draft.bounds, merge: draft.merge,
+                      sourceClock: showsSourceClock) { range, start in
+            guard let active = betweenDraft, active.gap == draft.gap, active.bounds == draft.bounds,
+                  active.review == nil, active.merge == draft.merge, model.operation == nil else { return }
+            betweenDraft?.bounds = range
+            model.playPreview(from: start ? range.start : max(range.start, range.end - 3), to: range.end)
+        }
+        .id(draft.merge?.first.id.uuidString ?? String(draft.gap.start))
+    }
+
+    private func mergeControls(_ preview: StudioModel.MergePreview, draft: BetweenDraft) -> some View {
+        let span = draft.bounds
         let conflict = model.mergeDiscardsConfirmedPoint(preview.ids)
         return VStack(spacing: 5) {
-            HStack {
-                Text("合并预览").fontWeight(.semibold)
-                Slider(value: Binding(get: { elapsed }, set: { model.seek(to: span.start + $0) }),
-                       in: 0...span.duration)
-                    .accessibilityLabel("合并预览进度")
-                Text("\(elapsed, specifier: "%.1f") / \(span.duration, specifier: "%.1f") 秒").monospacedDigit()
-            }
-            .font(.callout).foregroundStyle(accent)
+            draftTrimRail(draft)
             HStack(spacing: 8) {
                 Button { toggleBetweenPreview(span) } label: {
                     Label(model.isPlaying ? "暂停" : "重播", systemImage: model.isPlaying ? "pause.fill" : "play.fill")
                 }
-                Button("看衔接") { model.previewTimelineRange(preview.junction) }
+                Button("看衔接") { model.previewTimelineRange(preview.junction(in: span)) }
                     .help("从前一球末尾播放到后一球开头，包含中间的画面")
                 if conflict {
                     Text("两球均已记分，合并只保留后一分").font(.caption).foregroundStyle(amberInk)
+                } else {
+                    Text("合并后 \(span.duration, specifier: "%.2f") 秒").monospacedDigit().foregroundStyle(steel)
                 }
                 Spacer(minLength: 0)
                 Button(betweenDraft?.returnReview == nil ? "取消" : "返回调衔接", action: cancelBetweenPreview)
-                Button("确认合并") { requestRallyMerge(preview.ids) }
+                Button("确认合并") { confirmRallyMerge(preview) }
                     .buttonStyle(.borderedProminent).tint(accent)
-                    .disabled(model.mergePreview(preview.ids) != preview ||
+                    .disabled(!preview.allows(span, in: draft.gap) || model.mergePreview(preview.ids) != preview ||
                               betweenDraft?.returnReview.map { !model.isCurrentPair($0.draft) } == true)
             }
         }
@@ -3428,13 +3447,7 @@ private struct StudioView: View {
         let editsCuts = draft.returnReview?.draft.hasChanges == true
         let canAdd = draft.returnReview.map { model.insertionGap(for: $0) == draft.gap } ?? model.canInsertRally(in: bounds)
         return VStack(spacing: 5) {
-            GapTrimRail(model: model, gap: draft.gap, bounds: bounds, sourceClock: showsSourceClock) { range, start in
-                guard let active = betweenDraft, active.gap == draft.gap, active.bounds == bounds,
-                      active.review == nil, active.merge == nil, model.operation == nil else { return }
-                betweenDraft?.bounds = range
-                model.playPreview(from: start ? range.start : max(range.start, range.end - 3), to: range.end)
-            }
-            .id(draft.gap.start)
+            draftTrimRail(draft)
             HStack(spacing: 8) {
                 Button { toggleBetweenPreview(bounds) } label: {
                     Label(model.isPlaying ? "暂停" : "预览选段", systemImage: model.isPlaying ? "pause.fill" : "play.fill")
@@ -3932,7 +3945,8 @@ private struct StudioView: View {
             model.deleteRallies([clip.id])
         case .combine:
             guard model.joinedNeighbor(for: clip) != nil else { return }
-            model.mergeSelectionWithNext(confirmCut: true)
+            requestRallyMerge()
+            return
         case .opening:
             if model.startGameAtCut(clip) { model.preview(clip) }
             return
@@ -3954,8 +3968,12 @@ private struct StudioView: View {
             model.pausePlayback()
             return
         }
+        continueCutReview(game, after: clip.start)
+    }
+
+    private func continueCutReview(_ game: GameMark, after start: Double) {
         let pending = model.cutQueue(in: game, doubtsOnly: doubtfulCutsOnly).filter { !skippedCuts.contains($0.id) }
-        if let next = pending.first(where: { $0.start > clip.start }) ?? pending.first {
+        if let next = pending.first(where: { $0.start > start }) ?? pending.first {
             model.preview(next)
         } else {
             checkingCuts = nil
@@ -7119,7 +7137,7 @@ private struct EventSnapToggle: View {
 
     var body: some View {
         Toggle("吸附", isOn: $snapping).toggleStyle(.button).controlSize(.small).fixedSize()
-            .help("吸附到击球、落台、出界等事件。单球、调衔接、补球和拆分共用此设置")
+            .help("吸附到击球、落台、出界等事件。单球、调衔接、补球、拆分和合并共用此设置")
     }
 }
 
@@ -7308,19 +7326,35 @@ private struct PairTrimRail: View {
     }
 }
 
-private struct GapTrimRail: View {
+private struct DraftTrimRail: View {
     @ObservedObject var model: StudioModel
-    let gap: AnalysisRange
+    let track: AnalysisRange
     let bounds: AnalysisRange
+    let merge: StudioModel.MergePreview?
     let sourceClock: Bool
     let commit: (AnalysisRange, Bool) -> Void
     @State private var adjustment: (start: Bool, motion: JunctionMotion)?
     @State private var hovering = false
     private let handleWidth: CGFloat = 40
-    private var limits: RallyTrimLimits { RallyTrimLimits(original: bounds, available: gap) }
+    private var original: AnalysisRange { merge?.span ?? track }
+
+    private func label(start: Bool) -> String {
+        (merge == nil ? "补球" : "合并") + (start ? "起点" : "终点")
+    }
+
+    private func edgeRange(start: Bool) -> ClosedRange<Double> {
+        merge?.edgeRange(start: start, track: track)
+            ?? RallyTrimLimits(original: bounds, available: track).edgeRange(start: start)
+    }
+
+    private func moving(start: Bool, to time: Double) -> AnalysisRange {
+        let limits = edgeRange(start: start)
+        let edge = min(limits.upperBound, max(limits.lowerBound, time))
+        return start ? AnalysisRange(start: edge, end: bounds.end) : AnalysisRange(start: bounds.start, end: edge)
+    }
 
     var body: some View {
-        let range = adjustment.map { limits.moving(start: $0.start, to: $0.motion.time) } ?? bounds
+        let range = adjustment.map { moving(start: $0.start, to: $0.motion.time) } ?? bounds
         VStack(spacing: 2) {
             HStack(spacing: 4) {
                 Text("起点 \(stamp(range.start))")
@@ -7334,10 +7368,10 @@ private struct GapTrimRail: View {
             .font(.caption.monospacedDigit()).foregroundStyle(accent)
             GeometryReader { proxy in
                 let width = max(1, proxy.size.width - 2 * handleWidth)
-                let scale = width / gap.duration
-                let left = (range.start - gap.start) * scale
-                let right = (range.end - gap.start) * scale
-                let cursor = min(width, max(0, (model.position - gap.start) * scale))
+                let scale = width / track.duration
+                let left = (range.start - track.start) * scale
+                let right = (range.end - track.start) * scale
+                let cursor = min(width, max(0, (model.position - track.start) * scale))
                 ZStack(alignment: .leading) {
                     Capsule().fill(line).frame(height: 5)
                     Rectangle().fill(gold.opacity(0.32)).frame(width: right - left, height: 24)
@@ -7346,14 +7380,18 @@ private struct GapTrimRail: View {
                         .offset(x: handleWidth + cursor - 1)
                     Color.clear.frame(width: width, height: 34).contentShape(Rectangle())
                         .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                            let time = gap.start + value.location.x / scale
-                            model.seek(to: min(gap.end - 1 / 60_000, max(gap.start, time)))
+                            let time = track.start + value.location.x / scale
+                            model.seek(to: min(track.end - 1 / 60_000, max(track.start, time)))
                         })
                         .offset(x: handleWidth)
                     handle(start: true, scale: scale).offset(x: left)
                     handle(start: false, scale: scale).offset(x: handleWidth + right)
-                    if range.start != gap.start { DraftOriginMark(x: handleWidth) }
-                    if range.end != gap.end { DraftOriginMark(x: handleWidth + width) }
+                    if range.start != original.start {
+                        DraftOriginMark(x: handleWidth + (original.start - track.start) * scale)
+                    }
+                    if range.end != original.end {
+                        DraftOriginMark(x: handleWidth + (original.end - track.start) * scale)
+                    }
                 }
                 .frame(width: proxy.size.width, height: 34, alignment: .leading)
             }
@@ -7373,8 +7411,8 @@ private struct GapTrimRail: View {
     }
 
     private func nudge(start: Bool) -> some View {
-        JunctionNudge(label: start ? "补球起点" : "补球终点", time: start ? bounds.start : bounds.end,
-                      original: start ? gap.start : gap.end, limits: limits.edgeRange(start: start),
+        JunctionNudge(label: label(start: start), time: start ? bounds.start : bounds.end,
+                      original: start ? original.start : original.end, limits: edgeRange(start: start),
                       step: model.frameStep, visible: hovering && adjustment == nil) {
             finish($0, start: start)
         }
@@ -7383,15 +7421,15 @@ private struct GapTrimRail: View {
     private func handle(start: Bool, scale: Double) -> some View {
         let edge = start ? bounds.start : bounds.end
         return DraftEdgeHandle(model: model, title: start ? "‹ 起点" : "终点 ›",
-            label: start ? "补球起点" : "补球终点", stamp: stamp(edge), width: handleWidth,
-            active: adjustment?.start == start, edge: edge, limits: limits.edgeRange(start: start),
+            label: label(start: start), stamp: stamp(edge), width: handleWidth,
+            active: adjustment?.start == start, edge: edge, limits: edgeRange(start: start),
             scale: scale, endEdge: !start, scrub: { motion in
                 adjustment = motion.map { (start, $0) }
             }, commit: { finish($0, start: start) })
     }
 
     private func finish(_ time: Double, start: Bool) {
-        let range = limits.moving(start: start, to: time)
+        let range = moving(start: start, to: time)
         if range != bounds { commit(range, start) }
     }
 }
@@ -10586,7 +10624,7 @@ private struct RallyEditTimeline: View {
         if ids.count == 2 {
             Button("合并为一球") { requestMerge(ids) }
                 .disabled(model.mergePair(ids) == nil)
-                .help("合并同一局内相邻的两个完整回合，保留中间画面并回放")
+                .help("预览相邻两球，调整起点和终点后确认合并")
         } else {
             Button("添加为回合") { addSelection(range) }
                 .disabled(!model.canInsertRally(in: range)).help("A 添加选段并确认剪点，不能跨局或覆盖已有回合")

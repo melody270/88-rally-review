@@ -581,10 +581,23 @@ struct GuidedReviewSmoke {
         precondition(second.move(to: 1, in: model) == false) // Old pair no longer exists.
         model.undoEdit()
         precondition(second.move(to: 1, in: model))
-        let merged = model.mergeRallies(ids)!
+        let preview = model.mergePreview(ids)!
+        let boundsToMerge = AnalysisRange(start: added.start + 0.04, end: next.clip.end - 0.04)
+        let track = model.mergeTrack(for: preview)!
+        let invalid = AnalysisRange(start: track.start - 0.1, end: next.clip.end)
+        precondition(model.confirmMerge(preview, bounds: invalid) == nil)
+        let point = board.award(for: next.clip)
+        if let point {
+            precondition(model.confirmMerge(preview, bounds: AnalysisRange(start: added.start, end: point.time)) == nil)
+        }
+        precondition(model.rallies.contains(added) && model.scoreboard == board)
+        let merged = model.confirmMerge(preview, bounds: boundsToMerge)!
+        precondition(merged.start == boundsToMerge.start && merged.end == boundsToMerge.end)
+        precondition(model.scoreboard.award(for: merged) == point)
+        precondition(model.confirmMerge(preview, bounds: boundsToMerge) == nil)
         let continued = second.resuming(after: merged, in: model)!
-        precondition(continued.draft.clip == merged && continued.draft.firstEnd == next.firstEnd + 0.1)
-        precondition(continued.draft.hasChanges && model.scoreboard == board)
+        precondition(continued.draft.clip == merged && continued.draft.firstEnd == merged.end)
+        precondition(!continued.draft.hasChanges && model.scoreboard == board)
         model.undoEdit()
         model.undoEdit()
         precondition(model.rallies == saved && model.scoreboard == board)
@@ -1008,6 +1021,12 @@ struct GuidedReviewSmoke {
             precondition(preview.span == AnalysisRange(start: 10, end: 20))
             precondition(preview.junction.start == min(start, 14) - 1.5)
             precondition(preview.junction.end == max(start, 14) + 1.5)
+            let tight = AnalysisRange(start: min(14, start) - 0.2, end: max(14, start) + 0.2)
+            precondition(preview.junction(in: tight) == tight)
+            let track = AnalysisRange(start: 8, end: 22)
+            precondition(preview.allows(track, in: track) && preview.allows(tight, in: track))
+            precondition(!preview.allows(AnalysisRange(start: 14, end: 20), in: track))
+            precondition(!preview.allows(AnalysisRange(start: 10, end: start), in: track))
         }
         let tail = Rally(start: 13.7, end: 13.95, score: 0, impulseCount: 0)
         let overlap = StudioModel.MergePreview(first: first, second: tail)

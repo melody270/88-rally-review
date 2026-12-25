@@ -2131,13 +2131,19 @@ final class StudioModel: ObservableObject {
                 let (left, right) = pair
                 guard let fresh = model.junctionPreview([left.id, right.id]) else { continue }
                 var group = Group(number: offset + 1, draft: fresh)
-                // A merge keeps the second ID but the first start, including
-                // any pending left neighbour's proposed adjustment to that start.
+                // A merge keeps the second ID. A newly confirmed outer edge takes
+                // precedence over a neighbouring draft's older proposal for that edge.
                 let oldLeft = left.id == result?.id ? (split?.clip.id ?? left.id) : left.id
                 let oldRight = right.id == result?.id ? (split?.clip.id ?? (merged ? draft.clip.id : right.id)) : right.id
                 if let old = byFirst[oldLeft], old.draft.following?.id == oldRight {
                     group.checked = old.checked
                     group.draft = retainingEdges(of: old.draft, on: fresh)
+                    if merged, right.id == result?.id, right.start != draft.clip.start {
+                        group.draft = fresh.moving(first: true, to: old.draft.firstEnd)
+                    }
+                    if merged, left.id == result?.id, left.end != draft.following?.end {
+                        group.draft = fresh.moving(first: false, to: old.draft.secondStart)
+                    }
                 } else if let removed {
                     // The two surviving handles were in different groups before deletion.
                     if let before = byFirst[left.id]?.draft, before.following?.id == removed {
@@ -2256,22 +2262,69 @@ final class StudioModel: ObservableObject {
     }
 
     struct MergePreview: Equatable {
-        let ids: Set<UUID>
+        let first: Rally
+        let second: Rally
+        let firstPoint: PointAward?
+        let secondPoint: PointAward?
         let span: AnalysisRange
-        let junction: AnalysisRange
+        var ids: Set<UUID> { [first.id, second.id] }
+        var junction: AnalysisRange { junction(in: span) }
 
-        init(first: Rally, second: Rally) {
-            ids = [first.id, second.id]
+        init(first: Rally, second: Rally, board: Scoreboard? = nil) {
+            self.first = first
+            self.second = second
+            firstPoint = board?.award(for: first)
+            secondPoint = board?.award(for: second)
             span = AnalysisRange(start: first.start, end: max(first.end, second.end))
-            // Include the intervening footage exactly once, even for touching or overlapping cuts.
-            junction = AnalysisRange(start: max(span.start, min(first.end, second.start) - 1.5),
-                                     end: min(span.end, max(first.end, second.start) + 1.5))
+        }
+
+        func junction(in bounds: AnalysisRange) -> AnalysisRange {
+            AnalysisRange(start: max(bounds.start, min(first.end, second.start) - 1.5),
+                          end: min(bounds.end, max(first.end, second.start) + 1.5))
+        }
+
+        // Keep part of each rally and both score cues, even before resolving a two-point conflict.
+        func edgeRange(start: Bool, track: AnalysisRange) -> ClosedRange<Double> {
+            let times = [firstPoint?.time, secondPoint?.time].compactMap { $0 }
+            if start {
+                let latest = min(first.end - Rally.minimumLength, second.start, times.min() ?? span.end)
+                return track.start...max(span.start, latest)
+            }
+            let earliest = max(first.end, second.start + Rally.minimumLength, times.max().map { $0 + 0.09 } ?? span.start)
+            return min(span.end, earliest)...track.end
+        }
+
+        func allows(_ bounds: AnalysisRange, in track: AnalysisRange) -> Bool {
+            edgeRange(start: true, track: track).contains(bounds.start) &&
+            edgeRange(start: false, track: track).contains(bounds.end) &&
+            [firstPoint?.time, secondPoint?.time].compactMap { $0 }.allSatisfy { bounds.start <= $0 && $0 < bounds.end }
         }
     }
 
     func mergePreview(_ ids: Set<UUID>) -> MergePreview? {
         guard let pair = mergePair(ids) else { return nil }
-        return MergePreview(first: pair.first, second: pair.second)
+        return MergePreview(first: pair.first, second: pair.second, board: scoreboard)
+    }
+
+    func mergeTrack(for preview: MergePreview) -> AnalysisRange? {
+        guard mergePreview(preview.ids) == preview,
+              let left = rallyTrimLimits(for: preview.first),
+              let right = rallyTrimLimits(for: preview.second) else { return nil }
+        // A little context allows restoring footage outside either cut without entering another rally.
+        var start = max(left.available.start, preview.span.start - 3)
+        var end = max(preview.span.end, min(right.available.end, preview.span.end + 3))
+        for cue in scoreboard.cues {
+            if cue.time < preview.span.start { start = max(start, cue.time.nextUp) }
+            if cue.time >= preview.span.end { end = min(end, cue.time) }
+        }
+        return AnalysisRange(start: start, end: end)
+    }
+
+    func confirmMerge(_ preview: MergePreview, bounds: AnalysisRange, discardEarlierPoint: Bool = false) -> Rally? {
+        guard let track = mergeTrack(for: preview), preview.allows(bounds, in: track),
+              !scoreboard.hasManualPoint(from: bounds.start, to: bounds.end),
+              discardEarlierPoint || !mergeDiscardsConfirmedPoint(preview.ids) else { return nil }
+        return applyMerge(preview, bounds: bounds)
     }
 
     func mergeDiscardsConfirmedPoint(_ ids: Set<UUID>) -> Bool {
@@ -5174,7 +5227,11 @@ final class StudioModel: ObservableObject {
 
     @discardableResult
     func mergeRallies(_ ids: Set<UUID>, discardEarlierPoint: Bool = false) -> Rally? {
-        guard let pair = mergePair(ids), discardEarlierPoint || !mergeDiscardsConfirmedPoint(ids) else { return nil }
+        guard let preview = mergePreview(ids) else { return nil }
+        return confirmMerge(preview, bounds: preview.span, discardEarlierPoint: discardEarlierPoint)
+    }
+
+    private func applyMerge(_ pair: MergePreview, bounds: AnalysisRange) -> Rally {
         pausePlayback()
         let current = pair.first
         var next = pair.second
@@ -5187,13 +5244,18 @@ final class StudioModel: ObservableObject {
             next.serviceRunRevision = current.serviceRunRevision
         }
         next.serveReceiveNote = current.serveReceiveNote ?? next.serveReceiveNote
-        next.start = current.start
-        next.end = max(current.end, next.end)
+        next.start = bounds.start
+        next.end = bounds.end
         next.included = current.included || next.included
         next.timingEdited = true
         next.boundariesConfirmed = true
         next.detectedImpacts = (current.detectedImpacts + next.detectedImpacts).sorted()
         next.impulseCount += current.impulseCount
+        if bounds != pair.span {
+            let before = next.detectedImpacts.count
+            next.detectedImpacts.removeAll { $0 < bounds.start || $0 >= bounds.end }
+            next.impulseCount = max(0, next.impulseCount - (before - next.detectedImpacts.count))
+        }
         next.reconstruction = nil
         next.suggestedLossStage = nil
         next.reviewSuggestion = nil
