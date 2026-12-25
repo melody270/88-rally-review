@@ -3387,9 +3387,12 @@ private struct StudioView: View {
         }
     }
 
-    private func previewSplitPoint(_ draft: StudioModel.TwoRallyPreview, updated: StudioModel.TwoRallyPreview) {
+    private func previewSplitPoint(_ draft: StudioModel.TwoRallyPreview, updated: StudioModel.TwoRallyPreview,
+                                   newSide: Bool? = nil) {
         guard splitDraft == draft, model.isCurrentPair(draft),
-              let first = updated.splitOwner, let track = updated.splitScoreTrack else { return }
+              let first = newSide ?? updated.splitOwner else { return }
+        let score = newSide == nil ? updated.splitScoreTrack : updated.newScoreTrack(first: first)
+        guard let track = score else { return }
         splitDraft = updated
         splitFirst = first
         splitPlayback = first ? .first : .second
@@ -3409,6 +3412,9 @@ private struct StudioView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!selected && draft.hasNewScores)
+        .opacity(!selected && draft.hasNewScores ? 0.45 : 1)
+        .help(!selected && draft.hasNewScores ? "先清除补记，再切换原记分归属" : "原记分留在" + title)
         .accessibilityLabel("原记分留在" + title)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -3449,6 +3455,19 @@ private struct StudioView: View {
             }
             .id(draft.clip.id)
             splitScoreControls(draft)
+            ForEach([true, false], id: \.self) { first in
+                if model.canScoreSplit(draft, first: first) || draft.newScoreTrack(first: first) != nil {
+                    SplitPointRow(model: model, draft: draft, first: first) { updated in
+                        guard splitDraft == draft, model.isCurrentPair(draft) else { return }
+                        if updated.newScoreTrack(first: first) == nil {
+                            model.pausePlayback()
+                            splitDraft = updated
+                        } else {
+                            previewSplitPoint(draft, updated: updated, newSide: first)
+                        }
+                    }
+                }
+            }
             HStack(spacing: 7) {
                 if let number = splittingNumber {
                     Text("拆第 \(number) 球").font(.callout.bold())
@@ -3458,7 +3477,7 @@ private struct StudioView: View {
                 splitButton(draft, .both, "连看两球")
                     .help("跳过中间空档，从前球开始播放到后球结束")
                 if !draft.removesPoint && (conflict || !fits) {
-                    Label(conflict ? "空档有独立记分点" : "与邻组草稿冲突", systemImage: "exclamationmark.triangle.fill")
+                    Label(conflict ? (draft.hasNewScores ? "请检查补记与已有记分" : "空档有独立记分点") : "与邻组草稿冲突", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption.bold()).foregroundStyle(amberInk)
                 }
                 Spacer(minLength: 0)
@@ -7375,11 +7394,11 @@ private struct PairTrimRail: View {
                     Rectangle().fill(gold.opacity(0.45)).frame(width: max(0, right - left), height: 22)
                         .offset(x: handleWidth + left)
                     Rectangle().fill(accent).frame(width: 2, height: 26).offset(x: handleWidth + cursor - 1)
-                    ForEach([preview.splitScoreTrack?.point ?? preview.award, preview.followingAward].compactMap { $0 }) { point in
+                    ForEach(preview.splitPoints) { point in
                         Image(systemName: "diamond.fill").font(.caption2).foregroundStyle(amberInk)
                             .background(.white, in: Circle()).allowsHitTesting(false)
                             .position(x: handleWidth + (point.time - clip.start) * scale, y: height / 2)
-                            .accessibilityLabel(preview.splitScoreTrack == nil ? "原记分点" : "拆分记分点")
+                            .accessibilityLabel(preview.following == nil ? "拆分记分点" : "原记分点")
                     }
                     if draft.splitNeighbourID != nil {
                         cutTrack(width: width, scale: scale)
@@ -7934,6 +7953,93 @@ private struct JunctionScoreRail: View {
 }
 
 
+// All edits go to the split draft, including changes made from the reason popover.
+private struct SplitPointRow: View {
+    let model: StudioModel
+    let draft: StudioModel.TwoRallyPreview
+    let first: Bool
+    let change: (StudioModel.TwoRallyPreview) -> Void
+    private struct Choice: Identifiable {
+        let id = UUID()
+        let snapshot: StudioModel.TwoRallyPreview
+        let winner: MatchSide
+        let player: MatchSide
+    }
+    @State private var editing: Choice?
+    private var title: String { first ? "前球" : "后球" }
+    private var track: StudioModel.JunctionReview.ScoreTrack? { draft.newScoreTrack(first: first) }
+
+    private func name(_ side: MatchSide) -> String {
+        model.scoreboard.lineupName(side, in: model.reviewGame)
+    }
+
+    private func choose(_ side: MatchSide) {
+        model.pausePlayback()
+        editing = Choice(snapshot: draft, winner: side, player: model.scoreboard.markedPlayer ?? side.opposite)
+    }
+
+    private func editor(_ choice: Choice) -> some View {
+        let winner = choice.winner
+        let player = choice.player
+        let existing = track?.point
+        func finish(_ reason: StrokeReview?) {
+            editing = nil
+            guard choice.snapshot == draft, model.canScoreSplit(draft, first: first),
+                  player == (model.scoreboard.markedPlayer ?? winner.opposite) else { return }
+            change(draft.recordingSplitPoint(first: first, winner: winner, player: player, reason: reason))
+        }
+        return RallyReasonEditor(number: "", winner: winner,
+            existing: existing?.winner == winner ? existing?.strokeReviews?[player.rawValue] : nil,
+            player: player, name: name(player), ranked: model.reasonFrequency.ranked(won: player == winner),
+            scoreOnly: { finish(nil) }, save: { finish($0) }, close: { editing = nil }, splitLabel: title)
+    }
+
+    private func scoreButton(_ side: MatchSide) -> some View {
+        let text = name(side) + " +1"
+        let selected = track?.point.winner == side
+        return Button(text) { choose(side) }
+            .buttonStyle(RallyReviewButtonStyle(emphasized: selected, guidance: !selected && side == .right))
+            .frame(minWidth: 65, maxWidth: 105)
+            .accessibilityLabel(title + "补记，" + text)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .help("选得失分原因和正反手，或只记分。确认拆分后保存")
+    }
+
+    private func reasonButton(_ point: PointAward) -> some View {
+        let player = model.scoreboard.markedPlayer ?? point.winner.opposite
+        let entry = point.strokeReviews?[player.rawValue]
+        let label = entry.map { (player == point.winner ? "得 · " : "失 · ") + ($0.reasonLabel ?? $0.stroke.pickerTitle) } ?? "补原因"
+        return Button(label) { choose(point.winner) }
+            .buttonStyle(.bordered).lineLimit(1)
+            .accessibilityLabel(title + "补记，" + label)
+            .help(name(player) + " · " + label + "，点此修改")
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title + "补记").font(.callout.bold()).foregroundStyle(accent).fixedSize()
+            scoreButton(.left)
+            scoreButton(.right)
+            if let track {
+                reasonButton(track.point)
+                JunctionScoreRail(model: model, track: track, label: title + "补记",
+                                  relativeTo: draft.clip.start) { time in
+                    let next = draft.movingNewScore(first: first, to: time)
+                    if next != draft { change(next) }
+                }
+                Button("看记分") { change(draft) }.accessibilityLabel(title + "回看补记")
+                Button("清除") { change(draft.clearingNewScore(first: first)) }
+                    .accessibilityLabel(title + "清除补记").help("只清除这球的补记草稿")
+            } else {
+                Text("可选").font(.caption).foregroundStyle(steel)
+                Spacer(minLength: 0)
+            }
+        }
+        .controlSize(.small)
+        .popover(item: $editing, arrowEdge: .top) { editor($0) }
+    }
+}
+
 private struct JunctionPointControl: View {
     let model: StudioModel
     let pair: StudioModel.TwoRallyPreview
@@ -8164,7 +8270,8 @@ private struct RallyReasonEditor: View {
     @State private var pending: StrokeReview?
 
     private var won: Bool { winner == player }
-    private var title: String { "第" + number + "球 · " + name + (won ? "得分" : "失分") }
+    var splitLabel: String? = nil
+    private var title: String { (splitLabel ?? ("第" + number + "球")) + " · " + name + (won ? "得分" : "失分") }
 
     private var choices: [StrokeReview] {
         var entries = ReasonPins(data: pins).entries(won: won, side: winner, ranked: ranked)
@@ -8188,7 +8295,7 @@ private struct RallyReasonEditor: View {
                 }
                 .padding(.horizontal, 6).frame(height: 30).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).help("保存原因，不标位置")
+            .buttonStyle(.plain).help(splitLabel == nil ? "保存原因，不标位置" : "选中原因，不标位置")
             if supportsHand {
                 ForEach(ReviewStroke.CourtPosition.allCases, id: \.self) { hand in
                     let active = current && existing?.recordedPosition == hand
@@ -8236,7 +8343,7 @@ private struct RallyReasonEditor: View {
             } else {
                 ForEach(choices, id: \.self) { entry in option(entry) }
             }
-            Text("点原因直接保存，或点正手、反手一起记录").font(.caption).foregroundStyle(steel)
+            Text(splitLabel == nil ? "点原因直接保存，或点正手、反手一起记录" : "点原因或正反手预览，确认拆分后一起保存").font(.caption).foregroundStyle(steel)
         }
         .font(.callout).foregroundStyle(accent).frame(width: 322, height: CGFloat(choices.count * 37 + 44))
         .padding(10).background(panel)

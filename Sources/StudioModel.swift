@@ -1818,6 +1818,12 @@ final class StudioModel: ObservableObject {
         }
         private var chosenFirst: Bool?
         private var cues: [Bool: SplitCue] = [:]
+        private struct NewScore: Equatable {
+            let origin: Double
+            var point: PointAward
+        }
+        private var newScores: [Bool: NewScore] = [:]
+        var hasNewScores: Bool { !newScores.isEmpty }
         private(set) var firstEnd: Double
         private(set) var secondStart: Double
 
@@ -1865,6 +1871,8 @@ final class StudioModel: ObservableObject {
         // the discarded gap has no owner and cannot be silently reassigned.
         var splitOwner: Bool? {
             guard following == nil, let award else { return nil }
+            // Adding a second score pins the original to the opposite half.
+            if let scored = newScores.keys.first { return !scored }
             if let chosenFirst { return chosenFirst }
             if clip.start <= award.time && award.time < firstEnd { return true }
             if secondStart <= award.time && award.time < clip.end { return false }
@@ -1886,7 +1894,7 @@ final class StudioModel: ObservableObject {
         }
 
         func keepingSplitPoint(first owner: Bool) -> Self {
-            guard following == nil, let award else { return self }
+            guard following == nil, let award, newScores[owner] == nil else { return self }
             var next = self
             next.chosenFirst = owner
             let range = owner ? first : second
@@ -1895,11 +1903,7 @@ final class StudioModel: ObservableObject {
             if range.start <= award.time && award.time < range.end {
                 time = award.time
             } else {
-                // Only an explicit switch can suggest a replacement. Prefer the
-                // last impact on this side, otherwise start at three quarters.
-                let hit = clip.detectedImpacts.last { range.start <= $0 && $0 < range.end }
-                let latest = range.end - min(0.09, range.duration / 3)
-                time = min(latest, hit.map { $0 + 0.18 } ?? (range.start + range.duration * 0.75))
+                time = suggestedCue(in: range)
             }
             next.cues[owner] = SplitCue(origin: time, time: time)
             return next
@@ -1914,13 +1918,66 @@ final class StudioModel: ObservableObject {
             return next
         }
 
+        private func suggestedCue(in range: AnalysisRange) -> Double {
+            let hit = clip.detectedImpacts.last { range.start <= $0 && $0 < range.end }
+            let latest = range.end - min(0.09, range.duration / 3)
+            return min(latest, hit.map { $0 + 0.18 } ?? (range.start + range.duration * 0.75))
+        }
+
+        func newScoreTrack(first front: Bool) -> JunctionReview.ScoreTrack? {
+            guard let score = newScores[front] else { return nil }
+            let range = front ? first : second
+            let latest = range.end - min(0.09, range.duration / 3)
+            return .init(origin: score.origin, point: score.point, range: range, latest: max(score.point.time, latest))
+        }
+
+        var splitPoints: [PointAward] {
+            [splitScoreTrack?.point ?? award, followingAward, newScores[true]?.point, newScores[false]?.point]
+                .compactMap { $0 }
+        }
+
+        func recordingSplitPoint(first front: Bool, winner: MatchSide, player: MatchSide,
+                                 reason: StrokeReview?) -> Self {
+            guard let addedID, !removesPoint, splitOwner != front else { return self }
+            if let reason {
+                let won = player == winner
+                guard ReviewStroke.stages(won: won).contains(reason.stroke), reason.complete(won: won) else { return self }
+            }
+            let id = front == originalIsFirst ? clip.id : addedID
+            let old = newScores[front]
+            let time = old?.point.time ?? suggestedCue(in: front ? first : second)
+            let point = PointAward(id: id, time: time, winner: winner, automatic: false,
+                                   strokeReviews: reason.map { [player.rawValue: $0] }, timingEdited: true)
+            var next = self
+            next.newScores[front] = NewScore(origin: old?.origin ?? time, point: point)
+            return next
+        }
+
+        func movingNewScore(first front: Bool, to time: Double) -> Self {
+            guard time.isFinite, let track = newScoreTrack(first: front) else { return self }
+            var next = self
+            next.newScores[front]?.point.time = track.target(time)
+            return next
+        }
+
+        func clearingNewScore(first front: Bool) -> Self {
+            var next = self
+            next.newScores.removeValue(forKey: front)
+            return next
+        }
+
         // Once a score has been positioned, the trim stops at the score, not vice versa.
         private var cutLimits: ClosedRange<Double> {
             var lower = min(firstEnd, clip.start + Rally.minimumLength)
             var upper = max(secondStart, end - Rally.minimumLength)
-            if let owner = chosenFirst, let cue = cues[owner] {
-                if owner { lower = max(lower, min(firstEnd, cue.time + 0.09)) }
-                else { upper = min(upper, cue.time) }
+            if chosenFirst != nil || hasNewScores {
+                let original = splitScoreTrack?.point.time
+                if let time = newScores[true]?.point.time ?? (splitOwner == true ? original : nil) {
+                    lower = max(lower, min(firstEnd, time + 0.09))
+                }
+                if let time = newScores[false]?.point.time ?? (splitOwner == false ? original : nil) {
+                    upper = min(upper, time)
+                }
             }
             return lower...upper
         }
@@ -1957,7 +2014,13 @@ final class StudioModel: ObservableObject {
             }
             return award != nil && splitScoreTrack == nil
         }
-        var originalIsFirst: Bool { splitOwner ?? (clip.pointTime <= firstEnd) }
+        var originalIsFirst: Bool {
+            if let splitOwner { return splitOwner }
+            // Keep IDs stable across trims even if neither half was scored before splitting.
+            if let front = newScores[true] { return front.point.id == clip.id }
+            if let back = newScores[false] { return back.point.id != clip.id }
+            return clip.pointTime <= firstEnd
+        }
     }
 
     // A review is scoped to the pairs offered by the current list. Browsing never
@@ -2034,7 +2097,8 @@ final class StudioModel: ObservableObject {
                 let edge = group.draft
                 if edge.clip.id == id, edge.firstEnd - split.secondStart < Rally.minimumLength { return false }
                 if edge.following?.id == id, split.firstEnd - edge.secondStart < Rally.minimumLength { return false }
-                if let time = split.splitScoreTrack?.point.time {
+                for point in split.splitPoints {
+                    let time = point.time
                     if edge.clip.id == id && time >= edge.firstEnd { return false }
                     if edge.following?.id == id && time < edge.secondStart { return false }
                 }
@@ -5217,9 +5281,24 @@ final class StudioModel: ObservableObject {
         return operation == nil && selection == draft.clip && scoreboard.award(for: draft.clip) == draft.award
     }
 
+    func canScoreSplit(_ draft: TwoRallyPreview, first: Bool) -> Bool {
+        guard draft.following == nil, !draft.removesPoint, draft.splitOwner != first,
+              !scoreboard.isNonPoint(draft.clip) else { return false }
+        let range = first ? draft.first : draft.second
+        return !scoreboard.hasManualPoint(from: range.start, to: range.end)
+    }
+
     func conflictsWithScore(_ draft: TwoRallyPreview) -> Bool {
         if draft.removesPoint { return true }
         guard let following = draft.following else {
+            for first in [true, false] {
+                guard let track = draft.newScoreTrack(first: first) else { continue }
+                let point = track.point
+                let player = scoreboard.markedPlayer ?? point.winner.opposite
+                if !canScoreSplit(draft, first: first) ||
+                    point.strokeReviews.map({ $0[player.rawValue] == nil }) == true ||
+                    scoreboard.gameID(at: point.time) != scoreboard.gameID(at: draft.clip.pointTime) { return true }
+            }
             return scoreboard.hasManualPoint(from: draft.firstEnd, to: draft.secondStart)
         }
         // Standalone timeline markers have no rally ID. Do not move either edge past one.
@@ -5313,6 +5392,11 @@ final class StudioModel: ObservableObject {
             board.applySplitTime(track.point.time, to: parts.original)
         } else if board.isNonPoint(parts.original) {
             board.updateReviewTime(for: parts.original)
+        }
+        for front in [true, false] {
+            guard let track = draft.newScoreTrack(first: front) else { continue }
+            let part = front == draft.originalIsFirst ? parts.original : parts.added
+            guard board.addSplitPoint(track.point, to: part) else { return nil }
         }
         var clips = rallies.filter { $0.id != draft.clip.id }
         clips.append(contentsOf: [parts.original, parts.added])

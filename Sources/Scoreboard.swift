@@ -1114,6 +1114,15 @@ struct Scoreboard: Equatable, Codable, Sendable {
         if nonPoints[rally.id] != nil { nonPoints[rally.id] = rally.pointTime }
     }
 
+    mutating func addSplitPoint(_ point: PointAward, to rally: Rally) -> Bool {
+        guard rally.id == point.id, award(for: rally) == nil, !point.automatic,
+              !isNonPoint(rally), !hasManualPoint(in: rally),
+              rally.start <= point.time, point.time < rally.end,
+              gameID(at: point.time) == gameID(at: rally.pointTime) else { return false }
+        awards.append(point)
+        return true
+    }
+
     // Splitting changes only the selected award's time. Keep the original
     // confirmation status, source, winner and stroke reviews intact.
     mutating func applySplitTime(_ time: Double, to rally: Rally) {
