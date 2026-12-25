@@ -4,6 +4,24 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+// A rally keeps its project ID when a split, insertion or removal changes its
+// number. Rebuild only the shifted rows, including their labels and gap actions.
+struct RallyListRow: Identifiable {
+    struct ID: Hashable {
+        let rallyID: UUID
+        let number: Int
+    }
+
+    let rally: Rally
+    let number: Int
+    var id: ID { ID(rallyID: rally.id, number: number) }
+
+    // Number the full game before filtering or sorting highlights.
+    static func numbered(_ rallies: [Rally]) -> [Self] {
+        rallies.enumerated().map { Self(rally: $0.element, number: $0.offset + 1) }
+    }
+}
+
 // Transient gesture state. Keep the unsnapped cursor separate so a slow drag
 // can leave a nearby event, and a vertical movement never changes the time.
 struct JunctionMotion {

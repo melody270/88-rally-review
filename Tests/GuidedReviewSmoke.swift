@@ -14,6 +14,7 @@ struct GuidedReviewSmoke {
         checkInlineTrim()
         checkMergePreview()
         checkSplitPreview()
+        checkListNumbering()
         for won in [true, false] {
             var pins = ReasonPins(data: Data())
             let defaults = pins.entries(won: won, side: .left)
@@ -454,6 +455,32 @@ struct GuidedReviewSmoke {
         }
     }
 
+    private static func checkListNumbering() {
+        let clips = (0..<23).map { index in
+            Rally(start: Double(index * 10), end: Double(index * 10 + 6), score: 0, impulseCount: 0)
+        }
+        let original = RallyListRow.numbered(clips)
+        let filtered = original.filter { [2, 8, 13, 14, 20].contains($0.number) }
+        precondition(filtered.map(\.number) == [2, 8, 13, 14, 20])
+        precondition(filtered[2].id == original[12].id && filtered[2].rally.id == clips[12].id)
+        // A split can retain the scored ID on either half. Shifting a surviving
+        // rally must invalidate its old row, not its score or selection ID.
+        for index in [12, 13] {
+            var changed = clips
+            let gap = clips[index].start - 3
+            changed.insert(Rally(start: gap, end: gap + 2, score: 0, impulseCount: 0), at: index)
+            let rows = RallyListRow.numbered(changed)
+            precondition(rows.map(\.number) == Array(1...24) && Set(rows.map(\.id)).count == 24)
+            for i in clips.indices {
+                let current = rows[i < index ? i : i + 1]
+                precondition(current.rally.id == original[i].rally.id)
+                precondition((current.id == original[i].id) == (i < index))
+            }
+            changed.remove(at: index)
+            precondition(RallyListRow.numbered(changed).map(\.id) == original.map(\.id))
+        }
+    }
+
     private static func checkSplitPreview() {
         let clip = Rally(start: 10, end: 18, score: 0, impulseCount: 0)
         let point = PointAward(id: clip.id, time: 12, winner: .left, automatic: false, timingEdited: true)
@@ -581,6 +608,11 @@ struct GuidedReviewSmoke {
             precondition(dual.board.award(for: dual.added) == extra.point)
             precondition(model.confirmSplit(both) && !model.confirmSplit(both))
             precondition(model.scoreboard == dual.board && model.rallies == dual.rallies)
+            let rows = RallyListRow.numbered(model.visibleRallies)
+            let left = rows.first { $0.rally.id == (first ? extra.point.id : clip.id) }!
+            let right = rows.first { $0.rally.id == (first ? clip.id : extra.point.id) }!
+            precondition(right.number == left.number + 1 && left.id != right.id)
+            precondition(left.rally.start == clip.start && right.rally.end == clip.end)
             precondition(model.scoreboard.award(for: retained) == track.point)
             precondition(model.scoreboard.awards.filter { $0.id != extra.point.id } == projected.board.awards)
             precondition(model.rallies == projected.rallies)

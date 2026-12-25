@@ -2557,16 +2557,16 @@ private struct StudioView: View {
                 result.merge(model.scoreboard.serviceTurns(in: model.rallies(in: game))) { first, _ in first }
             }
         }
-        let filtered = Array(model.visibleRallies.enumerated()).filter {
-            rallyFilter.includes($0.element, board: model.scoreboard, server: turns[$0.element.id]?.player)
+        let filtered = RallyListRow.numbered(model.visibleRallies).filter {
+            rallyFilter.includes($0.rally, board: model.scoreboard, server: turns[$0.rally.id]?.player)
         }
         let rows = hasVisualCandidates && rallyFilter == .highlight(.suggested)
-            ? filtered.filter { ranks[$0.element.id] != nil }.sorted { ranks[$0.element.id, default: 0] < ranks[$1.element.id, default: 0] }
+            ? filtered.filter { ranks[$0.rally.id] != nil }.sorted { ranks[$0.rally.id, default: 0] < ranks[$1.rally.id, default: 0] }
             : filtered
-        let rowIDs = rows.map { $0.element.id }
+        let rowIDs = rows.map { $0.rally.id }
         let actions = betweenRallyActions(rows)
         let picked = selectedRallyIDs.intersection(rowIDs)
-        let canInclude = rows.contains { picked.contains($0.element.id) && model.canExportRally($0.element) }
+        let canInclude = rows.contains { picked.contains($0.rally.id) && model.canExportRally($0.rally) }
         let risky = Set((review?.duplicates ?? []).map(\.id) + (review?.crossingBoundary ?? []).map(\.id))
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
@@ -2689,7 +2689,7 @@ private struct StudioView: View {
             }
             Divider().overlay(line)
             if let exportPicks {
-                let available = Set(rows.compactMap { model.canExportRally($0.element) ? $0.element.id : nil })
+                let available = Set(rows.compactMap { model.canExportRally($0.rally) ? $0.rally.id : nil })
                 exportPickerBar(exportPicks, available: available)
                 Text("选相邻两段可合并为一球 · 导出不改成片勾选")
                     .font(.caption).foregroundStyle(steel).padding(.horizontal, 10).padding(.bottom, 5)
@@ -2954,17 +2954,17 @@ private struct StudioView: View {
     }
 
     // A filter may hide a third rally. A merge is still possible with no insertable gap.
-    private func betweenRallyActions(_ rows: [(offset: Int, element: Rally)]) -> [UUID: BetweenRallyActions] {
+    private func betweenRallyActions(_ rows: [RallyListRow]) -> [UUID: BetweenRallyActions] {
         guard exportPicks == nil, selectedRallyIDs.count <= 1, model.clipMode == .allRallies else { return [:] }
         var result: [UUID: BetweenRallyActions] = [:]
-        for (a, b) in zip(rows, rows.dropFirst()) where b.offset == a.offset + 1 {
-            let span = AnalysisRange(start: a.element.end, end: b.element.start)
+        for (a, b) in zip(rows, rows.dropFirst()) where b.number == a.number + 1 {
+            let span = AnalysisRange(start: a.rally.end, end: b.rally.start)
             let gap = model.canInsertRally(in: span) ? span : nil
-            let ids: Set<UUID> = [a.element.id, b.element.id]
+            let ids: Set<UUID> = [a.rally.id, b.rally.id]
             let merge = model.mergePreview(ids)
             let junction = model.junctionPreview(ids)
             if gap != nil || merge != nil || junction != nil {
-                result[a.element.id] = BetweenRallyActions(gap: gap, merge: merge, junction: junction)
+                result[a.rally.id] = BetweenRallyActions(gap: gap, merge: merge, junction: junction)
             }
         }
         return result
@@ -3621,38 +3621,48 @@ private struct StudioView: View {
         .disabled(model.operation != nil || !model.playbackReady)
     }
 
-    private func rallyRows(_ rows: [(offset: Int, element: Rally)], ids: [UUID], risky: Set<UUID>,
+    private func rallyRows(_ rows: [RallyListRow], ids: [UUID], risky: Set<UUID>,
                            turns: [UUID: Scoreboard.ServiceTurn], ranks: [UUID: Int],
                            actions: [UUID: BetweenRallyActions]) -> some View {
         let groups = rows.compactMap { row -> StudioModel.JunctionReview.Group? in
-            guard let pair = actions[row.element.id]?.junction else { return nil }
-            return .init(number: row.offset + 1, draft: pair)
+            guard let pair = actions[row.rally.id]?.junction else { return nil }
+            return .init(number: row.number, draft: pair)
+        }
+        func scrollID(_ id: UUID?) -> RallyListRow.ID? {
+            guard let id else { return nil }
+            return rows.first { $0.rally.id == id }?.id
         }
         return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    ForEach(rows, id: \.element.id) { index, rally in
-                        Group {
+                    ForEach(rows) { item in
+                        let rally = item.rally
+                        // One lazy child per rally, even when the gap tools appear or disappear.
+                        VStack(spacing: 2) {
                             if exportPicks != nil {
-                                exportPickerRow(rally, number: index + 1, enabled: model.canExportRally(rally))
+                                exportPickerRow(rally, number: item.number, enabled: model.canExportRally(rally))
                             } else if model.clipMode == .highlights {
-                                highlightRow(rally, number: index + 1, rank: ranks[rally.id], rowIDs: ids)
+                                highlightRow(rally, number: item.number, rank: ranks[rally.id], rowIDs: ids)
                             } else {
-                                row(rally, number: index + 1, needsReview: risky.contains(rally.id),
+                                row(rally, number: item.number, needsReview: risky.contains(rally.id),
                                     turn: turns[rally.id], rowIDs: ids)
                             }
-                        }.id(rally.id)
-                        if let options = actions[rally.id] { betweenButtons(options, after: index + 1, groups: groups) }
+                            if let options = actions[rally.id] {
+                                betweenButtons(options, after: item.number, groups: groups)
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 6)
             }
             .onChange(of: betweenDraft?.junction?.clip.id) { _, id in
-                if let id { reader.scrollTo(id, anchor: .center) }
+                if let target = scrollID(id) { reader.scrollTo(target, anchor: .center) }
             }
-            .onAppear { if let id = model.selectedID { reader.scrollTo(id, anchor: .center) } }
+            .onAppear {
+                if let target = scrollID(model.selectedID) { reader.scrollTo(target, anchor: .center) }
+            }
             .onChange(of: model.selectedID) { _, id in
-                if let id { reader.scrollTo(id) }
+                if let target = scrollID(id) { reader.scrollTo(target) }
             }
         }
         .disabled(model.operation != nil)
