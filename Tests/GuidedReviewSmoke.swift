@@ -649,6 +649,29 @@ struct GuidedReviewSmoke {
             precondition(point.strokeReviews?[player.rawValue] == (side == 0 ? nil : reason))
             precondition(review.groups[0].draft.followingAward == point && review.groups[1].draft.award == point)
             precondition(review.groups[0].draft.firstEnd == gap.start - 0.1 && review.groups[1].draft.secondStart == gap.end + 0.1)
+            // Correct the same point from either side of a seam, without committing any trims.
+            var correction = review
+            let scored = model.scoreboard
+            let later = review.groups[1].draft.following!
+            let prior = review.groups[0].draft.clip
+            func result(_ clip: Rally, on board: Scoreboard) -> Scoreboard.RallyEndScore {
+                board.rallyEndScore(for: clip, changes: board.allChanges)
+            }
+            precondition(correction.reverseWinner(point, in: model))
+            let corrected = model.scoreboard
+            let reversed = corrected.award(for: clip)!
+            precondition(reversed.winner == winner.opposite && reversed.time == point.time && !reversed.automatic)
+            precondition(reversed.timingEdited == point.timingEdited && reversed.strokeReviews == nil)
+            precondition(corrected.awards.filter { $0.id != clip.id } == board.awards)
+            precondition(result(prior, on: corrected) == result(prior, on: scored))
+            precondition(result(later, on: corrected) != result(later, on: scored))
+            precondition(correction.index == side && model.selectedID == nil && model.rallies == inserted)
+            precondition(correction.groups[0].draft.followingAward == reversed && correction.groups[1].draft.award == reversed)
+            precondition(correction.groups[0].draft.firstEnd == gap.start - 0.1 && correction.groups[1].draft.secondStart == gap.end + 0.1)
+            var staleCorrection = review
+            precondition(!staleCorrection.reverseWinner(point, in: model) && !correction.reverseWinner(point, in: model))
+            precondition(correction.move(to: 1 - side, in: model) && correction.undoLastAction(in: model))
+            precondition(model.scoreboard == scored && correction.index == side && correction.draft == review.draft)
             var stale = original
             precondition(!stale.recordPoint(choice, reason: reason, in: model))
             precondition(!review.recordPoint(wrong, reason: nil, in: model))
@@ -671,7 +694,7 @@ struct GuidedReviewSmoke {
         model.undoEdit()
         model.selectedID = nil
         precondition(model.rallies == saved && model.scoreboard == board)
-        print("Junction scoring on both sides, reasons, hands, score time, stale protection, drafts and undo passed")
+        print("Junction scoring and winner reversal on both sides, reasons, hands, score time, stale protection, drafts and undo passed")
     }
 
     private static func checkJunctionDeletion(_ model: StudioModel, groups: [StudioModel.JunctionReview.Group]) {

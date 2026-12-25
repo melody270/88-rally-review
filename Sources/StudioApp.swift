@@ -3207,6 +3207,7 @@ private struct StudioView: View {
                     let undoTitle = switch action {
                     case .deletion: "撤销删除"
                     case .score: "撤销记分"
+                    case .correction: "撤销改判"
                     case .reason: "撤销原因"
                     case .server: "撤销换发"
                     }
@@ -3262,6 +3263,11 @@ private struct StudioView: View {
             changeServer: { side, lastServe in
                 guard splitDraft == nil, var review = betweenDraft?.review, review.draft == pair,
                       review.changeServer(side, for: clip.id, lastServe: lastServe, in: model) else { return }
+                betweenDraft?.review = review
+            },
+            reverseWinner: { point in
+                guard splitDraft == nil, var review = betweenDraft?.review, review.draft == pair,
+                      review.reverseWinner(point, in: model) else { return }
                 betweenDraft?.review = review
             },
             save: { original, choice, reason in
@@ -7424,6 +7430,7 @@ private struct JunctionPointControl: View {
     let playing: Bool
     let play: () -> Void
     let changeServer: (MatchSide?, Bool) -> Void
+    let reverseWinner: (PointAward) -> Void
     let save: (StudioModel.TwoRallyPreview, PicturePointDraft, StrokeReview?) -> Void
 
     private struct Choice: Identifiable {
@@ -7576,6 +7583,20 @@ private struct JunctionPointControl: View {
         .help(summary + (pending ? "。显示截至本球结束时记分牌上的比分" : ""))
     }
 
+    private func correctionButton(_ point: PointAward) -> some View {
+        let target = name(point.winner.opposite)
+        return Button { reverseWinner(point) } label: {
+            Label("改判", systemImage: "arrow.left.arrow.right")
+                .font(.caption.bold()).foregroundStyle(accent)
+                .padding(.horizontal, 6).frame(minHeight: 23)
+                .background(canvas, in: RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).fixedSize()
+        .accessibilityLabel("\(label)，改判给\(target)")
+        .help("改判给\(target)，保留记分时间，清除本球原得失分原因和手位。可撤销")
+    }
+
     private var actions: some View {
         HStack(spacing: 5) {
             Button(action: play) {
@@ -7597,7 +7618,10 @@ private struct JunctionPointControl: View {
 
     var body: some View {
         VStack(spacing: 3) {
-            resultRow
+            HStack(spacing: 5) {
+                resultRow
+                if let point, !point.automatic { correctionButton(point) }
+            }
             actions
         }
         .frame(maxWidth: .infinity)

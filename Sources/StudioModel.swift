@@ -1834,7 +1834,7 @@ final class StudioModel: ObservableObject {
         private(set) var groups: [Group]
         private(set) var index: Int
         private var previous: (index: Int, checked: Bool, edit: EditSnapshot?)?
-        enum Action { case deletion, score, reason, server }
+        enum Action { case deletion, score, correction, reason, server }
         private var lastAction: (kind: Action, groups: [Group], index: Int, edit: EditSnapshot)?
         var undoableAction: Action? { lastAction?.kind }
 
@@ -1954,6 +1954,26 @@ final class StudioModel: ObservableObject {
             lastAction = (kind, groups, index, edit)
             previous = nil
             refreshEdges(in: model, preserveCurrent: true)
+        }
+
+        // Only an explicit correction may replace a confirmed scorer. A stale
+        // button or an unrelated timeline marker must never change the result.
+        @MainActor
+        mutating func reverseWinner(_ point: PointAward, in model: StudioModel) -> Bool {
+            guard !point.automatic, model.selectedID == nil, model.clipMode == .allRallies,
+                  model.isCurrentPair(draft), let next = draft.following,
+                  point == draft.award || point == draft.followingAward else { return false }
+            let clip = point.id == draft.clip.id ? draft.clip : next
+            guard model.scoreboard.gameID(at: clip.pointTime) == model.reviewGame.id else { return false }
+            let winner = point.winner.opposite
+            model.pausePlayback()
+            model.recordEdit {
+                model.scoreboard.setWinner(winner, for: clip, automatic: false)
+            }
+            rememberEdit(.correction, in: model)
+            let name = model.scoreboard.lineupName(winner, in: model.reviewGame)
+            model.status = "已改判给\(name) · 记分时间未变，可撤销"
+            return true
         }
 
         // Score by the chosen rally's identity, independent of the moving playhead.
