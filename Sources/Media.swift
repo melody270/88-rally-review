@@ -251,6 +251,12 @@ struct RallyTrimLimits {
         return AnalysisRange(start: min(range.start, cue), end: max(range.end, min(original.end, cue + 0.09)))
     }
 
+    // Slider, frame stepping and restore share the same neighbor and score limits.
+    func edgeRange(start: Bool) -> ClosedRange<Double> {
+        if start { return available.start...moving(start: true, to: original.end).start }
+        return moving(start: false, to: original.start).end...available.end
+    }
+
     // Measure every update against the original track, even as the handles move.
     func dragging(start: Bool, translation: Double, width: Double, trackDuration: Double? = nil) -> AnalysisRange {
         guard width.isFinite, width > 0 else { return original }

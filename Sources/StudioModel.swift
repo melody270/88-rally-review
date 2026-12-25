@@ -2062,12 +2062,7 @@ final class StudioModel: ObservableObject {
             scoreOrigins[id] = track.origin
             model.moveRallyScore(clip, to: target)
             rememberEdit(.timing, in: model)
-            if model.playbackReady {
-                model.previewRallyID = id
-                let start = max(track.range.start, target - 1.5)
-                let end = min(track.range.end, target + 1.5)
-                model.beginPreview(from: start, to: model.rallyPreviewEnd(at: end))
-            }
+            model.previewScoreChange(track, at: target)
             return true
         }
 
@@ -5859,6 +5854,38 @@ final class StudioModel: ObservableObject {
         let target = self.time(min(duration, max(0, requested))).seconds
         recordEdit { scoreboard.moveManualCue(from: time, to: target) }
         return target
+    }
+
+    // The preview rail never creates a point or promotes a suggested score.
+    func singleScoreTrack(for clip: Rally) -> JunctionReview.ScoreTrack? {
+        guard operation == nil, selection == clip, clipMode == .allRallies,
+              !clip.excludedAsDuplicate, clip.isBoundaryConfirmed,
+              scoreboard.gameID(at: clip.pointTime) == reviewGame.id,
+              let point = scoreboard.award(for: clip), !point.automatic,
+              clip.start <= point.time, point.time < clip.end else { return nil }
+        let first = scoreboard.awardTime(for: clip, near: clip.start)
+        let last = scoreboard.awardTime(for: clip, near: clip.end)
+        guard first < last else { return nil }
+        return .init(origin: point.time, point: point, range: AnalysisRange(start: first, end: clip.end), latest: last)
+    }
+
+    @discardableResult
+    func adjustSingleScore(_ track: JunctionReview.ScoreTrack, for clip: Rally, to seconds: Double) -> Bool {
+        guard seconds.isFinite, singleScoreTrack(for: clip) == track, seconds != track.point.time else { return false }
+        let target = track.target(seconds)
+        guard target != track.point.time else { return false }
+        pausePlayback()
+        moveRallyScore(clip, to: target)
+        previewScoreChange(track, at: target)
+        return true
+    }
+
+    private func previewScoreChange(_ track: JunctionReview.ScoreTrack, at target: Double) {
+        guard playbackReady else { return }
+        previewRallyID = track.point.id
+        let start = max(track.range.start, target - 1.5)
+        let end = min(track.range.end, target + 1.5)
+        beginPreview(from: start, to: rallyPreviewEnd(at: end))
     }
 
     func rallyScoreTime(for id: UUID, near seconds: Double) -> Double? {

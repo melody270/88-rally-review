@@ -213,13 +213,7 @@ private struct StudioView: View {
     @State private var guided: GuidedReview?
     @State private var videoPad: Rally?
     @State private var pictureDraft: PicturePointDraft?
-    private struct PictureTrim: Equatable {
-        let id: UUID
-        let start: Bool
-        let bounds: AnalysisRange
-        var edge: Double { start ? bounds.start : bounds.end }
-    }
-    @GestureState private var pictureTrim: PictureTrim?
+    @State private var pictureTrimID: UUID?
     @State private var keepPadOpen = false
     @AppStorage("review.compactPad") private var compactPad = true
     @State private var padAnchor = UnitPoint.center
@@ -4063,106 +4057,11 @@ private struct StudioView: View {
     }
 
     private func rallyProgress(_ clip: Rally) -> some View {
-        let trim = pictureTrim?.id == clip.id ? pictureTrim : nil
-        let bounds = trim?.bounds ?? AnalysisRange(start: clip.start, end: clip.end)
-        let source = showsSourceClock || !model.usesSelectionClock
-        let start = source ? bounds.start : model.navigationOffset(at: bounds.start)
-        let end = source ? bounds.end : model.navigationOffset(at: bounds.end)
-        let range = (source ? "原片 " : "选段 ") + formatTime(start) + " – " + formatTime(end)
-        let number = rallyNumber(clip)
-        let elapsed = min(clip.duration, max(0, model.position - clip.start))
-        return HStack(spacing: 6) {
-            Button { model.preview(clip) } label: {
-                Label("第 \(number) 球 / \(model.visibleRallies.count)", systemImage: "arrow.counterclockwise")
-                    .fontWeight(.semibold).foregroundStyle(accent)
-            }
-            .buttonStyle(.plain).fixedSize().help("从本球起点重播")
-            Text(range).foregroundStyle(steel).lineLimit(1).minimumScaleFactor(0.75)
-                .help(range + "，拖动两端调整剪点，拖动中间查看本球")
-            pictureRail(clip, bounds: bounds, elapsed: elapsed)
-            Group {
-                if let trim {
-                    Text((trim.start ? "起 " : "终 ") + formatTime(trim.start ? start : end, precise: true))
-                        .bold().foregroundStyle(amberInk)
-                } else {
-                    Text(String(format: "%.1f / %.1f 秒", elapsed, clip.duration)).foregroundStyle(accent)
-                }
-            }
-            .lineLimit(1).minimumScaleFactor(0.78).frame(width: 82, alignment: .trailing)
-            Button(action: beginSplit) { Label("拆分", systemImage: "scissors") }
-                .controlSize(.small).fixedSize()
-                .disabled(!model.canSplitSelection || pictureDraft != nil || trim != nil)
-                .help("拖动本球进度到两球之间，点拆分预览，确认后才保存")
-        }
-        .font(.caption.monospacedDigit())
-    }
-
-    private func pictureRail(_ clip: Rally, bounds: AnalysisRange, elapsed: Double) -> some View {
-        GeometryReader { proxy in
-            let width = proxy.size.width
-            let handle: CGFloat = 26
-            let margin = handle + min(44, width * 0.1)
-            let track = max(1, width - 2 * margin)
-            let scale = track / max(0.001, clip.duration)
-            let left = min(width - margin - 22, max(handle, margin + (bounds.start - clip.start) * scale))
-            let right = max(margin + 22, min(width - handle, width - margin + (bounds.end - clip.end) * scale))
-            ZStack(alignment: .leading) {
-                Capsule().fill(line).frame(height: 4)
-                Slider(value: Binding(get: { elapsed }, set: { model.seekInRally(clip, elapsed: $0) }),
-                       in: 0...max(0.001, clip.duration))
-                    .controlSize(.small).tint(accent)
-                    .frame(width: right - left, height: 26)
-                    .background(canvas).offset(x: left)
-                    .accessibilityLabel("本球进度").help("拖到两球之间，点「拆分」预览前后两球")
-                if !clip.excludedAsDuplicate {
-                    pictureHandle(clip, start: true, track: track).offset(x: left - handle)
-                    pictureHandle(clip, start: false, track: track).offset(x: right)
-                }
-            }
-            .frame(width: width, height: 26, alignment: .leading)
-        }
-        .frame(minWidth: 132).frame(height: 26)
-        .onChange(of: pictureTrim) { _, trim in
-            guard let trim, trim.id == clip.id, model.selection == clip, model.operation == nil else { return }
-            model.seek(to: trim.start ? trim.edge : max(trim.bounds.start, trim.edge - 1.0 / 60_000))
-        }
-    }
-
-    private func pictureHandle(_ clip: Rally, start: Bool, track: CGFloat) -> some View {
-        let label = start ? "起点" : "终点"
-        let active = pictureTrim?.id == clip.id && pictureTrim?.start == start
-        return HStack(spacing: 2) {
-            if start { Image(systemName: "chevron.left").font(.system(size: 8, weight: .heavy)) }
-            Text(start ? "起" : "终").font(.caption.bold())
-            if !start { Image(systemName: "chevron.right").font(.system(size: 8, weight: .heavy)) }
-        }
-        .foregroundStyle(active ? accent : gold)
-        .frame(width: 26, height: 24)
-        .background(active ? gold : accent, in: RoundedRectangle(cornerRadius: 5))
-        .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
-            .updating($pictureTrim) { value, state, _ in
-                guard model.selection == clip, let limits = model.rallyTrimLimits(for: clip) else { return }
-                let range = limits.dragging(start: start, translation: value.translation.width, width: track)
-                state = PictureTrim(id: clip.id, start: start, bounds: range)
-            }
-            .onEnded { value in
-                guard model.selection == clip, let limits = model.rallyTrimLimits(for: clip) else { return }
-                let range = limits.dragging(start: start, translation: value.translation.width, width: track)
-                model.editRallyBoundary(start: start, to: start ? range.start : range.end,
-                                        for: clip.id, previewAfterDrag: true)
-            })
-        .help(start ? "拖动起点，松手从新起点播放本球，⌘Z 撤销" :
-                      "拖动终点，松手回放本球最后 3 秒，⌘Z 撤销")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("本球" + label)
-        .accessibilityValue(formatTime(model.navigationOffset(at: start ? clip.start : clip.end), precise: true))
-        .accessibilityAdjustableAction { direction in
-            guard model.selection == clip else { return }
-            let edge = start ? clip.start : clip.end
-            let step = direction == .increment ? model.frameStep : -model.frameStep
-            model.editRallyBoundary(start: start, to: edge + step, for: clip.id)
-        }
+        SingleRallyProgress(model: model, clip: clip, number: rallyNumber(clip),
+            sourceClock: showsSourceClock || !model.usesSelectionClock,
+            canSplit: model.canSplitSelection && pictureDraft == nil,
+            trimmingID: $pictureTrimID, split: beginSplit)
+            .id(clip.id)
     }
 
     private func rallyPlayButton(_ clip: Rally) -> some View {
@@ -4237,7 +4136,7 @@ private struct StudioView: View {
         let rows = clips.filter { rallyFilter.includes($0, board: board, server: turns[$0.id]?.player) }
         if let index = rows.firstIndex(where: { $0.id == clip.id }) {
             // A live extension can preview footage outside the saved cut.
-            let current = pictureTrim?.id == clip.id ? clip : model.pictureRally
+            let current = pictureTrimID == clip.id ? clip : model.pictureRally
             rallyProgress(clip)
             if !expandedTimeline { pictureReasons(clip, current: current) }
             HStack(spacing: 5) {
@@ -7159,6 +7058,7 @@ private struct JunctionLoupe: View {
     let model: StudioModel
     let motion: JunctionMotion
     var endEdge = false
+    var sourceClock = false
     @State private var pictures: [CGImage] = []
     @State private var loaded: Double?
 
@@ -7187,7 +7087,7 @@ private struct JunctionLoupe: View {
             HStack {
                 Text(caption).foregroundStyle(gold)
                 Spacer()
-                Text(formatTime(model.navigationOffset(at: motion.time), precise: true))
+                Text(formatTime(sourceClock ? motion.time : model.navigationOffset(at: motion.time), precise: true))
             }.font(.caption.monospacedDigit()).foregroundStyle(.white)
         }
         .frame(width: 292).padding(7).background(accent, in: RoundedRectangle(cornerRadius: 8))
@@ -7630,21 +7530,174 @@ private struct RallyReasonCell: View {
     }
 }
 
+// Scoped to one selected row. The origins below are only visual references for
+// this visit, never part of a project, auto-save or recognition pass.
+private struct SingleRallyProgress: View {
+    @ObservedObject var model: StudioModel
+    let clip: Rally
+    let number: Int
+    let sourceClock: Bool
+    let canSplit: Bool
+    @Binding var trimmingID: UUID?
+    let split: () -> Void
+    @AppStorage(junctionSnapKey) private var snapping = true
+    @State private var trim: (start: Bool, motion: JunctionMotion)?
+    @State private var original: AnalysisRange?
+    @State private var originalScore: Double?
+    @State private var hovering = false
+
+    private func stamp(_ value: Double, precise: Bool = true) -> String {
+        formatTime(sourceClock ? value : model.navigationOffset(at: value), precise: precise)
+    }
+
+    var body: some View {
+        let limits = model.rallyTrimLimits(for: clip)
+        let bounds = trim.flatMap { limits?.moving(start: $0.start, to: $0.motion.time) }
+            ?? AnalysisRange(start: clip.start, end: clip.end)
+        let elapsed = min(clip.duration, max(0, model.position - clip.start))
+        let range = (sourceClock ? "原片 " : "选段 ") + stamp(bounds.start, precise: false) + " – " + stamp(bounds.end, precise: false)
+        VStack(spacing: 1) {
+            HStack(spacing: 5) {
+                Button { model.preview(clip) } label: {
+                    Label("第 \(number) 球 / \(model.visibleRallies.count)", systemImage: "arrow.counterclockwise")
+                        .fontWeight(.semibold).foregroundStyle(accent)
+                }
+                .buttonStyle(.plain).fixedSize().help("从本球起点重播")
+                Text(range).foregroundStyle(steel).lineLimit(1).minimumScaleFactor(0.75)
+                    .help(range + "，拖动两端调整剪点，拖动中间查看本球")
+                rail(bounds, elapsed: elapsed, limits: limits)
+                Group {
+                    if let trim {
+                        Text((trim.start ? "起 " : "终 ") + stamp(trim.motion.time)).bold().foregroundStyle(amberInk)
+                    } else {
+                        Text(String(format: "%.1f / %.1f 秒", elapsed, clip.duration)).foregroundStyle(accent)
+                    }
+                }
+                .lineLimit(1).minimumScaleFactor(0.75).frame(maxWidth: 82, alignment: .trailing)
+                Toggle("吸附", isOn: $snapping).toggleStyle(.button).controlSize(.small).fixedSize()
+                    .help("吸附到击球、落台、出界等事件。与调衔接共用此设置")
+                Button(action: split) { Label("拆分", systemImage: "scissors") }
+                    .controlSize(.small).fixedSize().disabled(!canSplit || trim != nil)
+                    .help("拖动本球进度到两球之间，点拆分预览，确认后才保存")
+            }
+            .font(.caption.monospacedDigit())
+            .onHover { hovering = $0 }
+            if let track = model.singleScoreTrack(for: clip) {
+                JunctionScoreRail(model: model, track: track, label: "第 \(number) 球",
+                                  sourceClock: sourceClock, originalTime: originalScore) { value in
+                    if model.adjustSingleScore(track, for: clip, to: value), originalScore == nil {
+                        originalScore = track.point.time
+                    }
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let trim {
+                JunctionLoupe(model: model, motion: trim.motion, endEdge: !trim.start, sourceClock: sourceClock)
+                    .offset(y: model.singleScoreTrack(for: clip) == nil ? -36 : -67)
+            }
+        }
+        .onDisappear {
+            if trimmingID == clip.id { trimmingID = nil }
+        }
+    }
+
+    private func rail(_ bounds: AnalysisRange, elapsed: Double, limits: RallyTrimLimits?) -> some View {
+        GeometryReader { proxy in
+            let width = proxy.size.width
+            let handle: CGFloat = 32
+            let margin = handle + min(65, max(0, (width - 124) / 2))
+            let track = max(1, width - 2 * margin)
+            let scale = track / max(0.001, clip.duration)
+            let left = min(width - margin - 22, max(handle, margin + (bounds.start - clip.start) * scale))
+            let right = max(margin + 22, min(width - handle, width - margin + (bounds.end - clip.end) * scale))
+            ZStack(alignment: .leading) {
+                Capsule().fill(line).frame(height: 4)
+                Slider(value: Binding(get: { elapsed }, set: { model.seekInRally(clip, elapsed: $0) }),
+                       in: 0...max(0.001, clip.duration))
+                    .controlSize(.small).tint(accent)
+                    .frame(width: right - left, height: 26)
+                    .background(canvas).offset(x: left)
+                    .accessibilityLabel("本球进度").help("拖到两球之间，点「拆分」预览前后两球")
+                if let limits {
+                    ForEach([true, false], id: \.self) { start in
+                        let x = start ? left - handle : right
+                        let old = original ?? limits.original
+                        let origin = start ? old.start : old.end
+                        let edge = start ? clip.start : clip.end
+                        let allowed = limits.edgeRange(start: start)
+                        edgeHandle(start, edge: edge, allowed: allowed, scale: scale, width: handle)
+                            .offset(x: x)
+                        if origin != (start ? bounds.start : bounds.end) {
+                            let base = start ? margin : width - margin
+                            let mark = min(width - 1, max(1, base + (origin - edge) * scale))
+                            Capsule().fill(steel).frame(width: 2, height: 32)
+                                .offset(x: mark - 1).allowsHitTesting(false)
+                        }
+                        if hovering && trim == nil && margin >= handle + 61 {
+                            JunctionNudge(label: start ? "本球起点" : "本球终点", time: edge, original: origin,
+                                          limits: allowed, step: model.frameStep, visible: true) { value in
+                                commit(start, to: value)
+                            }
+                            .background(.white).offset(x: start ? 0 : width - 61)
+                        }
+                    }
+                }
+            }
+            .frame(width: width, height: 34, alignment: .leading)
+        }
+        .frame(minWidth: 132).frame(height: 34)
+    }
+
+    private func commit(_ start: Bool, to time: Double) {
+        guard model.selection == clip, model.editRallyBoundary(start: start, to: time,
+                for: clip.id, previewAfterDrag: true) != nil else { return }
+        if original == nil { original = AnalysisRange(start: clip.start, end: clip.end) }
+    }
+
+    private func edgeHandle(_ start: Bool, edge: Double, allowed: ClosedRange<Double>,
+                            scale: Double, width: CGFloat) -> some View {
+        let active = trim?.start == start
+        return Text(start ? "‹ 起" : "终 ›").font(.caption.bold())
+            .foregroundStyle(active ? accent : gold)
+            .frame(width: width, height: 25)
+            .background(active ? gold : accent, in: RoundedRectangle(cornerRadius: 5))
+            .frame(height: 34)
+            .modifier(JunctionHandle(model: model, origin: edge, limits: allowed, scale: scale,
+                scrub: { motion in
+                    trim = motion.map { (start, $0) }
+                    trimmingID = motion == nil ? nil : clip.id
+                    if let motion, model.selection == clip {
+                        model.seek(to: start ? motion.time : motion.time - 1.0 / 60_000)
+                    }
+                }, commit: { commit(start, to: $0) }))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(start ? "本球起点" : "本球终点")
+            .accessibilityValue(stamp(edge))
+            .accessibilityAdjustableAction { direction in
+                commit(start, to: edge + (direction == .increment ? model.frameStep : -model.frameStep))
+            }
+    }
+}
+
 private struct JunctionScoreRail: View {
     let model: StudioModel
     let track: StudioModel.JunctionReview.ScoreTrack
     let label: String
+    var sourceClock = false
+    var originalTime: Double?
     let commit: (Double) -> Void
     @State private var scrubbing: JunctionMotion?
     @State private var hovering = false
 
     var body: some View {
         let time = scrubbing?.time ?? track.point.time
-        let stamp = formatTime(model.navigationOffset(at: time), precise: true)
+        let stamp = formatTime(sourceClock ? time : model.navigationOffset(at: time), precise: true)
+        let origin = originalTime ?? track.origin
         let limits = track.range.start...track.latest
         return HStack(spacing: 4) {
             Text("记分 " + stamp).font(.caption.monospacedDigit()).foregroundStyle(accent).fixedSize()
-            JunctionNudge(label: label + "记分时间", time: track.point.time, original: track.origin, limits: limits,
+            JunctionNudge(label: label + "记分时间", time: track.point.time, original: origin, limits: limits,
                           step: model.frameStep, visible: hovering && scrubbing == nil, commit: commit)
             GeometryReader { proxy in
                 let scale = max(1, proxy.size.width - 32) / (track.latest - track.range.start)
@@ -7652,9 +7705,9 @@ private struct JunctionScoreRail: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(accent.opacity(0.18)).frame(height: 4).padding(.horizontal, 16)
                     Capsule().fill(accent).frame(width: x - 16, height: 4).offset(x: 16)
-                    if time != track.origin, limits.contains(track.origin) {
+                    if time != origin, limits.contains(origin) {
                         Image(systemName: "diamond").foregroundStyle(steel).font(.system(size: 14))
-                            .position(x: 16 + (track.origin - track.range.start) * scale, y: 15)
+                            .position(x: 16 + (origin - track.range.start) * scale, y: 15)
                             .allowsHitTesting(false)
                     }
                     Image(systemName: "diamond.fill")
@@ -7679,7 +7732,7 @@ private struct JunctionScoreRail: View {
         }
         .contentShape(Rectangle()).onHover { hovering = $0 }
         .overlay(alignment: .bottom) {
-            if let scrubbing { JunctionLoupe(model: model, motion: scrubbing).offset(y: -34) }
+            if let scrubbing { JunctionLoupe(model: model, motion: scrubbing, sourceClock: sourceClock).offset(y: -34) }
         }
     }
 }

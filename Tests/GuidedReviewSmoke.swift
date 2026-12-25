@@ -299,6 +299,8 @@ struct GuidedReviewSmoke {
         func drag(_ start: Bool, _ distance: Double) -> AnalysisRange {
             limits.dragging(start: start, translation: distance, width: 300)
         }
+        precondition(limits.edgeRange(start: true) == 18...24)
+        precondition(limits.edgeRange(start: false) == 24.09...27)
         precondition(drag(true, -50) == AnalysisRange(start: 19, end: 26))
         precondition(drag(false, 25) == AnalysisRange(start: 20, end: 26.5))
         precondition(drag(true, -500).start == 18 && drag(false, 500).end == 27)
@@ -385,6 +387,40 @@ struct GuidedReviewSmoke {
         precondition(all.serviceClips(game: 0, side: .right, serving: true) == [ids[2]])
         precondition(all.serviceClips(game: 50, side: .left, serving: false) == [ids[6]])
         precondition(all.clips(for: .position(.backhand, false), side: .left) == pair + [ids[6]])
+    }
+
+    private static func checkSingleScore(_ model: StudioModel, clip: Rally, other: Rally) async throws {
+        let cuts = model.rallies
+        let board = model.scoreboard
+        model.select(clip)
+        let track = model.singleScoreTrack(for: clip)!
+        let point = track.point
+        precondition(model.rallies == cuts && model.scoreboard == board)
+        precondition(!model.adjustSingleScore(track, for: clip, to: .nan))
+        precondition(!model.adjustSingleScore(track, for: clip, to: point.time))
+        model.select(other)
+        precondition(model.singleScoreTrack(for: clip) == nil)
+        precondition(!model.adjustSingleScore(track, for: clip, to: clip.start))
+        precondition(model.rallies == cuts && model.scoreboard == board)
+        model.select(clip)
+        let target = point.time > clip.start + 0.2 ? point.time - model.frameStep : point.time + model.frameStep
+        precondition(model.adjustSingleScore(track, for: clip, to: target))
+        precondition(!model.adjustSingleScore(track, for: clip, to: clip.start))
+        var expected = point
+        expected.time = target
+        expected.timingEdited = true
+        precondition(model.scoreboard.award(for: clip) == expected)
+        precondition(model.scoreboard.awards.filter { $0.id != clip.id } == board.awards.filter { $0.id != clip.id })
+        precondition(model.rallies == cuts && model.selectedID == clip.id)
+        for _ in 0..<150 {
+            if model.player.rate != 0 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let end = model.player.currentItem!.forwardPlaybackEndTime.seconds
+        precondition(model.player.rate != 0 && abs(end - min(clip.end, target + 1.5)) < 0.001)
+        model.undoEdit()
+        precondition(model.rallies == cuts && model.scoreboard == board)
+        print("Single score, stale gestures, bounded preview and undo passed")
     }
 
     private static func checkTrimPlayback(_ model: StudioModel, clip: Rally) async throws {
@@ -1020,6 +1056,7 @@ struct GuidedReviewSmoke {
             if let clip = firstThree.first(where: {
                 $0.duration > 2 && $0.isBoundaryConfirmed && model.scoreboard.award(for: $0)?.automatic == false
             }), let other = firstThree.first(where: { $0.id != clip.id }) {
+                try await checkSingleScore(model, clip: clip, other: other)
                 try await checkSplit(model, clip: clip, other: other)
             }
             if firstThree.allSatisfy({ model.isPadCandidate($0) }) {
