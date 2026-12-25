@@ -1834,7 +1834,7 @@ final class StudioModel: ObservableObject {
         private(set) var groups: [Group]
         private(set) var index: Int
         private var previous: (index: Int, checked: Bool, edit: EditSnapshot?)?
-        enum Action { case deletion, score, correction, reason, server }
+        enum Action { case deletion, score, correction, timing, reason, server }
         private var lastAction: (kind: Action, groups: [Group], index: Int, edit: EditSnapshot)?
         var undoableAction: Action? { lastAction?.kind }
 
@@ -1954,6 +1954,59 @@ final class StudioModel: ObservableObject {
             lastAction = (kind, groups, index, edit)
             previous = nil
             refreshEdges(in: model, preserveCurrent: true)
+        }
+
+        struct ScoreTrack: Equatable {
+            let point: PointAward
+            let range: AnalysisRange
+            let latest: Double
+
+            func target(_ seconds: Double) -> Double {
+                min(latest, max(range.start, seconds))
+            }
+        }
+
+        // An immediate score edit must survive both saving and discarding trims.
+        // The shared rally's other edge may still be a draft in the next group.
+        func scoreTrack(for id: UUID) -> ScoreTrack? {
+            guard let next = draft.following, id == draft.clip.id || id == next.id else { return nil }
+            let first = id == draft.clip.id
+            let clip = first ? draft.clip : next
+            guard clip.isBoundaryConfirmed, let point = first ? draft.award : draft.followingAward,
+                  !point.automatic else { return nil }
+            var kept = clip
+            let left = first ? index - 1 : index
+            let right = left + 1
+            if groups.indices.contains(left), groups[left].draft.following?.id == id {
+                kept.start = max(clip.start, groups[left].draft.secondStart)
+            }
+            if groups.indices.contains(right), groups[right].draft.clip.id == id {
+                kept.end = min(clip.end, groups[right].draft.firstEnd)
+            }
+            guard kept.duration >= Rally.minimumLength - 0.000001 else { return nil }
+            let latest = min(clip.scoreTime(withinClip: clip.end), kept.scoreTime(withinClip: kept.end))
+            return ScoreTrack(point: point, range: AnalysisRange(start: kept.start, end: kept.end), latest: latest)
+        }
+
+        @MainActor
+        mutating func moveScore(_ track: ScoreTrack, to seconds: Double, in model: StudioModel) -> Bool {
+            let id = track.point.id
+            guard seconds.isFinite, model.selectedID == nil, model.clipMode == .allRallies,
+                  model.isCurrentPair(draft), let next = draft.following, scoreTrack(for: id) == track,
+                  let target = model.rallyScoreTime(for: id, near: track.target(seconds)),
+                  target != track.point.time else { return false }
+            let clip = id == draft.clip.id ? draft.clip : next
+            guard model.scoreboard.gameID(at: clip.pointTime) == model.reviewGame.id else { return false }
+            model.pausePlayback()
+            model.moveRallyScore(clip, to: target)
+            rememberEdit(.timing, in: model)
+            if model.playbackReady {
+                model.previewRallyID = id
+                let start = max(track.range.start, target - 1.5)
+                let end = min(track.range.end, target + 1.5)
+                model.beginPreview(from: start, to: model.rallyPreviewEnd(at: end))
+            }
+            return true
         }
 
         // Only an explicit correction may replace a confirmed scorer. A stale

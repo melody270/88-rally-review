@@ -3208,6 +3208,7 @@ private struct StudioView: View {
                     case .deletion: "撤销删除"
                     case .score: "撤销记分"
                     case .correction: "撤销改判"
+                    case .timing: "撤销调时"
                     case .reason: "撤销原因"
                     case .server: "撤销换发"
                     }
@@ -3232,9 +3233,9 @@ private struct StudioView: View {
                 let turns = model.scoreboard.serviceTurns(in: model.rallies(in: model.reviewGame))
                 let changes = model.scoreboard.allChanges
                 HStack(spacing: 10) {
-                    junctionPoint(draft, clip: draft.clip, number: group.number, first: true, turn: turns[draft.clip.id], changes: changes)
+                    junctionPoint(review, clip: draft.clip, number: group.number, first: true, turn: turns[draft.clip.id], changes: changes)
                     Divider().frame(height: 48)
-                    junctionPoint(draft, clip: next, number: group.number + 1, first: false, turn: turns[next.id], changes: changes)
+                    junctionPoint(review, clip: next, number: group.number + 1, first: false, turn: turns[next.id], changes: changes)
                 }
             }
             HStack(spacing: 8) {
@@ -3254,11 +3255,19 @@ private struct StudioView: View {
         }
     }
 
-    private func junctionPoint(_ pair: StudioModel.TwoRallyPreview, clip: Rally, number: Int,
+    private func junctionPoint(_ review: StudioModel.JunctionReview, clip: Rally, number: Int,
                                first: Bool, turn: Scoreboard.ServiceTurn?, changes: [ScoreCue]) -> some View {
+        let pair = review.draft
         let part: StudioModel.TwoRallyPreview.Playback = first ? .first : .second
         return JunctionPointControl(model: model, pair: pair, clip: clip, number: number, first: first, turn: turn,
             endScore: model.scoreboard.rallyEndScore(for: clip, changes: changes),
+            track: review.scoreTrack(for: clip.id),
+            moveScore: { track, time in
+                guard splitDraft == nil, var current = betweenDraft?.review, current.draft == pair,
+                      current.moveScore(track, to: time, in: model) else { return }
+                splitPlayback = part
+                betweenDraft?.review = current
+            },
             playing: model.isPlaying && splitPlayback == part, play: { playSplit(pair, part: part) },
             changeServer: { side, lastServe in
                 guard splitDraft == nil, var review = betweenDraft?.review, review.draft == pair,
@@ -7419,6 +7428,60 @@ private struct RallyReasonCell: View {
     }
 }
 
+private struct JunctionScoreRail: View {
+    let model: StudioModel
+    let track: StudioModel.JunctionReview.ScoreTrack
+    let label: String
+    let commit: (Double) -> Void
+    @GestureState private var scrubbing: Double?
+
+    var body: some View {
+        let time = scrubbing ?? track.point.time
+        let stamp = formatTime(model.navigationOffset(at: time), precise: true)
+        return HStack(spacing: 6) {
+            Text("记分 " + stamp).font(.caption.monospacedDigit()).foregroundStyle(accent).fixedSize()
+            GeometryReader { proxy in
+                let width = max(1, proxy.size.width - 20)
+                let span = track.latest - track.range.start
+                let x = 10 + width * (track.target(time) - track.range.start) / span
+                ZStack(alignment: .leading) {
+                    Capsule().fill(accent.opacity(0.18)).frame(height: 4).padding(.horizontal, 10)
+                    Capsule().fill(accent).frame(width: x - 10, height: 4).offset(x: 10)
+                    Image(systemName: "diamond.fill")
+                        .font(.system(size: 15)).foregroundStyle(gold)
+                        .background(Image(systemName: "diamond.fill").font(.system(size: 18)).foregroundStyle(accent))
+                        .position(x: x, y: 12)
+                }
+                .frame(height: 24)
+                .contentShape(Rectangle())
+                .gesture(drag(width: width, span: span))
+            }
+            .frame(minWidth: 70, minHeight: 24, maxHeight: 24)
+        }
+        .help("拖动菱形调整本球记分时间，松手回看记分前后各 1.5 秒")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label + "，记分时间")
+        .accessibilityValue(stamp)
+        .accessibilityAdjustableAction { direction in
+            commit(track.point.time + (direction == .increment ? model.frameStep : -model.frameStep))
+        }
+    }
+
+    private func drag(width: CGFloat, span: Double) -> some Gesture {
+        func target(_ value: DragGesture.Value) -> Double {
+            let original = track.target(track.point.time)
+            let startX = 10 + width * (original - track.range.start) / span
+            let nearHandle = abs(value.startLocation.x - startX) <= 12
+            let offset = nearHandle ? startX + value.translation.width : value.location.x
+            return track.target(track.range.start + (offset - 10) * span / width)
+        }
+        return DragGesture(minimumDistance: 1)
+            .updating($scrubbing) { value, current, _ in current = target(value) }
+            .onChanged { value in model.seek(to: target(value)) }
+            .onEnded { value in commit(target(value)) }
+    }
+}
+
 private struct JunctionPointControl: View {
     let model: StudioModel
     let pair: StudioModel.TwoRallyPreview
@@ -7427,6 +7490,8 @@ private struct JunctionPointControl: View {
     let first: Bool
     let turn: Scoreboard.ServiceTurn?
     let endScore: Scoreboard.RallyEndScore
+    let track: StudioModel.JunctionReview.ScoreTrack?
+    let moveScore: (StudioModel.JunctionReview.ScoreTrack, Double) -> Void
     let playing: Bool
     let play: () -> Void
     let changeServer: (MatchSide?, Bool) -> Void
@@ -7623,6 +7688,9 @@ private struct JunctionPointControl: View {
                 if let point, !point.automatic { correctionButton(point) }
             }
             actions
+            if let track {
+                JunctionScoreRail(model: model, track: track, label: label) { moveScore(track, $0) }
+            }
         }
         .frame(maxWidth: .infinity)
         .popover(item: $editing, arrowEdge: .top) { editor($0) }

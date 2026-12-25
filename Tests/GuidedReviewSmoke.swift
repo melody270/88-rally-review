@@ -672,6 +672,34 @@ struct GuidedReviewSmoke {
             precondition(!staleCorrection.reverseWinner(point, in: model) && !correction.reverseWinner(point, in: model))
             precondition(correction.move(to: 1 - side, in: model) && correction.undoLastAction(in: model))
             precondition(model.scoreboard == scored && correction.index == side && correction.draft == review.draft)
+            // Moving the shared rally from either control must update both groups
+            // without moving another point or applying either group's trims.
+            var timing = review
+            let track = timing.scoreTrack(for: clip.id)!
+            precondition(track.point == point && track.range.start == clip.start && track.range.end == clip.end)
+            precondition(track.target(-1) == clip.start && track.target(clip.end + 2) < clip.end)
+            precondition(!timing.moveScore(track, to: .nan, in: model))
+            precondition(!timing.moveScore(track, to: point.time, in: model))
+            let requested = side == 0 ? clip.start + 0.1 : clip.end - 0.1
+            precondition(timing.moveScore(track, to: requested, in: model))
+            let moved = model.scoreboard.award(for: clip)!
+            var expected = point
+            expected.time = requested
+            expected.timingEdited = true
+            precondition(moved == expected && model.rallies == inserted && model.selectedID == nil)
+            precondition(model.scoreboard.awards.filter { $0.id != clip.id } == board.awards)
+            precondition(timing.groups[0].draft.followingAward == moved && timing.groups[1].draft.award == moved)
+            precondition(timing.groups[0].draft.firstEnd == gap.start - 0.1 && timing.groups[1].draft.secondStart == gap.end + 0.1)
+            precondition(!timing.moveScore(track, to: clip.start, in: model))
+            precondition(timing.undoLastAction(in: model) && timing.draft == review.draft && model.scoreboard == scored)
+            timing = review
+            precondition(timing.move(to: 0, in: model))
+            timing.draft = timing.draft.moving(first: false, to: clip.start + 0.15)
+            precondition(timing.move(to: 1, in: model))
+            timing.draft = timing.draft.moving(first: true, to: clip.end - 0.15)
+            let trimmed = timing.scoreTrack(for: clip.id)!
+            precondition(trimmed.target(clip.start) == clip.start + 0.15 && trimmed.target(clip.end) < clip.end - 0.15)
+            precondition(!timing.moveScore(track, to: clip.start, in: model))
             var stale = original
             precondition(!stale.recordPoint(choice, reason: reason, in: model))
             precondition(!review.recordPoint(wrong, reason: nil, in: model))
@@ -694,7 +722,7 @@ struct GuidedReviewSmoke {
         model.undoEdit()
         model.selectedID = nil
         precondition(model.rallies == saved && model.scoreboard == board)
-        print("Junction scoring and winner reversal on both sides, reasons, hands, score time, stale protection, drafts and undo passed")
+        print("Junction timing, scoring and winner reversal on both sides, reasons, hands, score time, stale protection, drafts and undo passed")
     }
 
     private static func checkJunctionDeletion(_ model: StudioModel, groups: [StudioModel.JunctionReview.Group]) {
