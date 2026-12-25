@@ -1847,14 +1847,24 @@ final class StudioModel: ObservableObject {
         var second: AnalysisRange { AnalysisRange(start: secondStart, end: end) }
         var skipped: Double { secondStart - firstEnd }
 
+        // Splitting has one original cut. A junction has two saved edges.
+        func originalEdge(first: Bool) -> Double {
+            guard let following else { return cut }
+            return first ? clip.end : following.start
+        }
+
+        func edgeRange(first: Bool) -> ClosedRange<Double> {
+            if first { return min(clip.start + Rally.minimumLength, secondStart)...secondStart }
+            return firstEnd...max(firstEnd, end - Rally.minimumLength)
+        }
+
         func moving(first: Bool, to time: Double) -> Self {
             guard time.isFinite else { return self }
             var next = self
-            if first {
-                next.firstEnd = min(secondStart, max(clip.start + Rally.minimumLength, time))
-            } else {
-                next.secondStart = max(firstEnd, min(end - Rally.minimumLength, time))
-            }
+            let limits = edgeRange(first: first)
+            let target = min(limits.upperBound, max(limits.lowerBound, time))
+            if first { next.firstEnd = target }
+            else { next.secondStart = target }
             return next
         }
 

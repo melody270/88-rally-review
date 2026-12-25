@@ -3362,8 +3362,10 @@ private struct StudioView: View {
         let fits = betweenDraft?.review?.fitsSplit(draft) ?? true
         return VStack(spacing: 5) {
             PairTrimRail(model: model, draft: draft) { updated, first in
+                guard splitDraft == draft else { return }
                 adjustSplit(updated, first: first, preview: true)
             }
+            .id(draft.clip.id)
             HStack(spacing: 7) {
                 if let number = splittingNumber {
                     Text("拆第 \(number) 球").font(.callout.bold())
@@ -3426,9 +3428,11 @@ private struct StudioView: View {
         let editsCuts = draft.returnReview?.draft.hasChanges == true
         let canAdd = draft.returnReview.map { model.insertionGap(for: $0) == draft.gap } ?? model.canInsertRally(in: bounds)
         return VStack(spacing: 5) {
-            GapTrimRail(model: model, gap: draft.gap, bounds: bounds, sourceClock: showsSourceClock) { range in
-                guard betweenDraft?.gap == draft.gap else { return }
+            GapTrimRail(model: model, gap: draft.gap, bounds: bounds, sourceClock: showsSourceClock) { range, start in
+                guard let active = betweenDraft, active.gap == draft.gap, active.bounds == bounds,
+                      active.review == nil, active.merge == nil, model.operation == nil else { return }
                 betweenDraft?.bounds = range
+                model.playPreview(from: start ? range.start : max(range.start, range.end - 3), to: range.end)
             }
             .id(draft.gap.start)
             HStack(spacing: 8) {
@@ -7059,6 +7063,7 @@ private struct JunctionLoupe: View {
     let motion: JunctionMotion
     var endEdge = false
     var sourceClock = false
+    var timeLabel: String?
     @State private var pictures: [CGImage] = []
     @State private var loaded: Double?
 
@@ -7087,7 +7092,7 @@ private struct JunctionLoupe: View {
             HStack {
                 Text(caption).foregroundStyle(gold)
                 Spacer()
-                Text(formatTime(sourceClock ? motion.time : model.navigationOffset(at: motion.time), precise: true))
+                Text(timeLabel ?? formatTime(sourceClock ? motion.time : model.navigationOffset(at: motion.time), precise: true))
             }.font(.caption.monospacedDigit()).foregroundStyle(.white)
         }
         .frame(width: 292).padding(7).background(accent, in: RoundedRectangle(cornerRadius: 8))
@@ -7109,6 +7114,62 @@ private struct JunctionLoupe: View {
     }
 }
 
+private struct EventSnapToggle: View {
+    @AppStorage(junctionSnapKey) private var snapping = true
+
+    var body: some View {
+        Toggle("吸附", isOn: $snapping).toggleStyle(.button).controlSize(.small).fixedSize()
+            .help("吸附到击球、落台、出界等事件。单球、调衔接、补球和拆分共用此设置")
+    }
+}
+
+private struct DraftEdgeHandle: View {
+    let model: StudioModel
+    let title: String
+    let label: String
+    let stamp: String
+    let width: CGFloat
+    let active: Bool
+    let edge: Double
+    let limits: ClosedRange<Double>
+    let scale: Double
+    let endEdge: Bool
+    let scrub: (JunctionMotion?) -> Void
+    let commit: (Double) -> Void
+
+    var body: some View {
+        Text(title).font(.caption.bold())
+            .foregroundStyle(active ? accent : gold)
+            .frame(width: width, height: 26)
+            .background(active ? gold : accent, in: RoundedRectangle(cornerRadius: 5))
+            .frame(height: 34)
+            .modifier(JunctionHandle(model: model, origin: edge, limits: limits, scale: scale,
+                scrub: { motion in
+                    scrub(motion)
+                    if let motion { model.seek(to: endEdge ? motion.time - 1 / 60_000 : motion.time) }
+                }, commit: commit))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityValue(stamp)
+            .accessibilityAdjustableAction { direction in
+                let step = direction == .increment ? 1 : -1
+                let motion = JunctionMotion(origin: edge, limits: limits, scale: scale)
+                let value = motion.stepped(step, by: model.frameStep)
+                if value != edge { commit(value) }
+            }
+    }
+}
+
+private struct DraftOriginMark: View {
+    let x: CGFloat
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 1).fill(steel.opacity(0.75))
+            .frame(width: 2, height: 34).offset(x: x - 1)
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
 // Keep the track fixed to the whole gap. The draft never edits either neighboring rally.
 private struct PairTrimRail: View {
     @ObservedObject var model: StudioModel
@@ -7123,29 +7184,25 @@ private struct PairTrimRail: View {
     @GestureState private var drag: Drag?
     @State private var adjustment: (first: Bool, motion: JunctionMotion)?
     @State private var hovering = false
-    @AppStorage(junctionSnapKey) private var snapping = true
     private let handleWidth: CGFloat = 62
 
     var body: some View {
         let preview = adjustment.map { draft.moving(first: $0.first, to: $0.motion.time) } ?? drag?.preview ?? draft
-        let height: CGFloat = draft.following == nil ? 28 : 34
+        let height: CGFloat = 34
         let clip = preview.clip
         VStack(spacing: 2) {
             HStack(spacing: 4) {
                 if let remove { deleteButton(clip, first: true, remove: remove) }
                 if let split { splitButton(first: true, split: split) }
                 Text("前球终点 \(stamp(preview.firstEnd))")
-                if draft.following != nil { nudge(first: true) }
+                nudge(first: true)
                 Spacer(minLength: 0)
-                if draft.following != nil {
-                    Toggle("吸附", isOn: $snapping).toggleStyle(.button).controlSize(.small).fixedSize()
-                        .help("智能吸附到附近的击球、落台或出界等事件。关闭后可自由拖动")
-                }
+                EventSnapToggle()
                 Text(preview.skipped > 0 ? String(format: "跳过 %.2f 秒", preview.skipped) :
                         (draft.splitNeighbourID == nil ? "向两侧拖动，去掉空档" : "拖动轨道定拆点 · 分开两端去空档"))
-                    .foregroundStyle(preview.skipped > 0 ? amberInk : steel)
+                    .lineLimit(1).minimumScaleFactor(0.75).foregroundStyle(preview.skipped > 0 ? amberInk : steel)
                 Spacer(minLength: 0)
-                if draft.following != nil { nudge(first: false) }
+                nudge(first: false)
                 Text("后球起点 \(stamp(preview.secondStart))")
                 if let split { splitButton(first: false, split: split) }
                 if let remove, let next = draft.following { deleteButton(next, first: false, remove: remove) }
@@ -7177,14 +7234,10 @@ private struct PairTrimRail: View {
                 }
                 .frame(width: proxy.size.width, height: height, alignment: .leading)
                 .overlay(alignment: .leading) {
-                    if let next = draft.following {
-                        ForEach([true, false], id: \.self) { first in
-                            let old = first ? draft.clip.end : next.start
-                            if old != (first ? preview.firstEnd : preview.secondStart) {
-                                RoundedRectangle(cornerRadius: 1).fill(steel.opacity(0.75))
-                                    .frame(width: 2, height: height).allowsHitTesting(false)
-                                    .offset(x: handleWidth + (old - clip.start) * scale - 1)
-                            }
+                    ForEach([true, false], id: \.self) { first in
+                        let old = draft.originalEdge(first: first)
+                        if old != (first ? preview.firstEnd : preview.secondStart) {
+                            DraftOriginMark(x: handleWidth + (old - clip.start) * scale)
                         }
                     }
                 }
@@ -7194,7 +7247,8 @@ private struct PairTrimRail: View {
         .onHover { hovering = $0 }
         .overlay(alignment: .bottom) {
             if let adjustment {
-                JunctionLoupe(model: model, motion: adjustment.motion, endEdge: adjustment.first).offset(y: -60)
+                JunctionLoupe(model: model, motion: adjustment.motion, endEdge: adjustment.first,
+                              timeLabel: stamp(adjustment.motion.time)).offset(y: -60)
             }
         }
     }
@@ -7235,61 +7289,23 @@ private struct PairTrimRail: View {
         formatTime(draft.following == nil ? time - draft.clip.start : model.navigationOffset(at: time), precise: true)
     }
 
-    private func limits(first: Bool) -> ClosedRange<Double> {
-        if first { return min(draft.clip.start + Rally.minimumLength, draft.secondStart)...draft.secondStart }
-        return draft.firstEnd...max(draft.firstEnd, draft.end - Rally.minimumLength)
-    }
-
     private func nudge(first: Bool) -> some View {
         JunctionNudge(label: first ? "前球终点" : "后球起点", time: first ? draft.firstEnd : draft.secondStart,
-                      original: first ? draft.clip.end : draft.following?.start ?? draft.cut,
-                      limits: limits(first: first), step: model.frameStep, visible: hovering && adjustment == nil) {
+                      original: draft.originalEdge(first: first), limits: draft.edgeRange(first: first),
+                      step: model.frameStep, visible: hovering && adjustment == nil && drag == nil) {
             commit(draft.moving(first: first, to: $0), first)
         }
     }
 
     private func handle(first: Bool, scale: Double) -> some View {
-        let active = (adjustment?.first ?? drag?.first) == first
         let edge = first ? draft.firstEnd : draft.secondStart
-        let label = Text(first ? "‹ 前球终" : "后球起 ›").font(.caption.bold())
-            .foregroundStyle(active ? accent : gold)
-            .frame(width: handleWidth, height: 26)
-            .background(active ? gold : accent, in: RoundedRectangle(cornerRadius: 5))
-        return Group {
-            if draft.following != nil {
-                label.frame(height: 34)
-                    .modifier(JunctionHandle(model: model, origin: edge, limits: limits(first: first), scale: scale,
-                        scrub: { motion in
-                            adjustment = motion.map { (first, $0) }
-                            if let motion { model.seek(to: first ? motion.time - 1 / 60_000 : motion.time) }
-                        }, commit: { commit(draft.moving(first: first, to: $0), first) }))
-            } else {
-                splitHandle(label, first: first, edge: edge, scale: scale)
-            }
-        }
-        .accessibilityLabel(first ? "前球终点" : "后球起点")
-        .accessibilityValue(stamp(edge))
-        .accessibilityAdjustableAction { direction in
-            let step = direction == .increment ? model.frameStep : -model.frameStep
-            commit(draft.moving(first: first, to: edge + step), first)
-        }
+        return DraftEdgeHandle(model: model, title: first ? "‹ 前球终" : "后球起 ›",
+            label: first ? "前球终点" : "后球起点", stamp: stamp(edge), width: handleWidth,
+            active: (adjustment?.first ?? drag?.first) == first, edge: edge, limits: draft.edgeRange(first: first),
+            scale: scale, endEdge: first, scrub: { motion in
+                adjustment = motion.map { (first, $0) }
+            }, commit: { commit(draft.moving(first: first, to: $0), first) })
     }
-
-    private func splitHandle(_ label: some View, first: Bool, edge: Double, scale: Double) -> some View {
-        func moved(_ value: DragGesture.Value) -> StudioModel.TwoRallyPreview {
-            draft.moving(first: first, to: edge + value.translation.width / scale)
-        }
-        return label.contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .updating($drag) { value, state, _ in state = Drag(first: first, preview: moved(value)) }
-                .onChanged { value in
-                    let next = moved(value)
-                    model.seek(to: first ? next.firstEnd - 1 / 60_000 : next.secondStart)
-                }
-                .onEnded { value in commit(moved(value), first) })
-            .help(first ? "拖动前球终点，松手回看最后 3 秒" : "拖动后球起点，松手预览开头 3 秒")
-    }
-
 }
 
 private struct GapTrimRail: View {
@@ -7297,18 +7313,25 @@ private struct GapTrimRail: View {
     let gap: AnalysisRange
     let bounds: AnalysisRange
     let sourceClock: Bool
-    let commit: (AnalysisRange) -> Void
-    private struct Drag {
-        let start: Bool
-        let range: AnalysisRange
-    }
-    @GestureState private var drag: Drag?
-    private let handleWidth: CGFloat = 34
+    let commit: (AnalysisRange, Bool) -> Void
+    @State private var adjustment: (start: Bool, motion: JunctionMotion)?
+    @State private var hovering = false
+    private let handleWidth: CGFloat = 40
+    private var limits: RallyTrimLimits { RallyTrimLimits(original: bounds, available: gap) }
 
     var body: some View {
-        let range = drag?.range ?? bounds
-        HStack(spacing: 8) {
-            Text(stamp(range.start))
+        let range = adjustment.map { limits.moving(start: $0.start, to: $0.motion.time) } ?? bounds
+        VStack(spacing: 2) {
+            HStack(spacing: 4) {
+                Text("起点 \(stamp(range.start))")
+                nudge(start: true)
+                Spacer(minLength: 0)
+                EventSnapToggle()
+                Spacer(minLength: 0)
+                nudge(start: false)
+                Text("终点 \(stamp(range.end))")
+            }
+            .font(.caption.monospacedDigit()).foregroundStyle(accent)
             GeometryReader { proxy in
                 let width = max(1, proxy.size.width - 2 * handleWidth)
                 let scale = width / gap.duration
@@ -7321,59 +7344,55 @@ private struct GapTrimRail: View {
                         .offset(x: handleWidth + left)
                     Rectangle().fill(accent).frame(width: 2, height: 26)
                         .offset(x: handleWidth + cursor - 1)
-                    Color.clear.contentShape(Rectangle()).frame(width: width).offset(x: handleWidth)
+                    Color.clear.frame(width: width, height: 34).contentShape(Rectangle())
                         .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                             let time = gap.start + value.location.x / scale
                             model.seek(to: min(gap.end - 1 / 60_000, max(gap.start, time)))
                         })
-                    handle(start: true, width: width).offset(x: left)
-                    handle(start: false, width: width).offset(x: handleWidth + right)
+                        .offset(x: handleWidth)
+                    handle(start: true, scale: scale).offset(x: left)
+                    handle(start: false, scale: scale).offset(x: handleWidth + right)
+                    if range.start != gap.start { DraftOriginMark(x: handleWidth) }
+                    if range.end != gap.end { DraftOriginMark(x: handleWidth + width) }
                 }
-                .frame(width: proxy.size.width, height: 30, alignment: .leading)
+                .frame(width: proxy.size.width, height: 34, alignment: .leading)
             }
-            .frame(minWidth: 110).frame(height: 30)
-            Text(stamp(range.end))
+            .frame(minWidth: 160).frame(height: 34)
         }
-        .font(.callout.monospacedDigit()).foregroundStyle(accent)
+        .onHover { hovering = $0 }
+        .overlay(alignment: .bottom) {
+            if let adjustment {
+                JunctionLoupe(model: model, motion: adjustment.motion, endEdge: !adjustment.start,
+                              sourceClock: sourceClock).offset(y: -60)
+            }
+        }
     }
 
     private func stamp(_ time: Double) -> String {
         formatTime(sourceClock ? time : model.navigationOffset(at: time), precise: true)
     }
 
-    private func handle(start: Bool, width: CGFloat) -> some View {
-        let limits = RallyTrimLimits(original: bounds, available: gap)
-        let active = drag?.start == start
-        func selection(_ value: DragGesture.Value) -> AnalysisRange {
-            limits.dragging(start: start, translation: value.translation.width, width: width, trackDuration: gap.duration)
+    private func nudge(start: Bool) -> some View {
+        JunctionNudge(label: start ? "补球起点" : "补球终点", time: start ? bounds.start : bounds.end,
+                      original: start ? gap.start : gap.end, limits: limits.edgeRange(start: start),
+                      step: model.frameStep, visible: hovering && adjustment == nil) {
+            finish($0, start: start)
         }
-        return Text(start ? "起点" : "终点").font(.caption.bold())
-            .foregroundStyle(active ? accent : gold)
-            .frame(width: handleWidth, height: 28)
-            .background(active ? gold : accent, in: RoundedRectangle(cornerRadius: 5))
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .updating($drag) { value, state, _ in
-                    state = Drag(start: start, range: selection(value))
-                }
-                // Seek in gesture order. A deferred view update can otherwise pause
-                // the preview after the mouse has already been released.
-                .onChanged { value in
-                    let range = selection(value)
-                    model.seek(to: start ? range.start : range.end - 1 / 60_000)
-                }
-                .onEnded { value in finish(selection(value), start: start) })
-            .accessibilityLabel(start ? "补球起点" : "补球终点")
-            .accessibilityValue(stamp(start ? bounds.start : bounds.end))
-            .accessibilityAdjustableAction { direction in
-                let step = direction == .increment ? model.frameStep : -model.frameStep
-                finish(limits.moving(start: start, to: (start ? bounds.start : bounds.end) + step), start: start)
-            }
     }
 
-    private func finish(_ range: AnalysisRange, start: Bool) {
-        commit(range)
-        model.playPreview(from: start ? range.start : max(range.start, range.end - 3), to: range.end)
+    private func handle(start: Bool, scale: Double) -> some View {
+        let edge = start ? bounds.start : bounds.end
+        return DraftEdgeHandle(model: model, title: start ? "‹ 起点" : "终点 ›",
+            label: start ? "补球起点" : "补球终点", stamp: stamp(edge), width: handleWidth,
+            active: adjustment?.start == start, edge: edge, limits: limits.edgeRange(start: start),
+            scale: scale, endEdge: !start, scrub: { motion in
+                adjustment = motion.map { (start, $0) }
+            }, commit: { finish($0, start: start) })
+    }
+
+    private func finish(_ time: Double, start: Bool) {
+        let range = limits.moving(start: start, to: time)
+        if range != bounds { commit(range, start) }
     }
 }
 
@@ -7540,7 +7559,6 @@ private struct SingleRallyProgress: View {
     let canSplit: Bool
     @Binding var trimmingID: UUID?
     let split: () -> Void
-    @AppStorage(junctionSnapKey) private var snapping = true
     @State private var trim: (start: Bool, motion: JunctionMotion)?
     @State private var original: AnalysisRange?
     @State private var originalScore: Double?
@@ -7574,8 +7592,7 @@ private struct SingleRallyProgress: View {
                     }
                 }
                 .lineLimit(1).minimumScaleFactor(0.75).frame(maxWidth: 82, alignment: .trailing)
-                Toggle("吸附", isOn: $snapping).toggleStyle(.button).controlSize(.small).fixedSize()
-                    .help("吸附到击球、落台、出界等事件。与调衔接共用此设置")
+                EventSnapToggle()
                 Button(action: split) { Label("拆分", systemImage: "scissors") }
                     .controlSize(.small).fixedSize().disabled(!canSplit || trim != nil)
                     .help("拖动本球进度到两球之间，点拆分预览，确认后才保存")
