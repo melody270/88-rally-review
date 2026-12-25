@@ -246,13 +246,16 @@ private struct StudioView: View {
         var review: StudioModel.JunctionReview?
         var returnReview: StudioModel.JunctionReview?
         var junction: StudioModel.TwoRallyPreview? { review?.draft }
+        var scoring = StudioModel.MergeScoring()
+        var scoreTrack: StudioModel.JunctionReview.ScoreTrack? { merge?.scoreTrack(scoring, in: bounds) }
+        var keepingFirst: Bool { scoring.keptID == merge?.first.id }
     }
     @State private var betweenDraft: BetweenDraft?
     @State private var splitDraft: StudioModel.TwoRallyPreview?
     private var activePair: StudioModel.TwoRallyPreview? { splitDraft ?? betweenDraft?.junction }
     @State private var splitFirst = true
     @State private var splitPlayback: StudioModel.TwoRallyPreview.Playback = .first
-    @State private var mergeConfirmation: Set<UUID>?
+    @State private var mergeConfirmation: BetweenDraft?
     @State private var deletion: RallyDeletion?
 
     private struct RallyDeletion {
@@ -695,14 +698,15 @@ private struct StudioView: View {
         .confirmationDialog("合并这两个已计分回合？", isPresented: Binding(
             get: { mergeConfirmation != nil },
             set: { if !$0 { mergeConfirmation = nil } }
-        ), titleVisibility: .visible, presenting: mergeConfirmation) { ids in
-            Button("合并并保留后段得分", role: .destructive) {
-                finishRallyMerge(ids, discardEarlierPoint: true)
+        ), titleVisibility: .visible, presenting: mergeConfirmation) { draft in
+            Button(draft.keepingFirst ? "合并并保留前一分" : "合并并保留后一分", role: .destructive) {
+                finishRallyMerge(draft)
                 mergeConfirmation = nil
             }
             Button("取消", role: .cancel) { mergeConfirmation = nil }
-        } message: { _ in
-            Text("两段各有一分。继续会删除前段的得分和原因，保留后段的记分。")
+        } message: { draft in
+            Text(draft.keepingFirst ? "将删除后一球的得分和原因，保留前一分及预览中的记分时间。" :
+                                      "将删除前一球的得分和原因，保留后一分及预览中的记分时间。")
         }
         .confirmationDialog("重新分析会替换自动检测的候选回合", isPresented: $confirmReanalysis) {
             Button("重新分析") { model.analyze(quickHighlights: quickOnReanalysis) }
@@ -910,19 +914,26 @@ private struct StudioView: View {
         beginBetweenPreview(preview.span, after: index + 1, merge: preview)
     }
 
-    private func confirmRallyMerge(_ preview: StudioModel.MergePreview) {
-        guard betweenDraft?.merge == preview else { return }
-        if model.mergeDiscardsConfirmedPoint(preview.ids) {
-            model.pausePlayback()
-            mergeConfirmation = preview.ids
-        } else { finishRallyMerge(preview.ids) }
+    private func currentMerge(_ draft: BetweenDraft) -> Bool {
+        guard let preview = draft.merge, let active = betweenDraft else { return false }
+        return active.merge == preview && active.bounds == draft.bounds && active.scoring == draft.scoring &&
+            model.mergePreview(preview.ids) == preview
     }
 
-    private func finishRallyMerge(_ ids: Set<UUID>, discardEarlierPoint: Bool = false) {
-        guard let draft = betweenDraft, let preview = draft.merge, preview.ids == ids else { return }
+    private func confirmRallyMerge(_ draft: BetweenDraft) {
+        guard currentMerge(draft), let preview = draft.merge else { return }
+        if preview.requiresChoice {
+            guard draft.scoreTrack != nil else { return }
+            model.pausePlayback()
+            mergeConfirmation = draft
+        } else { finishRallyMerge(draft) }
+    }
+
+    private func finishRallyMerge(_ draft: BetweenDraft) {
+        guard currentMerge(draft), let preview = draft.merge else { return }
         let review = draft.returnReview
         if let review, !model.isCurrentPair(review.draft) { return }
-        guard let joined = model.confirmMerge(preview, bounds: draft.bounds, discardEarlierPoint: discardEarlierPoint) else { return }
+        guard let joined = model.confirmMerge(preview, bounds: draft.bounds, score: draft.scoring) else { return }
         exportPicks = nil
         pictureDraft = nil
         videoPad = nil
@@ -1461,9 +1472,12 @@ private struct StudioView: View {
                     }
                     .padding(16)
                 } else {
+                    let merged = mergePlayback
+                    let board = merged?.board ?? model.scoreboard
                     PlayerSurface(player: model.player,
-                                  scoreboard: model.showingEditor && model.scoreboard.enabled ? model.scoreboard : nil,
-                                  score: model.liveScore, sourceTime: model.position, rallies: model.rallies,
+                                  scoreboard: model.showingEditor && board.enabled ? board : nil,
+                                  score: board.displayScore(at: model.position), sourceTime: model.position,
+                                  rallies: merged?.rallies ?? model.rallies,
                                   showControls: splitDraft == nil && betweenDraft == nil && foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
                 }
                 if let reason = model.playbackFailure {
@@ -3406,36 +3420,103 @@ private struct StudioView: View {
 
     private func draftTrimRail(_ draft: BetweenDraft) -> some View {
         DraftTrimRail(model: model, track: draft.gap, bounds: draft.bounds, merge: draft.merge,
-                      sourceClock: showsSourceClock) { range, start in
+                      scoring: draft.scoring, sourceClock: showsSourceClock) { range, start in
             guard let active = betweenDraft, active.gap == draft.gap, active.bounds == draft.bounds,
-                  active.review == nil, active.merge == draft.merge, model.operation == nil else { return }
+                  active.review == nil, active.merge == draft.merge, active.scoring == draft.scoring,
+                  model.operation == nil else { return }
             betweenDraft?.bounds = range
             model.playPreview(from: start ? range.start : max(range.start, range.end - 3), to: range.end)
         }
         .id(draft.merge?.first.id.uuidString ?? String(draft.gap.start))
     }
 
+    private var mergePlayback: StudioModel.MergePlayback? {
+        guard let draft = betweenDraft, let preview = draft.merge, draft.scoreTrack != nil else { return nil }
+        return model.mergePlayback(preview, bounds: draft.bounds, score: draft.scoring)
+    }
+
+    private func previewMergePoint(_ draft: BetweenDraft) {
+        guard let track = draft.scoreTrack else { return }
+        let time = track.point.time
+        model.playPreview(from: max(track.range.start, time - 1.5), to: min(track.range.end, time + 1.5))
+    }
+
+    private func mergeChoice(_ point: PointAward, first: Bool, draft: BetweenDraft) -> some View {
+        let selected = draft.scoring.keptID == point.id
+        let title = first ? "前一分" : "后一分"
+        let name = model.scoreboard.lineupName(point.winner, in: model.reviewGame)
+        return Button {
+            guard currentMerge(draft) else { return }
+            var updated = draft
+            updated.scoring.keep(point.id)
+            betweenDraft = updated
+            previewMergePoint(updated)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                Text(title + " · " + name + (point.automatic ? "（待核对）" : "")).lineLimit(1)
+            }
+            .font(.callout.weight(.medium)).foregroundStyle(selected ? gold : accent)
+            .padding(.horizontal, 9).frame(height: 26)
+            .background(selected ? accent : panel, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("保留" + title + "，" + name + "得分")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder private func mergeScoreControls(_ preview: StudioModel.MergePreview, draft: BetweenDraft) -> some View {
+        if let first = preview.firstPoint, let second = preview.secondPoint {
+            HStack(spacing: 6) {
+                Text("保留").font(.callout.bold()).foregroundStyle(accent)
+                mergeChoice(first, first: true, draft: draft)
+                mergeChoice(second, first: false, draft: draft)
+                if draft.scoreTrack == nil {
+                    Text("选一分后预览").font(.caption).foregroundStyle(amberInk)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        if let track = draft.scoreTrack {
+            HStack(spacing: 6) {
+                if !preview.requiresChoice {
+                    Text(model.scoreboard.lineupName(track.point.winner, in: model.reviewGame) +
+                         (track.point.automatic ? " · 待核对" : "得分")).font(.callout).lineLimit(1)
+                }
+                JunctionScoreRail(model: model, track: track, label: "合并", sourceClock: showsSourceClock) { time in
+                    guard currentMerge(draft) else { return }
+                    var updated = draft
+                    updated.scoring.move(track, to: time)
+                    guard updated.scoring != draft.scoring else { return }
+                    betweenDraft = updated
+                    previewMergePoint(updated)
+                }
+                .id(track.point.id)
+                Button("看记分") { previewMergePoint(draft) }.controlSize(.small)
+            }
+        }
+    }
+
     private func mergeControls(_ preview: StudioModel.MergePreview, draft: BetweenDraft) -> some View {
         let span = draft.bounds
-        let conflict = model.mergeDiscardsConfirmedPoint(preview.ids)
         return VStack(spacing: 5) {
             draftTrimRail(draft)
+            mergeScoreControls(preview, draft: draft)
             HStack(spacing: 8) {
                 Button { toggleBetweenPreview(span) } label: {
                     Label(model.isPlaying ? "暂停" : "重播", systemImage: model.isPlaying ? "pause.fill" : "play.fill")
                 }
                 Button("看衔接") { model.previewTimelineRange(preview.junction(in: span)) }
                     .help("从前一球末尾播放到后一球开头，包含中间的画面")
-                if conflict {
-                    Text("两球均已记分，合并只保留后一分").font(.caption).foregroundStyle(amberInk)
-                } else {
-                    Text("合并后 \(span.duration, specifier: "%.2f") 秒").monospacedDigit().foregroundStyle(steel)
-                }
+                Text("合并后 \(span.duration, specifier: "%.2f") 秒").monospacedDigit().foregroundStyle(steel)
                 Spacer(minLength: 0)
                 Button(betweenDraft?.returnReview == nil ? "取消" : "返回调衔接", action: cancelBetweenPreview)
-                Button("确认合并") { confirmRallyMerge(preview) }
+                Button("确认合并") { confirmRallyMerge(draft) }
                     .buttonStyle(.borderedProminent).tint(accent)
-                    .disabled(!preview.allows(span, in: draft.gap) || model.mergePreview(preview.ids) != preview ||
+                    .disabled((preview.requiresChoice && draft.scoreTrack == nil) ||
+                              !preview.allows(span, in: draft.gap, score: draft.scoring) ||
+                              model.mergePreview(preview.ids) != preview ||
                               betweenDraft?.returnReview.map { !model.isCurrentPair($0.draft) } == true)
             }
         }
@@ -7331,6 +7412,7 @@ private struct DraftTrimRail: View {
     let track: AnalysisRange
     let bounds: AnalysisRange
     let merge: StudioModel.MergePreview?
+    let scoring: StudioModel.MergeScoring
     let sourceClock: Bool
     let commit: (AnalysisRange, Bool) -> Void
     @State private var adjustment: (start: Bool, motion: JunctionMotion)?
@@ -7343,7 +7425,7 @@ private struct DraftTrimRail: View {
     }
 
     private func edgeRange(start: Bool) -> ClosedRange<Double> {
-        merge?.edgeRange(start: start, track: track)
+        merge?.edgeRange(start: start, track: track, score: scoring)
             ?? RallyTrimLimits(original: bounds, available: track).edgeRange(start: start)
     }
 

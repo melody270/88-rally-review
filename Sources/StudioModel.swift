@@ -2261,6 +2261,28 @@ final class StudioModel: ObservableObject {
         return TwoRallyPreview(first: pair.first, second: pair.second, board: scoreboard)
     }
 
+    // Keep timing edits separate for each candidate until the user commits the merge.
+    struct MergeScoring: Equatable {
+        private(set) var keptID: UUID?
+        private var times: [UUID: Double] = [:]
+
+        mutating func keep(_ id: UUID) { keptID = id }
+
+        mutating func move(_ track: JunctionReview.ScoreTrack, to time: Double) {
+            guard time.isFinite, keptID == nil || keptID == track.point.id else { return }
+            let target = track.target(time)
+            times[track.point.id] = target == track.origin ? nil : target
+        }
+
+        func adjusted(_ original: PointAward) -> PointAward {
+            guard let time = times[original.id] else { return original }
+            var point = original
+            point.time = time
+            point.timingEdited = true
+            return point
+        }
+    }
+
     struct MergePreview: Equatable {
         let first: Rally
         let second: Rally
@@ -2283,21 +2305,46 @@ final class StudioModel: ObservableObject {
                           end: min(bounds.end, max(first.end, second.start) + 1.5))
         }
 
-        // Keep part of each rally and both score cues, even before resolving a two-point conflict.
-        func edgeRange(start: Bool, track: AnalysisRange) -> ClosedRange<Double> {
-            let times = [firstPoint?.time, secondPoint?.time].compactMap { $0 }
-            if start {
-                let latest = min(first.end - Rally.minimumLength, second.start, times.min() ?? span.end)
-                return track.start...max(span.start, latest)
+        var requiresChoice: Bool { firstPoint != nil && secondPoint != nil }
+
+        func scoreTrack(_ score: MergeScoring, in bounds: AnalysisRange) -> JunctionReview.ScoreTrack? {
+            let original: PointAward?
+            if let id = score.keptID {
+                original = [firstPoint, secondPoint].compactMap { $0 }.first { $0.id == id }
+            } else {
+                original = requiresChoice ? nil : (firstPoint ?? secondPoint)
             }
-            let earliest = max(first.end, second.start + Rally.minimumLength, times.max().map { $0 + 0.09 } ?? span.start)
-            return min(span.end, earliest)...track.end
+            guard let original, bounds.duration > 0 else { return nil }
+            let point = score.adjusted(original)
+            let latest = bounds.end - min(0.09, bounds.duration / 3)
+            // A legacy cue close to the cut must still be restorable without rounding.
+            return .init(origin: original.time, point: point, range: bounds,
+                         latest: original.time < bounds.end ? max(latest, original.time) : latest)
         }
 
-        func allows(_ bounds: AnalysisRange, in track: AnalysisRange) -> Bool {
-            edgeRange(start: true, track: track).contains(bounds.start) &&
-            edgeRange(start: false, track: track).contains(bounds.end) &&
-            [firstPoint?.time, secondPoint?.time].compactMap { $0 }.allSatisfy { bounds.start <= $0 && $0 < bounds.end }
+        // Both candidates stay selectable even after trimming or switching between them.
+        func edgeRange(start: Bool, track: AnalysisRange, score: MergeScoring = .init()) -> ClosedRange<Double> {
+            let points = [firstPoint, secondPoint].compactMap { $0 }
+            if start {
+                let latest = max(span.start, min(first.end - Rally.minimumLength, second.start))
+                let cue = points.map { score.adjusted($0).time }.min() ?? latest
+                return track.start...max(track.start, min(latest, cue))
+            }
+            let earliest = min(span.end, max(first.end, second.start + Rally.minimumLength))
+            let tail = points.map { original in
+                let time = score.adjusted(original).time
+                return time == original.time ? min(span.end, time + 0.09) : time + 0.09
+            }.max() ?? earliest
+            return min(track.end, max(earliest, tail))...track.end
+        }
+
+        func allows(_ bounds: AnalysisRange, in track: AnalysisRange, score: MergeScoring = .init()) -> Bool {
+            edgeRange(start: true, track: track, score: score).contains(bounds.start) &&
+            edgeRange(start: false, track: track, score: score).contains(bounds.end) &&
+            [firstPoint, secondPoint].compactMap { $0 }.allSatisfy {
+                let time = score.adjusted($0).time
+                return bounds.start <= time && time < bounds.end
+            }
         }
     }
 
@@ -2320,16 +2367,18 @@ final class StudioModel: ObservableObject {
         return AnalysisRange(start: start, end: end)
     }
 
-    func confirmMerge(_ preview: MergePreview, bounds: AnalysisRange, discardEarlierPoint: Bool = false) -> Rally? {
-        guard let track = mergeTrack(for: preview), preview.allows(bounds, in: track),
+    func confirmMerge(_ preview: MergePreview, bounds: AnalysisRange, score: MergeScoring = .init()) -> Rally? {
+        guard let track = mergeTrack(for: preview), preview.allows(bounds, in: track, score: score),
               !scoreboard.hasManualPoint(from: bounds.start, to: bounds.end),
-              discardEarlierPoint || !mergeDiscardsConfirmedPoint(preview.ids) else { return nil }
-        return applyMerge(preview, bounds: bounds)
-    }
-
-    func mergeDiscardsConfirmedPoint(_ ids: Set<UUID>) -> Bool {
-        guard let pair = mergePair(ids) else { return false }
-        return scoreboard.isConfirmed(pair.first) && scoreboard.isConfirmed(pair.second)
+              let edit = mergePlayback(preview, bounds: bounds, score: score) else { return nil }
+        pausePlayback()
+        recordEdit {
+            scoreboard = edit.board
+            rallies = edit.rallies
+            selectedID = edit.joined.id
+        }
+        status = "已合并为一球，⌘Z 可撤销。"
+        return edit.joined
     }
 
     var frameStep: Double {
@@ -5226,16 +5275,26 @@ final class StudioModel: ObservableObject {
     }
 
     @discardableResult
-    func mergeRallies(_ ids: Set<UUID>, discardEarlierPoint: Bool = false) -> Rally? {
+    func mergeRallies(_ ids: Set<UUID>) -> Rally? {
         guard let preview = mergePreview(ids) else { return nil }
-        return confirmMerge(preview, bounds: preview.span, discardEarlierPoint: discardEarlierPoint)
+        return confirmMerge(preview, bounds: preview.span)
     }
 
-    private func applyMerge(_ pair: MergePreview, bounds: AnalysisRange) -> Rally {
-        pausePlayback()
+    struct MergePlayback {
+        let joined: Rally
+        let board: Scoreboard
+        let rallies: [Rally]
+    }
+
+    // Preview and confirmation use exactly the same point, service rotation and reason overlay.
+    func mergePlayback(_ pair: MergePreview, bounds: AnalysisRange, score: MergeScoring) -> MergePlayback? {
+        guard mergePreview(pair.ids) == pair else { return nil }
+        let kept = pair.scoreTrack(score, in: bounds)?.point
+        if pair.firstPoint != nil || pair.secondPoint != nil {
+            guard let kept, bounds.start <= kept.time, kept.time < bounds.end else { return nil }
+        }
         let current = pair.first
         var next = pair.second
-        let nextID = next.id
         next.observedServeSide = current.observedServeSide
         next.serveFramesReviewed = current.serveFramesReviewed
         if current.serverOverride != nil {
@@ -5259,20 +5318,19 @@ final class StudioModel: ObservableObject {
         next.reconstruction = nil
         next.suggestedLossStage = nil
         next.reviewSuggestion = nil
-        if next.lossStage == nil { next.lossStage = current.lossStage }
+        if kept?.id == current.id || (kept == nil && next.lossStage == nil) {
+            next.lossStage = current.lossStage
+        }
         if let rating = current.starRating, rating > (next.starRating ?? 0) { next.starRating = rating }
         if next.labelColor == nil { next.labelColor = current.labelColor }
         if next.framing == nil { next.framing = current.framing }
         if next.clipSpeed == nil { next.clipSpeed = current.clipSpeed }
-        recordEdit {
-            scoreboard.mergeReviews(from: current, into: next)
-            rallies.removeAll { $0.id == current.id || $0.id == nextID }
-            rallies.append(next)
-            rallies.sort { $0.start < $1.start }
-            selectedID = nextID
-        }
-        status = "已合并为一球，⌘Z 可撤销。"
-        return next
+        var board = scoreboard
+        board.mergeReviews(from: current, into: next, keeping: kept)
+        var clips = rallies.filter { $0.id != current.id && $0.id != next.id }
+        clips.append(next)
+        clips.sort { $0.start < $1.start }
+        return MergePlayback(joined: next, board: board, rallies: clips)
     }
 
     func reviewHighlight(_ id: UUID, as highlight: Bool?) {

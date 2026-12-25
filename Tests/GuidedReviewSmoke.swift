@@ -1012,6 +1012,47 @@ struct GuidedReviewSmoke {
         print("Junction trim, independent scores, stale draft, shared seam and undo passed")
     }
 
+    private static func checkMergedScoring(_ model: StudioModel, first: Rally, second: Rally) {
+        let saved = model.rallies, board = model.scoreboard
+        let ids: Set<UUID> = [first.id, second.id]
+        guard let pair = model.mergePreview(ids), let a = pair.firstPoint, let b = pair.secondPoint else { return }
+        let span = pair.span
+        var score = StudioModel.MergeScoring()
+        precondition(pair.requiresChoice && pair.scoreTrack(score, in: span) == nil)
+        precondition(model.mergePlayback(pair, bounds: span, score: score) == nil)
+        precondition(model.confirmMerge(pair, bounds: span, score: score) == nil)
+        for point in [a, b] {
+            score.keep(point.id)
+            let track = pair.scoreTrack(score, in: span)!
+            precondition(track.point == point && track.origin == point.time)
+            let target = track.target(span.start + span.duration * (point.id == a.id ? 0.4 : 0.6))
+            score.move(track, to: target)
+            let moved = pair.scoreTrack(score, in: span)!
+            precondition(moved.point.time == target && moved.origin == point.time && moved.point.timingEdited)
+            let playback = model.mergePlayback(pair, bounds: span, score: score)!
+            precondition(model.rallies == saved && model.scoreboard == board)
+            let joined = model.confirmMerge(pair, bounds: span, score: score)!
+            precondition(model.rallies == playback.rallies && model.scoreboard == playback.board)
+            let kept = model.scoreboard.award(for: joined)!
+            precondition(kept.time == target && kept.winner == point.winner && kept.strokeReviews == point.strokeReviews)
+            precondition(kept.timingEdited && model.scoreboard.awards.count == board.awards.count - 1)
+            precondition(model.scoreboard.awards.filter { !ids.contains($0.id) } == board.awards.filter { !ids.contains($0.id) })
+            precondition(model.rallies.filter { !ids.contains($0.id) } == saved.filter { !ids.contains($0.id) })
+            precondition(model.confirmMerge(pair, bounds: span, score: score) == nil)
+            model.undoEdit()
+            precondition(model.rallies == saved && model.scoreboard == board)
+        }
+        score.keep(a.id)
+        let back = pair.scoreTrack(score, in: span)!
+        precondition(back.point.time == span.start + span.duration * 0.4)
+        score.move(back, to: back.origin)
+        precondition(pair.scoreTrack(score, in: span)?.point == a)
+        score.keep(UUID())
+        precondition(model.confirmMerge(pair, bounds: span, score: score) == nil)
+        precondition(model.rallies == saved && model.scoreboard == board)
+        print("Merge score choice, draft and playback, score ownership, restoration and undo passed")
+    }
+
     private static func checkMergePreview() {
         let first = Rally(start: 10, end: 14, score: 0, impulseCount: 0)
         for start in [13.5, 14, 17] {
@@ -1031,6 +1072,26 @@ struct GuidedReviewSmoke {
         let tail = Rally(start: 13.7, end: 13.95, score: 0, impulseCount: 0)
         let overlap = StudioModel.MergePreview(first: first, second: tail)
         precondition(overlap.junction.end == 14 && overlap.span.end == 14)
+        precondition(overlap.scoreTrack(.init(), in: overlap.span) == nil && !overlap.requiresChoice)
+
+        let second = Rally(start: 16, end: 20, score: 0, impulseCount: 0)
+        for clip in [first, second] {
+            var board = Scoreboard()
+            board.setWinner(.left, for: clip, automatic: false)
+            let pair = StudioModel.MergePreview(first: first, second: second, board: board)
+            var score = StudioModel.MergeScoring()
+            let track = pair.scoreTrack(score, in: pair.span)!
+            precondition(!pair.requiresChoice && track.point == board.award(for: clip))
+            score.move(track, to: 15)
+            precondition(pair.scoreTrack(score, in: pair.span)?.point.time == 15)
+            precondition(board.award(for: clip) == track.point)
+            score.move(track, to: 100)
+            precondition(pair.scoreTrack(score, in: pair.span)?.point.time == track.latest)
+            score.move(track, to: -1)
+            precondition(pair.scoreTrack(score, in: pair.span)?.point.time == first.start)
+            precondition(!pair.allows(AnalysisRange(start: 11, end: 20), in: pair.span, score: score))
+        }
+        print("No point, single point on either side, merged gap and timing limits passed")
     }
 
     private static func checkMerge(_ model: StudioModel, first: Rally, second: Rally, other: Rally) {
@@ -1094,6 +1155,7 @@ struct GuidedReviewSmoke {
         }
         let firstThree = Array(model.visibleRallies.prefix(3))
         if firstThree.count == 3 {
+            checkMergedScoring(model, first: firstThree[0], second: firstThree[1])
             checkJunctionReview(model, rows: firstThree)
             checkJunction(model, rows: firstThree)
             if let clip = firstThree.first(where: {

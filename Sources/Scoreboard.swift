@@ -1020,13 +1020,15 @@ struct Scoreboard: Equatable, Codable, Sendable {
         awards.removeAll { $0.id == id }
     }
 
-    // Preserve the original timestamp and every annotation, including source and timing flags.
-    mutating func mergeReviews(from first: Rally, into second: Rally) {
-        if let prior = award(for: first), let later = award(for: second) {
-            if !prior.automatic && later.automatic { removeAward(second.id) }
-        }
-        if award(for: second) == nil, let index = awards.firstIndex(where: { $0.id == first.id }) {
-            awards[index].id = second.id
+    // The merged rally keeps the second ID, even when its point came from the first.
+    // Replace in place so unrelated entries and every annotation keep their order.
+    mutating func mergeReviews(from first: Rally, into second: Rally, keeping point: PointAward?) {
+        if var point {
+            if point.id == first.id { removeAward(second.id) }
+            if let index = awards.firstIndex(where: { $0.id == point.id }) {
+                point.id = second.id
+                awards[index] = point
+            }
         }
         removeReview(for: first)
     }
