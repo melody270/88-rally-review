@@ -1446,6 +1446,7 @@ final class StudioModel: ObservableObject {
     @Published private(set) var playbackReady = false
     @Published private(set) var playbackFailure: String?
     @Published private(set) var isPlaying = false
+    @Published private(set) var previewingGap: AnalysisRange?
     @Published private(set) var isPreviewingRallies = false
     @Published private(set) var isPreviewingFoldedRallies = false
     @Published private(set) var isRallyPreviewPaused = false
@@ -5076,7 +5077,12 @@ final class StudioModel: ObservableObject {
     }
 
     func canInsertRally(in range: AnalysisRange) -> Bool {
-        guard canUseTimelineRange(range),
+        range.duration >= Rally.minimumLength && canPreviewGap(in: range)
+    }
+
+    // A gap can contain footage even when it is too short to insert a rally.
+    func canPreviewGap(in range: AnalysisRange) -> Bool {
+        guard canUseTimelineRange(range, minimumLength: min(frameStep, Rally.minimumLength)),
               let game = scoreboard.games.last(where: { $0.start <= range.start }),
               selectedSpans(for: game).contains(where: { $0.start <= range.start && range.end <= $0.end }) else { return false }
         return !rallies.contains { !$0.excludedAsDuplicate && $0.start < range.end && range.start < $0.end }
@@ -5108,10 +5114,10 @@ final class StudioModel: ObservableObject {
         return range.duration >= Rally.minimumLength ? range : nil
     }
 
-    private func canUseTimelineRange(_ range: AnalysisRange) -> Bool {
+    private func canUseTimelineRange(_ range: AnalysisRange, minimumLength: Double = Rally.minimumLength) -> Bool {
         showingEditor && editorPane != .scope && source != nil && operation == nil &&
             range.start.isFinite && range.end.isFinite && range.start >= 0 && range.end <= duration &&
-            range.duration >= Rally.minimumLength &&
+            range.duration >= minimumLength &&
             (analysisRanges.isEmpty || analysisRanges.contains { $0.start <= range.start && range.end <= $0.end })
     }
 
@@ -5206,6 +5212,15 @@ final class StudioModel: ObservableObject {
         insertManual(in: range, confirmed: true)
         status = "已添加回合，播放线已定位到入点。"
         return true
+    }
+
+    func toggleGapPreview(_ gap: AnalysisRange) {
+        guard playbackReady, canPreviewGap(in: gap) else { return }
+        let stop = previewingGap == gap
+        pausePlayback()
+        guard !stop else { return }
+        previewingGap = gap
+        beginPreview(from: gap.start, to: rallyPreviewEnd(at: gap.end))
     }
 
     func previewTimelineRange(_ range: AnalysisRange) {
@@ -7420,6 +7435,7 @@ final class StudioModel: ObservableObject {
         if player.currentItem?.forwardPlaybackEndTime.isValid == true { player.currentItem?.forwardPlaybackEndTime = .invalid }
         continuingThroughRanges = false
         previewEnd = nil
+        if previewingGap != nil { previewingGap = nil }
         previewRallyID = nil
         previewRequest = nil
         remainingPreviewRallies = []

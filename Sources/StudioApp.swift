@@ -2960,7 +2960,7 @@ private struct StudioView: View {
         var result: [UUID: BetweenRallyActions] = [:]
         for (a, b) in zip(rows, rows.dropFirst()) where b.number == a.number + 1 {
             let span = AnalysisRange(start: a.rally.end, end: b.rally.start)
-            let gap = model.canInsertRally(in: span) ? span : nil
+            let gap = model.canPreviewGap(in: span) ? span : nil
             let ids: Set<UUID> = [a.rally.id, b.rally.id]
             let merge = model.mergePreview(ids)
             let junction = model.junctionPreview(ids)
@@ -3040,16 +3040,28 @@ private struct StudioView: View {
     private func betweenButtons(_ actions: BetweenRallyActions, after number: Int,
                                 groups: [StudioModel.JunctionReview.Group]) -> some View {
         let active = betweenDraft?.after == number
-        return HStack(spacing: 4) {
+        let inset: CGFloat = narrowRallyList ? 3 : 6
+        return HStack(spacing: narrowRallyList ? 2 : 4) {
             if let gap = actions.gap {
-                Button { beginBetweenPreview(gap, after: number) } label: {
+                let watching = model.previewingGap == gap
+                let seconds = String(format: gap.duration < 0.1 ? "%.2f" : "%.1f", gap.duration)
+                Button { model.toggleGapPreview(gap) } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: "plus")
-                        Text("补球")
-                        if !narrowRallyList, gap.duration >= 15 { Text("· \(gap.duration, specifier: "%.1f") 秒") }
+                        Image(systemName: watching ? "stop.fill" : "play.fill").frame(width: 10)
+                        Text(narrowRallyList ? "\(seconds) 秒" : "空档 \(seconds) 秒").monospacedDigit()
                     }
-                    .foregroundStyle(gap.duration >= 15 ? amberInk : steel)
-                    .padding(.horizontal, 7).frame(height: 20).contentShape(Rectangle())
+                    .foregroundStyle(watching ? Color.white : gap.duration >= 15 ? amberInk : steel)
+                    .padding(.horizontal, inset).frame(height: 20).contentShape(Rectangle())
+                }
+                .background(watching ? accent : gap.duration >= 15 ? gold.opacity(0.3) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                .accessibilityLabel("\(watching ? "停止预览" : "预览")第 \(number) 和 \(number + 1) 球之间的空档，\(seconds) 秒")
+                .help(watching ? "停止预览空档" : "只播放两球之间的画面，到下一球前自动停止")
+            }
+            if let gap = actions.gap, gap.duration >= Rally.minimumLength {
+                Divider().frame(height: 11)
+                Button { beginBetweenPreview(gap, after: number) } label: {
+                    Label("补球", systemImage: "plus")
+                        .padding(.horizontal, inset).frame(height: 20).contentShape(Rectangle())
                 }
                 .background(active && betweenDraft?.merge == nil && betweenDraft?.junction == nil ? gold.opacity(0.3) : .clear, in: RoundedRectangle(cornerRadius: 5))
                 .accessibilityLabel("在第 \(number) 和 \(number + 1) 球之间补球")
@@ -3066,7 +3078,7 @@ private struct StudioView: View {
                     Label(pending && !active ? "已暂存" : checked ? "已确认" : "调衔接",
                           systemImage: checked ? "checkmark" : "slider.horizontal.3")
                         .foregroundStyle(pending ? amberInk : steel)
-                        .padding(.horizontal, 6).frame(height: 20).contentShape(Rectangle())
+                        .padding(.horizontal, inset).frame(height: 20).contentShape(Rectangle())
                 }
                 .background(active && betweenDraft?.junction != nil ? gold.opacity(0.3) : .clear, in: RoundedRectangle(cornerRadius: 5))
                 .accessibilityLabel("调整第 \(number) 和 \(number + 1) 球的衔接")
@@ -3076,7 +3088,7 @@ private struct StudioView: View {
                 if actions.gap != nil || actions.junction != nil { Divider().frame(height: 11) }
                 Button { beginBetweenPreview(merge.span, after: number, merge: merge) } label: {
                     Label("合并", systemImage: "arrow.triangle.merge")
-                        .padding(.horizontal, 7).frame(height: 20).contentShape(Rectangle())
+                        .padding(.horizontal, inset).frame(height: 20).contentShape(Rectangle())
                 }
                 .background(betweenDraft?.merge == merge ? gold.opacity(0.3) : .clear, in: RoundedRectangle(cornerRadius: 5))
                 .accessibilityLabel("预览合并第 \(number) 和 \(number + 1) 球")
@@ -3744,8 +3756,11 @@ private struct StudioView: View {
             guard let pair = actions[row.rally.id]?.junction else { return nil }
             return .init(number: row.number, draft: pair)
         }
+        let watchingAfter = model.previewingGap.flatMap { gap in
+            rows.first { actions[$0.rally.id]?.gap == gap }?.number
+        }
         let anchor = RallyListRow.toolAnchor(in: rows, available: Set(actions.keys), selected: model.selectedID,
-                                             activeAfter: betweenDraft?.after, hovered: hoveredBoundary)
+                                             activeAfter: watchingAfter ?? betweenDraft?.after, hovered: hoveredBoundary)
         func scrollID(_ id: UUID?) -> RallyListRow.ID? {
             guard let id else { return nil }
             return rows.first { $0.rally.id == id }?.id

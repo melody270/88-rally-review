@@ -424,6 +424,45 @@ struct GuidedReviewSmoke {
         print("Single score, stale gestures, bounded preview and undo passed")
     }
 
+    private static func checkGapPlayback(_ model: StudioModel) async throws {
+        let rows = model.visibleRallies
+        let gaps = zip(rows, rows.dropFirst()).map { AnalysisRange(start: $0.end, end: $1.start) }
+        guard let gap = gaps.first(where: { $0.duration >= 1 && model.canPreviewGap(in: $0) }) else { return }
+        let cuts = model.rallies
+        let board = model.scoreboard
+        let selected = model.selectedID
+        let folded = model.foldsRallyTimeline
+        let short = AnalysisRange(start: gap.start, end: gap.start + 0.1)
+        precondition(model.canPreviewGap(in: short) && !model.canInsertRally(in: short))
+        precondition(!model.canPreviewGap(in: AnalysisRange(start: gap.start, end: gap.start)))
+        precondition(!model.canPreviewGap(in: AnalysisRange(start: gap.start - 0.1, end: gap.end)))
+        precondition(!model.canPreviewGap(in: AnalysisRange(start: gap.start, end: gap.end + 0.1)))
+        model.toggleGapPreview(gap)
+        precondition(model.previewingGap == gap)
+        model.toggleGapPreview(gap)
+        precondition(model.previewingGap == nil)
+        model.toggleGapPreview(gap)
+        for _ in 0..<200 {
+            if model.player.rate != 0 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let end = model.player.currentItem!.forwardPlaybackEndTime.seconds
+        precondition(model.player.rate != 0 && end < gap.end && gap.end - end < 0.001)
+        precondition(model.player.currentTime().seconds >= gap.start - 0.001)
+        if gap.duration > 2 {
+            _ = await model.player.seek(to: CMTime(seconds: gap.end - 0.5, preferredTimescale: 60_000),
+                              toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        for _ in 0..<300 {
+            if model.previewingGap == nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(model.previewingGap == nil && model.player.rate == 0 && abs(model.position - end) < 0.001)
+        precondition(model.selectedID == selected && model.foldsRallyTimeline == folded)
+        precondition(model.rallies == cuts && model.scoreboard == board)
+        print("Gap preview stopped before the next rally, leaving selection, cuts and scores intact")
+    }
+
     private static func checkTrimPlayback(_ model: StudioModel, clip: Rally) async throws {
         // AVPlayer delivers transport status asynchronously, including after undo.
         func waitForPlayback(_ playing: Bool) async throws {
@@ -1391,6 +1430,7 @@ struct GuidedReviewSmoke {
             precondition(frames.count == 3 && frames.allSatisfy { $0.width > 0 && $0.height > 0 })
             print("Junction loupe loaded three frames")
         }
+        try await checkGapPlayback(model)
         let firstThree = Array(model.visibleRallies.prefix(3))
         if firstThree.count == 3 {
             checkMergedScoring(model, first: firstThree[0], second: firstThree[1])
