@@ -463,6 +463,23 @@ struct GuidedReviewSmoke {
         let filtered = original.filter { [2, 8, 13, 14, 20].contains($0.number) }
         precondition(filtered.map(\.number) == [2, 8, 13, 14, 20])
         precondition(filtered[2].id == original[12].id && filtered[2].rally.id == clips[12].id)
+        let all = Set(original.dropLast().map { $0.rally.id })
+        func anchor(_ selected: Int?, hover: Int? = nil, active: Int? = nil,
+                    rows: [RallyListRow] = original, available: Set<UUID> = all) -> UUID? {
+            RallyListRow.toolAnchor(in: rows, available: available,
+                                    selected: selected.map { clips[$0 - 1].id }, activeAfter: active,
+                                    hovered: hover.map { original[$0 - 1].id })
+        }
+        precondition(anchor(13) == clips[12].id && anchor(23) == clips[21].id)
+        precondition(anchor(13, hover: 10) == clips[9].id && anchor(nil, hover: 10) == clips[9].id)
+        precondition(anchor(nil, active: 12) == clips[11].id)
+        precondition(anchor(nil, hover: 14, active: 12) == clips[13].id)
+        precondition(anchor(13, hover: 10, available: []) == nil)
+        let neighbours: Set<UUID> = [clips[12].id]
+        precondition(anchor(8, rows: filtered, available: neighbours) == nil)
+        precondition(anchor(14, hover: 8, rows: filtered, available: neighbours) == clips[12].id)
+        precondition(anchor(nil, active: 0) == nil && anchor(nil, active: 23) == nil)
+        print("Rally list selection, hover priority, draft and filtered neighbours passed")
         // A split can retain the scored ID on either half. Shifting a surviving
         // rally must invalidate its old row, not its score or selection ID.
         for index in [12, 13] {
@@ -471,6 +488,8 @@ struct GuidedReviewSmoke {
             changed.insert(Rally(start: gap, end: gap + 2, score: 0, impulseCount: 0), at: index)
             let rows = RallyListRow.numbered(changed)
             precondition(rows.map(\.number) == Array(1...24) && Set(rows.map(\.id)).count == 24)
+            precondition(RallyListRow.toolAnchor(in: rows, available: all, selected: clips[1].id,
+                                                  activeAfter: nil, hovered: original[15].id) == clips[1].id)
             for i in clips.indices {
                 let current = rows[i < index ? i : i + 1]
                 precondition(current.rally.id == original[i].rally.id)

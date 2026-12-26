@@ -309,6 +309,7 @@ private struct StudioView: View {
     @State private var showingClipSettings = false
     @AppStorage("review.showStrokeInList") private var showStrokeInList = false
     @State private var narrowRallyList = false
+    @State private var hoveredBoundary: RallyListRow.ID?
     @AppStorage("workspaceSidebarWidth") private var sidebarWidth = 0.0
     @AppStorage("workspaceEditTrackHeight") private var editTrackHeight = 84.0
     @AppStorage("workspaceTrimTrackHeight") private var trimTrackHeight = 33.0
@@ -3040,13 +3041,12 @@ private struct StudioView: View {
                                 groups: [StudioModel.JunctionReview.Group]) -> some View {
         let active = betweenDraft?.after == number
         return HStack(spacing: 4) {
-            Rectangle().fill(line).frame(height: 1)
             if let gap = actions.gap {
                 Button { beginBetweenPreview(gap, after: number) } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "plus")
                         Text("补球")
-                        if gap.duration >= 15 { Text("· \(gap.duration, specifier: "%.1f") 秒") }
+                        if !narrowRallyList, gap.duration >= 15 { Text("· \(gap.duration, specifier: "%.1f") 秒") }
                     }
                     .foregroundStyle(gap.duration >= 15 ? amberInk : steel)
                     .padding(.horizontal, 7).frame(height: 20).contentShape(Rectangle())
@@ -3082,10 +3082,47 @@ private struct StudioView: View {
                 .accessibilityLabel("预览合并第 \(number) 和 \(number + 1) 球")
                 .help("从前一球开始连续播放到后一球结束，确认后才合并")
             }
-            Rectangle().fill(line).frame(height: 1)
         }
         .font(.caption.weight(.medium)).foregroundStyle(steel)
         .buttonStyle(.plain).disabled(!model.playbackReady)
+        .lineLimit(1).padding(.horizontal, 4)
+        .background(steel.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(line).allowsHitTesting(false) }
+    }
+
+    private func rallyBoundary(_ item: RallyListRow, actions: BetweenRallyActions,
+                               groups: [StudioModel.JunctionReview.Group], expanded: Bool) -> some View {
+        let status = betweenDraft?.review?.groups.first { $0.draft.clip.id == item.rally.id }
+        let pending = status?.draft.hasChanges == true
+        let longGap = actions.gap.flatMap { $0.duration >= 15 ? $0.duration : nil }
+        // The tracking area stays mounted while the controls change. Its 20 pt hit
+        // target reaches into the row padding, without changing the list's layout.
+        return Color.clear
+            .frame(height: 20)
+            .overlay {
+                if expanded {
+                    betweenButtons(actions, after: item.number, groups: groups)
+                } else if pending || status?.checked == true {
+                    Image(systemName: pending ? "circle.fill" : "checkmark")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(pending ? amberInk : steel)
+                        .accessibilityLabel(pending ? "衔接已暂存" : "衔接已确认")
+                } else if let longGap {
+                    Text("空档 \(longGap, specifier: "%.1f") 秒")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(amberInk)
+                } else {
+                    Capsule().fill(steel.opacity(0.28)).frame(width: 24, height: 2)
+                }
+            }
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside { hoveredBoundary = item.id }
+                else if hoveredBoundary == item.id { hoveredBoundary = nil }
+            }
+            .onDisappear {
+                if hoveredBoundary == item.id { hoveredBoundary = nil }
+            }
+            .frame(height: 12)
     }
 
     private func showJunction(_ review: StudioModel.JunctionReview) {
@@ -3707,6 +3744,8 @@ private struct StudioView: View {
             guard let pair = actions[row.rally.id]?.junction else { return nil }
             return .init(number: row.number, draft: pair)
         }
+        let anchor = RallyListRow.toolAnchor(in: rows, available: Set(actions.keys), selected: model.selectedID,
+                                             activeAfter: betweenDraft?.after, hovered: hoveredBoundary)
         func scrollID(_ id: UUID?) -> RallyListRow.ID? {
             guard let id else { return nil }
             return rows.first { $0.rally.id == id }?.id
@@ -3727,7 +3766,7 @@ private struct StudioView: View {
                                     turn: turns[rally.id], rowIDs: ids)
                             }
                             if let options = actions[rally.id] {
-                                betweenButtons(options, after: item.number, groups: groups)
+                                rallyBoundary(item, actions: options, groups: groups, expanded: anchor == rally.id)
                             }
                         }
                     }
@@ -3735,7 +3774,7 @@ private struct StudioView: View {
                 .padding(.horizontal, 6)
             }
             .onChange(of: betweenDraft?.junction?.clip.id) { _, id in
-                if let target = scrollID(id) { reader.scrollTo(target, anchor: .center) }
+                if let target = scrollID(id) { reader.scrollTo(target) }
             }
             .onAppear {
                 if let target = scrollID(model.selectedID) { reader.scrollTo(target, anchor: .center) }

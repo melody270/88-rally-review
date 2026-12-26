@@ -16,6 +16,24 @@ struct RallyListRow: Identifiable {
     let number: Int
     var id: ID { ID(rallyID: rally.id, number: number) }
 
+    // Keys in available are the first rally of each actionable, adjacent pair.
+    // A pointer only borrows the controls. It never selects a rally or changes playback.
+    static func toolAnchor(in rows: [Self], available: Set<UUID>, selected: UUID?,
+                           activeAfter: Int?, hovered: ID?) -> UUID? {
+        guard !available.isEmpty else { return nil }
+        if let hovered, available.contains(hovered.rallyID), rows.contains(where: { $0.id == hovered }) {
+            return hovered.rallyID
+        }
+        if let activeAfter {
+            return rows.first { $0.number == activeAfter && available.contains($0.rally.id) }?.rally.id
+        }
+        guard let selected, let index = rows.firstIndex(where: { $0.rally.id == selected }) else { return nil }
+        if available.contains(selected) { return selected }
+        guard index > 0, rows[index - 1].number + 1 == rows[index].number else { return nil }
+        let previous = rows[index - 1].rally.id
+        return available.contains(previous) ? previous : nil
+    }
+
     // Number the full game before filtering or sorting highlights.
     static func numbered(_ rallies: [Rally]) -> [Self] {
         rallies.enumerated().map { Self(rally: $0.element, number: $0.offset + 1) }
