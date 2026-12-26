@@ -8201,6 +8201,42 @@ private struct RallyReasonCell: View {
             .background((selected ? gold : accent).opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
     }
 
+    private var canEditHand: Bool {
+        editable && recorded && review?.mainScenario.map(ReviewStroke.supportsPosition) == true
+    }
+
+    private func handButton(_ entry: StrokeReview, showing hand: ReviewStroke.CourtPosition,
+                            setTo target: ReviewStroke.CourtPosition) -> some View {
+        let hint = hand == target ? "补记" + target.rawValue : "切换为" + target.rawValue
+        return Button {
+            if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
+                selectRow()
+            } else if !model.editPointReason(entry.atPosition(target), for: point, player: player) {
+                model.errorMessage = "该球记录已变化，请重新核对手位。"
+            }
+        } label: {
+            handBadge(hand)
+                .frame(minWidth: 30, minHeight: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(hint)
+        .accessibilityLabel("第\(number)球，\(hint)")
+    }
+
+    @ViewBuilder private func handControls(_ entry: StrokeReview) -> some View {
+        if let hand = entry.recordedPosition {
+            if canEditHand {
+                handButton(entry, showing: hand, setTo: hand == .forehand ? .backhand : .forehand)
+            } else {
+                handBadge(hand).allowsHitTesting(false)
+            }
+        } else if canEditHand {
+            handButton(entry, showing: .forehand, setTo: .forehand)
+            handButton(entry, showing: .backhand, setTo: .backhand)
+        }
+    }
+
     private var label: some View {
         HStack(spacing: 4) {
             if !ledger {
@@ -8212,23 +8248,12 @@ private struct RallyReasonCell: View {
             }
             if ledger {
                 let detail = review.map(reason) ?? (won ? point.winningPlay?.rawValue : legacyStage)
-                let title = Text(detail ?? "补原因")
+                Text(detail ?? "补原因")
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
                     .foregroundStyle(selected ? Color.white : (detail == nil ? steel : accent))
-                // Size the row from the resting text, even when a long reason wraps.
-                let showingHand = hovering && editing == nil && review?.recordedPosition != nil
-                title.lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .opacity(showingHand ? 0 : 1)
-                    .overlay(alignment: .leading) {
-                        if showingHand, let hand = review?.recordedPosition {
-                            HStack(spacing: 4) {
-                                title.lineLimit(2).minimumScaleFactor(0.8)
-                                handBadge(hand)
-                            }
-                            .allowsHitTesting(false)
-                        }
-                    }
+                    .opacity(hovering && editing == nil ? 0 : 1)
             } else if let review, recorded {
                 Text(reason(review)).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
@@ -8277,8 +8302,21 @@ private struct RallyReasonCell: View {
     }
 
     var body: some View {
-        if ledger, review?.recordedPosition != nil {
+        if ledger, let review, canEditHand || review.recordedPosition != nil {
+            // Overlay sibling buttons so changing hands never opens the editor or resizes the row.
             reasonButton
+                .overlay {
+                    if hovering && editing == nil {
+                        HStack(spacing: 3) {
+                            Text(reason(review))
+                                .font(.caption).lineLimit(2).minimumScaleFactor(0.8)
+                                .foregroundStyle(selected ? Color.white : accent)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                            handControls(review)
+                        }
+                    }
+                }
                 .onHover { hovering = $0 }
                 .onDisappear { hovering = false }
         } else {

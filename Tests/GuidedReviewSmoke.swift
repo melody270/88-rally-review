@@ -30,6 +30,11 @@ struct GuidedReviewSmoke {
 
         let violation = StrokeReview(stroke: .serve, scenario: "发球违例")
         precondition(violation.atPosition(.forehand) == violation)
+        let legacy = StrokeReview(stroke: .later, scenario: "对方变线正手位")
+        precondition(legacy.recordedPosition == .forehand)
+        let changed = legacy.atPosition(.backhand)
+        precondition(changed.recordedPosition == .backhand && changed.scenario == legacy.scenario)
+        precondition(changed.reasonLabel == "被对方变线 · 反手位")
         let id = UUID()
         let draft = PicturePointDraft(clipID: id, winner: .right, player: .left)
         precondition(!draft.won && draft != PicturePointDraft(clipID: UUID(), winner: .right, player: .left))
@@ -1732,7 +1737,7 @@ struct GuidedReviewSmoke {
                     let point = model.scoreboard.award(for: clip)!
                     let player = model.pointReasonPlayer(for: point)
                     let won = player == point.winner
-                    let reason = StrokeReview(stroke: .third, scenario: won ? "拉球得分" : "拉球失误", position: .forehand)
+                    let reason = StrokeReview(stroke: .third, scenario: won ? "拉球得分" : "拉球失误")
                     model.preview(next)
                     let time = model.position, selection = model.selectedID, cuts = model.rallies
                     let original = model.scoreboard
@@ -1741,15 +1746,17 @@ struct GuidedReviewSmoke {
                     precondition(!model.editPointReason(reason, for: point, player: player.opposite))
                     precondition(model.editPointReason(reason, for: point, player: player))
                     precondition(model.scoreboard == expected)
-                    let updated = model.scoreboard.award(for: clip)!
-                    let correction = reason.atPosition(.backhand)
-                    precondition(!model.editPointReason(correction, for: point, player: player))
-                    precondition(model.editPointReason(correction, for: updated, player: player))
-                    expected.setStrokeReview(correction, for: clip.id, player: player)
-                    precondition(model.scoreboard == expected && model.rallies == cuts)
-                    precondition(selection == next.id && model.selectedID == selection && model.position == time)
-                    model.undoEdit()
-                    model.undoEdit()
+                    for hand in [ReviewStroke.CourtPosition.forehand, .backhand, .forehand] {
+                        let updated = model.scoreboard.award(for: clip)!
+                        let current = updated.strokeReviews![player.rawValue]!
+                        let correction = current.atPosition(hand)
+                        precondition(!model.editPointReason(correction, for: point, player: player))
+                        precondition(model.editPointReason(correction, for: updated, player: player))
+                        expected.setStrokeReview(reason.atPosition(hand), for: clip.id, player: player)
+                        precondition(model.scoreboard == expected && model.rallies == cuts)
+                        precondition(selection == next.id && model.selectedID == selection && model.position == time)
+                    }
+                    for _ in 0..<4 { model.undoEdit() }
                     precondition(model.scoreboard == original)
                     print("prior point reason, correction and undo passed")
                 }
