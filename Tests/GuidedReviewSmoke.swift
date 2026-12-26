@@ -440,7 +440,7 @@ struct GuidedReviewSmoke {
         model.toggleGapPreview(gap)
         precondition(model.previewingGap == gap)
         model.toggleGapPreview(gap)
-        precondition(model.previewingGap == nil)
+        precondition(model.pausedGap == gap && model.position == gap.start)
         model.toggleGapPreview(gap)
         for _ in 0..<200 {
             if model.player.rate != 0 { break }
@@ -449,10 +449,26 @@ struct GuidedReviewSmoke {
         let end = model.player.currentItem!.forwardPlaybackEndTime.seconds
         precondition(model.player.rate != 0 && end < gap.end && gap.end - end < 0.001)
         precondition(model.player.currentTime().seconds >= gap.start - 0.001)
-        if gap.duration > 2 {
-            _ = await model.player.seek(to: CMTime(seconds: gap.end - 0.5, preferredTimescale: 60_000),
-                              toleranceBefore: .zero, toleranceAfter: .zero)
-        }
+        try await Task.sleep(for: .milliseconds(180))
+        model.togglePlayback()
+        let paused = model.position
+        precondition(model.pausedGap == gap && model.player.rate == 0 && paused > gap.start)
+        guard let bounds = model.prepareGapInsertion(in: gap) else { preconditionFailure("Missing gap draft") }
+        precondition(bounds.start == paused && bounds.end == min(paused + 6, gap.end))
+        precondition(model.position == paused && model.player.rate == 0 && model.currentGap == nil)
+        let draft = StudioModel.InsertionDraft()
+        precondition(model.insertionPlayback(in: bounds, draft: draft)?.added.start == paused)
+        precondition(model.prepareGapInsertion(in: gap) == nil)
+        model.seekInGap(gap, to: paused)
+        precondition(model.pausedGap == gap && model.position == paused)
+        model.movePlayhead(by: gap.duration)
+        guard let tail = model.prepareGapInsertion(in: gap) else { preconditionFailure("No room near gap end") }
+        precondition(tail.start >= gap.start && tail.duration >= Rally.minimumLength && tail.end == gap.end)
+        model.seekInGap(short, to: short.start)
+        precondition(model.prepareGapInsertion(in: short) == nil)
+        model.seekInGap(gap, to: gap.end - 0.5)
+        model.togglePlayback()
+        precondition(model.previewingGap == gap && model.position > gap.start)
         for _ in 0..<300 {
             if model.previewingGap == nil { break }
             try await Task.sleep(for: .milliseconds(20))
@@ -460,7 +476,15 @@ struct GuidedReviewSmoke {
         precondition(model.previewingGap == nil && model.player.rate == 0 && abs(model.position - end) < 0.001)
         precondition(model.selectedID == selected && model.foldsRallyTimeline == folded)
         precondition(model.rallies == cuts && model.scoreboard == board)
-        print("Gap preview stopped before the next rally, leaving selection, cuts and scores intact")
+        model.toggleGapPreview(gap)
+        guard let live = model.prepareGapInsertion(in: gap) else { preconditionFailure("Cannot add during playback") }
+        precondition(live.start == gap.start && model.player.rate == 0 && model.currentGap == nil)
+        precondition(model.confirmInsertion(in: bounds, draft: draft))
+        precondition(model.selection?.start == paused && model.selection?.end == bounds.end)
+        precondition(model.rallies.filter { $0.id != draft.id } == cuts && model.scoreboard == board)
+        model.undoEdit()
+        precondition(model.rallies == cuts && model.scoreboard == board)
+        print("Gap pause, resume, draft at playhead, bounded insertion and undo passed")
     }
 
     private static func checkTrimPlayback(_ model: StudioModel, clip: Rally) async throws {

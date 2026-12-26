@@ -243,6 +243,7 @@ private struct StudioView: View {
         let previousTime: Double
         let cutReview: Double?
         var bounds: AnalysisRange
+        var fromPausedGap = false
         var review: StudioModel.JunctionReview?
         var returnReview: StudioModel.JunctionReview?
         var junction: StudioModel.TwoRallyPreview? { review?.draft }
@@ -756,11 +757,23 @@ private struct StudioView: View {
             finishBetweenEdit(draft.returnReview, result: model.selection)
             return
         }
+        if let gap = model.currentGap {
+            beginGapInsertion(gap)
+            return
+        }
         let added = timelineSelection.map { model.addManual(in: $0) } ?? model.addManual()
         if added { revealNewRally() }
     }
 
-    private var addRallyButton: some View {
+    @ViewBuilder private var addRallyButton: some View {
+        if let gap = model.currentGap {
+            gapInsertionButton(gap)
+        } else {
+            quickAddButton
+        }
+    }
+
+    private var quickAddButton: some View {
         let title = timelineSelection != nil ? "选段加球" : (model.rallyUnderPlayhead == nil ? "加回合" : "球后补")
         return Button(action: quickAddRally) { Label(title, systemImage: "plus") }
             .buttonStyle(.borderedProminent).tint(accent).fixedSize()
@@ -796,6 +809,18 @@ private struct StudioView: View {
             case 123, 124:
                 let delta = modifiers.contains(.shift) ? 1 : model.frameStep
                 model.seek(to: min(draft.gap.end, max(draft.gap.start, model.position + (key == 123 ? -delta : delta))))
+            default: return false
+            }
+            return true
+        }
+        if rallyTools, let gap = model.currentGap {
+            switch key {
+            case 53: model.pausePlayback()
+            case 49: model.toggleGapPreview(gap)
+            case 0: beginGapInsertion(gap)
+            case 123, 124:
+                let delta = modifiers.contains(.shift) ? 1 : model.frameStep
+                model.movePlayhead(by: key == 123 ? -delta : delta)
             default: return false
             }
             return true
@@ -1522,7 +1547,9 @@ private struct StudioView: View {
                     gapControls(draft)
                 }
             } else if model.source != nil {
-                if simpleReview, canUsePointPad {
+                if let gap = model.currentGap {
+                    gapPreviewControls(gap)
+                } else if simpleReview, canUsePointPad {
                     if let clip = model.selection { pictureControls(clip) }
                     else { pictureGapControls }
                 } else if let clip = model.selection, model.editorPane == .rallies, model.showingEditor,
@@ -1539,7 +1566,7 @@ private struct StudioView: View {
                     workspaceTimeline(availableHeight: availableHeight, foldedClock: foldedClock)
                 }
                 HStack {
-                    if !simpleReview || expandedTimeline || !canUsePointPad {
+                    if model.currentGap == nil && (!simpleReview || expandedTimeline || !canUsePointPad) {
                         Button { model.togglePlayback() } label: {
                             let title = model.isPreviewingFoldedRallies ? (model.isRallyPreviewPaused ? "继续连播" : "暂停连播") :
                                 (model.isPlaying ? "暂停" : (foldedClock == nil ? "播放" : "播到球尾"))
@@ -2998,9 +3025,18 @@ private struct StudioView: View {
             model.previewTimelineRange(betweenDraft?.bounds ?? gap)
             return
         }
+        let fromPausedGap = model.currentGap == gap && betweenDraft == nil && splitDraft == nil && merge == nil && junction == nil
+        let bounds: AnalysisRange
+        if fromPausedGap {
+            guard let selection = model.prepareGapInsertion(in: gap) else { return }
+            bounds = selection
+        } else {
+            bounds = gap
+        }
         let draft = BetweenDraft(gap: track, merge: merge, after: after, previousID: betweenDraft?.previousID ?? model.selectedID,
                              previousTime: betweenDraft?.previousTime ?? model.position,
-                             cutReview: merge == nil ? nil : checkingCuts, bounds: gap, review: review, returnReview: origin)
+                             cutReview: merge == nil ? nil : checkingCuts, bounds: bounds, fromPausedGap: fromPausedGap,
+                             review: review, returnReview: origin)
         checkingCuts = nil
         guided = nil
         detailID = nil
@@ -3014,7 +3050,7 @@ private struct StudioView: View {
             splitFirst = true
             splitPlayback = .junction
             model.previewPair(junction, part: .junction)
-        } else {
+        } else if !fromPausedGap {
             model.previewTimelineRange(gap)
         }
     }
@@ -3029,7 +3065,11 @@ private struct StudioView: View {
         betweenDraft = nil
         if let game = draft.cutReview { checkingCuts = game }
         model.selectedID = draft.previousID.flatMap { id in model.rallies.contains { $0.id == id } ? id : nil }
-        model.seek(to: draft.previousTime)
+        if draft.fromPausedGap && model.canPreviewGap(in: draft.gap) {
+            model.seekInGap(draft.gap, to: draft.previousTime)
+        } else {
+            model.seek(to: draft.previousTime)
+        }
     }
 
     private func toggleBetweenPreview(_ bounds: AnalysisRange) {
@@ -3044,18 +3084,20 @@ private struct StudioView: View {
         return HStack(spacing: narrowRallyList ? 2 : 4) {
             if let gap = actions.gap {
                 let watching = model.previewingGap == gap
+                let paused = model.pausedGap == gap
+                let action = watching ? "暂停预览" : paused ? "继续预览" : "预览"
                 let seconds = String(format: gap.duration < 0.1 ? "%.2f" : "%.1f", gap.duration)
                 Button { model.toggleGapPreview(gap) } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: watching ? "stop.fill" : "play.fill").frame(width: 10)
+                        Image(systemName: watching ? "pause.fill" : "play.fill").frame(width: 10)
                         Text(narrowRallyList ? "\(seconds) 秒" : "空档 \(seconds) 秒").monospacedDigit()
                     }
                     .foregroundStyle(watching ? Color.white : gap.duration >= 15 ? amberInk : steel)
                     .padding(.horizontal, inset).frame(height: 20).contentShape(Rectangle())
                 }
                 .background(watching ? accent : gap.duration >= 15 ? gold.opacity(0.3) : .clear, in: RoundedRectangle(cornerRadius: 5))
-                .accessibilityLabel("\(watching ? "停止预览" : "预览")第 \(number) 和 \(number + 1) 球之间的空档，\(seconds) 秒")
-                .help(watching ? "停止预览空档" : "只播放两球之间的画面，到下一球前自动停止")
+                .accessibilityLabel("\(action)第 \(number) 和 \(number + 1) 球之间的空档，\(seconds) 秒")
+                .help(watching || paused ? action + "空档" : "只播放两球之间的画面，到下一球前自动停止")
             }
             if let gap = actions.gap, gap.duration >= Rally.minimumLength {
                 Divider().frame(height: 11)
@@ -3756,7 +3798,7 @@ private struct StudioView: View {
             guard let pair = actions[row.rally.id]?.junction else { return nil }
             return .init(number: row.number, draft: pair)
         }
-        let watchingAfter = model.previewingGap.flatMap { gap in
+        let watchingAfter = model.currentGap.flatMap { gap in
             rows.first { actions[$0.rally.id]?.gap == gap }?.number
         }
         let anchor = RallyListRow.toolAnchor(in: rows, available: Set(actions.keys), selected: model.selectedID,
@@ -4355,6 +4397,47 @@ private struct StudioView: View {
               model.quickScore(clip, winner: draft.winner, reason: reason, inferReason: false) else { return }
         pictureDraft = nil
         advancePad(after: clip)
+    }
+
+    private func beginGapInsertion(_ gap: AnalysisRange) {
+        let rows = model.visibleRallies
+        guard model.currentGap == gap, betweenDraft == nil, splitDraft == nil,
+              let index = rows.indices.dropLast().first(where: {
+                  rows[$0].end == gap.start && rows[$0 + 1].start == gap.end
+              }) else { return }
+        beginBetweenPreview(gap, after: index + 1)
+    }
+
+    private func gapInsertionButton(_ gap: AnalysisRange) -> some View {
+        Button { beginGapInsertion(gap) } label: {
+            Label("从这里补球", systemImage: "plus")
+        }
+        .buttonStyle(.borderedProminent).tint(accent).fixedSize()
+        .disabled(!model.canInsertRally(in: gap))
+        .help(gap.duration < Rally.minimumLength ? "空档太短，无法加入回合" : "在当前画面暂停并调整起点和终点，确认后才加入回合")
+    }
+
+    private func gapPreviewControls(_ gap: AnalysisRange) -> some View {
+        let paused = model.pausedGap == gap
+        let elapsed = min(gap.duration, max(0, model.position - gap.start))
+        return HStack(spacing: 8) {
+            Button { model.toggleGapPreview(gap) } label: {
+                Label(paused ? "继续" : "暂停", systemImage: paused ? "play.fill" : "pause.fill")
+                    .frame(width: 56)
+            }
+            gapInsertionButton(gap)
+            Text("空档 \(elapsed, specifier: "%.2f") / \(gap.duration, specifier: "%.2f") 秒")
+                .font(.caption.monospacedDigit()).foregroundStyle(steel).fixedSize()
+            Slider(value: Binding(get: { elapsed }, set: { offset in
+                guard model.currentGap == gap else { return }
+                model.seekInGap(gap, to: gap.start + offset)
+            }), in: 0...gap.duration)
+            .accessibilityLabel("空档进度")
+            .help("左右拖动查找漏球，松开后停在当前画面")
+            Button { model.pausePlayback() } label: { Image(systemName: "xmark") }
+                .accessibilityLabel("退出空档预览").help("退出空档预览")
+        }
+        .controlSize(.regular).frame(height: 34)
     }
 
     // Keep full-range scrubbing in the same place when crossing a gap.

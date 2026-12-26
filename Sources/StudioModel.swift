@@ -1447,6 +1447,8 @@ final class StudioModel: ObservableObject {
     @Published private(set) var playbackFailure: String?
     @Published private(set) var isPlaying = false
     @Published private(set) var previewingGap: AnalysisRange?
+    @Published private(set) var pausedGap: AnalysisRange?
+    var currentGap: AnalysisRange? { previewingGap ?? pausedGap }
     @Published private(set) var isPreviewingRallies = false
     @Published private(set) var isPreviewingFoldedRallies = false
     @Published private(set) var isRallyPreviewPaused = false
@@ -4153,7 +4155,9 @@ final class StudioModel: ObservableObject {
 
     func togglePlayback() {
         guard playbackReady, operation == nil else { return }
-        if isPreviewingRallies {
+        if let gap = currentGap {
+            toggleGapPreview(gap)
+        } else if isPreviewingRallies {
             toggleRallySequencePlayback()
         } else if player.timeControlStatus != .paused || previewRequest != nil || previewEnd != nil {
             pausePlayback()
@@ -4868,6 +4872,10 @@ final class StudioModel: ObservableObject {
 
     func movePlayhead(by interval: Double) {
         guard playbackReady, operation == nil, interval.isFinite, interval != 0 else { return }
+        if let gap = currentGap {
+            seekInGap(gap, to: position + interval)
+            return
+        }
         if let clock = foldedRallyClock {
             let target = clock.offset(at: position) + interval
             scrubTimeline(to: clock.sourceTime(at: target, preferPreviousEnd: interval < 0))
@@ -5216,11 +5224,38 @@ final class StudioModel: ObservableObject {
 
     func toggleGapPreview(_ gap: AnalysisRange) {
         guard playbackReady, canPreviewGap(in: gap) else { return }
-        let stop = previewingGap == gap
+        if previewingGap == gap {
+            // The periodic observer can be a frame behind. A pending seek, on
+            // the other hand, still reports the clock of the previous clip.
+            player.pause()
+            let clock = player.currentTime()
+            seekInGap(gap, to: previewRequest == nil && clock.isNumeric ? clock.seconds : position)
+            return
+        }
+        let end = rallyPreviewEnd(at: gap.end)
+        let start = pausedGap == gap && time(position) < end ? position : gap.start
         pausePlayback()
-        guard !stop else { return }
+        position = start
         previewingGap = gap
-        beginPreview(from: gap.start, to: rallyPreviewEnd(at: gap.end))
+        beginPreview(from: start, to: end)
+    }
+
+    func seekInGap(_ gap: AnalysisRange, to seconds: Double) {
+        guard playbackReady, seconds.isFinite, canPreviewGap(in: gap) else { return }
+        seek(to: min(rallyPreviewEnd(at: gap.end).seconds, max(gap.start, seconds)))
+        pausedGap = gap
+    }
+
+    // Keep the entire gap available for trimming. Only the initial selection
+    // starts at the paused frame, with the same six-second limit as quick add.
+    func prepareGapInsertion(in gap: AnalysisRange) -> AnalysisRange? {
+        guard currentGap == gap, playbackReady, canInsertRally(in: gap) else { return nil }
+        if previewingGap == gap { toggleGapPreview(gap) }
+        let start = max(gap.start, min(position, (gap.end - Rally.minimumLength).nextDown))
+        let bounds = AnalysisRange(start: start, end: min(start + 6, gap.end))
+        guard canInsertRally(in: bounds) else { return nil }
+        pausedGap = nil
+        return bounds
     }
 
     func previewTimelineRange(_ range: AnalysisRange) {
@@ -7436,6 +7471,7 @@ final class StudioModel: ObservableObject {
         continuingThroughRanges = false
         previewEnd = nil
         if previewingGap != nil { previewingGap = nil }
+        if pausedGap != nil { pausedGap = nil }
         previewRallyID = nil
         previewRequest = nil
         remainingPreviewRallies = []
