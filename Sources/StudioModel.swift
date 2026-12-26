@@ -6340,12 +6340,33 @@ final class StudioModel: ObservableObject {
 
     // The list can edit a different rally while the current one is playing.
     // Bind the edit to the point and perspective shown when the popover opened.
-    @discardableResult
-    func editPointReason(_ entry: StrokeReview, for point: PointAward, player: MatchSide) -> Bool {
+    private func editableReasonClip(for point: PointAward, player: MatchSide) -> Rally? {
         guard operation == nil, clipMode == .allRallies, !point.automatic,
               let clip = visibleRallies.first(where: { $0.id == point.id }),
               clip.isBoundaryConfirmed, !clip.excludedAsDuplicate, !scoreboard.isNonPoint(clip),
-              scoreboard.award(for: clip) == point, pointReasonPlayer(for: point) == player else { return false }
+              scoreboard.award(for: clip) == point, pointReasonPlayer(for: point) == player else { return nil }
+        return clip
+    }
+
+    @discardableResult
+    func clearPointReason(for point: PointAward, player: MatchSide, legacyStage: LossStage?) -> Bool {
+        guard let clip = editableReasonClip(for: point, player: player),
+              let index = rallies.firstIndex(where: { $0.id == clip.id }) else { return false }
+        let won = player == point.winner
+        guard won || clip.lossStage == legacyStage,
+              point.strokeReviews?[player.rawValue] != nil || (won ? point.winningPlay != nil : clip.lossStage != nil)
+        else { return false }
+        recordEdit {
+            scoreboard.clearPointReason(for: point.id, player: player)
+            // Loss stages in older projects live on the clip, separate from the award.
+            if !won && clip.lossStage != nil { rallies[index].lossStage = nil }
+        }
+        return true
+    }
+
+    @discardableResult
+    func editPointReason(_ entry: StrokeReview, for point: PointAward, player: MatchSide) -> Bool {
+        guard editableReasonClip(for: point, player: player) != nil else { return false }
         let won = point.winner == player
         guard ReviewStroke.stages(won: won).contains(entry.stroke), entry.complete(won: won),
               entry.position == nil || entry.mainScenario.map(ReviewStroke.supportsPosition) == true else { return false }

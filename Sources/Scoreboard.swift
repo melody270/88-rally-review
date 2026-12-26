@@ -1016,6 +1016,14 @@ struct Scoreboard: Equatable, Codable, Sendable {
         awards[index].fromSourceScore = nil // Keep human-reviewed points on subsequent OCR passes.
     }
 
+    mutating func clearPointReason(for id: UUID, player: MatchSide) {
+        guard let index = awards.firstIndex(where: { $0.id == id && !$0.automatic }) else { return }
+        awards[index].strokeReviews?.removeValue(forKey: player.rawValue)
+        if awards[index].strokeReviews?.isEmpty == true { awards[index].strokeReviews = nil }
+        if awards[index].inferredReasonPlayer == player { awards[index].inferredReasonPlayer = nil }
+        if awards[index].winner == player { awards[index].winningPlay = nil }
+    }
+
     mutating func setInitiative(_ review: InitiativeReview, for id: UUID) {
         guard let index = awards.firstIndex(where: { $0.id == id && !$0.automatic }) else { return }
         awards[index].initiative = review.isEmpty ? nil : review

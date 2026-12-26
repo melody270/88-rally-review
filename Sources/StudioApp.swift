@@ -3935,8 +3935,8 @@ private struct StudioView: View {
             team(.left).frame(width: 45)
             team(.right).frame(width: 45)
             score().frame(width: 42)
-            reason().frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 4)
-            include().frame(width: 28)
+            reason().frame(maxWidth: .infinity, alignment: .leading)
+            include().frame(width: 26)
         }
         .lineLimit(1).padding(.horizontal, 4)
     }
@@ -4023,7 +4023,7 @@ private struct StudioView: View {
         } reason: {
             if confirmed, let point {
                 reasonCell(point, number: String(number), note: note, selected: selected, ledger: true,
-                           editable: rally.isBoundaryConfirmed, legacyStage: rally.lossStage?.rawValue, selectRow: { selectRallyRow(rally, in: rowIDs) })
+                           editable: rally.isBoundaryConfirmed, legacyStage: rally.lossStage, selectRow: { selectRallyRow(rally, in: rowIDs) })
             } else {
                 Text(duplicate ? "疑似重复" : nonPoint ? note : points != nil ? "手动记分" :
                      warning ? "需核对" : !rally.isBoundaryConfirmed ? "待核剪点" : "")
@@ -4108,7 +4108,7 @@ private struct StudioView: View {
     }
 
     private func reasonCell(_ point: PointAward, number: String, note: String, selected: Bool,
-                            ledger: Bool = false, editable: Bool = true, legacyStage: String? = nil,
+                            ledger: Bool = false, editable: Bool = true, legacyStage: LossStage? = nil,
                             selectRow: @escaping () -> Void) -> some View {
         let player = model.pointReasonPlayer(for: point)
         return RallyReasonCell(model: model, point: point, player: player, number: number,
@@ -8177,7 +8177,7 @@ private struct RallyReasonCell: View {
     let selectRow: () -> Void
     var compact = false
     var ledger = false
-    var legacyStage: String?
+    var legacyStage: LossStage?
     var editable = true
     @State private var hovering = false
     @State private var editing: PointAward?
@@ -8195,10 +8195,39 @@ private struct RallyReasonCell: View {
 
     private func handBadge(_ hand: ReviewStroke.CourtPosition) -> some View {
         Text(hand == .forehand ? "正手" : "反手")
-            .font(.caption.weight(.semibold)).fixedSize()
+            .font(ledger ? .system(size: 10, weight: .semibold) : .caption.weight(.semibold)).fixedSize()
             .foregroundStyle(selected ? gold : accent)
-            .padding(.horizontal, 3).padding(.vertical, 2)
+            .padding(.horizontal, ledger ? 1 : 3).padding(.vertical, 2)
             .background((selected ? gold : accent).opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+    }
+
+    private var detail: String? {
+        review.map(reason) ?? (won ? point.winningPlay?.rawValue : legacyStage?.rawValue)
+    }
+
+    private var hoverDetail: String? {
+        guard ledger, editable || review?.recordedPosition != nil else { return nil }
+        return detail
+    }
+
+    private var clearReasonButton: some View {
+        Button {
+            if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
+                selectRow()
+            } else if !model.clearPointReason(for: point, player: player, legacyStage: legacyStage) {
+                model.errorMessage = "该球记录已变化，请重新核对原因。"
+            }
+        } label: {
+            Text("清原因")
+                .font(.system(size: 9, weight: .medium)).fixedSize()
+                .foregroundStyle(selected ? Color.white : steel)
+                .frame(width: 31, height: 22)
+                .background((selected ? Color.white : steel).opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("清除本方原因和手位，保留得分和记分时间")
+        .accessibilityLabel("第\(number)球，清除本方原因和手位，保留得分和记分时间")
     }
 
     private var canEditHand: Bool {
@@ -8218,7 +8247,7 @@ private struct RallyReasonCell: View {
         let hint = hand == target ? "补记" + target.rawValue : "切换为" + target.rawValue
         return Button { saveHand(entry.atPosition(target)) } label: {
             handBadge(hand)
-                .frame(minWidth: 30, minHeight: 22)
+                .frame(minWidth: 22, minHeight: 22)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -8234,7 +8263,7 @@ private struct RallyReasonCell: View {
                     Image(systemName: "xmark.circle")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(selected ? Color.white : steel)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 18, height: 22)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -8259,13 +8288,12 @@ private struct RallyReasonCell: View {
                     .background(won ? Color(red: 0.86, green: 0.93, blue: 1) : stepFill, in: RoundedRectangle(cornerRadius: 4))
             }
             if ledger {
-                let detail = review.map(reason) ?? (won ? point.winningPlay?.rawValue : legacyStage)
                 Text(detail ?? "补原因")
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
                     .foregroundStyle(selected ? Color.white : (detail == nil ? steel : accent))
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .opacity(hovering && editing == nil ? 0 : 1)
+                    .opacity(hovering && editing == nil && hoverDetail != nil ? 0 : 1)
             } else if let review, recorded {
                 Text(reason(review)).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
@@ -8314,18 +8342,19 @@ private struct RallyReasonCell: View {
     }
 
     var body: some View {
-        if ledger, let review, canEditHand || review.recordedPosition != nil {
+        if let detail = hoverDetail {
             // Overlay sibling buttons so changing hands never opens the editor or resizes the row.
             reasonButton
                 .overlay {
                     if hovering && editing == nil {
-                        HStack(spacing: 3) {
-                            Text(reason(review))
-                                .font(.caption).lineLimit(2).minimumScaleFactor(0.8)
+                        HStack(spacing: 1) {
+                            Text(detail)
+                                .font(.caption).lineLimit(2).minimumScaleFactor(0.76)
                                 .foregroundStyle(selected ? Color.white : accent)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .allowsHitTesting(false).accessibilityHidden(true)
-                            handControls(review)
+                            if let review { handControls(review) }
+                            if editable { clearReasonButton }
                         }
                     }
                 }

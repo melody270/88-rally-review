@@ -9,6 +9,7 @@ struct GuidedReviewSmoke {
         checkBrokenTracks()
         checkCharts()
         try checkFrequency()
+        try checkReasonRemoval()
         checkJunctionMotion()
         checkRallyEndScores()
         checkInlineTrim()
@@ -312,6 +313,36 @@ struct GuidedReviewSmoke {
         precondition(drag(true, 500).start == 24 && drag(false, -500).end > 24)
         precondition(drag(true, 0) == original && drag(false, 0) == original)
         precondition(limits.dragging(start: true, translation: 3, width: 0) == original)
+    }
+
+    static func checkReasonRemoval() throws {
+        let clip = Rally(start: 1, end: 6, score: 0, impulseCount: 4)
+        let other = Rally(start: 8, end: 14, score: 0, impulseCount: 3)
+        var board = Scoreboard()
+        board.setWinner(.left, for: clip, automatic: false)
+        board.setWinner(.right, for: other, automatic: false)
+        let original = board
+        let win = StrokeReview(stroke: .third, scenario: "拉球得分", position: .forehand)
+        let loss = StrokeReview(stroke: .fourth, scenario: "防守失误", position: .backhand)
+        board.setWinningPlay(.thirdBall, for: clip.id)
+        board.setStrokeReview(win, for: clip.id, player: .left, inferred: true)
+        let withWinner = board
+        board.setStrokeReview(loss, for: clip.id, player: .right)
+        var keepLoss = board
+        keepLoss.clearPointReason(for: clip.id, player: .left)
+        var onlyLoss = original
+        onlyLoss.setStrokeReview(loss, for: clip.id, player: .right)
+        precondition(keepLoss == onlyLoss)
+        board.clearPointReason(for: clip.id, player: .right)
+        precondition(board == withWinner)
+        board.clearPointReason(for: clip.id, player: .left)
+        precondition(board == original)
+        let restored = try JSONDecoder().decode(Scoreboard.self, from: JSONEncoder().encode(board))
+        precondition(restored == original)
+        board.setWinningPlay(.rally, for: clip.id)
+        board.clearPointReason(for: clip.id, player: .left)
+        precondition(board == original)
+        print("Reason removal, independent annotations, legacy winner and round trip passed")
     }
 
     static func checkFrequency() throws {
@@ -1776,6 +1807,21 @@ struct GuidedReviewSmoke {
                         model.undoEdit()
                         precondition(model.scoreboard == expected)
                     }
+                    let finalPoint = model.scoreboard.award(for: clip)!
+                    precondition(!model.clearPointReason(for: point, player: player, legacyStage: clip.lossStage))
+                    precondition(!model.clearPointReason(for: finalPoint, player: player.opposite, legacyStage: clip.lossStage))
+                    precondition(model.clearPointReason(for: finalPoint, player: player, legacyStage: clip.lossStage))
+                    var clearedPoint = finalPoint
+                    clearedPoint.strokeReviews?.removeValue(forKey: player.rawValue)
+                    if clearedPoint.strokeReviews?.isEmpty == true { clearedPoint.strokeReviews = nil }
+                    if won { clearedPoint.winningPlay = nil }
+                    var expectedClips = cuts
+                    if !won, let index = cuts.firstIndex(where: { $0.id == clip.id }) { expectedClips[index].lossStage = nil }
+                    precondition(model.rallies == expectedClips && model.scoreboard.award(for: clip) == clearedPoint)
+                    precondition(model.selectedID == selection && model.position == time)
+                    precondition(!model.clearPointReason(for: clearedPoint, player: player, legacyStage: nil))
+                    model.undoEdit()
+                    precondition(model.scoreboard == expected && model.rallies == cuts)
                     for _ in 0..<4 { model.undoEdit() }
                     precondition(model.scoreboard == original)
                     print("prior point reason, hand switch, clear and undo passed")
