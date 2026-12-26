@@ -1114,7 +1114,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
         if nonPoints[rally.id] != nil { nonPoints[rally.id] = rally.pointTime }
     }
 
-    mutating func addSplitPoint(_ point: PointAward, to rally: Rally) -> Bool {
+    mutating func addDraftPoint(_ point: PointAward, to rally: Rally) -> Bool {
         guard rally.id == point.id, award(for: rally) == nil, !point.automatic,
               !isNonPoint(rally), !hasManualPoint(in: rally),
               rally.start <= point.time, point.time < rally.end,

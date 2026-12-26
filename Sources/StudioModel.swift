@@ -1822,6 +1822,35 @@ final class StudioModel: ObservableObject {
     }
 
     var selection: Rally? { rallies.first { $0.id == selectedID } }
+    // A new score belongs to its draft until the whole edit is confirmed.
+    struct DraftScore: Equatable {
+        let origin: Double
+        private(set) var point: PointAward
+
+        init?(id: UUID, replacing old: Self?, suggestedTime: Double, winner: MatchSide,
+              player: MatchSide, reason: StrokeReview?) {
+            if let reason {
+                let won = player == winner
+                guard ReviewStroke.stages(won: won).contains(reason.stroke), reason.complete(won: won) else { return nil }
+            }
+            origin = old?.origin ?? suggestedTime
+            point = PointAward(id: id, time: old?.point.time ?? suggestedTime, winner: winner, automatic: false,
+                               strokeReviews: reason.map { [player.rawValue: $0] }, timingEdited: true)
+        }
+
+        func track(in range: AnalysisRange) -> JunctionReview.ScoreTrack {
+            let latest = range.end - min(0.09, range.duration / 3)
+            return .init(origin: origin, point: point, range: range, latest: max(point.time, latest))
+        }
+
+        func moving(to time: Double, in range: AnalysisRange) -> Self {
+            guard time.isFinite else { return self }
+            var next = self
+            next.point.time = track(in: range).target(time)
+            return next
+        }
+    }
+
     struct TwoRallyPreview: Equatable {
         let clip: Rally
         let cut: Double
@@ -1836,11 +1865,7 @@ final class StudioModel: ObservableObject {
         }
         private var chosenFirst: Bool?
         private var cues: [Bool: SplitCue] = [:]
-        private struct NewScore: Equatable {
-            let origin: Double
-            var point: PointAward
-        }
-        private var newScores: [Bool: NewScore] = [:]
+        private var newScores: [Bool: DraftScore] = [:]
         var hasNewScores: Bool { !newScores.isEmpty }
         private(set) var firstEnd: Double
         private(set) var secondStart: Double
@@ -1943,10 +1968,7 @@ final class StudioModel: ObservableObject {
         }
 
         func newScoreTrack(first front: Bool) -> JunctionReview.ScoreTrack? {
-            guard let score = newScores[front] else { return nil }
-            let range = front ? first : second
-            let latest = range.end - min(0.09, range.duration / 3)
-            return .init(origin: score.origin, point: score.point, range: range, latest: max(score.point.time, latest))
+            newScores[front]?.track(in: front ? first : second)
         }
 
         var splitPoints: [PointAward] {
@@ -1957,24 +1979,18 @@ final class StudioModel: ObservableObject {
         func recordingSplitPoint(first front: Bool, winner: MatchSide, player: MatchSide,
                                  reason: StrokeReview?) -> Self {
             guard let addedID, !removesPoint, splitOwner != front else { return self }
-            if let reason {
-                let won = player == winner
-                guard ReviewStroke.stages(won: won).contains(reason.stroke), reason.complete(won: won) else { return self }
-            }
             let id = front == originalIsFirst ? clip.id : addedID
-            let old = newScores[front]
-            let time = old?.point.time ?? suggestedCue(in: front ? first : second)
-            let point = PointAward(id: id, time: time, winner: winner, automatic: false,
-                                   strokeReviews: reason.map { [player.rawValue: $0] }, timingEdited: true)
+            guard let score = DraftScore(id: id, replacing: newScores[front],
+                                         suggestedTime: suggestedCue(in: front ? first : second),
+                                         winner: winner, player: player, reason: reason) else { return self }
             var next = self
-            next.newScores[front] = NewScore(origin: old?.origin ?? time, point: point)
+            next.newScores[front] = score
             return next
         }
 
         func movingNewScore(first front: Bool, to time: Double) -> Self {
-            guard time.isFinite, let track = newScoreTrack(first: front) else { return self }
             var next = self
-            next.newScores[front]?.point.time = track.target(time)
+            next.newScores[front] = newScores[front]?.moving(to: time, in: front ? first : second)
             return next
         }
 
@@ -2300,6 +2316,13 @@ final class StudioModel: ObservableObject {
                     }
                     if merged, left.id == result?.id, left.end != draft.following?.end {
                         group.draft = fresh.moving(first: false, to: old.draft.secondStart)
+                    }
+                } else if let result, split == nil, !merged, result.id != draft.clip.id {
+                    // A scored insertion leaves the adjacent cuts pending on the two new seams.
+                    if left.id == draft.clip.id && right.id == result.id {
+                        group.draft = fresh.moving(first: true, to: draft.firstEnd)
+                    } else if left.id == result.id && right.id == draft.following?.id {
+                        group.draft = fresh.moving(first: false, to: draft.secondStart)
                     }
                 } else if let removed {
                     // The two surviving handles were in different groups before deletion.
@@ -5084,6 +5107,57 @@ final class StudioModel: ObservableObject {
         return gap
     }
 
+    func gapScore(in range: AnalysisRange, replacing old: DraftScore?, winner: MatchSide,
+                  reason: StrokeReview?) -> DraftScore? {
+        guard canInsertRally(in: range), !scoreboard.hasManualPoint(from: range.start, to: range.end) else { return nil }
+        let finish = timelineEvents?.last {
+            range.start <= $0.time && $0.time < range.end && $0.status != .excluded && $0.status != .uncertain &&
+                [.tableExit, .net, .long, .doubleBounce, .end].contains($0.kind)
+        }
+        let latest = range.end - min(0.09, range.duration / 3)
+        let cue = min(latest, finish?.time ?? (range.start + range.duration * 0.75))
+        return DraftScore(id: old?.point.id ?? UUID(), replacing: old, suggestedTime: cue,
+                          winner: winner, player: scoreboard.markedPlayer ?? winner.opposite, reason: reason)
+    }
+
+    struct InsertionPlayback {
+        let added: Rally
+        let board: Scoreboard
+        let rallies: [Rally]
+    }
+
+    func insertionPlayback(in range: AnalysisRange, score: DraftScore, from review: JunctionReview? = nil) -> InsertionPlayback? {
+        if let review {
+            guard let gap = insertionGap(for: review), gap.start <= range.start, range.end <= gap.end else { return nil }
+        }
+        let point = score.point
+        let player = scoreboard.markedPlayer ?? point.winner.opposite
+        guard canInsertRally(in: range), !rallies.contains(where: { $0.id == point.id }),
+              point.strokeReviews.map({ $0[player.rawValue] != nil }) ?? true else { return nil }
+        let added = Rally(id: point.id, start: range.start, end: range.end, score: 0, impulseCount: 0,
+                          boundariesConfirmed: true)
+        var board = scoreboard
+        guard board.addDraftPoint(point, to: added) else { return nil }
+        var clips = rallies
+        clips.insert(added, at: clips.firstIndex { $0.start > added.start } ?? clips.endIndex)
+        return InsertionPlayback(added: added, board: board, rallies: clips)
+    }
+
+    @discardableResult
+    func confirmInsertion(in range: AnalysisRange, score: DraftScore, from review: JunctionReview? = nil) -> Bool {
+        guard let preview = insertionPlayback(in: range, score: score, from: review) else { return false }
+        pausePlayback()
+        setFoldedRallyTimeline(false)
+        recordEdit {
+            rallies = preview.rallies
+            scoreboard = preview.board
+            editorPane = .rallies
+            select(preview.added)
+        }
+        status = "已补球并记分，⌘Z 可一起撤销。"
+        return true
+    }
+
     @discardableResult
     func addManual(in range: AnalysisRange, from review: JunctionReview) -> Bool {
         guard let gap = insertionGap(for: review), range.start >= gap.start, range.end <= gap.end,
@@ -5414,7 +5488,7 @@ final class StudioModel: ObservableObject {
         for front in [true, false] {
             guard let track = draft.newScoreTrack(first: front) else { continue }
             let part = front == draft.originalIsFirst ? parts.original : parts.added
-            guard board.addSplitPoint(track.point, to: part) else { return nil }
+            guard board.addDraftPoint(track.point, to: part) else { return nil }
         }
         var clips = rallies.filter { $0.id != draft.clip.id }
         clips.append(contentsOf: [parts.original, parts.added])

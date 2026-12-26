@@ -247,6 +247,7 @@ private struct StudioView: View {
         var returnReview: StudioModel.JunctionReview?
         var junction: StudioModel.TwoRallyPreview? { review?.draft }
         var scoring = StudioModel.MergeScoring()
+        var gapScore: StudioModel.DraftScore?
         var scoreTrack: StudioModel.JunctionReview.ScoreTrack? { merge?.scoreTrack(scoring, in: bounds) }
         var keepingFirst: Bool { scoring.keptID == merge?.first.id }
     }
@@ -750,7 +751,9 @@ private struct StudioView: View {
     private func quickAddRally() {
         if let draft = betweenDraft {
             guard draft.merge == nil, draft.junction == nil else { return }
-            if let review = draft.returnReview {
+            if let score = draft.gapScore {
+                guard model.confirmInsertion(in: draft.bounds, score: score, from: draft.returnReview) else { return }
+            } else if let review = draft.returnReview {
                 guard model.addManual(in: draft.bounds, from: review) else { return }
             } else if !model.addManual(in: draft.bounds) { return }
             finishBetweenEdit(draft.returnReview, result: model.selection)
@@ -792,7 +795,7 @@ private struct StudioView: View {
             case 49: toggleBetweenPreview(draft.bounds)
             case 0, 36, 76:
                 // A merge requires an explicit click, never an add-rally shortcut.
-                if draft.merge == nil && draft.returnReview?.draft.hasChanges != true { quickAddRally() }
+                if draft.merge == nil && draft.gapScore == nil && draft.returnReview?.draft.hasChanges != true { quickAddRally() }
             case 123, 124:
                 let delta = modifiers.contains(.shift) ? 1 : model.frameStep
                 model.seek(to: min(draft.gap.end, max(draft.gap.start, model.position + (key == 123 ? -delta : delta))))
@@ -1474,11 +1477,12 @@ private struct StudioView: View {
                 } else {
                     let merged = mergePlayback
                     let split = splitDraft.flatMap { model.splitPlayback($0) }
-                    let board = split?.board ?? merged?.board ?? model.scoreboard
+                    let insertion = insertionPlayback
+                    let board = split?.board ?? merged?.board ?? insertion?.board ?? model.scoreboard
                     PlayerSurface(player: model.player,
                                   scoreboard: model.showingEditor && board.enabled ? board : nil,
                                   score: board.displayScore(at: model.position), sourceTime: model.position,
-                                  rallies: split?.rallies ?? merged?.rallies ?? model.rallies,
+                                  rallies: split?.rallies ?? merged?.rallies ?? insertion?.rallies ?? model.rallies,
                                   showControls: splitDraft == nil && betweenDraft == nil && foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
                 }
                 if let reason = model.playbackFailure {
@@ -3492,9 +3496,9 @@ private struct StudioView: View {
 
     private func draftTrimRail(_ draft: BetweenDraft) -> some View {
         DraftTrimRail(model: model, track: draft.gap, bounds: draft.bounds, merge: draft.merge,
-                      scoring: draft.scoring, sourceClock: showsSourceClock) { range, start in
+                      scoring: draft.scoring, gapTime: draft.gapScore?.point.time, sourceClock: showsSourceClock) { range, start in
             guard let active = betweenDraft, active.gap == draft.gap, active.bounds == draft.bounds,
-                  active.review == nil, active.merge == draft.merge, active.scoring == draft.scoring,
+                  active.review == nil, active.merge == draft.merge, active.scoring == draft.scoring, active.gapScore == draft.gapScore,
                   model.operation == nil else { return }
             betweenDraft?.bounds = range
             model.playPreview(from: start ? range.start : max(range.start, range.end - 3), to: range.end)
@@ -3599,12 +3603,58 @@ private struct StudioView: View {
         .disabled(model.operation != nil || !model.playbackReady)
     }
 
+    private var insertionPlayback: StudioModel.InsertionPlayback? {
+        guard let draft = betweenDraft, let score = draft.gapScore else { return nil }
+        return model.insertionPlayback(in: draft.bounds, score: score, from: draft.returnReview)
+    }
+
+    private func updateGapScore(_ score: StudioModel.DraftScore?, for draft: BetweenDraft) {
+        guard let active = betweenDraft, active.review == nil, active.merge == nil,
+              active.bounds == draft.bounds, active.gap == draft.gap, active.gapScore == draft.gapScore,
+              model.operation == nil else { return }
+        if let score {
+            guard model.insertionPlayback(in: active.bounds, score: score, from: active.returnReview) != nil else { return }
+            betweenDraft?.gapScore = score
+            playScoreWindow(score.track(in: active.bounds))
+        } else {
+            model.pausePlayback()
+            betweenDraft?.gapScore = nil
+        }
+    }
+
+    private func gapPointRow(_ draft: BetweenDraft) -> some View {
+        let score = draft.gapScore
+        let range = draft.bounds
+        return DraftPointRow(model: model, title: "补球记分", track: score?.track(in: range),
+            sourceClock: showsSourceClock, record: { winner, _, reason in
+                guard let updated = model.gapScore(in: range, replacing: score, winner: winner, reason: reason) else { return }
+                updateGapScore(updated, for: draft)
+            }, move: { time in
+                guard let updated = score?.moving(to: time, in: range), updated != score else { return }
+                updateGapScore(updated, for: draft)
+            }, replay: { if let score { playScoreWindow(score.track(in: range)) } },
+            clear: { updateGapScore(nil, for: draft) })
+    }
+
     private func gapControls(_ draft: BetweenDraft) -> some View {
         let bounds = draft.bounds
         let editsCuts = draft.returnReview?.draft.hasChanges == true
-        let canAdd = draft.returnReview.map { model.insertionGap(for: $0) == draft.gap } ?? model.canInsertRally(in: bounds)
+        let scored = draft.gapScore != nil
+        let fits = model.canInsertRally(in: bounds)
+        let manual = model.scoreboard.hasManualPoint(from: bounds.start, to: bounds.end)
+        let canAdd = scored ? insertionPlayback != nil : (draft.returnReview.map { model.insertionGap(for: $0) == draft.gap } ?? fits)
+        let title = scored ? "确认补球和记分" : (editsCuts ? "应用剪点并补球" : "加入回合")
         return VStack(spacing: 5) {
             draftTrimRail(draft)
+            if manual || !fits || (scored && !canAdd) {
+                HStack {
+                    Text(manual ? "选段内已有独立记分，请缩小选段再记分" : "请将选段调整到原有两球之间再记分")
+                    Spacer()
+                    if scored { Button("清除补记") { updateGapScore(nil, for: draft) } }
+                }.font(.caption)
+            } else {
+                gapPointRow(draft)
+            }
             HStack(spacing: 8) {
                 Button { toggleBetweenPreview(bounds) } label: {
                     Label(model.isPlaying ? "暂停" : "预览选段", systemImage: model.isPlaying ? "pause.fill" : "play.fill")
@@ -3613,7 +3663,7 @@ private struct StudioView: View {
                 Text("\(bounds.duration, specifier: "%.2f") 秒").monospacedDigit().foregroundStyle(steel)
                 Spacer(minLength: 0)
                 Button(draft.returnReview == nil ? "取消" : "返回调衔接", action: cancelBetweenPreview)
-                Button(action: quickAddRally) { Label(editsCuts ? "应用剪点并补球" : "加入回合", systemImage: "plus") }
+                Button(action: quickAddRally) { Label(title, systemImage: scored ? "checkmark" : "plus") }
                     .buttonStyle(.borderedProminent).tint(accent)
                     .disabled(!canAdd)
             }
@@ -7499,6 +7549,7 @@ private struct DraftTrimRail: View {
     let bounds: AnalysisRange
     let merge: StudioModel.MergePreview?
     let scoring: StudioModel.MergeScoring
+    let gapTime: Double?
     let sourceClock: Bool
     let commit: (AnalysisRange, Bool) -> Void
     @State private var adjustment: (start: Bool, motion: JunctionMotion)?
@@ -7512,7 +7563,7 @@ private struct DraftTrimRail: View {
 
     private func edgeRange(start: Bool) -> ClosedRange<Double> {
         merge?.edgeRange(start: start, track: track, score: scoring)
-            ?? RallyTrimLimits(original: bounds, available: track).edgeRange(start: start)
+            ?? RallyTrimLimits(original: bounds, available: track, scoreTime: gapTime).edgeRange(start: start)
     }
 
     private func moving(start: Bool, to time: Double) -> AnalysisRange {
@@ -7552,6 +7603,11 @@ private struct DraftTrimRail: View {
                             model.seek(to: min(track.end - 1 / 60_000, max(track.start, time)))
                         })
                         .offset(x: handleWidth)
+                    if let gapTime {
+                        Image(systemName: "diamond.fill").font(.caption).foregroundStyle(accent)
+                            .position(x: handleWidth + (gapTime - track.start) * scale, y: 17)
+                            .allowsHitTesting(false)
+                    }
                     handle(start: true, scale: scale).offset(x: left)
                     handle(start: false, scale: scale).offset(x: handleWidth + right)
                     if range.start != original.start {
@@ -7963,21 +8019,44 @@ private struct JunctionScoreRail: View {
 }
 
 
-// All edits go to the split draft, including changes made from the reason popover.
 private struct SplitPointRow: View {
     let model: StudioModel
     let draft: StudioModel.TwoRallyPreview
     let first: Bool
     let change: (StudioModel.TwoRallyPreview) -> Void
+
+    var body: some View {
+        DraftPointRow(model: model, title: first ? "前球补记" : "后球补记",
+            track: draft.newScoreTrack(first: first), relativeTo: draft.clip.start,
+            record: { winner, player, reason in
+                guard model.canScoreSplit(draft, first: first) else { return }
+                change(draft.recordingSplitPoint(first: first, winner: winner, player: player, reason: reason))
+            }, move: { time in
+                let next = draft.movingNewScore(first: first, to: time)
+                if next != draft { change(next) }
+            }, replay: { change(draft) }, clear: { change(draft.clearingNewScore(first: first)) })
+    }
+}
+
+// Capture the original draft's callbacks so a stale popover can't edit a different rally.
+private struct DraftPointRow: View {
+    let model: StudioModel
+    let title: String
+    let track: StudioModel.JunctionReview.ScoreTrack?
+    var sourceClock = false
+    var relativeTo: Double?
+    let record: (MatchSide, MatchSide, StrokeReview?) -> Void
+    let move: (Double) -> Void
+    let replay: () -> Void
+    let clear: () -> Void
+
     private struct Choice: Identifiable {
         let id = UUID()
-        let snapshot: StudioModel.TwoRallyPreview
         let winner: MatchSide
         let player: MatchSide
+        let record: (MatchSide, MatchSide, StrokeReview?) -> Void
     }
     @State private var editing: Choice?
-    private var title: String { first ? "前球" : "后球" }
-    private var track: StudioModel.JunctionReview.ScoreTrack? { draft.newScoreTrack(first: first) }
 
     private func name(_ side: MatchSide) -> String {
         model.scoreboard.lineupName(side, in: model.reviewGame)
@@ -7985,7 +8064,7 @@ private struct SplitPointRow: View {
 
     private func choose(_ side: MatchSide) {
         model.pausePlayback()
-        editing = Choice(snapshot: draft, winner: side, player: model.scoreboard.markedPlayer ?? side.opposite)
+        editing = Choice(winner: side, player: model.scoreboard.markedPlayer ?? side.opposite, record: record)
     }
 
     private func editor(_ choice: Choice) -> some View {
@@ -7994,14 +8073,13 @@ private struct SplitPointRow: View {
         let existing = track?.point
         func finish(_ reason: StrokeReview?) {
             editing = nil
-            guard choice.snapshot == draft, model.canScoreSplit(draft, first: first),
-                  player == (model.scoreboard.markedPlayer ?? winner.opposite) else { return }
-            change(draft.recordingSplitPoint(first: first, winner: winner, player: player, reason: reason))
+            guard player == (model.scoreboard.markedPlayer ?? winner.opposite) else { return }
+            choice.record(winner, player, reason)
         }
         return RallyReasonEditor(number: "", winner: winner,
             existing: existing?.winner == winner ? existing?.strokeReviews?[player.rawValue] : nil,
             player: player, name: name(player), ranked: model.reasonFrequency.ranked(won: player == winner),
-            scoreOnly: { finish(nil) }, save: { finish($0) }, close: { editing = nil }, splitLabel: title)
+            scoreOnly: { finish(nil) }, save: { finish($0) }, close: { editing = nil }, draftLabel: title)
     }
 
     private func scoreButton(_ side: MatchSide) -> some View {
@@ -8010,9 +8088,9 @@ private struct SplitPointRow: View {
         return Button(text) { choose(side) }
             .buttonStyle(RallyReviewButtonStyle(emphasized: selected, guidance: !selected && side == .right))
             .frame(minWidth: 65, maxWidth: 105)
-            .accessibilityLabel(title + "补记，" + text)
+            .accessibilityLabel(title + "，" + text)
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .help("选得失分原因和正反手，或只记分。确认拆分后保存")
+            .help("选得失分原因和正反手，或只记分。确认后一起保存")
     }
 
     private func reasonButton(_ point: PointAward) -> some View {
@@ -8021,25 +8099,22 @@ private struct SplitPointRow: View {
         let label = entry.map { (player == point.winner ? "得 · " : "失 · ") + ($0.reasonLabel ?? $0.stroke.pickerTitle) } ?? "补原因"
         return Button(label) { choose(point.winner) }
             .buttonStyle(.bordered).lineLimit(1)
-            .accessibilityLabel(title + "补记，" + label)
+            .accessibilityLabel(title + "，" + label)
             .help(name(player) + " · " + label + "，点此修改")
     }
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(title + "补记").font(.callout.bold()).foregroundStyle(accent).fixedSize()
+            Text(title).font(.callout.bold()).foregroundStyle(accent).fixedSize()
             scoreButton(.left)
             scoreButton(.right)
             if let track {
                 reasonButton(track.point)
-                JunctionScoreRail(model: model, track: track, label: title + "补记",
-                                  relativeTo: draft.clip.start) { time in
-                    let next = draft.movingNewScore(first: first, to: time)
-                    if next != draft { change(next) }
-                }
-                Button("看记分") { change(draft) }.accessibilityLabel(title + "回看补记")
-                Button("清除") { change(draft.clearingNewScore(first: first)) }
-                    .accessibilityLabel(title + "清除补记").help("只清除这球的补记草稿")
+                JunctionScoreRail(model: model, track: track, label: title,
+                                  sourceClock: sourceClock, relativeTo: relativeTo, commit: move)
+                Button("看记分", action: replay).accessibilityLabel(title + "，看记分")
+                Button("清除", action: clear)
+                    .accessibilityLabel(title + "，清除").help("只清除这球的补记草稿")
             } else {
                 Text("可选").font(.caption).foregroundStyle(steel)
                 Spacer(minLength: 0)
@@ -8280,8 +8355,8 @@ private struct RallyReasonEditor: View {
     @State private var pending: StrokeReview?
 
     private var won: Bool { winner == player }
-    var splitLabel: String? = nil
-    private var title: String { (splitLabel ?? ("第" + number + "球")) + " · " + name + (won ? "得分" : "失分") }
+    var draftLabel: String? = nil
+    private var title: String { (draftLabel ?? ("第" + number + "球")) + " · " + name + (won ? "得分" : "失分") }
 
     private var choices: [StrokeReview] {
         var entries = ReasonPins(data: pins).entries(won: won, side: winner, ranked: ranked)
@@ -8305,7 +8380,7 @@ private struct RallyReasonEditor: View {
                 }
                 .padding(.horizontal, 6).frame(height: 30).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).help(splitLabel == nil ? "保存原因，不标位置" : "选中原因，不标位置")
+            .buttonStyle(.plain).help(draftLabel == nil ? "保存原因，不标位置" : "选中原因，不标位置")
             if supportsHand {
                 ForEach(ReviewStroke.CourtPosition.allCases, id: \.self) { hand in
                     let active = current && existing?.recordedPosition == hand
@@ -8353,7 +8428,7 @@ private struct RallyReasonEditor: View {
             } else {
                 ForEach(choices, id: \.self) { entry in option(entry) }
             }
-            Text(splitLabel == nil ? "点原因直接保存，或点正手、反手一起记录" : "点原因或正反手预览，确认拆分后一起保存").font(.caption).foregroundStyle(steel)
+            Text(draftLabel == nil ? "点原因直接保存，或点正手、反手一起记录" : "点原因或正反手预览，确认后一起保存").font(.caption).foregroundStyle(steel)
         }
         .font(.callout).foregroundStyle(accent).frame(width: 322, height: CGFloat(choices.count * 37 + 44))
         .padding(10).background(panel)
