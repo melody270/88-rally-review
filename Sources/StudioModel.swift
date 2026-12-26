@@ -5199,16 +5199,40 @@ final class StudioModel: ObservableObject {
         return InsertionPlayback(added: added, board: board, rallies: clips, game: game)
     }
 
+    func rallyNumber(before gap: AnalysisRange) -> Int? {
+        let rows = visibleRallies
+        guard let index = rows.indices.dropLast().first(where: {
+            rows[$0].end == gap.start && rows[$0 + 1].start == gap.end
+        }) else { return nil }
+        return index + 1
+    }
+
     @discardableResult
-    func confirmInsertion(in range: AnalysisRange, draft: InsertionDraft, from review: JunctionReview? = nil) -> Bool {
+    func confirmInsertion(in range: AnalysisRange, draft: InsertionDraft, from review: JunctionReview? = nil,
+                          continuingGap gap: AnalysisRange? = nil) -> Bool {
+        if let gap {
+            guard review == nil, gap.start <= range.start, range.end <= gap.end,
+                  rallyNumber(before: gap) != nil, canPreviewGap(in: gap) else { return false }
+        }
         guard let preview = insertionPlayback(in: range, draft: draft, from: review) else { return false }
         pausePlayback()
-        setFoldedRallyTimeline(false)
+        if gap == nil { setFoldedRallyTimeline(false) }
         recordEdit {
             rallies = preview.rallies
             if draft.score != nil { scoreboard = preview.board }
             editorPane = .rallies
-            select(preview.added)
+            // Select the new row without first seeking back to its in point.
+            locate(preview.added, at: gap == nil ? range.start : range.end)
+        }
+        if let gap {
+            let remainder = AnalysisRange(start: preview.added.end, end: gap.end)
+            if playbackReady && canPreviewGap(in: remainder) {
+                toggleGapPreview(remainder)
+            } else {
+                seek(to: rallyPreviewEnd(preview.added).seconds)
+            }
+        } else {
+            seek(to: range.start)
         }
         status = draft.score == nil ? "已补球，⌘Z 可撤销。" : "已补球并记分，⌘Z 可一起撤销。"
         return true

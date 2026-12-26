@@ -481,10 +481,58 @@ struct GuidedReviewSmoke {
         precondition(live.start == gap.start && model.player.rate == 0 && model.currentGap == nil)
         precondition(model.confirmInsertion(in: bounds, draft: draft))
         precondition(model.selection?.start == paused && model.selection?.end == bounds.end)
+        precondition(model.currentGap == nil && model.player.rate == 0)
         precondition(model.rallies.filter { $0.id != draft.id } == cuts && model.scoreboard == board)
         model.undoEdit()
         precondition(model.rallies == cuts && model.scoreboard == board)
         print("Gap pause, resume, draft at playhead, bounded insertion and undo passed")
+    }
+
+    private static func checkGapContinuation(_ model: StudioModel) async throws {
+        let rows = model.visibleRallies
+        let gaps = zip(rows, rows.dropFirst()).map { AnalysisRange(start: $0.end, end: $1.start) }
+        guard let gap = gaps.first(where: { $0.duration > 4 && model.canInsertRally(in: $0) &&
+            !model.scoreboard.hasManualPoint(from: $0.start, to: $0.end) }) else { return }
+        let original = model.rallies
+        let board = model.scoreboard
+        var remaining = gap
+        var added = Set<UUID>()
+        for index in 0..<2 {
+            model.seekInGap(remaining, to: remaining.start + 0.25)
+            let initial = model.prepareGapInsertion(in: remaining)!
+            let trimmed = AnalysisRange(start: initial.start, end: initial.start + 1)
+            var draft = StudioModel.InsertionDraft()
+            if index == 0 {
+                draft.score = model.gapScore(in: trimmed, draft: draft, winner: .left, reason: nil)
+                precondition(draft.score != nil)
+            } else {
+                // An old draft must not restart playback through a newly inserted rally.
+                precondition(!model.confirmInsertion(in: trimmed, draft: draft, continuingGap: gap))
+            }
+            precondition(model.confirmInsertion(in: trimmed, draft: draft, continuingGap: remaining))
+            added.insert(draft.id)
+            remaining = AnalysisRange(start: trimmed.end, end: gap.end)
+            precondition(model.selection?.id == draft.id && model.position == trimmed.end)
+            precondition(model.previewingGap == remaining && model.canInsertRally(in: remaining))
+            precondition(model.rallies.filter { !added.contains($0.id) } == original)
+            precondition(model.scoreboard.awards.filter { !added.contains($0.id) } == board.awards)
+            for _ in 0..<200 {
+                if model.player.rate > 0 { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let stop = model.player.currentItem!.forwardPlaybackEndTime.seconds
+            precondition(model.player.rate > 0 && model.player.currentTime().seconds >= trimmed.end - 0.001)
+            precondition(stop < gap.end && gap.end - stop < 0.001)
+        }
+        model.undoEdit()
+        precondition(model.currentGap == nil && model.rallies.count == original.count + 1)
+        model.undoEdit()
+        precondition(model.rallies == original && model.scoreboard == board)
+        precondition(model.confirmInsertion(in: gap, draft: .init(), continuingGap: gap))
+        precondition(model.currentGap == nil && model.player.rate == 0 && abs(model.position - gap.end) < 0.001)
+        model.undoEdit()
+        precondition(model.rallies == original && model.scoreboard == board)
+        print("Two consecutive gap insertions, trimmed out points, stale gap, exhausted gap and undo passed")
     }
 
     private static func checkTrimPlayback(_ model: StudioModel, clip: Rally) async throws {
@@ -1455,6 +1503,7 @@ struct GuidedReviewSmoke {
             print("Junction loupe loaded three frames")
         }
         try await checkGapPlayback(model)
+        try await checkGapContinuation(model)
         let firstThree = Array(model.visibleRallies.prefix(3))
         if firstThree.count == 3 {
             checkMergedScoring(model, first: firstThree[0], second: firstThree[1])

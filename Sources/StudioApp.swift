@@ -753,7 +753,8 @@ private struct StudioView: View {
     private func quickAddRally() {
         if let draft = betweenDraft {
             guard draft.merge == nil, draft.junction == nil else { return }
-            guard model.confirmInsertion(in: draft.bounds, draft: draft.insertion, from: draft.returnReview) else { return }
+            guard model.confirmInsertion(in: draft.bounds, draft: draft.insertion, from: draft.returnReview,
+                                         continuingGap: draft.fromPausedGap ? draft.gap : nil) else { return }
             finishBetweenEdit(draft.returnReview, result: model.selection)
             return
         }
@@ -4400,12 +4401,9 @@ private struct StudioView: View {
     }
 
     private func beginGapInsertion(_ gap: AnalysisRange) {
-        let rows = model.visibleRallies
         guard model.currentGap == gap, betweenDraft == nil, splitDraft == nil,
-              let index = rows.indices.dropLast().first(where: {
-                  rows[$0].end == gap.start && rows[$0 + 1].start == gap.end
-              }) else { return }
-        beginBetweenPreview(gap, after: index + 1)
+              let number = model.rallyNumber(before: gap) else { return }
+        beginBetweenPreview(gap, after: number)
     }
 
     private func gapInsertionButton(_ gap: AnalysisRange) -> some View {
@@ -4414,7 +4412,7 @@ private struct StudioView: View {
         }
         .buttonStyle(.borderedProminent).tint(accent).fixedSize()
         .disabled(!model.canInsertRally(in: gap))
-        .help(gap.duration < Rally.minimumLength ? "空档太短，无法加入回合" : "在当前画面暂停并调整起点和终点，确认后才加入回合")
+        .help(gap.duration < Rally.minimumLength ? "空档太短，无法加入回合" : "从当前画面调整起点和终点，确认后继续播放剩余空档")
     }
 
     private func gapPreviewControls(_ gap: AnalysisRange) -> some View {
