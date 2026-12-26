@@ -219,7 +219,7 @@ private struct StudioView: View {
     @State private var padAnchor = UnitPoint.center
     @State private var padPosition: ReviewStroke.CourtPosition?
     @State private var detailID: UUID?
-    @AppStorage("review.expandedTimeline") private var expandedTimeline = false
+    @State private var expandedTimeline = true
     @State private var editingPins = false
     @State private var focusReview = false
     @State private var quickQueue: [UUID] = []
@@ -474,6 +474,7 @@ private struct StudioView: View {
         .background(StudioKeyboard(handle: handleWorkspaceKey))
         .contentShape(Rectangle())
         .tint(accent)
+        .onChange(of: model.playbackID) { expandedTimeline = true }
         .onChange(of: model.source) { _, _ in
             showingSequence = false
             showsSourceClock = false
@@ -1563,10 +1564,10 @@ private struct StudioView: View {
                           checkingCuts != nil || detailID == clip.id || guided?.current?.rallyID == clip.id {
                     HStack(spacing: 6) {
                         rallyTransport(clip)
-                        rallyProgress(clip)
+                        if !showsEditingTimeline { rallyProgress(clip) }
                     }
                 }
-                if !inFocus && (!simpleReview || expandedTimeline) {
+                if showsEditingTimeline {
                     workspaceTimeline(availableHeight: availableHeight, foldedClock: foldedClock)
                 }
                 HStack {
@@ -1685,7 +1686,7 @@ private struct StudioView: View {
                                   foldedClock: foldedClock, reviewing: guided != nil, quickAdd: quickAddRally,
                                   requestDeletion: { requestDeletion($0) }, requestMerge: { requestRallyMerge($0) }, requestSplit: beginSplit) {
                     revealNewRally()
-                }.id(model.source)
+                }.id(model.playbackID)
             }
         } else if model.page == .markGames {
             resizableTrack($gameTrackHeight, initial: 32, minimum: 24, availableHeight: availableHeight) { height in
@@ -4524,6 +4525,9 @@ private struct StudioView: View {
         }
     }
 
+    // The timeline and the single-rally strip edit the same bounds.
+    private var showsEditingTimeline: Bool { !inFocus && (!simpleReview || expandedTimeline) }
+
     private var simpleReview: Bool {
         model.showingEditor && model.clipMode == .allRallies && model.editorPane == .rallies &&
         guided == nil && checkingCuts == nil && coverageReview == nil && !showingSequence &&
@@ -4849,13 +4853,15 @@ private struct StudioView: View {
             // A live extension can preview footage outside the saved cut.
             let current = pictureTrimID == clip.id ? clip : model.pictureRally
             let combined = usesTeamControls(clip)
-            HStack(spacing: 6) {
-                rallyProgress(clip)
-                if combined && model.reviewStep(for: clip) == .boundaries && model.isPadCandidate(clip) {
-                    boundaryButton(clip, compact: true).disabled(pictureDraft != nil)
+            if !showsEditingTimeline {
+                HStack(spacing: 6) {
+                    rallyProgress(clip)
+                    if combined && model.reviewStep(for: clip) == .boundaries && model.isPadCandidate(clip) {
+                        boundaryButton(clip, compact: true).disabled(pictureDraft != nil)
+                    }
                 }
+                pictureReasons(clip, current: current)
             }
-            if !expandedTimeline { pictureReasons(clip, current: current) }
             HStack(spacing: 8) {
                 if combined { pictureTeam(.left, clip: clip, turn: turns[clip.id]) }
                 pictureTransport(clip, rows: rows, index: index)
@@ -10996,6 +11002,7 @@ private struct RallyEditTimeline: View {
     @State private var activeScore: ScoreMarker.ID?
     @State private var drag: EditDrag?
     @State private var showsEventTrack = false
+    @State private var automaticWindow: AnalysisRange?
     @State private var eventFilter: TimelineEvent.Kind?
     @State private var statusFilter: TimelineEvent.Status?
     @State private var showingEvidence = false
@@ -11099,11 +11106,27 @@ private struct RallyEditTimeline: View {
         return !model.usesSelectionClock || model.analysisRanges.contains { $0.start <= time && time <= $0.end }
     }
 
-    private var window: AnalysisRange {
-        let source = model.timelineWindow ?? model.gameRange(model.reviewGame)
+    private func displayedRange(_ source: AnalysisRange) -> AnalysisRange {
         let start = railOffset(source.start), end = railOffset(source.end)
         return end > start ? AnalysisRange(start: start, end: end) : AnalysisRange(start: 0, end: railDuration)
     }
+
+    private var editingBounds: AnalysisRange? {
+        guard foldedClock == nil, model.editorPane == .rallies else { return nil }
+        return displayedRange(model.gameRange(model.reviewGame))
+    }
+
+    private var window: AnalysisRange {
+        if let manual = model.timelineWindow { return displayedRange(manual) }
+        guard let bounds = editingBounds else { return displayedRange(model.gameRange(model.reviewGame)) }
+        return automaticWindow ?? bounds.editingWindow(around: railOffset(model.position))
+    }
+
+    private func showWholeGame() {
+        automaticWindow = editingBounds
+        model.timelineWindow = nil
+    }
+
     private var activeTrim: ClipTrim? {
         if case let .trim(session) = drag { return session }
         return nil
@@ -11139,6 +11162,27 @@ private struct RallyEditTimeline: View {
         }
     }
 
+    private func replayButton(_ clip: Rally, number: Int) -> some View {
+        let elapsed = min(clip.duration, max(0, model.position - clip.start))
+        let progress = String(format: "%.1f / %.1f 秒", elapsed, clip.duration)
+        let start = formatTime(model.navigationOffset(at: clip.start))
+        let end = formatTime(model.navigationOffset(at: clip.end))
+        return Button { model.preview(clip) } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "arrow.counterclockwise")
+                ViewThatFits(in: .horizontal) {
+                    Text("第 \(number) 球 · \(progress)").fixedSize()
+                    Text("第 \(number) 球").fixedSize()
+                    EmptyView()
+                }
+            }
+            .monospacedDigit().foregroundStyle(accent)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("重播第 \(number) 球")
+        .help("重播第 \(number) 球 · \(start) – \(end)")
+    }
+
     private var hasEventTrack: Bool { foldedClock == nil && showsEventTrack && model.timelineEvents != nil }
 
     private var filteredEvents: [TimelineEvent] {
@@ -11160,6 +11204,10 @@ private struct RallyEditTimeline: View {
                 Text("时间轴").font(.subheadline.weight(.semibold))
                 Text(preciseTime(window.start, digits: 1) + " – " + preciseTime(window.end, digits: 1))
                     .foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                if model.editorPane == .rallies, let clip = model.selection,
+                   let index = model.visibleRallies.firstIndex(where: { $0.id == clip.id }) {
+                    replayButton(clip, number: index + 1)
+                }
                 Spacer(minLength: 6)
                 Image(systemName: "minus.magnifyingglass").accessibilityHidden(true)
                 Slider(value: Binding(get: { zoomAmount }, set: { amount in zoom(to: amount) }), in: 0...1)
@@ -11274,9 +11322,22 @@ private struct RallyEditTimeline: View {
         .font(.caption)
         .controlSize(.small)
         .disabled(model.operation != nil)
+        // Keep the default viewport local, separate from a saved zoom or gap preview.
+        .onChange(of: editingBounds, initial: true) { _, bounds in
+            automaticWindow = bounds?.editingWindow(around: railOffset(model.position))
+        }
         .onChange(of: model.position) { _, seconds in
-            guard drag == nil, let range = model.timelineWindow, seconds < range.start || seconds > range.end else { return }
-            setWindow(span: window.duration, around: railOffset(seconds))
+            guard drag == nil else { return }
+            if let range = model.timelineWindow {
+                if seconds < range.start || seconds > range.end {
+                    setWindow(span: window.duration, around: railOffset(seconds))
+                }
+            } else if let bounds = editingBounds {
+                let offset = railOffset(seconds)
+                if offset < window.start || offset > window.end {
+                    automaticWindow = bounds.editingWindow(around: offset)
+                }
+            }
         }
         .onChange(of: model.foldsRallyTimeline) {
             selectedRange = nil
@@ -11486,12 +11547,12 @@ private struct RallyEditTimeline: View {
                 } label: {
                     Text(title)
                 } primaryAction: {
-                    model.timelineWindow = nil
+                    showWholeGame()
                 }
                 .menuStyle(.borderedButton)
                 .help("点局名显示整局，点箭头切换分局")
             } else {
-                Button(title) { model.timelineWindow = nil }
+                Button(title, action: showWholeGame)
                     .help("在时间轴显示整局")
             }
         }
@@ -11971,7 +12032,7 @@ private struct RallyEditTimeline: View {
                     guard let session = activeTrim, session.id == clip.id, session.start == start else { return }
                     defer { drag = nil }
                     let updated = movedTrim(session, by: value.translation.width)
-                    guard model.editRallyBoundary(start: start, to: updated.edge, for: clip.id) != nil,
+                    guard model.editRallyBoundary(start: start, to: updated.edge, for: clip.id, previewAfterDrag: true) != nil,
                           let clock = model.foldedRallyClock else { return }
                     let visible = clock.window(session.visible, keeping: session.fixedTime, at: session.fixedOffset)
                     let span = min(visible.duration, clock.duration)

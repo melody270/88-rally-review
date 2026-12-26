@@ -11,6 +11,7 @@ struct GuidedReviewSmoke {
         try checkFrequency()
         try checkReasonRemoval()
         checkRowChoices()
+        checkEditingWindow()
         checkJunctionMotion()
         checkRallyEndScores()
         checkInlineTrim()
@@ -314,6 +315,26 @@ struct GuidedReviewSmoke {
         precondition(drag(true, 500).start == 24 && drag(false, -500).end > 24)
         precondition(drag(true, 0) == original && drag(false, 0) == original)
         precondition(limits.dragging(start: true, translation: 3, width: 0) == original)
+    }
+
+    static func checkEditingWindow() {
+        let game = AnalysisRange(start: 80, end: 880)
+        precondition(game.editingWindow(around: 80) == AnalysisRange(start: 80, end: 140))
+        precondition(game.editingWindow(around: 174) == AnalysisRange(start: 144, end: 204))
+        precondition(game.editingWindow(around: 900) == AnalysisRange(start: 820, end: 880))
+        let short = AnalysisRange(start: 100, end: 128)
+        precondition(short.editingWindow(around: 102) == short)
+        precondition(short.editingWindow(around: 104, span: 10) == AnalysisRange(start: 100, end: 110))
+        let clock = VideoRangeClock([AnalysisRange(start: 900, end: 930), AnalysisRange(start: 3000, end: 3090)])!
+        let view = AnalysisRange(start: 0, end: clock.duration).editingWindow(around: clock.offset(at: 3015))
+        precondition(clock.sourceTime(at: view.start) == 915 && clock.sourceTime(at: view.end) == 3045)
+        let model = StudioModel(recoveryURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".rallyproject"))
+        model.restoreEditingWindow(short)
+        precondition(model.timelineWindow == short)
+        model.restoreEditingWindow(game)
+        precondition(model.timelineWindow == nil)
+        print("Editing timeline: game edges, short games, saved zoom, overview and separated selections passed")
     }
 
     static func checkRowChoices() {

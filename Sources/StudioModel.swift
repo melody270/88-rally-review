@@ -4,6 +4,17 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension AnalysisRange {
+    static let editingSpan: Double = 60
+
+    // Work in displayed seconds so excluded stretches never take up editing space.
+    func editingWindow(around playhead: Double, span: Double = AnalysisRange.editingSpan) -> AnalysisRange {
+        guard span > 0, duration > span else { return self }
+        let left = max(start, min(end - span, playhead - span / 2))
+        return AnalysisRange(start: left, end: left + span)
+    }
+}
+
 // A rally keeps its project ID when a split, insertion or removal changes its
 // number. Rebuild only the shifted rows, including their labels and gap actions.
 struct RallyListRow: Identifiable {
@@ -1494,7 +1505,7 @@ final class StudioModel: ObservableObject {
     private var observer: PlayerTimeObservation?
     private var itemStatusObservation: NSKeyValueObservation?
     private var transportObservation: NSKeyValueObservation?
-    private var playbackID = UUID()
+    private(set) var playbackID = UUID()
     private var continuingThroughRanges = false
     private var previewEnd: CMTime?
     private var previewRallyID: UUID?
@@ -3313,12 +3324,28 @@ final class StudioModel: ObservableObject {
         if let selection { reviewGameStart = scoreboard.gameID(at: selection.pointTime) }
     }
 
+    func restoreEditingWindow(_ saved: AnalysisRange?) {
+        // A previously saved overview should not shrink all rallies again on launch.
+        // Measure in selection time, including when resuming outside the editor.
+        guard let saved else { timelineWindow = nil; return }
+        let span = selectedRangeClock.map { $0.offset(at: saved.end) - $0.offset(at: saved.start) } ?? saved.duration
+        timelineWindow = span > 0 && span <= AnalysisRange.editingSpan + 0.001 ? saved : nil
+    }
+
     func showReviewGame(_ start: Double) {
-        guard let game = selectedGames.first(where: { $0.id == start }) else { return }
+        guard let game = selectedGames.first(where: { $0.id == start }), game.id != reviewGameStart else { return }
+        let span = timelineWindow.map { navigationOffset(at: $0.end) - navigationOffset(at: $0.start) }
         timelineWindow = nil
-        guard game.id != reviewGameStart else { return }
         reviewGameStart = game.id
         if let first = rallies(in: game).first { select(first) } else { selectedID = nil; seek(to: selectedSpans(for: game).first?.start ?? game.start) }
+        // Carry a manual zoom to the next game, not its absolute timestamps.
+        if let span, span > 0, !foldsRallyTimeline, editorPane == .rallies {
+            let game = gameRange(game)
+            let bounds = AnalysisRange(start: navigationOffset(at: game.start), end: navigationOffset(at: game.end))
+            let view = bounds.editingWindow(around: navigationOffset(at: position), span: span)
+            timelineWindow = AnalysisRange(start: sourceTime(atOffset: view.start),
+                                           end: sourceTime(atOffset: view.end, preferPreviousEnd: true))
+        }
     }
 
     func setGameExpected(_ points: GamePoints?, for game: GameMark) {
@@ -4126,7 +4153,7 @@ final class StudioModel: ObservableObject {
                     } ?? Rally.defaultReactionSeconds
                     setPlaybackRate(project.playbackRate ?? 1)
                     autoAdvanceReview = project.autoAdvanceReview ?? true
-                    if rallies.map(\.id) == project.edit.rallies.map(\.id) { timelineWindow = project.timelineWindow }
+                    if rallies.map(\.id) == project.edit.rallies.map(\.id) { restoreEditingWindow(project.timelineWindow) }
                     updatePlaybackCrop()
                     seek(to: project.position)
                     status = "已继续上次的复盘。"
