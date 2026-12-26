@@ -247,7 +247,7 @@ private struct StudioView: View {
         var returnReview: StudioModel.JunctionReview?
         var junction: StudioModel.TwoRallyPreview? { review?.draft }
         var scoring = StudioModel.MergeScoring()
-        var gapScore: StudioModel.DraftScore?
+        var insertion = StudioModel.InsertionDraft()
         var scoreTrack: StudioModel.JunctionReview.ScoreTrack? { merge?.scoreTrack(scoring, in: bounds) }
         var keepingFirst: Bool { scoring.keptID == merge?.first.id }
     }
@@ -751,11 +751,7 @@ private struct StudioView: View {
     private func quickAddRally() {
         if let draft = betweenDraft {
             guard draft.merge == nil, draft.junction == nil else { return }
-            if let score = draft.gapScore {
-                guard model.confirmInsertion(in: draft.bounds, score: score, from: draft.returnReview) else { return }
-            } else if let review = draft.returnReview {
-                guard model.addManual(in: draft.bounds, from: review) else { return }
-            } else if !model.addManual(in: draft.bounds) { return }
+            guard model.confirmInsertion(in: draft.bounds, draft: draft.insertion, from: draft.returnReview) else { return }
             finishBetweenEdit(draft.returnReview, result: model.selection)
             return
         }
@@ -795,7 +791,7 @@ private struct StudioView: View {
             case 49: toggleBetweenPreview(draft.bounds)
             case 0, 36, 76:
                 // A merge requires an explicit click, never an add-rally shortcut.
-                if draft.merge == nil && draft.gapScore == nil && draft.returnReview?.draft.hasChanges != true { quickAddRally() }
+                if draft.merge == nil && draft.insertion.score == nil && draft.insertion.server == nil && draft.returnReview?.draft.hasChanges != true { quickAddRally() }
             case 123, 124:
                 let delta = modifiers.contains(.shift) ? 1 : model.frameStep
                 model.seek(to: min(draft.gap.end, max(draft.gap.start, model.position + (key == 123 ? -delta : delta))))
@@ -3496,9 +3492,9 @@ private struct StudioView: View {
 
     private func draftTrimRail(_ draft: BetweenDraft) -> some View {
         DraftTrimRail(model: model, track: draft.gap, bounds: draft.bounds, merge: draft.merge,
-                      scoring: draft.scoring, gapTime: draft.gapScore?.point.time, sourceClock: showsSourceClock) { range, start in
+                      scoring: draft.scoring, gapTime: draft.insertion.score?.point.time, sourceClock: showsSourceClock) { range, start in
             guard let active = betweenDraft, active.gap == draft.gap, active.bounds == draft.bounds,
-                  active.review == nil, active.merge == draft.merge, active.scoring == draft.scoring, active.gapScore == draft.gapScore,
+                  active.review == nil, active.merge == draft.merge, active.scoring == draft.scoring, active.insertion == draft.insertion,
                   model.operation == nil else { return }
             betweenDraft?.bounds = range
             model.playPreview(from: start ? range.start : max(range.start, range.end - 3), to: range.end)
@@ -3604,30 +3600,64 @@ private struct StudioView: View {
     }
 
     private var insertionPlayback: StudioModel.InsertionPlayback? {
-        guard let draft = betweenDraft, let score = draft.gapScore else { return nil }
-        return model.insertionPlayback(in: draft.bounds, score: score, from: draft.returnReview)
+        guard let draft = betweenDraft, draft.merge == nil, draft.review == nil else { return nil }
+        return model.insertionPlayback(in: draft.bounds, draft: draft.insertion, from: draft.returnReview)
+    }
+
+    private func updateInsertion(_ insertion: StudioModel.InsertionDraft, for draft: BetweenDraft) {
+        guard let active = betweenDraft, active.review == nil, active.merge == nil,
+              active.bounds == draft.bounds, active.insertion == draft.insertion, model.operation == nil else { return }
+        let scoreChanged = insertion.score != active.insertion.score
+        if insertion.score != nil || !scoreChanged {
+            guard model.insertionPlayback(in: active.bounds, draft: insertion, from: active.returnReview) != nil else { return }
+        }
+        betweenDraft?.insertion = insertion
+        if scoreChanged {
+            if let score = insertion.score { playScoreWindow(score.track(in: active.bounds)) }
+            else { model.pausePlayback() }
+        } else {
+            model.playPreview(from: active.bounds.start, to: min(active.bounds.end, active.bounds.start + 3))
+        }
     }
 
     private func updateGapScore(_ score: StudioModel.DraftScore?, for draft: BetweenDraft) {
-        guard let active = betweenDraft, active.review == nil, active.merge == nil,
-              active.bounds == draft.bounds, active.gap == draft.gap, active.gapScore == draft.gapScore,
-              model.operation == nil else { return }
-        if let score {
-            guard model.insertionPlayback(in: active.bounds, score: score, from: active.returnReview) != nil else { return }
-            betweenDraft?.gapScore = score
-            playScoreWindow(score.track(in: active.bounds))
-        } else {
-            model.pausePlayback()
-            betweenDraft?.gapScore = nil
+        var updated = draft.insertion
+        updated.score = score
+        updateInsertion(updated, for: draft)
+    }
+
+    private func gapServer(_ draft: BetweenDraft, preview: StudioModel.InsertionPlayback) -> some View {
+        let service = preview.service
+        let rule = preview.board.serviceRule(for: preview.game)
+        return HStack(spacing: 5) {
+            Text("发球").font(.caption.bold()).foregroundStyle(accent).fixedSize()
+            PreviewServerControl(board: preview.board, game: preview.game, clip: preview.added,
+                                 turn: service.current, label: "补球") { side, last in
+                var updated = draft.insertion
+                updated.server = side
+                updated.lastServe = side != nil && last
+                updateInsertion(updated, for: draft)
+            }
+            .frame(maxWidth: 124)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    Text(rule.label)
+                    if let next = service.next {
+                        Text("下球 " + preview.board.lineupName(next.player, in: preview.game))
+                    }
+                }.fixedSize()
+                Text(rule.label).fixedSize()
+                Color.clear.frame(width: 0, height: 0)
+            }.font(.caption).foregroundStyle(steel)
         }
     }
 
     private func gapPointRow(_ draft: BetweenDraft) -> some View {
-        let score = draft.gapScore
+        let score = draft.insertion.score
         let range = draft.bounds
         return DraftPointRow(model: model, title: "补球记分", track: score?.track(in: range),
             sourceClock: showsSourceClock, record: { winner, _, reason in
-                guard let updated = model.gapScore(in: range, replacing: score, winner: winner, reason: reason) else { return }
+                guard let updated = model.gapScore(in: range, draft: draft.insertion, winner: winner, reason: reason) else { return }
                 updateGapScore(updated, for: draft)
             }, move: { time in
                 guard let updated = score?.moving(to: time, in: range), updated != score else { return }
@@ -3638,17 +3668,15 @@ private struct StudioView: View {
 
     private func gapControls(_ draft: BetweenDraft) -> some View {
         let bounds = draft.bounds
-        let editsCuts = draft.returnReview?.draft.hasChanges == true
-        let scored = draft.gapScore != nil
-        let fits = model.canInsertRally(in: bounds)
+        let preview = insertionPlayback
+        let scored = draft.insertion.score != nil
         let manual = model.scoreboard.hasManualPoint(from: bounds.start, to: bounds.end)
-        let canAdd = scored ? insertionPlayback != nil : (draft.returnReview.map { model.insertionGap(for: $0) == draft.gap } ?? fits)
-        let title = scored ? "确认补球和记分" : (editsCuts ? "应用剪点并补球" : "加入回合")
+        let title = scored ? "确认补球和记分" : (draft.insertion.server == nil ? "加入回合" : "确认补球和发球")
         return VStack(spacing: 5) {
             draftTrimRail(draft)
-            if manual || !fits || (scored && !canAdd) {
+            if manual || preview == nil {
                 HStack {
-                    Text(manual ? "选段内已有独立记分，请缩小选段再记分" : "请将选段调整到原有两球之间再记分")
+                    Text(manual ? "选段内已有独立记分，请缩小选段再记分" : "请先把选段收回原空档，补球不会改动前后球")
                     Spacer()
                     if scored { Button("清除补记") { updateGapScore(nil, for: draft) } }
                 }.font(.caption)
@@ -3661,11 +3689,12 @@ private struct StudioView: View {
                 }
                 Button("看结尾") { model.playPreview(from: max(bounds.start, bounds.end - 3), to: bounds.end) }
                 Text("\(bounds.duration, specifier: "%.2f") 秒").monospacedDigit().foregroundStyle(steel)
+                if let preview { gapServer(draft, preview: preview) }
                 Spacer(minLength: 0)
                 Button(draft.returnReview == nil ? "取消" : "返回调衔接", action: cancelBetweenPreview)
-                Button(action: quickAddRally) { Label(title, systemImage: scored ? "checkmark" : "plus") }
+                Button(action: quickAddRally) { Label(title, systemImage: scored || draft.insertion.server != nil ? "checkmark" : "plus") }
                     .buttonStyle(.borderedProminent).tint(accent)
-                    .disabled(!canAdd)
+                    .disabled(preview == nil)
             }
         }
         .disabled(model.operation != nil || !model.playbackReady)
@@ -8125,36 +8154,17 @@ private struct DraftPointRow: View {
     }
 }
 
-private struct JunctionPointControl: View {
-    let model: StudioModel
-    let pair: StudioModel.TwoRallyPreview
+private struct PreviewServerControl: View {
+    let board: Scoreboard
+    let game: GameMark
     let clip: Rally
-    let number: Int
-    let first: Bool
     let turn: Scoreboard.ServiceTurn?
-    let endScore: Scoreboard.RallyEndScore
-    let track: StudioModel.JunctionReview.ScoreTrack?
-    let moveScore: (StudioModel.JunctionReview.ScoreTrack, Double) -> Void
-    let playing: Bool
-    let play: () -> Void
+    let label: String
     let changeServer: (MatchSide?, Bool) -> Void
-    let reverseWinner: (PointAward) -> Void
-    let save: (StudioModel.TwoRallyPreview, PicturePointDraft, StrokeReview?) -> Void
 
-    private struct Choice: Identifiable {
-        let pair: StudioModel.TwoRallyPreview
-        let draft: PicturePointDraft
-        var id: UUID { draft.clipID }
-    }
-    @State private var editing: Choice?
+    private func name(_ side: MatchSide) -> String { board.lineupName(side, in: game) }
 
-    private var label: String { (first ? "前球 " : "后球 ") + String(number) }
-    private var point: PointAward? { first ? pair.award : pair.followingAward }
-    private func name(_ side: MatchSide) -> String {
-        model.scoreboard.lineupName(side, in: model.reviewGame)
-    }
-
-    private var serviceRule: RaceService { model.scoreboard.serviceRule(for: model.reviewGame) }
+    private var serviceRule: RaceService { board.serviceRule(for: game) }
 
     @ViewBuilder private var serverChoices: some View {
         Section(serviceRule == .manual ? "只改本球" : "从本球起 · " + serviceRule.label) {
@@ -8198,7 +8208,7 @@ private struct JunctionPointControl: View {
         .contextMenu { serverChoices }
     }
 
-    @ViewBuilder private var serverControl: some View {
+    @ViewBuilder var body: some View {
         if let turn {
             serverButton(turn)
         } else {
@@ -8206,6 +8216,37 @@ private struct JunctionPointControl: View {
                 .controlSize(.small)
                 .accessibilityLabel(label + "，选发球人")
         }
+    }
+
+}
+
+private struct JunctionPointControl: View {
+    let model: StudioModel
+    let pair: StudioModel.TwoRallyPreview
+    let clip: Rally
+    let number: Int
+    let first: Bool
+    let turn: Scoreboard.ServiceTurn?
+    let endScore: Scoreboard.RallyEndScore
+    let track: StudioModel.JunctionReview.ScoreTrack?
+    let moveScore: (StudioModel.JunctionReview.ScoreTrack, Double) -> Void
+    let playing: Bool
+    let play: () -> Void
+    let changeServer: (MatchSide?, Bool) -> Void
+    let reverseWinner: (PointAward) -> Void
+    let save: (StudioModel.TwoRallyPreview, PicturePointDraft, StrokeReview?) -> Void
+
+    private struct Choice: Identifiable {
+        let pair: StudioModel.TwoRallyPreview
+        let draft: PicturePointDraft
+        var id: UUID { draft.clipID }
+    }
+    @State private var editing: Choice?
+
+    private var label: String { (first ? "前球 " : "后球 ") + String(number) }
+    private var point: PointAward? { first ? pair.award : pair.followingAward }
+    private func name(_ side: MatchSide) -> String {
+        model.scoreboard.lineupName(side, in: model.reviewGame)
     }
 
     private func choose(_ winner: MatchSide) {
@@ -8312,7 +8353,9 @@ private struct JunctionPointControl: View {
                     .font(.callout.bold()).foregroundStyle(accent).frame(minHeight: 25).contentShape(Rectangle())
             }
             .buttonStyle(.plain).fixedSize().help("单独回看第 \(number) 球")
-            serverControl.frame(maxWidth: 112).layoutPriority(1)
+            PreviewServerControl(board: model.scoreboard, game: model.reviewGame, clip: clip,
+                                 turn: turn, label: label, changeServer: changeServer)
+                .frame(maxWidth: 112).layoutPriority(1)
             if let point, !point.automatic {
                 recorded(point)
             } else if model.scoreboard.hasManualPoint(in: clip) {

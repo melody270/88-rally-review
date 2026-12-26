@@ -2318,7 +2318,7 @@ final class StudioModel: ObservableObject {
                         group.draft = fresh.moving(first: false, to: old.draft.secondStart)
                     }
                 } else if let result, split == nil, !merged, result.id != draft.clip.id {
-                    // A scored insertion leaves the adjacent cuts pending on the two new seams.
+                    // An insertion leaves the adjacent cuts pending on the two new seams.
                     if left.id == draft.clip.id && right.id == result.id {
                         group.draft = fresh.moving(first: true, to: draft.firstEnd)
                     } else if left.id == result.id && right.id == draft.following?.id {
@@ -5107,7 +5107,14 @@ final class StudioModel: ObservableObject {
         return gap
     }
 
-    func gapScore(in range: AnalysisRange, replacing old: DraftScore?, winner: MatchSide,
+    struct InsertionDraft: Equatable {
+        let id = UUID()
+        var score: DraftScore?
+        var server: MatchSide?
+        var lastServe = false
+    }
+
+    func gapScore(in range: AnalysisRange, draft: InsertionDraft, winner: MatchSide,
                   reason: StrokeReview?) -> DraftScore? {
         guard canInsertRally(in: range), !scoreboard.hasManualPoint(from: range.start, to: range.end) else { return nil }
         let finish = timelineEvents?.last {
@@ -5116,7 +5123,7 @@ final class StudioModel: ObservableObject {
         }
         let latest = range.end - min(0.09, range.duration / 3)
         let cue = min(latest, finish?.time ?? (range.start + range.duration * 0.75))
-        return DraftScore(id: old?.point.id ?? UUID(), replacing: old, suggestedTime: cue,
+        return DraftScore(id: draft.id, replacing: draft.score, suggestedTime: cue,
                           winner: winner, player: scoreboard.markedPlayer ?? winner.opposite, reason: reason)
     }
 
@@ -5124,46 +5131,54 @@ final class StudioModel: ObservableObject {
         let added: Rally
         let board: Scoreboard
         let rallies: [Rally]
+        let game: GameMark
+
+        // Compute on demand for the controls, not on every video overlay update.
+        var service: (current: Scoreboard.ServiceTurn?, next: Scoreboard.ServiceTurn?) {
+            let rows = rallies.filter { board.gameID(at: $0.pointTime) == game.id }
+            let turns = board.serviceTurns(in: rows)
+            let next = rows.first { $0.start >= added.end && !$0.excludedAsDuplicate && !board.isNoServeSegment($0) }
+            return (turns[added.id], next.flatMap { turns[$0.id] })
+        }
     }
 
-    func insertionPlayback(in range: AnalysisRange, score: DraftScore, from review: JunctionReview? = nil) -> InsertionPlayback? {
+    func insertionPlayback(in range: AnalysisRange, draft: InsertionDraft, from review: JunctionReview? = nil) -> InsertionPlayback? {
         if let review {
             guard let gap = insertionGap(for: review), gap.start <= range.start, range.end <= gap.end else { return nil }
         }
-        let point = score.point
-        let player = scoreboard.markedPlayer ?? point.winner.opposite
-        guard canInsertRally(in: range), !rallies.contains(where: { $0.id == point.id }),
-              point.strokeReviews.map({ $0[player.rawValue] != nil }) ?? true else { return nil }
-        let added = Rally(id: point.id, start: range.start, end: range.end, score: 0, impulseCount: 0,
+        guard canInsertRally(in: range), !rallies.contains(where: { $0.id == draft.id }),
+              let game = scoreboard.games.last(where: { $0.start <= range.start }) else { return nil }
+        var added = Rally(id: draft.id, start: range.start, end: range.end, score: 0, impulseCount: 0,
                           boundariesConfirmed: true)
         var board = scoreboard
-        guard board.addDraftPoint(point, to: added) else { return nil }
+        if let server = draft.server {
+            let rule = board.serviceRule(for: game)
+            added.serverOverride = server
+            added.serviceRunOffset = draft.lastServe ? max(0, rule.rawValue - 1) : 0
+            added.serviceRunRevision = nextServiceRevision
+        }
+        if let point = draft.score?.point {
+            let player = board.markedPlayer ?? point.winner.opposite
+            guard point.strokeReviews.map({ $0[player.rawValue] != nil }) ?? true,
+                  board.addDraftPoint(point, to: added) else { return nil }
+        }
         var clips = rallies
         clips.insert(added, at: clips.firstIndex { $0.start > added.start } ?? clips.endIndex)
-        return InsertionPlayback(added: added, board: board, rallies: clips)
+        return InsertionPlayback(added: added, board: board, rallies: clips, game: game)
     }
 
     @discardableResult
-    func confirmInsertion(in range: AnalysisRange, score: DraftScore, from review: JunctionReview? = nil) -> Bool {
-        guard let preview = insertionPlayback(in: range, score: score, from: review) else { return false }
+    func confirmInsertion(in range: AnalysisRange, draft: InsertionDraft, from review: JunctionReview? = nil) -> Bool {
+        guard let preview = insertionPlayback(in: range, draft: draft, from: review) else { return false }
         pausePlayback()
         setFoldedRallyTimeline(false)
         recordEdit {
             rallies = preview.rallies
-            scoreboard = preview.board
+            if draft.score != nil { scoreboard = preview.board }
             editorPane = .rallies
             select(preview.added)
         }
-        status = "已补球并记分，⌘Z 可一起撤销。"
-        return true
-    }
-
-    @discardableResult
-    func addManual(in range: AnalysisRange, from review: JunctionReview) -> Bool {
-        guard let gap = insertionGap(for: review), range.start >= gap.start, range.end <= gap.end,
-              canUseTimelineRange(range) else { return false }
-        insertManual(in: range, confirmed: true, junction: review.draft)
-        status = "已补入一球，⌘Z 可撤销。"
+        status = draft.score == nil ? "已补球，⌘Z 可撤销。" : "已补球并记分，⌘Z 可一起撤销。"
         return true
     }
 
@@ -5208,12 +5223,11 @@ final class StudioModel: ObservableObject {
         status = "已补入片段。拖动剪点即可确认，也可直接点「确认完整」。"
     }
 
-    private func insertManual(in bounds: AnalysisRange, confirmed: Bool = false, junction: TwoRallyPreview? = nil) {
+    private func insertManual(in bounds: AnalysisRange, confirmed: Bool = false) {
         setFoldedRallyTimeline(false)
         let rally = Rally(start: bounds.start, end: bounds.end, score: 0, impulseCount: 0,
                           boundariesConfirmed: confirmed ? true : nil)
         recordEdit {
-            if let junction { applyJunctionEdges(junction) }
             rallies.append(rally)
             rallies.sort { $0.start < $1.start }
             editorPane = .rallies

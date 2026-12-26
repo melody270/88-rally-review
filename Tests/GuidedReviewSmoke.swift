@@ -639,6 +639,55 @@ struct GuidedReviewSmoke {
         print("Split gap playback, score conflict, stale draft, manual points on both sides, undo passed")
     }
 
+    private static func checkGapService(_ model: StudioModel, gap: AnalysisRange) {
+        let saved = model.rallies, board = model.scoreboard, game = model.reviewGame
+        let rows = model.visibleRallies
+        for rule in [RaceService.everyTwo, .eachPoint, .everyFive, .manual] {
+            model.setServiceRule(rule, for: game)
+            let expected = model.scoreboard.serviceTurns(in: model.visibleRallies)[rows[1].id]
+            model.setServer(.right, for: rows[1])
+            let before = model.rallies, beforeBoard = model.scoreboard
+            let prior = beforeBoard.serviceTurns(in: model.visibleRallies)
+            var draft = StudioModel.InsertionDraft()
+            let automatic = model.insertionPlayback(in: gap, draft: draft)!
+            precondition(automatic.added.id == draft.id && automatic.added.serverOverride == nil)
+            if rule != .manual, beforeBoard.opener(for: game) != nil, rows[1].serverOverride == nil {
+                precondition(automatic.service.current?.player == expected?.player)
+            }
+            draft.server = .left
+            if rule.rawValue > 1 {
+                draft.lastServe = true
+                let last = model.insertionPlayback(in: gap, draft: draft)!
+                precondition(last.service.current?.numberInRun == rule.rawValue && last.service.next?.player == .right)
+                draft.lastServe = false
+            }
+            let preview = model.insertionPlayback(in: gap, draft: draft)!
+            precondition(preview.service.current?.player == .left)
+            precondition(preview.service.next?.player == (rule.rawValue > 1 ? .left : .right))
+            precondition(model.rallies == before && model.scoreboard == beforeBoard)
+            draft.server = nil
+            precondition(model.insertionPlayback(in: gap, draft: draft)?.added == automatic.added)
+            draft.server = .left
+            precondition(model.confirmInsertion(in: gap, draft: draft))
+            precondition(model.rallies == preview.rallies && model.scoreboard == beforeBoard)
+            let turns = model.scoreboard.serviceTurns(in: model.visibleRallies)
+            precondition(turns[rows[0].id]?.player == prior[rows[0].id]?.player)
+            precondition(turns[rows[1].id]?.player == preview.service.next?.player)
+            if rule != .manual {
+                precondition(turns[rows[1].id]?.supersedesEarlierEdit == true)
+                precondition(turns[rows[2].id]?.player == (rule == .everyTwo ? .right : .left))
+            }
+            precondition(model.rallies.filter { $0.id != draft.id } == before)
+            precondition(!model.confirmInsertion(in: gap, draft: draft))
+            model.undoEdit()
+            precondition(model.rallies == before && model.scoreboard == beforeBoard)
+            model.undoEdit()
+            if game.serviceRule != rule { model.undoEdit() }
+            precondition(model.rallies == saved && model.scoreboard == board)
+        }
+        print("Gap service: preview, one/two/five/manual, last serve, downstream correction and undo passed")
+    }
+
     private static func checkGapScoring(_ model: StudioModel, review: StudioModel.JunctionReview, gap: AnalysisRange) {
         let saved = model.rallies, board = model.scoreboard
         var pending = review
@@ -646,32 +695,38 @@ struct GuidedReviewSmoke {
         let range = AnalysisRange(start: gap.start + 0.1, end: gap.end - 0.05)
         let time = range.start + range.duration * 0.6
         let player = board.markedPlayer ?? .left
-        let initial = model.gapScore(in: range, replacing: nil, winner: player.opposite, reason: nil)!
+        var draft = StudioModel.InsertionDraft()
+        let initial = model.gapScore(in: range, draft: draft, winner: player.opposite, reason: nil)!
         let moved = initial.moving(to: time, in: range)
         precondition(moved.moving(to: .nan, in: range) == moved)
         precondition(moved.moving(to: gap.end, in: range).point.time < range.end)
         let reason = StrokeReview(stroke: .third, scenario: "拉球失误").atPosition(.backhand)
-        let score = model.gapScore(in: range, replacing: moved, winner: player.opposite, reason: reason)!
+        draft.score = moved
+        let score = model.gapScore(in: range, draft: draft, winner: player.opposite, reason: reason)!
         precondition(score.point.time == time && score.origin == initial.origin && score.point.id == initial.point.id)
         precondition(score.point.strokeReviews?[player.rawValue] == reason && !score.point.automatic)
         let limits = RallyTrimLimits(original: range, available: gap, scoreTime: time)
         precondition(limits.moving(start: true, to: range.end).start <= time)
         precondition(limits.moving(start: false, to: range.start).end > time)
-        let preview = model.insertionPlayback(in: range, score: score, from: pending)!
+        draft.score = score
+        draft.server = player
+        let preview = model.insertionPlayback(in: range, draft: draft, from: pending)!
         precondition(preview.board.award(for: preview.added) == score.point)
+        precondition(preview.added.id == draft.id && preview.added.serverOverride == player)
+        precondition(preview.service.current?.player == player)
         precondition(model.rallies == saved && model.scoreboard == board)
-        precondition(!model.confirmInsertion(in: AnalysisRange(start: gap.start - 0.1, end: range.end), score: score))
+        precondition(!model.confirmInsertion(in: AnalysisRange(start: gap.start - 0.1, end: range.end), draft: draft))
         model.seek(to: time)
         model.adjustScore(left: player == .left, by: 1)
-        precondition(!model.confirmInsertion(in: range, score: score))
+        precondition(!model.confirmInsertion(in: range, draft: draft))
         model.undoEdit()
         precondition(model.scoreboard == board)
         for source in [nil, pending] {
-            precondition(model.confirmInsertion(in: range, score: score, from: source))
+            precondition(model.confirmInsertion(in: range, draft: draft, from: source))
             precondition(model.rallies == preview.rallies && model.scoreboard == preview.board)
             precondition(model.rallies.filter { $0.id != score.point.id } == saved)
             precondition(model.scoreboard.awards.filter { $0.id != score.point.id } == board.awards)
-            precondition(!model.confirmInsertion(in: range, score: score))
+            precondition(!model.confirmInsertion(in: range, draft: draft))
             if let source {
                 let resumed = source.resuming(after: preview.added, in: model)!
                 precondition(resumed.draft.firstEnd == pending.draft.firstEnd)
@@ -702,17 +757,19 @@ struct GuidedReviewSmoke {
         precondition(RallyTrimLimits(original: reset, available: gap).moving(start: false, to: gap.end) == gap)
         precondition(model.rallies == saved && model.scoreboard == board)
         precondition(model.insertionGap(for: review) == gap)
+        checkGapService(model, gap: gap)
         checkGapScoring(model, review: review, gap: gap)
-        precondition(!model.addManual(in: AnalysisRange(start: gap.start - 0.1, end: gap.end), from: review))
+        precondition(!model.confirmInsertion(in: AnalysisRange(start: gap.start - 0.1, end: gap.end), draft: .init(), from: review))
         precondition(model.rallies == saved && model.scoreboard == board)
         review.draft = first.moving(first: true, to: gap.end)
-        precondition(model.insertionGap(for: review) == nil && !model.addManual(in: gap, from: review))
+        precondition(model.insertionGap(for: review) == nil && !model.confirmInsertion(in: gap, draft: .init(), from: review))
         review.draft = first.moving(first: true, to: gap.start + 0.1)
         let bounds = AnalysisRange(start: gap.start + 0.15, end: gap.end - 0.1)
-        precondition(model.addManual(in: bounds, from: review))
+        precondition(model.confirmInsertion(in: bounds, draft: .init(), from: review))
         let added = model.selection!
         precondition(added.start == bounds.start && added.end == bounds.end && model.scoreboard == board)
-        precondition(model.rallies.count == saved.count + 1 && !model.addManual(in: bounds, from: review))
+        precondition(model.rallies.count == saved.count + 1 && !model.confirmInsertion(in: bounds, draft: .init(), from: review))
+        precondition(model.rallies.filter { $0.id != added.id } == saved)
         let repaired = review.resuming(after: added, in: model)!
         precondition(repaired.draft.clip.id == first.clip.id && repaired.draft.following == added)
         precondition(repaired.draft.firstEnd == gap.start + 0.1)
@@ -864,7 +921,7 @@ struct GuidedReviewSmoke {
         let saved = model.rallies, board = model.scoreboard
         let base = StudioModel.JunctionReview(groups: groups, index: 0)
         let gap = AnalysisRange(start: base.draft.firstEnd, end: base.draft.secondStart)
-        precondition(model.addManual(in: gap, from: base))
+        precondition(model.confirmInsertion(in: gap, draft: .init(), from: base))
         let clip = model.selection!, inserted = model.rallies
         model.selectedID = nil
         let player = board.markedPlayer ?? .left
@@ -978,7 +1035,7 @@ struct GuidedReviewSmoke {
         precondition(base.deleting(second.following!.id, in: model) == nil)
         if first.award != nil { precondition(base.deleting(first.clip.id, in: model) == nil) }
         precondition(model.rallies == saved && model.scoreboard == board)
-        precondition(model.addManual(in: gap, from: base))
+        precondition(model.confirmInsertion(in: gap, draft: .init(), from: base))
         let added = model.selection!
         model.selectedID = nil
         let inserted = model.rallies
