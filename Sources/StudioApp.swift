@@ -10442,7 +10442,7 @@ private struct RallyEditTimeline: View {
     @State private var pinchStart: Double?
     @State private var activeScore: ScoreMarker.ID?
     @State private var drag: EditDrag?
-    @State private var showsEventTrack = true
+    @State private var showsEventTrack = false
     @State private var eventFilter: TimelineEvent.Kind?
     @State private var statusFilter: TimelineEvent.Status?
     @State private var showingEvidence = false
@@ -10628,7 +10628,7 @@ private struct RallyEditTimeline: View {
                 }
                 if foldedClock == nil {
                     eventMenu
-                    TimelineEventLegendButton()
+                    if hasEventTrack { TimelineEventLegendButton() }
                 }
                 Button("定位回合") {
                     guard let clip = model.selection else { return }
@@ -10753,8 +10753,16 @@ private struct RallyEditTimeline: View {
             openEventGroup = nil
         }
         .onChange(of: window) { _, _ in openEventGroup = nil }
+        .onChange(of: model.currentProjectHistoryID) {
+            showsEventTrack = false
+            eventFilter = nil
+            statusFilter = nil
+        }
         .onChange(of: hasEventTrack) { _, visible in
-            if !visible { openEventGroup = nil }
+            if !visible {
+                activeEvent = nil
+                openEventGroup = nil
+            }
         }
         .onChange(of: model.timelineEvents) { _, events in
             openEventGroup = nil
@@ -10818,6 +10826,9 @@ private struct RallyEditTimeline: View {
 
     private var eventMenu: some View {
         Menu("关键事件") {
+            if model.timelineEvents != nil {
+                Toggle("显示事件轨", isOn: $showsEventTrack)
+            }
             Button(model.timelineEvents == nil ? "标记关键事件" : "重新扫描关键事件") {
                 activeEvent = nil
                 showsEventTrack = true
@@ -10825,7 +10836,6 @@ private struct RallyEditTimeline: View {
             }
             .disabled(model.rangeStart != nil)
             if model.timelineEvents != nil {
-                Toggle("显示事件轨", isOn: $showsEventTrack)
                 Picker("事件状态", selection: $statusFilter) {
                     Text("检测与推断").tag(nil as TimelineEvent.Status?)
                     ForEach(TimelineEvent.Status.allCases, id: \.self) { status in
