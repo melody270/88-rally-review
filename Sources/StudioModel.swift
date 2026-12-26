@@ -7804,30 +7804,14 @@ extension StudioModel {
     }
 }
 
-// Kept only in the review view. No scoreboard mutations until the user
-// completes the pair, or explicitly skips the missing information.
-struct PicturePointDraft {
+// A draft picks the scoring side. A reason is saved in one action, with or
+// without a hand, and never needs an intermediate selection on the project.
+struct PicturePointDraft: Equatable {
     let clipID: UUID
     let winner: MatchSide
     let player: MatchSide
-    var reason: StrokeReview?
-    var position: ReviewStroke.CourtPosition?
 
     var won: Bool { player == winner }
-
-    func choosing(_ entry: StrokeReview, at hand: ReviewStroke.CourtPosition? = nil) -> Self {
-        var next = self
-        next.reason = entry
-        next.position = hand
-        return next
-    }
-
-    var completedReason: StrokeReview? {
-        guard let reason else { return nil }
-        if reason.mainScenario.map(ReviewStroke.supportsPosition) != true { return reason }
-        guard let position else { return nil }
-        return reason.atPosition(position)
-    }
 }
 
 // A rally contributes at most once to each player's reason. Count the
