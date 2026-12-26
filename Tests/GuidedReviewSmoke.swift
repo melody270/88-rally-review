@@ -473,7 +473,8 @@ struct GuidedReviewSmoke {
             if model.previewingGap == nil { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        precondition(model.previewingGap == nil && model.player.rate == 0 && abs(model.position - end) < 0.001)
+        precondition(model.previewingGap == nil && model.pausedGap == gap && model.gapAtEnd)
+        precondition(model.player.rate == 0 && abs(model.position - end) < 0.001)
         precondition(model.selectedID == selected && model.foldsRallyTimeline == folded)
         precondition(model.rallies == cuts && model.scoreboard == board)
         model.toggleGapPreview(gap)
@@ -533,6 +534,48 @@ struct GuidedReviewSmoke {
         model.undoEdit()
         precondition(model.rallies == original && model.scoreboard == board)
         print("Two consecutive gap insertions, trimmed out points, stale gap, exhausted gap and undo passed")
+    }
+
+    private static func checkNextGap(_ model: StudioModel) async throws {
+        let board = model.scoreboard
+        let cuts = model.rallies
+        let selected = model.selectedID
+        let game = model.reviewGame
+        let rows = model.visibleRallies
+        let gaps = zip(rows, rows.dropFirst()).map { AnalysisRange(start: $0.end, end: $1.start) }
+            .filter { model.canPreviewGap(in: $0) && !model.isGapReviewed($0) }
+        guard gaps.count >= 3, let last = gaps.last else { return }
+        let first = gaps[0], second = gaps[1], third = gaps[2]
+        model.seekInGap(first, to: first.end - 0.1)
+        model.togglePlayback()
+        for _ in 0..<200 {
+            if model.gapAtEnd { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(model.gapAtEnd && model.pausedGap == first && model.scoreboard == board)
+        model.confirmGapAndAdvance(first)
+        precondition(model.isGapReviewed(first) && model.previewingGap == second && model.position == second.start)
+        model.confirmGapAndAdvance(first)
+        precondition(model.previewingGap == second && !model.isGapReviewed(second))
+        for _ in 0..<200 {
+            if model.player.rate > 0 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let stop = model.player.currentItem!.forwardPlaybackEndTime.seconds
+        precondition(model.player.rate > 0 && stop < second.end && second.end - stop < 0.001)
+        model.confirmGapAndAdvance(second)
+        precondition(model.isGapReviewed(second) && model.previewingGap == third)
+        model.toggleGapPreview(first)
+        model.confirmGapAndAdvance(first)
+        precondition(model.previewingGap == third)
+        model.seekInGap(last, to: last.start)
+        model.confirmGapAndAdvance(last)
+        precondition(model.currentGap == nil && model.player.rate == 0 && model.reviewGame.id == game.id)
+        precondition(model.isGapReviewed(last) && model.rallies == cuts && model.scoreboard.awards == board.awards)
+        precondition(model.selectedID == selected)
+        for _ in 0..<3 { model.undoEdit() }
+        precondition(model.rallies == cuts && model.scoreboard == board)
+        print("Natural gap end, explicit confirmation, next unreviewed gap, game end and undo passed")
     }
 
     private static func checkTrimPlayback(_ model: StudioModel, clip: Rally) async throws {
@@ -1504,6 +1547,7 @@ struct GuidedReviewSmoke {
         }
         try await checkGapPlayback(model)
         try await checkGapContinuation(model)
+        try await checkNextGap(model)
         let firstThree = Array(model.visibleRallies.prefix(3))
         if firstThree.count == 3 {
             checkMergedScoring(model, first: firstThree[0], second: firstThree[1])

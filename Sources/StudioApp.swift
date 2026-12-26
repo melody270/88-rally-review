@@ -3086,17 +3086,19 @@ private struct StudioView: View {
             if let gap = actions.gap {
                 let watching = model.previewingGap == gap
                 let paused = model.pausedGap == gap
-                let action = watching ? "暂停预览" : paused ? "继续预览" : "预览"
+                let reviewed = model.isGapReviewed(gap)
+                let highlight = gap.duration >= 15 && !reviewed
+                let action = watching ? "暂停预览" : paused && model.gapAtEnd ? "重播" : paused ? "继续预览" : "预览"
                 let seconds = String(format: gap.duration < 0.1 ? "%.2f" : "%.1f", gap.duration)
                 Button { model.toggleGapPreview(gap) } label: {
                     HStack(spacing: 3) {
                         Image(systemName: watching ? "pause.fill" : "play.fill").frame(width: 10)
                         Text(narrowRallyList ? "\(seconds) 秒" : "空档 \(seconds) 秒").monospacedDigit()
                     }
-                    .foregroundStyle(watching ? Color.white : gap.duration >= 15 ? amberInk : steel)
+                    .foregroundStyle(watching ? Color.white : highlight ? amberInk : steel)
                     .padding(.horizontal, inset).frame(height: 20).contentShape(Rectangle())
                 }
-                .background(watching ? accent : gap.duration >= 15 ? gold.opacity(0.3) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                .background(watching ? accent : highlight ? gold.opacity(0.3) : .clear, in: RoundedRectangle(cornerRadius: 5))
                 .accessibilityLabel("\(action)第 \(number) 和 \(number + 1) 球之间的空档，\(seconds) 秒")
                 .help(watching || paused ? action + "空档" : "只播放两球之间的画面，到下一球前自动停止")
             }
@@ -3162,6 +3164,10 @@ private struct StudioView: View {
                         .font(.system(size: 8, weight: .semibold))
                         .foregroundStyle(pending ? amberInk : steel)
                         .accessibilityLabel(pending ? "衔接已暂存" : "衔接已确认")
+                } else if let gap = actions.gap, model.isGapReviewed(gap) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 10)).foregroundStyle(steel)
+                        .accessibilityLabel("已确认没漏球").help("已确认没漏球，仍可重新预览")
                 } else if let longGap {
                     Text("空档 \(longGap, specifier: "%.1f") 秒")
                         .font(.caption2.monospacedDigit()).foregroundStyle(amberInk)
@@ -4418,14 +4424,27 @@ private struct StudioView: View {
     private func gapPreviewControls(_ gap: AnalysisRange) -> some View {
         let paused = model.pausedGap == gap
         let elapsed = min(gap.duration, max(0, model.position - gap.start))
+        let number = model.rallyNumber(before: gap)
+        let title = number.map { "第 \($0)–\($0 + 1) 球间" } ?? "空档"
         return HStack(spacing: 8) {
             Button { model.toggleGapPreview(gap) } label: {
-                Label(paused ? "继续" : "暂停", systemImage: paused ? "play.fill" : "pause.fill")
+                Label(model.gapAtEnd ? "重播" : paused ? "继续" : "暂停",
+                      systemImage: paused ? "play.fill" : "pause.fill")
                     .frame(width: 56)
             }
             gapInsertionButton(gap)
-            Text("空档 \(elapsed, specifier: "%.2f") / \(gap.duration, specifier: "%.2f") 秒")
-                .font(.caption.monospacedDigit()).foregroundStyle(steel).fixedSize()
+            Button { model.confirmGapAndAdvance(gap) } label: {
+                Label("没漏球，下一处", systemImage: "checkmark")
+            }
+            .buttonStyle(.borderedProminent).tint(gold).foregroundStyle(accent).fixedSize()
+            .disabled(number == nil || model.operation != nil || !model.playbackReady)
+            .help("确认这段没有漏球，按时间顺序播放本\(model.scoreboard.unit)下一处未核对的空档。⌘Z 可撤销确认")
+            ViewThatFits(in: .horizontal) {
+                Text("\(title)  \(elapsed, specifier: "%.2f") / \(gap.duration, specifier: "%.2f") 秒").fixedSize()
+                Text("\(elapsed, specifier: "%.1f") / \(gap.duration, specifier: "%.1f") 秒").fixedSize()
+                Text(title).lineLimit(1)
+            }
+            .font(.caption.monospacedDigit()).foregroundStyle(steel)
             Slider(value: Binding(get: { elapsed }, set: { offset in
                 guard model.currentGap == gap else { return }
                 model.seekInGap(gap, to: gap.start + offset)

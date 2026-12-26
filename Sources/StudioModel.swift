@@ -3458,6 +3458,7 @@ final class StudioModel: ObservableObject {
             }
             if scope.end - cursor >= GameAudit.longGapSeconds { result.append(AnalysisRange(start: cursor, end: scope.end)) }
             return result.flatMap { uncheckedParts($0, minimum: $0.start == scope.start ? 4 : GameAudit.longGapSeconds) }
+                .filter { !isGapReviewed($0, in: game) }
         }
         return GameAudit(confirmed: confirmed, roundListScore: roundListScore, pending: pending,
                          pendingLoss: pendingLoss, pendingBoundaries: pendingBoundaries,
@@ -3530,6 +3531,7 @@ final class StudioModel: ObservableObject {
                 let minimum = cursor < opening + 35 ? 1.4 : 2.8
                 if end - cursor >= minimum {
                     windows += uncheckedParts(AnalysisRange(start: cursor, end: end), minimum: minimum)
+                        .filter { !isGapReviewed($0, in: game) }
                 }
             }
             for clip in clips where cursor < clip.end && clip.start < scope.end {
@@ -5244,6 +5246,43 @@ final class StudioModel: ObservableObject {
         insertManual(in: range, confirmed: true)
         status = "已添加回合，播放线已定位到入点。"
         return true
+    }
+
+    var gapAtEnd: Bool {
+        guard let gap = pausedGap else { return false }
+        return time(position) >= rallyPreviewEnd(at: gap.end)
+    }
+
+    func isGapReviewed(_ gap: AnalysisRange, in game: GameMark? = nil) -> Bool {
+        reviewedCoverage(in: game ?? reviewGame).contains {
+            $0.kind == .gap && $0.range.start <= gap.start && gap.end <= $0.range.end
+        }
+    }
+
+    func confirmGapAndAdvance(_ gap: AnalysisRange) {
+        guard playbackReady, currentGap == gap, clipMode == .allRallies, canPreviewGap(in: gap),
+              let number = rallyNumber(before: gap),
+              let index = scoreboard.games.firstIndex(where: { $0.id == reviewGame.id }) else { return }
+        pausePlayback()
+        if !isGapReviewed(gap) {
+            let finding = CoverageFinding(kind: .gap, range: gap)
+            let reviewed = scoreboard.games[index].reviewedCoverage ?? []
+            recordEdit(coverageOnly: true) {
+                scoreboard.games[index].reviewedCoverage = reviewed + [finding]
+            }
+        }
+
+        // The number is one-based. Start with the rally following this gap,
+        // using the full game even when the sidebar is filtered.
+        let rows = visibleRallies.dropFirst(number)
+        for (a, b) in zip(rows, rows.dropFirst()) where a.end >= gap.end {
+            let next = AnalysisRange(start: a.end, end: b.start)
+            guard canPreviewGap(in: next), !isGapReviewed(next) else { continue }
+            toggleGapPreview(next)
+            status = "已确认没漏球，正在预览下一处空档。"
+            return
+        }
+        status = "已确认没漏球，本\(scoreboard.unit)后面没有待核对的空档了。"
     }
 
     func toggleGapPreview(_ gap: AnalysisRange) {
@@ -7097,7 +7136,7 @@ final class StudioModel: ObservableObject {
                      supplementsScore: supplementsScore, matchReview: matchReview)
     }
 
-    private func recordEdit(_ edit: () -> Void) {
+    private func recordEdit(coverageOnly: Bool = false, _ edit: () -> Void) {
         let before = editSnapshot
         edit()
         if before.ranges != analysisRanges {
@@ -7120,7 +7159,7 @@ final class StudioModel: ObservableObject {
                 before.mode != after.mode || before.supplementsScore != after.supplementsScore ||
                 before.matchReview != after.matchReview else { return }
         undoStack.append(before)
-        if before.scoreboard != after.scoreboard || before.ranges != after.ranges ||
+        if (!coverageOnly && before.scoreboard != after.scoreboard) || before.ranges != after.ranges ||
             (before.rallies != after.rallies && rallies.contains(where: scoreboard.isServiceLet)) {
             rebuildEvents()
         }
@@ -7530,8 +7569,12 @@ final class StudioModel: ObservableObject {
                   let next = analysisRanges.first(where: { time($0.start) >= end }) {
             playPreview(from: next.start, to: next.end, continueRanges: true)
         } else {
+            // Keep the controls mounted at the out point. Watching alone does
+            // not confirm a gap, and replay still starts at its original in point.
+            let completedGap = previewingGap
             pausePlayback()
             position = boundedSourceTime(end.seconds)
+            if let completedGap { pausedGap = completedGap }
             player.seek(to: end, toleranceBefore: .zero, toleranceAfter: .zero)
         }
         return true
