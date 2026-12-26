@@ -3930,11 +3930,11 @@ private struct StudioView: View {
         @ViewBuilder score: () -> Score, @ViewBuilder reason: () -> Reason,
         @ViewBuilder include: () -> Include
     ) -> some View {
-        HStack(spacing: 2) {
+        HStack(spacing: RallyLedgerLayout.spacing) {
             index().frame(width: 30, alignment: .leading)
-            team(.left).frame(width: 45)
-            team(.right).frame(width: 45)
-            score().frame(width: 42)
+            team(.left).frame(width: RallyLedgerLayout.team)
+            team(.right).frame(width: RallyLedgerLayout.team)
+            score().frame(width: RallyLedgerLayout.score)
             reason().frame(maxWidth: .infinity, alignment: .leading)
             include().frame(width: 26)
         }
@@ -8166,6 +8166,13 @@ private struct RallyServerMenu: View {
     }
 }
 
+private enum RallyLedgerLayout {
+    static let spacing: CGFloat = 2
+    static let team: CGFloat = 45
+    static let score: CGFloat = 42
+    static let shortcuts = team * 2 + score + spacing * 3
+}
+
 private struct RallyReasonCell: View {
     let model: StudioModel
     let point: PointAward
@@ -8179,6 +8186,7 @@ private struct RallyReasonCell: View {
     var ledger = false
     var legacyStage: LossStage?
     var editable = true
+    @AppStorage("review.reasonPins.v1") private var pins = Data()
     @State private var hovering = false
     @State private var editing: PointAward?
 
@@ -8234,18 +8242,18 @@ private struct RallyReasonCell: View {
         editable && recorded && review?.mainScenario.map(ReviewStroke.supportsPosition) == true
     }
 
-    private func saveHand(_ entry: StrokeReview) {
+    private func saveReview(_ entry: StrokeReview) {
         if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
             selectRow()
         } else if !model.editPointReason(entry, for: point, player: player) {
-            model.errorMessage = "该球记录已变化，请重新核对手位。"
+            model.errorMessage = "该球记录已变化，请重新核对原因。"
         }
     }
 
     private func handButton(_ entry: StrokeReview, showing hand: ReviewStroke.CourtPosition,
                             setTo target: ReviewStroke.CourtPosition) -> some View {
         let hint = hand == target ? "补记" + target.rawValue : "切换为" + target.rawValue
-        return Button { saveHand(entry.atPosition(target)) } label: {
+        return Button { saveReview(entry.atPosition(target)) } label: {
             handBadge(hand)
                 .frame(minWidth: 22, minHeight: 22)
                 .contentShape(Rectangle())
@@ -8259,7 +8267,7 @@ private struct RallyReasonCell: View {
         if let hand = entry.recordedPosition {
             if canEditHand {
                 handButton(entry, showing: hand, setTo: hand == .forehand ? .backhand : .forehand)
-                Button { saveHand(entry.clearingPosition()) } label: {
+                Button { saveReview(entry.clearingPosition()) } label: {
                     Image(systemName: "xmark.circle")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(selected ? Color.white : steel)
@@ -8341,25 +8349,78 @@ private struct RallyReasonCell: View {
         .popover(item: $editing, arrowEdge: .leading) { original in editor(original) }
     }
 
+    // Keep the complete wording in the tooltip and in the saved entry.
+    private func shortcutTitle(_ entry: StrokeReview) -> String {
+        if entry.mainScenario == ReviewStroke.receiveAttacked { return "接发高或长\n被抢攻" }
+        guard [.third, .fourth, .later].contains(entry.stroke), let scene = entry.mainScenario else {
+            return entry.padTitle
+        }
+        let label = switch scene {
+        case "被对方直接打穿": "被打穿"
+        case "对方第四板拉球失误": "对方拉失"
+        case ReviewStroke.opponentReturnNet: "对方下网"
+        case ReviewStroke.opponentReturnLong: "对方出界"
+        case ReviewStroke.netCordLoss: "对方擦网"
+        case ReviewStroke.edgeBallLoss: "对方擦边"
+        default: ReviewStroke.sceneLabel(scene)
+        }
+        return entry.stroke.pickerTitle + "\n" + label
+    }
+
+    private var quickReasons: some View {
+        let choices = ReasonPins(data: pins).rowChoices(won: won, side: point.winner,
+            ranked: model.reasonFrequency.ranked(won: won), current: review)
+        return HStack(spacing: 2) {
+            ForEach(choices, id: \.self) { entry in
+                Button {
+                    saveReview(entry)
+                    hovering = false
+                } label: {
+                    Text(shortcutTitle(entry))
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(2).minimumScaleFactor(0.8).multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity).frame(height: 25)
+                        .foregroundStyle(selected ? gold : accent)
+                        .background(selected ? Color.white.opacity(0.12) : Color(red: 0.87, green: 0.93, blue: 0.99),
+                                    in: RoundedRectangle(cornerRadius: 4))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(entry.padTitle + (entry.recordedPosition.map { "，保留" + $0.rawValue } ?? ""))
+                .accessibilityLabel("第\(number)球，\(won ? "得分" : "失分")原因改为\(entry.padTitle)")
+            }
+        }
+        .padding(.trailing, 3)
+        .background(selected ? accent : (Int(number)?.isMultiple(of: 2) == true ? canvas : panel))
+    }
+
     var body: some View {
-        if let detail = hoverDetail {
-            // Overlay sibling buttons so changing hands never opens the editor or resizes the row.
-            reasonButton
-                .overlay {
-                    if hovering && editing == nil {
-                        HStack(spacing: 1) {
-                            Text(detail)
-                                .font(.caption).lineLimit(2).minimumScaleFactor(0.76)
-                                .foregroundStyle(selected ? Color.white : accent)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .allowsHitTesting(false).accessibilityHidden(true)
-                            if let review { handControls(review) }
-                            if editable { clearReasonButton }
+        if ledger && (editable || review?.recordedPosition != nil) {
+            // Borrow the two team columns and score only while hovering. Keep
+            // the reason and shortcuts in a single continuous tracking area.
+            let expanded = hovering && editable && editing == nil
+            let width = RallyLedgerLayout.shortcuts
+            HStack(spacing: 0) {
+                if expanded { quickReasons.frame(width: width) }
+                reasonButton
+                    .overlay {
+                        if hovering && editing == nil, let detail = hoverDetail {
+                            HStack(spacing: 1) {
+                                Text(detail)
+                                    .font(.caption).lineLimit(2).minimumScaleFactor(0.76)
+                                    .foregroundStyle(selected ? Color.white : accent)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .allowsHitTesting(false).accessibilityHidden(true)
+                                if let review { handControls(review) }
+                                if editable { clearReasonButton }
+                            }
                         }
                     }
-                }
-                .onHover { hovering = $0 }
-                .onDisappear { hovering = false }
+            }
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
+            .onDisappear { hovering = false }
+            .padding(.leading, expanded ? -width : 0)
         } else {
             reasonButton
                 .allowsHitTesting(editable)

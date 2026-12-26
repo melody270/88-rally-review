@@ -7945,6 +7945,24 @@ struct ReasonPins {
         return defaults.indices.map { fixed[$0] ?? available.next() ?? defaults[$0] }
     }
 
+    // Row shortcuts use the same pins as the score pad. Never offer a change
+    // that would discard a hand already recorded on this side of the point.
+    func rowChoices(won: Bool, side: MatchSide, ranked: [StrokeReview], current: StrokeReview?) -> [StrokeReview] {
+        let hand = current?.recordedPosition
+        let preferred = entries(won: won, side: side, ranked: ranked)
+        var choices: [StrokeReview] = []
+        for entry in preferred + ranked + Self.defaults(won: won) {
+            let candidate = StrokeReview(stroke: entry.stroke, scenario: entry.mainScenario).atPosition(hand)
+            guard candidate.stroke != .unclear, candidate.mainScenario != "只记拍次",
+                  candidate.complete(won: won), candidate.recordedPosition == hand,
+                  candidate.stroke != current?.stroke || candidate.mainScenario != current?.mainScenario,
+                  !choices.contains(candidate) else { continue }
+            choices.append(candidate)
+            if choices.count == 3 { break }
+        }
+        return choices
+    }
+
     func isFixed(_ index: Int, won: Bool, side: MatchSide) -> Bool {
         slots[key(won, side)]?[index] != nil
     }
