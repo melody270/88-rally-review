@@ -6672,6 +6672,18 @@ final class StudioModel: ObservableObject {
         return latest < Int.max ? latest + 1 : latest
     }
 
+    // A team name sets the server, never the winner. Tapping the displayed
+    // server again must not restart a two-serve run at its second serve.
+    @discardableResult
+    func setPictureServer(_ side: MatchSide, for clip: Rally) -> Bool {
+        guard operation == nil, clipMode == .allRallies, selection == clip,
+              pictureRally?.id == clip.id, scoreboard.gameID(at: clip.pointTime) == reviewGame.id,
+              !clip.excludedAsDuplicate, !scoreboard.isNoServeSegment(clip),
+              reviewTurn(for: clip)?.player != side else { return false }
+        setServer(side, for: clip)
+        return true
+    }
+
     func setServer(_ player: MatchSide?, for rally: Rally, offset: Int = 0) {
         guard operation == nil, let i = rallies.firstIndex(where: { $0.id == rally.id }),
               !rallies[i].excludedAsDuplicate, !scoreboard.isNoServeSegment(rallies[i]) else { return }

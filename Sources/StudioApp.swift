@@ -1418,26 +1418,35 @@ private struct StudioView: View {
         let game = model.clipMode == .allRallies ? model.reviewGame :
             model.selectedGames.last(where: { $0.start <= model.position }) ?? model.reviewGame
         let label = "第\(model.selectedGameNumber(at: game.start))\(model.scoreboard.unit)"
-        return HStack(spacing: 6) {
+        return HStack(spacing: 0) {
             Button {
                 guard let clock = VideoRangeClock(model.selectedSpans(for: game)) else { return }
                 model.pausePlayback()
                 framingRequest = FramingRequest(target: .game(game), clock: clock, label: label)
             } label: {
                 Label(label + "视野", systemImage: game.framing == nil ? "crop" : "checkmark.circle.fill")
+                    .padding(.horizontal, 6).frame(height: 22).contentShape(Rectangle())
             }
             .help("调整\(label)的裁剪视野，保留单独设置过的回合")
             if let rally = model.selection, !rally.excludedAsDuplicate {
+                Divider().frame(height: 13)
                 Button {
                     guard let clock = VideoRangeClock([AnalysisRange(start: rally.start, end: rally.end)]) else { return }
                     model.pausePlayback()
                     framingRequest = FramingRequest(target: .rally(rally), clock: clock, label: "本球")
                 } label: {
-                    Label("本球", systemImage: rally.framing == nil ? "crop" : "checkmark.circle.fill")
+                    HStack(spacing: 3) {
+                        if rally.framing != nil { Image(systemName: "checkmark.circle.fill") }
+                        Text("本球")
+                    }
+                    .padding(.horizontal, 6).frame(height: 22).contentShape(Rectangle())
                 }
-                .help("只调整当前回合的视野")
+                .accessibilityLabel("本球视野").help("只调整当前回合的视野")
             }
         }
+        .buttonStyle(.plain).font(.caption.weight(.medium)).foregroundStyle(accent)
+        .background(canvas, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(line).allowsHitTesting(false))
         .controlSize(.small)
         .fixedSize()
         .disabled(!model.playbackReady || model.operation != nil)
@@ -1463,7 +1472,8 @@ private struct StudioView: View {
                             Label(inFocus ? "退出专注" : "专注", systemImage: inFocus ? "arrow.down.right.and.arrow.up.left" : "viewfinder")
                         }.controlSize(.small).fixedSize().help("专注本局连续复盘，Esc 退出专注")
                     }
-                    if splitDraft == nil && betweenDraft == nil && model.editorPane == .rallies && model.currentGap == nil {
+                    if splitDraft == nil && betweenDraft == nil && model.editorPane == .rallies && model.currentGap == nil &&
+                        !(simpleReview && canUsePointPad) {
                         autoplayButton(.checked).controlSize(.small)
                     }
                     if !inFocus {
@@ -2815,7 +2825,9 @@ private struct StudioView: View {
                             .padding(.horizontal, 10).background(gold.opacity(0.17))
                     } else if let clip = model.selection, let index = model.visibleRallies.firstIndex(where: { $0.id == clip.id }),
                        rowIDs.contains(clip.id), picked.count <= 1 {
-                        serviceHeader(clip, number: index + 1, turn: turns[clip.id])
+                        if !(simpleReview && canUsePointPad) {
+                            serviceHeader(clip, number: index + 1, turn: turns[clip.id])
+                        }
                     }
                     let label = board.markedPlayer.map { board.lineupName($0, in: model.reviewGame) + "得失分" } ?? "得失分原因"
                     rallyColumns("回合", note: label, symbol: nil) { side in
@@ -4343,7 +4355,13 @@ private struct StudioView: View {
                 Text(betweenDraft?.merge == nil ? "在画面下方拖动起点和终点" : "预览后在画面下方确认合并").foregroundStyle(steel)
                 Spacer()
             } else if let clip {
-                if !narrowRallyList {
+                if simpleReview && canUsePointPad {
+                    let game = model.reviewGame
+                    Menu(model.scoreboard.serviceRule(for: game).label) {
+                        ServiceRuleOptions(model: model, game: game)
+                    }
+                    .help("本" + model.scoreboard.unit + "换发规则")
+                } else if !narrowRallyList {
                     servicePaddle
                     Text("发球")
                     pointBadge("+1")
@@ -4464,7 +4482,7 @@ private struct StudioView: View {
             Button { model.togglePlayback() } label: {
                 Label(model.isPlaying ? "暂停" : (model.autoplay == nil ? "看空档" : "播放"), systemImage: model.isPlaying ? "pause.fill" : "play.fill")
             }.buttonStyle(.borderedProminent)
-            autoplayButton(.all)
+            pictureAutoplay
             Text("回合外").font(.callout.bold()).foregroundStyle(steel)
             Spacer(minLength: 0)
             addRallyButton
@@ -4497,6 +4515,45 @@ private struct StudioView: View {
                   (!active && (checked ? model.includedCount == 0 : !model.canFoldRallyTimeline)))
         .help(active ? "关闭连播，当前球播完即停。暂停请用播放键。" :
               (checked ? "从当前位置只连播成片勾选的回合" : "从当前位置连播后续回合，跳过空档。暂停和换球不关闭连播。"))
+    }
+
+    // Keep the active scope visible beside Play. Clicking the main segment
+    // always turns off the current mode, including checked-only playback.
+    private var pictureAutoplay: some View {
+        let mode = model.autoplay ?? .all
+        let active = model.autoplay != nil
+        return HStack(spacing: 0) {
+            Button { model.toggleAutoplay(mode) } label: {
+                HStack(spacing: 3) {
+                    if active { Image(systemName: "checkmark") }
+                    Text(mode == .checked ? "连播勾选" : "连播")
+                }
+                .padding(.horizontal, 5).frame(height: 20).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(active ? .isSelected : [])
+            .help(active ? "关闭连播，暂停和换球不会关闭连播" : "从当前位置连播全部回合")
+            .disabled(!active && !model.canFoldRallyTimeline)
+            Rectangle().fill((active ? Color.white : accent).opacity(0.25)).frame(width: 1, height: 12)
+            Menu {
+                ForEach([StudioModel.Autoplay.all, .checked], id: \.self) { target in
+                    Button {
+                        if model.autoplay != target { model.toggleAutoplay(target) }
+                    } label: {
+                        let title = target == .checked ? "只连播成片勾选" : "连播全部回合"
+                        if model.autoplay == target { Label(title, systemImage: "checkmark") }
+                        else { Text(title) }
+                    }
+                    .disabled(target == .checked ? model.includedCount == 0 : !model.canFoldRallyTimeline)
+                }
+            } label: { Image(systemName: "chevron.down").font(.caption2) }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: 19)
+            .accessibilityLabel("选择连播范围").help("连播全部或只连播勾选回合")
+        }
+        .font(.caption.weight(.medium)).fixedSize()
+        .foregroundStyle(active ? Color.white : accent)
+        .background(active ? accent : canvas, in: RoundedRectangle(cornerRadius: 5))
+        .disabled(!model.playbackReady || model.operation != nil)
     }
 
     private func rallyPlayButton(_ clip: Rally) -> some View {
@@ -4564,6 +4621,43 @@ private struct StudioView: View {
         }
     }
 
+    private func usesTeamControls(_ clip: Rally) -> Bool {
+        !clip.excludedAsDuplicate && !model.scoreboard.isNonPoint(clip) &&
+            !model.scoreboard.isNoServeSegment(clip) &&
+            (pictureTrimID == clip.id || model.pictureRally?.id == clip.id)
+    }
+
+    private func pictureTeam(_ side: MatchSide, clip: Rally, turn: Scoreboard.ServiceTurn?) -> some View {
+        PictureScoreButton(model: model, clip: clip, side: side, turn: turn, number: rallyNumber(clip),
+            canScore: model.isPadCandidate(clip), winner: pictureDraft?.winner, opensDown: expandedTimeline,
+            score: { scorePictureOnly(side, for: clip) },
+            edit: { selectPictureWinner(side, for: clip) },
+            cancel: { pictureDraft = nil })
+            .frame(maxWidth: 280)
+            .disabled(pictureTrimID != nil)
+    }
+
+    private func pictureTransport(_ clip: Rally, rows: [Rally], index: Int) -> some View {
+        VStack(spacing: 3) {
+            HStack(spacing: 5) {
+                Button { model.preview(rows[index - 1]) } label: {
+                    Image(systemName: "backward.end.fill").frame(width: 22, height: 24)
+                }
+                .disabled(index == 0 || pictureDraft != nil).accessibilityLabel("上一球").help("播放上一球")
+                rallyPlayButton(clip)
+                Button { model.preview(rows[index + 1]) } label: {
+                    Image(systemName: "forward.end.fill").frame(width: 22, height: 24)
+                }
+                .disabled(index + 1 >= rows.count || pictureDraft != nil).accessibilityLabel("下一球").help("播放下一球")
+            }.buttonStyle(.plain)
+            HStack(spacing: 6) {
+                pictureAutoplay
+                Button("看末拍") { model.previewFinish(clip) }.fixedSize().help("回看最后几拍")
+            }.controlSize(.small)
+        }
+        .fixedSize()
+    }
+
     @ViewBuilder private func pictureControls(_ clip: Rally) -> some View {
         let board = model.scoreboard
         let clips = model.visibleRallies
@@ -4572,22 +4666,20 @@ private struct StudioView: View {
         if let index = rows.firstIndex(where: { $0.id == clip.id }) {
             // A live extension can preview footage outside the saved cut.
             let current = pictureTrimID == clip.id ? clip : model.pictureRally
-            rallyProgress(clip)
-            if !expandedTimeline { pictureReasons(clip, current: current) }
-            HStack(spacing: 5) {
-                HStack(spacing: 5) {
-                    Button { model.preview(rows[index - 1]) } label: {
-                        Image(systemName: "backward.end.fill").frame(width: 20, height: 22)
-                    }.disabled(index == 0 || pictureDraft != nil).accessibilityLabel("上一球").help("播放上一球")
-                    rallyPlayButton(clip)
-                    Button { model.preview(rows[index + 1]) } label: {
-                        Image(systemName: "forward.end.fill").frame(width: 20, height: 22)
-                    }.disabled(index + 1 >= rows.count || pictureDraft != nil).accessibilityLabel("下一球").help("播放下一球")
-                    autoplayButton(.all)
-                    Button("看末拍") { model.previewFinish(clip) }
-                        .fixedSize().help("回看最后几拍")
+            let combined = usesTeamControls(clip)
+            HStack(spacing: 6) {
+                rallyProgress(clip)
+                if combined && model.reviewStep(for: clip) == .boundaries && model.isPadCandidate(clip) {
+                    boundaryButton(clip, compact: true).disabled(pictureDraft != nil)
                 }
-                if current?.id != clip.id {
+            }
+            if !expandedTimeline { pictureReasons(clip, current: current) }
+            HStack(spacing: 8) {
+                if combined { pictureTeam(.left, clip: clip, turn: turns[clip.id]) }
+                pictureTransport(clip, rows: rows, index: index)
+                if combined {
+                    pictureTeam(.right, clip: clip, turn: turns[clip.id])
+                } else if current?.id != clip.id {
                     if let current, rows.contains(where: { $0.id == current.id }) {
                         Button("定位画面中的第 \(rallyNumber(current)) 球") {
                             model.select(current, at: model.position)
@@ -4595,17 +4687,6 @@ private struct StudioView: View {
                     } else {
                         Text("当前画面不在所选回合内").font(.caption).foregroundStyle(steel)
                             .lineLimit(1).frame(maxWidth: .infinity)
-                    }
-                } else if model.isPadCandidate(clip) {
-                    if model.reviewStep(for: clip) == .boundaries {
-                        boundaryButton(clip, compact: true).disabled(pictureDraft != nil)
-                    }
-                    ForEach([MatchSide.left, .right], id: \.self) { side in
-                        PictureScoreButton(side: side, name: board.lineupName(side, in: model.reviewGame),
-                            winner: pictureDraft?.winner, opensDown: expandedTimeline,
-                            score: { scorePictureOnly(side, for: clip) },
-                            edit: { selectPictureWinner(side, for: clip) },
-                            cancel: { pictureDraft = nil })
                     }
                 } else {
                     let award = board.award(for: clip)
@@ -4616,7 +4697,8 @@ private struct StudioView: View {
                         .background(canvas, in: RoundedRectangle(cornerRadius: 7))
                 }
             }
-            .controlSize(.regular).frame(height: 34)
+            .frame(maxWidth: .infinity)
+            .controlSize(.regular)
             // In short windows the expanded timeline leaves no room to shrink the video.
             // Float over the top of the track so the scoring row stays under the cursor.
             .overlay(alignment: .top) {
@@ -4628,14 +4710,14 @@ private struct StudioView: View {
                                 .shadow(color: .black.opacity(0.14), radius: 4, y: 2)
                         }
                         .fixedSize(horizontal: false, vertical: true)
-                        .offset(y: 38)
+                        .offset(y: 58)
                 }
             }
             .zIndex(1)
         } else {
             HStack {
                 rallyTransport(clip)
-                autoplayButton(.all)
+                pictureAutoplay
                 Text("这球不在筛选结果中").foregroundStyle(steel)
                 Button("显示全部回合") { selectedRallyFilter = .highlight(.all) }
             }
@@ -7878,41 +7960,47 @@ private struct RallyServerMenu: View {
     let turn: Scoreboard.ServiceTurn?
     var paddleOnly = false
 
-    var body: some View {
+    @ViewBuilder var choices: some View {
         let board = model.scoreboard
         let rule = board.serviceRule(for: game)
         let sides: [MatchSide] = [.left, .right]
-        return Menu {
-            if board.opener(for: game) == nil && rule != .manual {
-                Section("本" + board.unit + "首发") {
-                    ForEach(sides, id: \.self) { side in
-                        Button(board.lineupName(side, in: game) + "先发") { model.setOpeningServer(side, for: game) }
-                    }
+        if board.opener(for: game) == nil && rule != .manual {
+            Section("本" + board.unit + "首发") {
+                ForEach(sides, id: \.self) { side in
+                    Button(board.lineupName(side, in: game) + "先发") { model.setOpeningServer(side, for: game) }
                 }
             }
-            Section(rule == .manual ? "只改本球" : "从本球起 · " + rule.label) {
-                ForEach(sides, id: \.self) { side in
-                    Button(board.lineupName(side, in: game) + (rule == .manual ? "发球" : "从本球起发球")) {
-                        model.setServer(side, for: clip)
-                    }
+        }
+        Section(rule == .manual ? "只改本球" : "从本球起 · " + rule.label) {
+            ForEach(sides, id: \.self) { side in
+                Button(board.lineupName(side, in: game) + (rule == .manual ? "发球" : "从本球起发球")) {
+                    model.setServer(side, for: clip)
                 }
-                if rule.rawValue > 1 {
-                    Menu("本球是本轮最后一发") {
-                        ForEach(sides, id: \.self) { side in
-                            Button(board.lineupName(side, in: game) + "发球，下一球换人") {
-                                model.setServer(side, for: clip, offset: rule.rawValue - 1)
-                            }
+            }
+            if rule.rawValue > 1 {
+                Menu("本球是本轮最后一发") {
+                    ForEach(sides, id: \.self) { side in
+                        Button(board.lineupName(side, in: game) + "发球，下一球换人") {
+                            model.setServer(side, for: clip, offset: rule.rawValue - 1)
                         }
                     }
                 }
             }
-            if turn?.supersedesEarlierEdit != true, clip.serverOverride != nil || clip.serveReceiveNote?.server != nil {
-                Button("取消这次更正") { model.setServer(nil, for: clip) }
-            }
-            Divider()
-            Menu("换发规则") { ServiceRuleOptions(model: model, game: game) }
-            Button("从画面识别本局发球方") { model.identifyServers() }
-                .disabled(model.scoringTable == nil || model.operation != nil)
+        }
+        if turn?.supersedesEarlierEdit != true, clip.serverOverride != nil || clip.serveReceiveNote?.server != nil {
+            Button("取消这次更正") { model.setServer(nil, for: clip) }
+        }
+        Divider()
+        Menu("换发规则") { ServiceRuleOptions(model: model, game: game) }
+        Button("从画面识别本局发球方") { model.identifyServers() }
+            .disabled(model.scoringTable == nil || model.operation != nil)
+    }
+
+    var body: some View {
+        let board = model.scoreboard
+        let rule = board.serviceRule(for: game)
+        return Menu {
+            choices
         } label: {
             if paddleOnly {
                 Text(" ")
@@ -7941,6 +8029,7 @@ private struct RallyReasonCell: View {
     let showsStroke: Bool
     let selected: Bool
     let selectRow: () -> Void
+    var compact = false
     @State private var editing: PointAward?
 
     private var review: StrokeReview? { point.strokeReviews?[player.rawValue] }
@@ -7996,12 +8085,17 @@ private struct RallyReasonCell: View {
     var body: some View {
         Button {
             let flags = NSEvent.modifierFlags
-            if flags.contains(.command) || flags.contains(.shift) {
+            if !compact && (flags.contains(.command) || flags.contains(.shift)) {
                 selectRow()
             } else {
+                if compact { model.pausePlayback() }
                 editing = point
             }
-        } label: { label }
+        } label: {
+            if compact {
+                Text(action).font(.caption.bold()).frame(width: 46, height: 48).contentShape(Rectangle())
+            } else { label }
+        }
         .buttonStyle(.plain)
         .help("第\(number)球 · \(note)，点此\(action)，不跳转画面")
         .accessibilityLabel("第\(number)球，\(note)，\(action)")
@@ -8733,52 +8827,113 @@ private struct PictureReasonStrip: View {
 }
 
 private struct PictureScoreButton: View {
+    let model: StudioModel
+    let clip: Rally
     let side: MatchSide
-    let name: String
+    let turn: Scoreboard.ServiceTurn?
+    let number: Int
+    let canScore: Bool
     let winner: MatchSide?
     let opensDown: Bool
     let score: () -> Void
     let edit: () -> Void
     let cancel: () -> Void
 
+    private var name: String { model.scoreboard.lineupName(side, in: model.reviewGame) }
     private var selected: Bool { winner == side }
     private var switching: Bool { winner != nil && !selected }
-    private var ink: Color { side == .left ? .white : accent }
+    private var serving: Bool { turn?.player == side }
+    private var rule: RaceService { model.scoreboard.serviceRule(for: model.reviewGame) }
+
+    private var serviceText: String {
+        guard serving else { return "设为发球" }
+        if let order = turn?.numberInRun, rule.rawValue > 1 { return "第 \(order) 发" }
+        return "发球"
+    }
+
+    private var serviceButton: some View {
+        Button {
+            model.setPictureServer(side, for: clip)
+        } label: {
+            VStack(spacing: 1) {
+                Text(name).font(.body.bold()).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 3) {
+                    if serving { ServicePaddle().scaleEffect(0.8).frame(width: 14, height: 13) }
+                    Text(serviceText)
+                }
+                .font(.caption.weight(serving ? .bold : .medium))
+                .lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .padding(.horizontal, 3)
+            .frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
+        }
+        .accessibilityLabel("第\(number)球，\(name)，\(serviceText)")
+        .accessibilityAddTraits(serving ? .isSelected : [])
+        .help(serving ? name + "发球 · " + serviceText + "，右键更正轮次" :
+              name + "发球 · " + (rule == .manual ? "只改本球" : "从本球起" + rule.label) + "，不改比分")
+        .contextMenu {
+            RallyServerMenu(model: model, game: model.reviewGame, clip: clip, turn: turn).choices
+        }
+    }
+
+    private var separator: some View {
+        Rectangle().fill(accent.opacity(0.18)).frame(width: 1, height: 30)
+    }
+
+    @ViewBuilder private var scoring: some View {
+        Button(action: switching ? edit : score) {
+            Text(switching ? "改选" : selected ? "只记分" : "+1")
+                .font(winner == nil ? .title3.bold() : .callout.bold())
+                .frame(minWidth: 44, maxWidth: 65, minHeight: 48).contentShape(Rectangle())
+        }
+        .accessibilityLabel(switching ? "改选" + name : name + "得分，只记分")
+        .help(switching ? "改选" + name + "，暂不记分" : name + "得分，不填原因并继续")
+        if !switching {
+            separator
+            Button(action: selected ? cancel : edit) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 3) {
+                        Text(selected ? "取消" : "原因")
+                        Image(systemName: selected ? "xmark" : (opensDown ? "chevron.down" : "chevron.up"))
+                            .font(.caption.bold())
+                    }.fixedSize()
+                    Text(selected ? "取消" : "原因").fixedSize()
+                }
+                .font(.callout.weight(.medium)).frame(minWidth: 42, maxWidth: 63, minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel(selected ? "取消，不记分" : name + "得分，选原因")
+            .help(selected ? "取消本次选择，不记分" : "暂停并选择得失分原因，可标正反手")
+        }
+    }
 
     var body: some View {
         HStack(spacing: 0) {
-            Button(action: switching ? edit : score) {
-                HStack(spacing: 4) {
-                    if switching { Text("改选").fixedSize() }
-                    Text(name).truncationMode(.middle).minimumScaleFactor(0.75)
-                    if !switching { Text(selected ? "只记分" : "+1").fixedSize() }
-                }
-                .font(.callout.bold()).lineLimit(1).padding(.horizontal, 3)
-                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 34)
-                .contentShape(Rectangle())
-            }
-            .accessibilityLabel(switching ? "改选" + name : name + "得分，只记分")
-            .help(switching ? "改选" + name + "，暂不记分" : name + "得分，不填原因并继续")
-            if !switching {
-                Rectangle().fill(ink.opacity(0.35)).frame(width: 1, height: 20)
-                Button(action: selected ? cancel : edit) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 3) {
-                            Text(selected ? "取消" : "选原因")
-                            Image(systemName: selected ? "xmark" : (opensDown ? "chevron.down" : "chevron.up")).font(.caption.bold())
-                        }.fixedSize()
-                        Text(selected ? "取消" : "原因").fixedSize()
+            serviceButton
+            if canScore {
+                separator
+                scoring
+            } else if let point = model.scoreboard.award(for: clip), !point.automatic {
+                if point.winner == side {
+                    separator
+                    Label("+1", systemImage: "lock.fill").font(.callout.bold()).padding(.horizontal, 7)
+                        .accessibilityLabel(name + "得分，已锁定")
+                    if clip.isBoundaryConfirmed {
+                        separator
+                        RallyReasonCell(model: model, point: point, player: model.pointReasonPlayer(for: point),
+                            number: String(number), note: name + "得分", showsStroke: false, selected: false,
+                            selectRow: {}, compact: true)
                     }
-                    .font(.callout.weight(.medium)).padding(.horizontal, 6)
-                    .frame(minHeight: 34).contentShape(Rectangle())
                 }
-                .accessibilityLabel(selected ? "取消，不记分" : name + "得分，选原因")
-                .help(selected ? "取消本次选择，不记分" : "暂停并选择得失分原因，可标正反手")
+            } else {
+                separator
+                Image(systemName: "lock.fill").padding(.horizontal, 10).accessibilityLabel("已有记分记录")
             }
         }
-        .buttonStyle(.plain).foregroundStyle(ink)
-        .frame(minWidth: 0, maxWidth: .infinity)
-        .background(side == .left ? accent : gold, in: RoundedRectangle(cornerRadius: 7))
+        .buttonStyle(.plain).foregroundStyle(accent)
+        .frame(maxWidth: .infinity)
+        .background(side == .left ? Color(red: 0.73, green: 0.86, blue: 1) : gold,
+                    in: RoundedRectangle(cornerRadius: 9))
     }
 }
 

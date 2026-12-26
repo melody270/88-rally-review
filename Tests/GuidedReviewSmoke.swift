@@ -812,6 +812,32 @@ struct GuidedReviewSmoke {
         print("Split gap playback, score conflict, stale draft, manual points on both sides, undo passed")
     }
 
+    private static func checkPictureService(_ model: StudioModel) {
+        let saved = model.rallies, board = model.scoreboard
+        guard let clip = model.visibleRallies.first(where: {
+            !$0.excludedAsDuplicate && !board.isNoServeSegment($0)
+        }) else { return }
+        model.select(clip, at: (clip.start + clip.end) / 2)
+        let turn = board.serviceTurns(in: model.visibleRallies)[clip.id]
+        if let turn {
+            precondition(!model.setPictureServer(turn.player, for: clip))
+            precondition(saved == model.rallies)
+        }
+        let side = turn?.player.opposite ?? .left
+        precondition(model.setPictureServer(side, for: clip))
+        precondition(!model.setPictureServer(side.opposite, for: clip)) // stale copy
+        let changed = model.selection!
+        precondition(changed.id == clip.id && changed.start == clip.start && changed.end == clip.end)
+        precondition(model.scoreboard == board && model.scoreboard.serviceTurns(in: model.visibleRallies)[clip.id]?.player == side)
+        precondition(model.rallies.filter { $0.id != clip.id } == saved.filter { $0.id != clip.id })
+        if let other = model.visibleRallies.first(where: { $0.id != clip.id }) {
+            precondition(!model.setPictureServer(side, for: other))
+        }
+        model.undoEdit()
+        precondition(model.rallies == saved && model.scoreboard == board)
+        print("Picture server, stale input, score protection and undo passed")
+    }
+
     private static func checkGapService(_ model: StudioModel, gap: AnalysisRange) {
         let saved = model.rallies, board = model.scoreboard, game = model.reviewGame
         let rows = model.visibleRallies
@@ -1545,6 +1571,7 @@ struct GuidedReviewSmoke {
             precondition(frames.count == 3 && frames.allSatisfy { $0.width > 0 && $0.height > 0 })
             print("Junction loupe loaded three frames")
         }
+        checkPictureService(model)
         try await checkGapPlayback(model)
         try await checkGapContinuation(model)
         try await checkNextGap(model)
