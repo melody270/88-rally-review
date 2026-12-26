@@ -8419,6 +8419,30 @@ private struct RallyReasonShortcuts: View {
     let dismiss: () -> Void
     @AppStorage("review.reasonPins.v1") private var pins = Data()
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var leadingIndex: Int?
+    private let visibleCount = 3
+
+    private func arrow(forward: Bool, first: Int, last: Int) -> some View {
+        let label = forward ? "下一组原因" : "上一组原因"
+        let target = min(last, max(0, first + (forward ? visibleCount : -visibleCount)))
+        return Button {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                leadingIndex = target
+            }
+        } label: {
+            Image(systemName: forward ? "chevron.right" : "chevron.left")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(accent.opacity(first == target ? 0.3 : 1))
+                .frame(width: 18, height: RallyLedgerLayout.gap)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(first == target)
+        .accessibilityLabel(label)
+        .help(label)
+    }
+
     private func title(for entry: StrokeReview) -> String {
         // Both serve and receive offer the same edge-ball label.
         if (entry.stroke == .serve || entry.stroke == .receive),
@@ -8432,10 +8456,21 @@ private struct RallyReasonShortcuts: View {
         let won = point.winner == player
         let choices = ReasonPins(data: pins).rowChoices(won: won, side: point.winner,
             ranked: model.reasonFrequency.ranked(won: won), current: point.strokeReviews?[player.rawValue])
+        let last = max(0, choices.count - visibleCount)
+        let first = min(leadingIndex ?? 0, last)
+        HStack(spacing: 2) {
+            arrow(forward: false, first: first, last: last)
+            strip(choices, won: won)
+            arrow(forward: true, first: first, last: last)
+        }
+    }
+
+    private func strip(_ choices: [StrokeReview], won: Bool) -> some View {
         let spacing: CGFloat = 3
-        ScrollView(.horizontal) {
+        return ScrollView(.horizontal) {
             LazyHStack(spacing: spacing) {
-                ForEach(choices, id: \.self) { entry in
+                ForEach(choices.indices, id: \.self) { index in
+                    let entry = choices[index]
                     let title = title(for: entry)
                     Button {
                         if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
@@ -8447,14 +8482,14 @@ private struct RallyReasonShortcuts: View {
                     } label: {
                         Text(title)
                             .font(.system(size: 10, weight: .medium))
-                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .lineLimit(1).minimumScaleFactor(0.68)
                             .frame(maxWidth: .infinity).frame(height: RallyLedgerLayout.gap)
                             .foregroundStyle(accent)
                             .background(Color(red: 0.87, green: 0.93, blue: 0.99), in: RoundedRectangle(cornerRadius: 4))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .containerRelativeFrame(.horizontal, count: 3, span: 1, spacing: spacing)
+                    .containerRelativeFrame(.horizontal, count: visibleCount, span: 1, spacing: spacing)
                     .help(title + (entry.recordedPosition.map { "，保留" + $0.rawValue } ?? "") + " · 双指左右滑动查看更多")
                     .accessibilityLabel("第\(number)球，\(won ? "得分" : "失分")原因改为\(title)")
                 }
@@ -8464,6 +8499,7 @@ private struct RallyReasonShortcuts: View {
         // A persistent macOS scroll bar would consume 15 of the 16 points.
         .scrollIndicators(.never, axes: .horizontal)
         .scrollTargetBehavior(.viewAligned(limitBehavior: .alwaysByFew))
+        .scrollPosition(id: $leadingIndex, anchor: .leading)
         .frame(height: RallyLedgerLayout.gap)
     }
 }
