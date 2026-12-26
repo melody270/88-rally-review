@@ -40,6 +40,36 @@ struct RallyListRow: Identifiable {
     }
 }
 
+// Keep the list in the same player order as the two scoring buttons. The
+// video strip may switch ends, and a filter may hide earlier scoring rallies.
+struct RallyListScores {
+    private let board: Scoreboard
+    private let game: GameMark
+    private let changes: [ScoreCue]
+    private let end: Double
+
+    init(board: Scoreboard, rallies: [Rally], game: GameMark) {
+        self.board = board
+        self.game = game
+        end = board.games.first { $0.start > game.start }?.start ?? .infinity
+        let ids = Set(rallies.lazy.filter { !$0.excludedAsDuplicate && !board.isNonPoint($0) }.map(\.id))
+        changes = board.confirmedGameScores(for: ids)
+    }
+
+    func points(before boundary: Double) -> GamePoints? {
+        let total = changes.last { $0.time < min(boundary, end) }?.score ?? board.initialScore
+        guard board.format.pointTarget != nil else { return GamePoints(left: total.left, right: total.right) }
+        let local = board.segmentPoints(total, in: game, changes: changes)
+        return local.left >= 0 && local.right >= 0 ? local : nil
+    }
+
+    func after(_ clip: Rally) -> GamePoints? {
+        guard !clip.excludedAsDuplicate, !board.isNonPoint(clip),
+              board.award(for: clip)?.automatic == false || board.hasManualPoint(in: clip) else { return nil }
+        return points(before: clip.end)
+    }
+}
+
 // Transient gesture state. Keep the unsnapped cursor separate so a slow drag
 // can leave a nearby event, and a vertical movement never changes the time.
 struct JunctionMotion {

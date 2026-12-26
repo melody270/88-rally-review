@@ -2582,6 +2582,9 @@ private struct StudioView: View {
 
     private var sidebar: some View {
         let review = model.clipMode == .allRallies ? model.audit(for: model.reviewGame) : nil
+        let ledger = simpleReview && exportPicks == nil
+            ? RallyListScores(board: model.scoreboard, rallies: model.rallies, game: model.reviewGame) : nil
+        let inlineGames = model.selectedGames.count <= (ledger == nil ? 2 : 1)
         let ranked = model.clipMode == .highlights ? model.rankedHighlights : []
         let shortlist = Array(ranked.prefix(10))
         let ranks = Dictionary(uniqueKeysWithValues: ranked.enumerated().map { ($0.element.id, $0.offset + 1) })
@@ -2606,10 +2609,16 @@ private struct StudioView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     if let review {
-                        if model.selectedGames.count <= 2 {
+                        if inlineGames {
                             HStack(spacing: 4) { gameButtons }
                         }
-                        if let score = review.roundListScore {
+                        if let ledger {
+                            playerTag(.left)
+                            if let score = ledger.points(before: model.gameRange(model.reviewGame).end) {
+                                Text("\(score.left) : \(score.right)").font(.headline.monospacedDigit()).fixedSize()
+                            } else { Text("—").help("请核对本段起始比分") }
+                            playerTag(.right)
+                        } else if let score = review.roundListScore {
                             Text("\(score.left):\(score.right)").monospacedDigit()
                                 .help("本\(model.scoreboard.unit)已确认得分")
                         } else {
@@ -2644,11 +2653,11 @@ private struct StudioView: View {
                             }.padding(14).frame(width: 310)
                         }
                 }
-                if review != nil, let matchup = model.scoreboard.matchup(in: model.reviewGame) {
+                if ledger == nil, review != nil, let matchup = model.scoreboard.matchup(in: model.reviewGame) {
                     Label(matchup, systemImage: "person.2").font(.caption).foregroundStyle(steel).lineLimit(1)
                         .help(matchup)
                 }
-                if review != nil, model.selectedGames.count > 2 {
+                if review != nil, !inlineGames {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 4)], alignment: .leading, spacing: 4) {
                         gameButtons
                     }
@@ -2729,7 +2738,7 @@ private struct StudioView: View {
                     .font(.caption).foregroundStyle(steel).padding(.horizontal, 10).padding(.bottom, 5)
             } else {
                 HStack(spacing: 5) {
-                    if picked.count <= 1 {
+                    if picked.count <= 1, ledger == nil {
                         Text(model.clipMode == .highlights ? "精彩片段" : "回合列表")
                             .font(.caption.weight(.semibold)).fixedSize()
                     }
@@ -2825,19 +2834,23 @@ private struct StudioView: View {
                             .padding(.horizontal, 10).background(gold.opacity(0.17))
                     } else if let clip = model.selection, let index = model.visibleRallies.firstIndex(where: { $0.id == clip.id }),
                        rowIDs.contains(clip.id), picked.count <= 1 {
-                        if !(simpleReview && canUsePointPad) {
+                        if ledger == nil {
                             serviceHeader(clip, number: index + 1, turn: turns[clip.id])
                         }
                     }
-                    let label = board.markedPlayer.map { board.lineupName($0, in: model.reviewGame) + "得失分" } ?? "得失分原因"
-                    rallyColumns("回合", note: label, symbol: nil) { side in
-                        Text(board.lineupName(side, in: model.reviewGame))
+                    if ledger != nil {
+                        recordHeader
+                    } else {
+                        let label = board.markedPlayer.map { board.lineupName($0, in: model.reviewGame) + "得失分" } ?? "得失分原因"
+                        rallyColumns("回合", note: label, symbol: nil) { side in
+                            Text(board.lineupName(side, in: model.reviewGame))
+                        }
+                            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 6).padding(.vertical, 3)
                     }
-                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 6).padding(.vertical, 3)
                 }
                 GeometryReader { geometry in
-                    let list = rallyRows(rows, ids: rowIDs, risky: risky, turns: turns, ranks: ranks, actions: actions)
+                    let list = rallyRows(rows, ids: rowIDs, risky: risky, turns: turns, ranks: ranks, actions: actions, ledger: ledger)
                     if simpleReview, exportPicks == nil, selectedRallyIDs.count <= 1 {
                         VStack(spacing: 0) {
                             list.frame(maxHeight: .infinity)
@@ -3807,7 +3820,7 @@ private struct StudioView: View {
 
     private func rallyRows(_ rows: [RallyListRow], ids: [UUID], risky: Set<UUID>,
                            turns: [UUID: Scoreboard.ServiceTurn], ranks: [UUID: Int],
-                           actions: [UUID: BetweenRallyActions]) -> some View {
+                           actions: [UUID: BetweenRallyActions], ledger: RallyListScores?) -> some View {
         let groups = rows.compactMap { row -> StudioModel.JunctionReview.Group? in
             guard let pair = actions[row.rally.id]?.junction else { return nil }
             return .init(number: row.number, draft: pair)
@@ -3834,7 +3847,7 @@ private struct StudioView: View {
                                 highlightRow(rally, number: item.number, rank: ranks[rally.id], rowIDs: ids)
                             } else {
                                 row(rally, number: item.number, needsReview: risky.contains(rally.id),
-                                    turn: turns[rally.id], rowIDs: ids)
+                                    turn: turns[rally.id], rowIDs: ids, ledger: ledger)
                             }
                             if let options = actions[rally.id] {
                                 rallyBoundary(item, actions: options, groups: groups, expanded: anchor == rally.id)
@@ -3892,6 +3905,139 @@ private struct StudioView: View {
                 .controlSize(.small)
             }
         }
+    }
+
+    private func playerTag(_ side: MatchSide) -> some View {
+        let name = model.scoreboard.lineupName(side, in: model.reviewGame)
+        return Text(name).lineLimit(1).minimumScaleFactor(0.82).truncationMode(.middle)
+            .font(.callout.weight(.semibold)).foregroundStyle(side == .left ? accent : amberInk)
+            .padding(.horizontal, 5).frame(height: 21)
+            .background(side == .left ? Color(red: 0.86, green: 0.93, blue: 1) : Color(red: 1, green: 0.94, blue: 0.81),
+                        in: RoundedRectangle(cornerRadius: 5))
+            .help(name)
+    }
+
+    // The header and every row use the same column widths, including during
+    // selection. Only the reason column grows with the inspector.
+    private func recordColumns<Index: View, Server: View, Score: View, Reason: View, Include: View>(
+        @ViewBuilder index: () -> Index, @ViewBuilder server: () -> Server,
+        @ViewBuilder score: () -> Score, @ViewBuilder reason: () -> Reason,
+        @ViewBuilder include: () -> Include
+    ) -> some View {
+        HStack(spacing: 3) {
+            index().frame(width: 33, alignment: .leading)
+            server().frame(width: narrowRallyList ? 46 : 56)
+            score().frame(width: 54)
+            reason().frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 3)
+            include().frame(width: 28)
+        }
+        .lineLimit(1).padding(.horizontal, 4)
+    }
+
+    private var recordHeader: some View {
+        let board = model.scoreboard
+        let label = board.markedPlayer.map { board.lineupName($0, in: model.reviewGame) + "得失分" } ?? "失分方原因"
+        return recordColumns {
+            Text("回合")
+        } server: {
+            Text("发球")
+        } score: {
+            Text("球后比分").help("按上方两队的顺序，只统计本" + board.unit + "已确认的分数")
+        } reason: {
+            HStack(spacing: 2) {
+                Text(label).truncationMode(.middle).help(label)
+                Spacer(minLength: 0)
+                Text("手位").frame(width: 30)
+            }
+        } include: {
+            Text("成片")
+        }
+        .font(.caption.weight(.medium)).foregroundStyle(steel)
+        .padding(.horizontal, 6).padding(.vertical, 4)
+    }
+
+    private func recordScore(_ points: GamePoints, winner: MatchSide?, selected: Bool) -> some View {
+        func digit(_ side: MatchSide, _ value: Int) -> some View {
+            let won = side == winner
+            return Text(String(value)).monospacedDigit().font(.callout.weight(won ? .bold : .medium))
+                .minimumScaleFactor(0.78).frame(width: 23, height: 20)
+                .foregroundStyle(won ? (side == .left ? accent : amberInk) : (selected ? Color.white : steel))
+                .background(won ? (side == .left ? Color(red: 0.78, green: 0.89, blue: 1) : gold) : .clear,
+                            in: RoundedRectangle(cornerRadius: 4))
+        }
+        return HStack(spacing: 1) {
+            digit(.left, points.left)
+            Text(":").font(.caption.bold())
+            digit(.right, points.right)
+        }.contentShape(Rectangle())
+    }
+
+    @ViewBuilder private func recordDetails(_ rally: Rally, number: Int, turn: Scoreboard.ServiceTurn?,
+                                            points: GamePoints?, note: String, warning: Bool,
+                                            selected: Bool, rowIDs: [UUID]) -> some View {
+        let board = model.scoreboard
+        let point = board.award(for: rally)
+        let noServe = board.isNoServeSegment(rally)
+        let duplicate = rally.excludedAsDuplicate
+        let nonPoint = board.isNonPoint(rally)
+        let confirmed = point?.automatic == false && !nonPoint && !duplicate
+        let winner = confirmed ? point?.winner : nil
+        recordColumns {
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 2) {
+                    Text(String(number)).monospacedDigit()
+                    if warning {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(selected ? gold : amberInk)
+                    } else if let color = rally.labelColor {
+                        Circle().fill(color.swatch).frame(width: 7, height: 7)
+                    } else if rally.starRating != nil || HighlightFilter.kind(of: rally, board: board) != nil {
+                        Image(systemName: "star.fill").foregroundStyle(selected ? gold : steel)
+                    }
+                }
+                if rally.speed != .normal { Text(rally.speed.label).font(.caption2.bold()) }
+            }.font(.caption.weight(.medium)).imageScale(.small).allowsHitTesting(false)
+        } server: {
+            Group {
+                if let turn, !noServe, !duplicate {
+                    playerTag(turn.player)
+                } else {
+                    Text(noServe || duplicate ? "—" : "待定").font(.caption)
+                }
+            }.allowsHitTesting(false)
+        } score: {
+            if let points {
+                if selected, confirmed, let point {
+                    Button { editingRallyScore = rally.id } label: {
+                        recordScore(points, winner: winner, selected: true)
+                    }
+                    .buttonStyle(.plain).help("改判或撤销本球得分")
+                    .accessibilityLabel("第\\(number)球，\\(points.left)比\\(points.right)，改判")
+                    .popover(isPresented: Binding(get: { editingRallyScore == rally.id },
+                                                  set: { if !$0 { editingRallyScore = nil } })) {
+                        scoreCorrection(rally, award: point)
+                    }
+                } else {
+                    recordScore(points, winner: winner, selected: selected).allowsHitTesting(false)
+                }
+            } else {
+                Text(duplicate ? "重复" : board.isServiceLet(rally) ? "重发" : nonPoint ? "不计分" :
+                     confirmed ? "待核对" : point != nil ? "待确认" : "待判")
+                    .font(.caption).allowsHitTesting(false)
+            }
+        } reason: {
+            if confirmed, let point {
+                reasonCell(point, number: String(number), note: note, selected: selected, ledger: true,
+                           editable: rally.isBoundaryConfirmed, legacyStage: rally.lossStage?.rawValue, selectRow: { selectRallyRow(rally, in: rowIDs) })
+            } else {
+                Text(duplicate ? "疑似重复" : nonPoint ? note : points != nil ? "手动记分" :
+                     warning ? "需核对" : !rally.isBoundaryConfirmed ? "待核剪点" : "")
+                    .font(.caption).foregroundStyle(selected ? Color.white : steel)
+                    .allowsHitTesting(false)
+            }
+        } include: {
+            rallyInclusionButton(rally, number: String(number), selected: selected)
+        }
+        .font(.callout.weight(.medium)).foregroundStyle(selected ? Color.white : accent)
     }
 
     private func rallyColumns<Cell: View>(_ index: String, note: String, symbol: String?, highlight: Bool = false,
@@ -3966,12 +4112,13 @@ private struct StudioView: View {
     }
 
     private func reasonCell(_ point: PointAward, number: String, note: String, selected: Bool,
+                            ledger: Bool = false, editable: Bool = true, legacyStage: String? = nil,
                             selectRow: @escaping () -> Void) -> some View {
         let player = model.pointReasonPlayer(for: point)
         return RallyReasonCell(model: model, point: point, player: player, number: number,
-                               note: note, showsStroke: showStrokeInList, selected: selected, selectRow: selectRow)
+                               note: note, showsStroke: showStrokeInList, selected: selected, selectRow: selectRow, ledger: ledger, legacyStage: legacyStage)
             .id(player)
-            .allowsHitTesting(selectedRallyIDs.count <= 1)
+            .allowsHitTesting(editable && selectedRallyIDs.count <= 1)
     }
 
     private func rallyInclusionButton(_ rally: Rally, number: String, selected: Bool = false) -> some View {
@@ -4047,16 +4194,19 @@ private struct StudioView: View {
         .accessibilityHint(kind?.rawValue ?? "回合片段")
     }
 
-    private func row(_ rally: Rally, number: Int, needsReview: Bool, turn: Scoreboard.ServiceTurn?, rowIDs: [UUID]) -> some View {
+    private func row(_ rally: Rally, number: Int, needsReview: Bool, turn: Scoreboard.ServiceTurn?, rowIDs: [UUID],
+                     ledger: RallyListScores?) -> some View {
         let board = model.scoreboard
         func name(_ side: MatchSide) -> String { board.lineupName(side, in: model.reviewGame) }
         let award = board.award(for: rally)
         let noServe = board.isNoServeSegment(rally)
         let server = noServe ? "无发球" : turn.map { name($0.player) } ?? "待识别"
         let serverInfo = noServe ? server : server + "（" + (turn?.source ?? "待识别") + "）"
-        let suggestion = model.suggestedRallyWinner(rally)
+        let suggestion = ledger == nil ? model.suggestedRallyWinner(rally) : nil
         let winner = board.isNonPoint(rally) ? "不计分" : (award?.automatic == false ? award.map { name($0.winner) } :
             suggestion.map { name($0) + "（建议）" }) ?? "待判分"
+        let points = ledger?.after(rally)
+        let scoreText = points.map { "，球后比分\($0.left)比\($0.right)" } ?? ""
         let selected = model.selectedID == rally.id
         let junction = betweenDraft?.junction
         let inPair = junction?.clip.id == rally.id || junction?.following?.id == rally.id
@@ -4090,26 +4240,31 @@ private struct StudioView: View {
                 Color.clear.frame(maxWidth: .infinity, minHeight: 28).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("第\(number)球，发球方：\(server)，得分方：\(winner)，\(note)，\(status)\(mark)")
+            .accessibilityLabel("第\(number)球，发球方：\(server)，得分方：\(winner)\(scoreText)，\(note)，\(status)\(mark)")
             .help("第\(number)球 · 发球：\(serverInfo) · 得分：\(winner) · \(note) · \(status) · \(HighlightFilter.kind(of: rally, board: board)?.rawValue ?? "普通回合")\(mark)")
-            rallyColumns(String(number), note: note, symbol: symbol,
-                         highlight: HighlightFilter.kind(of: rally, board: board) != nil, marks: rally,
-                         confirm: confirm, choosingWinner: selected && step == .winner && !rally.excludedAsDuplicate,
-                         selected: selected, selectRow: { selectRallyRow(rally, in: rowIDs) }) { side in
-                HStack(spacing: 2) {
-                    if turn?.player == side, !noServe {
-                        RallyServerMenu(model: model, game: model.reviewGame, clip: rally, turn: turn, paddleOnly: true)
-                            .accessibilityLabel("第 \(number) 球，\(name(side))发球，点此更正")
-                            .allowsHitTesting(selectedRallyIDs.count <= 1)
-                    } else {
-                        Color.clear.frame(width: 18, height: 18).allowsHitTesting(false)
+            if ledger != nil {
+                recordDetails(rally, number: number, turn: turn, points: points, note: note,
+                              warning: needsReview || unclear, selected: selected, rowIDs: rowIDs)
+            } else {
+                rallyColumns(String(number), note: note, symbol: symbol,
+                             highlight: HighlightFilter.kind(of: rally, board: board) != nil, marks: rally,
+                             confirm: confirm, choosingWinner: selected && step == .winner && !rally.excludedAsDuplicate,
+                             selected: selected, selectRow: { selectRallyRow(rally, in: rowIDs) }) { side in
+                    HStack(spacing: 2) {
+                        if turn?.player == side, !noServe {
+                            RallyServerMenu(model: model, game: model.reviewGame, clip: rally, turn: turn, paddleOnly: true)
+                                .accessibilityLabel("第 \(number) 球，\(name(side))发球，点此更正")
+                                .allowsHitTesting(selectedRallyIDs.count <= 1)
+                        } else {
+                            Color.clear.frame(width: 18, height: 18).allowsHitTesting(false)
+                        }
+                        rallyScoreCell(rally, side: side, name: name(side), award: award, suggestion: suggestion,
+                                       selected: selected, step: step)
                     }
-                    rallyScoreCell(rally, side: side, name: name(side), award: award, suggestion: suggestion,
-                                   selected: selected, step: step)
                 }
+                .font(.callout.weight(selected ? .semibold : .regular))
+                .foregroundStyle(selected ? Color.white : (rally.included ? Color.primary : steel))
             }
-            .font(.callout.weight(selected ? .semibold : .regular))
-            .foregroundStyle(selected ? Color.white : (rally.included ? Color.primary : steel))
         }
         .background {
             RoundedRectangle(cornerRadius: 4).fill(selected ? accent : (inPair ? Color.blue.opacity(0.09) : (number.isMultiple(of: 2) ? canvas : .clear)))
@@ -8030,6 +8185,8 @@ private struct RallyReasonCell: View {
     let selected: Bool
     let selectRow: () -> Void
     var compact = false
+    var ledger = false
+    var legacyStage: String?
     @State private var editing: PointAward?
 
     private var review: StrokeReview? { point.strokeReviews?[player.rawValue] }
@@ -8050,7 +8207,20 @@ private struct RallyReasonCell: View {
                 .foregroundStyle(won ? accent : stepInk)
                 .frame(width: 16, height: 17)
                 .background(won ? Color(red: 0.86, green: 0.93, blue: 1) : stepFill, in: RoundedRectangle(cornerRadius: 4))
-            if let review, recorded {
+            if ledger {
+                let detail = review.map(reason) ?? (won ? point.winningPlay?.rawValue : legacyStage)
+                Text(detail ?? "未填")
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+                    .foregroundStyle(selected ? Color.white : (detail == nil ? steel : accent))
+                Spacer(minLength: 0)
+                if let hand = review?.recordedPosition {
+                    Text(hand == .forehand ? "正手" : "反手")
+                        .font(.caption.weight(.semibold)).foregroundStyle(selected ? gold : accent)
+                        .frame(width: 30, height: 18)
+                        .background((selected ? gold : accent).opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                }
+            } else if let review, recorded {
                 Text(reason(review)).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)

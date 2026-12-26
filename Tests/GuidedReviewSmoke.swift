@@ -1113,6 +1113,27 @@ struct GuidedReviewSmoke {
         board.adjustPoint(for: .right, by: 1, at: 14)
         precondition(result(a).digits == "3:2" && result(a).status == .missing)
         precondition(result(b).digits == "3:3" && result(b).status == .recorded)
+        let manual = RallyListScores(board: board, rallies: [a,b], game: board.games[0])
+        precondition(manual.after(a) == nil && manual.after(b) == GamePoints(left: 3, right: 3))
+        board = Scoreboard(format: .raceTo60, onlyConfirmedPoints: false)
+        board.games.append(GameMark(start: 9, resumePoints: GamePoints(left: 20, right: 18)))
+        board.setWinner(.left, for: a, automatic: true)
+        board.setWinner(.right, for: b, automatic: false)
+        board.toggleStripOrder(in: 9, at: 14)
+        func listScores() -> RallyListScores {
+            RallyListScores(board: board, rallies: [a,b], game: board.games[1])
+        }
+        precondition(listScores().after(a) == nil && listScores().after(b) == GamePoints(left: 0, right: 1))
+        board.setWinner(.left, for: a, automatic: false)
+        let original = board
+        let rows = listScores()
+        precondition(rows.after(a) == GamePoints(left: 1, right: 0))
+        precondition(rows.after(b) == GamePoints(left: 1, right: 1) && board == original)
+        board.setWinner(.right, for: a, automatic: false)
+        precondition(listScores().after(b) == GamePoints(left: 0, right: 2))
+        board.markServiceLet(a)
+        precondition(listScores().after(a) == nil && listScores().after(b) == GamePoints(left: 0, right: 1))
+        print("Rally list: manual points, strip order, confirmed-only segment scores and backfill passed")
         print("Junction scores, backfill, swaps, new segments, manual points, pending and lets passed")
     }
 
