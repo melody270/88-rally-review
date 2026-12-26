@@ -4112,9 +4112,9 @@ private struct StudioView: View {
                             selectRow: @escaping () -> Void) -> some View {
         let player = model.pointReasonPlayer(for: point)
         return RallyReasonCell(model: model, point: point, player: player, number: number,
-                               note: note, showsStroke: showStrokeInList, selected: selected, selectRow: selectRow, ledger: ledger, legacyStage: legacyStage)
+                               note: note, showsStroke: showStrokeInList, selected: selected, selectRow: selectRow, ledger: ledger, legacyStage: legacyStage,
+                               editable: editable && selectedRallyIDs.count <= 1)
             .id(player)
-            .allowsHitTesting(editable && selectedRallyIDs.count <= 1)
     }
 
     private func rallyInclusionButton(_ rally: Rally, number: String, selected: Bool = false) -> some View {
@@ -8178,6 +8178,8 @@ private struct RallyReasonCell: View {
     var compact = false
     var ledger = false
     var legacyStage: String?
+    var editable = true
+    @State private var hovering = false
     @State private var editing: PointAward?
 
     private var review: StrokeReview? { point.strokeReviews?[player.rawValue] }
@@ -8191,6 +8193,14 @@ private struct RallyReasonCell: View {
         return showsStroke && !text.hasPrefix(entry.stroke.pickerTitle) ? entry.stroke.pickerTitle + " · " + text : text
     }
 
+    private func handBadge(_ hand: ReviewStroke.CourtPosition) -> some View {
+        Text(hand == .forehand ? "正手" : "反手")
+            .font(.caption.weight(.semibold)).fixedSize()
+            .foregroundStyle(selected ? gold : accent)
+            .padding(.horizontal, 3).padding(.vertical, 2)
+            .background((selected ? gold : accent).opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+    }
+
     private var label: some View {
         HStack(spacing: 4) {
             if !ledger {
@@ -8202,21 +8212,29 @@ private struct RallyReasonCell: View {
             }
             if ledger {
                 let detail = review.map(reason) ?? (won ? point.winningPlay?.rawValue : legacyStage)
-                Text(detail ?? "补原因")
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                let title = Text(detail ?? "补原因")
                     .multilineTextAlignment(.leading)
                     .foregroundStyle(selected ? Color.white : (detail == nil ? steel : accent))
-                Spacer(minLength: 0)
+                // Size the row from the resting text, even when a long reason wraps.
+                let showingHand = hovering && editing == nil && review?.recordedPosition != nil
+                title.lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .opacity(showingHand ? 0 : 1)
+                    .overlay(alignment: .leading) {
+                        if showingHand, let hand = review?.recordedPosition {
+                            HStack(spacing: 4) {
+                                title.lineLimit(2).minimumScaleFactor(0.8)
+                                handBadge(hand)
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
             } else if let review, recorded {
                 Text(reason(review)).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
                 if let hand = review.recordedPosition {
-                    Text(hand == .forehand ? "正手" : "反手")
-                        .font(.caption.weight(.semibold)).fixedSize()
-                        .foregroundStyle(selected ? gold : accent)
-                        .padding(.horizontal, 3).padding(.vertical, 2)
-                        .background((selected ? gold : accent).opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+                    handBadge(hand)
                 }
             } else {
                 Text("补原因").foregroundStyle(selected ? gold : steel).fixedSize()
@@ -8239,10 +8257,10 @@ private struct RallyReasonCell: View {
             }, close: { editing = nil })
     }
 
-    var body: some View {
+    private var reasonButton: some View {
         Button {
             let flags = NSEvent.modifierFlags
-            if !compact && (flags.contains(.command) || flags.contains(.shift)) {
+            if !editable || (!compact && (flags.contains(.command) || flags.contains(.shift))) {
                 selectRow()
             } else {
                 if compact { model.pausePlayback() }
@@ -8254,9 +8272,20 @@ private struct RallyReasonCell: View {
             } else { label }
         }
         .buttonStyle(.plain)
-        .help("第\(number)球 · \(note)，点此\(action)，不跳转画面")
         .accessibilityLabel("第\(number)球，\(note)，\(action)")
         .popover(item: $editing, arrowEdge: .leading) { original in editor(original) }
+    }
+
+    var body: some View {
+        if ledger, review?.recordedPosition != nil {
+            reasonButton
+                .onHover { hovering = $0 }
+                .onDisappear { hovering = false }
+        } else {
+            reasonButton
+                .allowsHitTesting(editable)
+                .help("第\(number)球 · \(note)，点此\(action)，不跳转画面")
+        }
     }
 }
 
