@@ -8419,33 +8419,52 @@ private struct RallyReasonShortcuts: View {
     let dismiss: () -> Void
     @AppStorage("review.reasonPins.v1") private var pins = Data()
 
+    private func title(for entry: StrokeReview) -> String {
+        // Both serve and receive offer the same edge-ball label.
+        if (entry.stroke == .serve || entry.stroke == .receive),
+           entry.mainScenario == ReviewStroke.edgeBallWin || entry.mainScenario == ReviewStroke.edgeBallLoss {
+            return entry.stroke.pickerTitle + " · " + entry.padTitle
+        }
+        return entry.padTitle
+    }
+
     var body: some View {
         let won = point.winner == player
         let choices = ReasonPins(data: pins).rowChoices(won: won, side: point.winner,
             ranked: model.reasonFrequency.ranked(won: won), current: point.strokeReviews?[player.rawValue])
-        HStack(spacing: 3) {
-            ForEach(choices, id: \.self) { entry in
-                Button {
-                    if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
-                        selectRow()
-                    } else if !model.editPointReason(entry, for: point, player: player) {
-                        model.errorMessage = "该球记录已变化，请重新核对原因。"
+        let spacing: CGFloat = 3
+        ScrollView(.horizontal) {
+            LazyHStack(spacing: spacing) {
+                ForEach(choices, id: \.self) { entry in
+                    let title = title(for: entry)
+                    Button {
+                        if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
+                            selectRow()
+                        } else if !model.editPointReason(entry, for: point, player: player) {
+                            model.errorMessage = "该球记录已变化，请重新核对原因。"
+                        }
+                        dismiss()
+                    } label: {
+                        Text(title)
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .frame(maxWidth: .infinity).frame(height: RallyLedgerLayout.gap)
+                            .foregroundStyle(accent)
+                            .background(Color(red: 0.87, green: 0.93, blue: 0.99), in: RoundedRectangle(cornerRadius: 4))
+                            .contentShape(Rectangle())
                     }
-                    dismiss()
-                } label: {
-                    Text(entry.padTitle)
-                        .font(.system(size: 10, weight: .medium))
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                        .frame(maxWidth: .infinity).frame(height: RallyLedgerLayout.gap)
-                        .foregroundStyle(accent)
-                        .background(Color(red: 0.87, green: 0.93, blue: 0.99), in: RoundedRectangle(cornerRadius: 4))
-                        .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .containerRelativeFrame(.horizontal, count: 3, span: 1, spacing: spacing)
+                    .help(title + (entry.recordedPosition.map { "，保留" + $0.rawValue } ?? "") + " · 双指左右滑动查看更多")
+                    .accessibilityLabel("第\(number)球，\(won ? "得分" : "失分")原因改为\(title)")
                 }
-                .buttonStyle(.plain)
-                .help(entry.padTitle + (entry.recordedPosition.map { "，保留" + $0.rawValue } ?? ""))
-                .accessibilityLabel("第\(number)球，\(won ? "得分" : "失分")原因改为\(entry.padTitle)")
             }
+            .scrollTargetLayout()
         }
+        // A persistent macOS scroll bar would consume 15 of the 16 points.
+        .scrollIndicators(.never, axes: .horizontal)
+        .scrollTargetBehavior(.viewAligned(limitBehavior: .alwaysByFew))
+        .frame(height: RallyLedgerLayout.gap)
     }
 }
 

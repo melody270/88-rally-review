@@ -324,21 +324,33 @@ struct GuidedReviewSmoke {
         let legacy = StrokeReview(stroke: .later, scenario: "对方变线反手位")
         let ranked = [violation, loss, loss, legacy.clearingPosition()]
         let choices = pins.rowChoices(won: false, side: .right, ranked: ranked, current: legacy)
-        precondition(choices.count == 3 && Set(choices).count == 3)
+        precondition(choices.count > 6 && Set(choices).count == choices.count)
         precondition(choices.first == loss.atPosition(.backhand))
         precondition(choices.allSatisfy { $0.recordedPosition == .backhand && $0.complete(won: false)
-            && $0.mainScenario != legacy.mainScenario })
+            && ($0.stroke != legacy.stroke || $0.mainScenario != legacy.mainScenario) })
+        precondition(choices.contains { $0.stroke == .third && $0.mainScenario == legacy.mainScenario })
         let blank = pins.rowChoices(won: false, side: .right, ranked: ranked, current: nil)
         precondition(blank.first == violation && blank.allSatisfy { $0.position == nil })
         let pinned = StrokeReview(stroke: .later, scenario: "防守得分")
         pins.replace(0, with: pinned, won: true, side: .left)
         let current = StrokeReview(stroke: .serve, scenario: "对方接发出界", position: .forehand)
         let wins = pins.rowChoices(won: true, side: .left, ranked: [win], current: current)
-        precondition(wins.count == 3 && wins.first == pinned.atPosition(.forehand))
+        precondition(wins.count > 6 && wins.first == pinned.atPosition(.forehand))
         precondition(wins[1] == win.atPosition(.forehand) && !wins.contains(current))
         precondition(wins.allSatisfy { $0.complete(won: true) && $0.position == .forehand })
         precondition(pins.rowChoices(won: true, side: .right, ranked: [win], current: nil).first == win)
-        print("Inline reason choices: pins, ranking, unique alternatives and hand preservation passed")
+        for won in [false, true] {
+            let all = pins.rowChoices(won: won, side: .right, ranked: [], current: nil)
+            let defaults = pins.entries(won: won, side: .right)
+            precondition(all.starts(with: defaults) && Set(all).count == all.count)
+            let usable = ReasonPins.catalog(won: won).filter {
+                $0.stroke != .unclear && $0.mainScenario != "只记拍次"
+            }
+            precondition(Set(all) == Set(usable))
+            let more = won ? wins : choices
+            precondition(more.dropFirst(3).contains { $0.stroke == .fourth })
+        }
+        print("Scrollable row reasons: first choices, full catalog, ranking, unique alternatives and hands passed")
     }
 
     static func checkReasonRemoval() throws {

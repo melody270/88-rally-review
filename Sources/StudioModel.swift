@@ -7951,14 +7951,16 @@ struct ReasonPins {
         let hand = current?.recordedPosition
         let preferred = entries(won: won, side: side, ranked: ranked)
         var choices: [StrokeReview] = []
-        for entry in preferred + ranked + Self.defaults(won: won) {
+        // Keep the first screen in pad order, then let the user scroll through
+        // the remaining ranked and less frequently used reasons.
+        var seen = Set<StrokeReview>()
+        for entry in preferred + ranked + Self.defaults(won: won) + Self.catalog(won: won) {
             let candidate = StrokeReview(stroke: entry.stroke, scenario: entry.mainScenario).atPosition(hand)
             guard candidate.stroke != .unclear, candidate.mainScenario != "只记拍次",
                   candidate.complete(won: won), candidate.recordedPosition == hand,
                   candidate.stroke != current?.stroke || candidate.mainScenario != current?.mainScenario,
-                  !choices.contains(candidate) else { continue }
+                  seen.insert(candidate).inserted else { continue }
             choices.append(candidate)
-            if choices.count == 3 { break }
         }
         return choices
     }
