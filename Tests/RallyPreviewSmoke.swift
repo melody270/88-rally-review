@@ -332,17 +332,17 @@ struct RallyPreviewSmoke {
             try await waitForPlayback("seek to the middle of the first rally") {
                 abs(model.player.currentTime().seconds - 2.35) < 0.02
             }
-            model.toggleFoldedRallyPreview()
+            model.toggleAutoplay(.all)
             try await waitForPlayback("folded sequence starts at the playhead") {
-                model.isPreviewingFoldedRallies && model.player.rate > 0
+                model.isAutoplaying && model.player.rate > 0
             }
             guard model.selectedID == first.id, model.player.currentTime().seconds >= 2.34 else {
                 throw StateError("folded sequence restarted before the playhead")
             }
-            model.toggleFoldedRallyPreview()
+            model.toggleRallyPlayback(foldedCuts[0])
             let foldedPausedAt = model.player.currentTime().seconds
             try await Task.sleep(for: .milliseconds(120))
-            guard model.isRallyPreviewPaused, abs(model.player.currentTime().seconds - foldedPausedAt) < 0.02 else {
+            guard model.autoplay == .all, model.isRallyPreviewPaused, abs(model.player.currentTime().seconds - foldedPausedAt) < 0.02 else {
                 throw StateError("pausing folded playback moved its position")
             }
             model.togglePlayback()
@@ -352,12 +352,23 @@ struct RallyPreviewSmoke {
             try await waitForPlayback("folded sequence skips the gap") {
                 model.selectedID == next.id && model.player.currentTime().seconds >= 3.5
             }
-            try await waitForPlayback("folded sequence stops at the final cut") { !model.isPreviewingFoldedRallies }
-            model.toggleFoldedRallyPreview()
-            guard !model.isPreviewingRallies, model.selectedID == next.id,
+            try await waitForPlayback("folded sequence stops at the final cut") { !model.isAutoplaying }
+            guard model.autoplay == .all, !model.isPreviewingRallies, model.selectedID == next.id,
                   model.position > 3.9, model.position < next.end,
                   model.rallies == foldedCuts, model.scoreboard.awards == awards else {
                 throw StateError("folded sequence wrapped at the final cut or changed reviewed data")
+            }
+            model.scrubTimeline(to: 2.35)
+            model.togglePlayback()
+            try await waitForPlayback("scrubbing keeps autoplay") {
+                model.isPreviewingRallies && model.player.rate > 0 && model.player.currentTime().seconds >= 2.34
+            }
+            model.toggleAutoplay(.all)
+            guard model.autoplay == nil, model.player.rate > 0 else {
+                throw StateError("turning off autoplay must let the current rally finish")
+            }
+            try await waitForPlayback("autoplay off stops at first cut") {
+                model.player.rate == 0 && model.selectedID == first.id && model.atRallyEnd(first)
             }
             try checkCutTools(model, first: first, next: next, awards: awards)
             model.setFoldedRallyTimeline(false)
@@ -397,6 +408,30 @@ struct RallyPreviewSmoke {
             try await waitForPlayback("selected-rally sequence finishes") { !model.isPreviewingRallies }
             guard model.selectedID == next.id, model.position > 3.9, model.position < next.end else {
                 throw StateError("sequence should continue to the next clip and stop within its out point")
+            }
+            model.select(first, at: 2.25)
+            model.toggleAutoplay(.all)
+            model.preview(first)
+            try await waitForPlayback("manual playback keeps autoplay across gaps") {
+                model.selectedID == next.id && model.player.rate > 0
+            }
+            model.togglePlayback()
+            model.toggleAutoplay(.all)
+            guard model.autoplay == nil, model.player.rate == 0, model.selectedID == next.id else {
+                throw StateError("disabling autoplay while paused must not resume")
+            }
+            if !model.rallies[0].included { model.toggle(first.id) }
+            if !model.rallies[1].included { model.toggle(next.id) }
+            model.select(model.rallies[1], at: 3.65)
+            model.toggleAutoplay(.checked)
+            try await waitForPlayback("checked autoplay starts at current position") {
+                model.selectedID == next.id && model.player.rate > 0 && model.player.currentTime().seconds >= 3.64
+            }
+            model.toggleAutoplay(.checked)
+            model.pausePlayback()
+            guard model.autoplay == nil, model.scoreboard.awards == awards,
+                  model.rallies.map(\.start) == foldedCuts.map(\.start), model.rallies.map(\.end) == foldedCuts.map(\.end) else {
+                throw StateError("autoplay changed edits")
             }
         }
     }

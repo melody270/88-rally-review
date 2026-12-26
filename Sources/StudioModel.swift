@@ -1450,7 +1450,10 @@ final class StudioModel: ObservableObject {
     @Published private(set) var pausedGap: AnalysisRange?
     var currentGap: AnalysisRange? { previewingGap ?? pausedGap }
     @Published private(set) var isPreviewingRallies = false
-    @Published private(set) var isPreviewingFoldedRallies = false
+    // The switch belongs to the editor session, not to a particular AVPlayer seek.
+    enum Autoplay { case all, checked }
+    @Published private(set) var autoplay: Autoplay?
+    @Published private(set) var isAutoplaying = false
     @Published private(set) var isRallyPreviewPaused = false
     @Published private(set) var playbackRate: Float = 1
     @Published var errorMessage: String?
@@ -4043,6 +4046,7 @@ final class StudioModel: ObservableObject {
                 rangeStart = nil
                 focusedRangeStart = nil
                 scoreboard = Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true)
+                autoplay = nil
                 foldsRallyTimeline = false
                 timelineWindow = nil
                 timelineEventScan = nil
@@ -4163,6 +4167,8 @@ final class StudioModel: ObservableObject {
             toggleRallySequencePlayback()
         } else if player.timeControlStatus != .paused || previewRequest != nil || previewEnd != nil {
             pausePlayback()
+        } else if autoplay != nil, showingEditor, editorPane == .rallies {
+            startAutoplay()
         } else if let clock = foldedRallyClock {
             let start = clock.contains(position) ? position : clock.sourceTime(at: clock.offset(at: position))
             guard let rally = rally(at: start, folded: true) else { return }
@@ -4915,7 +4921,7 @@ final class StudioModel: ObservableObject {
     func preview(_ rally: Rally) {
         guard playbackReady, operation == nil else { return }
         pausePlayback()
-        beginRallyPreview(rally)
+        playFromRally(rally)
     }
 
     // Keep scrubbing and playback on the same side of a shared cut.
@@ -4935,7 +4941,7 @@ final class StudioModel: ObservableObject {
         } else if player.timeControlStatus != .paused || previewRequest != nil || previewEnd != nil {
             pausePlayback()
         } else {
-            beginRallyPreview(clip, from: atRallyEnd(clip) ? nil : position)
+            playFromRally(clip, from: atRallyEnd(clip) ? nil : position)
         }
     }
 
@@ -4953,26 +4959,58 @@ final class StudioModel: ObservableObject {
         playRallySequence(exportClips(ids: ids))
     }
 
-    private var foldedSequenceStart: Int? {
-        let playhead = time(position)
-        if let selectedID, let selected = rallies.firstIndex(where: {
-            $0.id == selectedID && isFoldableRally($0) && time($0.start) <= playhead && playhead < rallyPreviewEnd($0)
-        }) {
-            return selected
-        }
-        return rallies.firstIndex { isFoldableRally($0) && playhead < rallyPreviewEnd($0) }
-    }
-
-    var canContinueFoldedPreview: Bool { isPreviewingFoldedRallies || foldedSequenceStart != nil }
-
-    func toggleFoldedRallyPreview() {
-        guard showingEditor, editorPane == .rallies, foldsRallyTimeline, playbackReady, operation == nil else { return }
-        if isPreviewingFoldedRallies {
-            toggleRallySequencePlayback()
+    func toggleAutoplay(_ mode: Autoplay) {
+        if autoplay == mode {
+            autoplay = nil
+            guard isAutoplaying else { return }
+            // Keep the in-flight seek and out point. Only cancel advancement.
+            if isRallyPreviewPaused {
+                pausePlayback()
+            } else {
+                isAutoplaying = false
+                isPreviewingRallies = false
+            }
             return
         }
-        guard let index = foldedSequenceStart else { return }
-        playRallySequence(rallies[index...].filter(isFoldableRally), from: position, folded: true)
+        guard showingEditor, editorPane == .rallies, operation == nil, playbackReady,
+              rallies.contains(where: { eligibleForAutoplay($0, mode: mode) }) else { return }
+        autoplay = mode
+        startAutoplay()
+    }
+
+    private func eligibleForAutoplay(_ clip: Rally, mode: Autoplay) -> Bool {
+        switch mode {
+        case .all: return isFoldableRally(clip)
+        case .checked: return clip.included && canExportRally(clip)
+        }
+    }
+
+    private func startAutoplay() {
+        guard let autoplay else { return }
+        let playhead = time(position)
+        let selected = selection.flatMap { clip in
+            eligibleForAutoplay(clip, mode: autoplay) && time(clip.start) <= playhead &&
+                playhead < rallyPreviewEnd(clip) ? clip : nil
+        }
+        let first = selected ?? rallies.first { playhead < rallyPreviewEnd($0) && eligibleForAutoplay($0, mode: autoplay) }
+        pausePlayback()
+        if let first { playFromRally(first, from: position) }
+    }
+
+    private func playFromRally(_ clip: Rally, from start: Double? = nil) {
+        if autoplay != nil, showingEditor, editorPane == .rallies {
+            isAutoplaying = true
+            isPreviewingRallies = true
+        }
+        beginRallyPreview(clip, from: start)
+    }
+
+    // Re-read edits and checkmarks at each cut, without replaying overlapping frames.
+    private func nextAutoplayRally(after seam: CMTime) -> Rally? {
+        guard let autoplay, let index = rallies.firstIndex(where: { $0.id == previewRallyID }) else { return nil }
+        return rallies[(index + 1)...].first {
+            rallyPreviewEnd($0) > seam && eligibleForAutoplay($0, mode: autoplay)
+        }
     }
 
     private func toggleRallySequencePlayback() {
@@ -5009,13 +5047,12 @@ final class StudioModel: ObservableObject {
         })
     }
 
-    private func playRallySequence(_ clips: [Rally], from position: Double? = nil, folded: Bool = false) {
+    private func playRallySequence(_ clips: [Rally]) {
         guard let first = clips.first else { return }
         pausePlayback()
         remainingPreviewRallies = clips.dropFirst()
         isPreviewingRallies = true
-        isPreviewingFoldedRallies = folded
-        beginRallyPreview(first, from: position)
+        beginRallyPreview(first)
     }
 
     private func rallyPreviewEnd(_ rally: Rally) -> CMTime {
@@ -7540,26 +7577,20 @@ final class StudioModel: ObservableObject {
         remainingPreviewRallies = []
         if isRallyPreviewPaused { isRallyPreviewPaused = false }
         if isPreviewingRallies { isPreviewingRallies = false }
-        if isPreviewingFoldedRallies { isPreviewingFoldedRallies = false }
+        if isAutoplaying { isAutoplaying = false }
     }
 
     @discardableResult
     private func finishPreviewIfReached(_ clock: CMTime) -> Bool {
         guard !isRallyPreviewPaused, let end = previewEnd, clock.isNumeric, clock >= end else { return false }
-        var next = remainingPreviewRallies.popFirst()
-        let seam = isPreviewingFoldedRallies ? end + CMTime(value: 1, timescale: end.timescale) : nil
-        if let seam {
-            // Folded playback does not repeat frames in overlapping rally clips.
-            while let clip = next, rallyPreviewEnd(clip) <= seam {
-                next = remainingPreviewRallies.popFirst()
-            }
-        }
+        let seam = end + CMTime(value: 1, timescale: end.timescale)
+        let next = isAutoplaying ? nextAutoplayRally(after: seam) : remainingPreviewRallies.popFirst()
         if let next {
             player.pause()
             previewEnd = nil
             player.currentItem?.forwardPlaybackEndTime = .invalid
             if isPreviewingRallies {
-                beginRallyPreview(next, from: seam.map { max(next.start, $0.seconds) })
+                beginRallyPreview(next, from: isAutoplaying ? max(next.start, seam.seconds) : nil)
             } else {
                 // Draft playback must not select a row and dismiss the editing controls.
                 previewRallyID = next.id

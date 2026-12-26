@@ -1463,16 +1463,8 @@ private struct StudioView: View {
                             Label(inFocus ? "退出专注" : "专注", systemImage: inFocus ? "arrow.down.right.and.arrow.up.left" : "viewfinder")
                         }.controlSize(.small).fixedSize().help("专注本局连续复盘，Esc 退出专注")
                     }
-                    if splitDraft == nil && betweenDraft == nil && !inFocus && (model.editorPane == .rallies || model.isPreviewingRallies) {
-                        Button { model.toggleRallyPreview() } label: {
-                            Label(model.isRallyPreviewPaused ? "继续连播" : model.isPreviewingRallies ? "暂停连播" : "连播勾选",
-                                  systemImage: model.isRallyPreviewPaused ? "play.fill" : model.isPreviewingRallies ? "pause.fill" : "play.rectangle.on.rectangle")
-                        }
-                        .controlSize(.small)
-                        .fixedSize()
-                        .disabled(!model.playbackReady || model.operation != nil ||
-                                  (model.includedCount == 0 && !model.isPreviewingRallies))
-                        .help("按原片顺序连播勾选回合，暂停后从原位置继续")
+                    if splitDraft == nil && betweenDraft == nil && model.editorPane == .rallies && model.currentGap == nil {
+                        autoplayButton(.checked).controlSize(.small)
                     }
                     if !inFocus {
                         framingTools
@@ -1569,14 +1561,17 @@ private struct StudioView: View {
                 HStack {
                     if model.currentGap == nil && (!simpleReview || expandedTimeline || !canUsePointPad) {
                         Button { model.togglePlayback() } label: {
-                            let title = model.isPreviewingFoldedRallies ? (model.isRallyPreviewPaused ? "继续连播" : "暂停连播") :
-                                (model.isPlaying ? "暂停" : (foldedClock == nil ? "播放" : "播到球尾"))
+                            let title = model.isPreviewingRallies ? (model.isRallyPreviewPaused ? "继续" : "暂停") :
+                                (model.isPlaying ? "暂停" : (foldedClock == nil || model.autoplay != nil ? "播放" : "播到球尾"))
                             Label(title,
                                   systemImage: model.isPlaying ? "pause.fill" : "play.fill")
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(!model.playbackReady)
-                        .help(simpleReview ? "沿时间轴播放。只看这球，请用上方的本球播放键。" : "空格播放或暂停。← → 移动一帧，⇧← / ⇧→ 移动一秒。")
+                        .help("空格播放或暂停，暂停保留连播设置")
+                        if model.showingEditor && model.editorPane == .rallies && !(simpleReview && canUsePointPad) {
+                            autoplayButton(.all).controlSize(.small)
+                        }
                     }
                     if model.showingEditor {
                         Button(model.editorPane == .scope ? "完成选段" : "分析范围") {
@@ -4467,8 +4462,9 @@ private struct StudioView: View {
                 Image(systemName: "backward.end.fill")
             }.disabled(previous == nil).accessibilityLabel("上一球")
             Button { model.togglePlayback() } label: {
-                Label(model.isPlaying ? "暂停" : "看空档", systemImage: model.isPlaying ? "pause.fill" : "play.fill")
+                Label(model.isPlaying ? "暂停" : (model.autoplay == nil ? "看空档" : "播放"), systemImage: model.isPlaying ? "pause.fill" : "play.fill")
             }.buttonStyle(.borderedProminent)
+            autoplayButton(.all)
             Text("回合外").font(.callout.bold()).foregroundStyle(steel)
             Spacer(minLength: 0)
             addRallyButton
@@ -4486,6 +4482,23 @@ private struct StudioView: View {
             .id(clip.id)
     }
 
+    private func autoplayButton(_ mode: StudioModel.Autoplay) -> some View {
+        let active = model.autoplay == mode
+        let checked = mode == .checked
+        return Toggle(isOn: Binding(get: { model.autoplay == mode }, set: { enabled in
+            if enabled != (model.autoplay == mode) { model.toggleAutoplay(mode) }
+        })) {
+            Label(checked ? "连播勾选" : "连播", systemImage: active ? "checkmark" : "play.rectangle.on.rectangle")
+        }
+        .toggleStyle(.button)
+        .tint(accent)
+        .fixedSize()
+        .disabled(!model.playbackReady || model.operation != nil ||
+                  (!active && (checked ? model.includedCount == 0 : !model.canFoldRallyTimeline)))
+        .help(active ? "关闭连播，当前球播完即停。暂停请用播放键。" :
+              (checked ? "从当前位置只连播成片勾选的回合" : "从当前位置连播后续回合，跳过空档。暂停和换球不关闭连播。"))
+    }
+
     private func rallyPlayButton(_ clip: Rally) -> some View {
         let here = model.pictureRally?.id == clip.id
         let playing = model.isPlaying
@@ -4496,7 +4509,7 @@ private struct StudioView: View {
                 .frame(width: 72, height: 32).foregroundStyle(.white)
                 .background(accent, in: RoundedRectangle(cornerRadius: 7)).contentShape(Rectangle())
         }
-        .help(model.isPreviewingRallies ? "暂停或继续连播" : "暂停后从当前位置继续，播到本球末尾停下")
+        .help(model.autoplay != nil || model.isPreviewingRallies ? "暂停或继续连播" : "暂停后从当前位置继续，播到本球末尾停下")
         .font(.callout.bold()).buttonStyle(.plain).fixedSize()
     }
 
@@ -4570,6 +4583,7 @@ private struct StudioView: View {
                     Button { model.preview(rows[index + 1]) } label: {
                         Image(systemName: "forward.end.fill").frame(width: 20, height: 22)
                     }.disabled(index + 1 >= rows.count || pictureDraft != nil).accessibilityLabel("下一球").help("播放下一球")
+                    autoplayButton(.all)
                     Button("看末拍") { model.previewFinish(clip) }
                         .fixedSize().help("回看最后几拍")
                 }
@@ -4621,6 +4635,7 @@ private struct StudioView: View {
         } else {
             HStack {
                 rallyTransport(clip)
+                autoplayButton(.all)
                 Text("这球不在筛选结果中").foregroundStyle(steel)
                 Button("显示全部回合") { selectedRallyFilter = .highlight(.all) }
             }
@@ -10623,7 +10638,7 @@ private struct RallyEditTimeline: View {
                     }
                     .foregroundStyle(foldedClock == nil ? accent : amberInk)
                     .accessibilityAddTraits(foldedClock == nil ? [] : .isSelected)
-                    .help(foldedClock == nil ? "折叠回合之间的空档，播放到本球结束" : "切回原片时间轴")
+                    .help(foldedClock == nil ? "折叠回合之间的空档，保留连播设置" : "切回原片时间轴")
                     .disabled(!model.foldsRallyTimeline && !model.canFoldRallyTimeline)
                 }
                 if foldedClock == nil {
@@ -10690,14 +10705,6 @@ private struct RallyEditTimeline: View {
                             .foregroundStyle(steel).lineLimit(1)
                         Spacer()
                     }
-                    Button { model.toggleFoldedRallyPreview() } label: {
-                        let active = model.isPreviewingFoldedRallies
-                        Label(active ? (model.isRallyPreviewPaused ? "继续连播" : "暂停连播") : "从这里连播",
-                              systemImage: active && !model.isRallyPreviewPaused ? "pause.fill" : "play.fill")
-                    }
-                    .fixedSize()
-                    .disabled(!model.playbackReady || !model.canContinueFoldedPreview)
-                    .help("从播放点连续预览后续回合，自动跳过空档。")
                 } else if let selectedRange {
                     let selectedTime = preciseTime(model.navigationOffset(at: selectedRange.start), digits: 2) + " – " +
                         preciseTime(model.navigationOffset(at: selectedRange.end), digits: 2)
