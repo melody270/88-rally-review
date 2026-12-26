@@ -35,6 +35,14 @@ struct GuidedReviewSmoke {
         let changed = legacy.atPosition(.backhand)
         precondition(changed.recordedPosition == .backhand && changed.scenario == legacy.scenario)
         precondition(changed.reasonLabel == "被对方变线 · 反手位")
+        for entry in [legacy, changed, StrokeReview(stroke: .third, scenario: "对方变线反手位")] {
+            let cleared = entry.clearingPosition()
+            precondition(cleared.recordedPosition == nil && cleared.stroke == entry.stroke)
+            precondition(cleared.reasonLabel == ReviewStroke.lineChange && cleared.complete(won: false))
+            let stored = try JSONEncoder().encode(cleared)
+            let restored = try JSONDecoder().decode(StrokeReview.self, from: stored)
+            precondition(restored == cleared && restored.recordedPosition == nil)
+        }
         let id = UUID()
         let draft = PicturePointDraft(clipID: id, winner: .right, player: .left)
         precondition(!draft.won && draft != PicturePointDraft(clipID: UUID(), winner: .right, player: .left))
@@ -44,6 +52,8 @@ struct GuidedReviewSmoke {
             precondition(entry.complete(won: won) && entry.recordedPosition == nil)
             precondition(entry.atPosition(.forehand).recordedPosition == .forehand)
             precondition(entry.atPosition(.backhand).recordedPosition == .backhand)
+            precondition(entry.atPosition(.forehand).clearingPosition() == entry)
+            precondition(entry.atPosition(.backhand).clearingPosition() == entry)
         }
         let gap = GuidedReview.Step.coverage(CoverageFinding(kind: .gap, range: AnalysisRange(start: 1, end: 4)))
         let point = GuidedReview.Step.score(id, whole: true)
@@ -1755,10 +1765,20 @@ struct GuidedReviewSmoke {
                         expected.setStrokeReview(reason.atPosition(hand), for: clip.id, player: player)
                         precondition(model.scoreboard == expected && model.rallies == cuts)
                         precondition(selection == next.id && model.selectedID == selection && model.position == time)
+                        let withHand = model.scoreboard.award(for: clip)!
+                        let cleared = correction.clearingPosition()
+                        precondition(!model.editPointReason(cleared, for: updated, player: player))
+                        precondition(model.editPointReason(cleared, for: withHand, player: player))
+                        var withoutHand = expected
+                        withoutHand.setStrokeReview(reason, for: clip.id, player: player)
+                        precondition(model.scoreboard == withoutHand && model.rallies == cuts)
+                        precondition(model.selectedID == selection && model.position == time)
+                        model.undoEdit()
+                        precondition(model.scoreboard == expected)
                     }
                     for _ in 0..<4 { model.undoEdit() }
                     precondition(model.scoreboard == original)
-                    print("prior point reason, correction and undo passed")
+                    print("prior point reason, hand switch, clear and undo passed")
                 }
                 model.undoEdit()
                 pending += 1

@@ -232,6 +232,16 @@ struct StrokeReview: Codable, Hashable {
         return entry
     }
 
+    func clearingPosition() -> Self {
+        var entry = self
+        entry.position = nil
+        // Older projects embedded the position in the line-change reason.
+        if let scenario, ReviewStroke.CourtPosition.legacyLineChange(scenario) != nil {
+            entry.scenario = ReviewStroke.lineChange
+        }
+        return entry
+    }
+
     func complete(won: Bool) -> Bool {
         let choices = stroke.scenarios(won: won)
         return choices.isEmpty || mainScenario.map(choices.contains) == true

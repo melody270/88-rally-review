@@ -8205,16 +8205,18 @@ private struct RallyReasonCell: View {
         editable && recorded && review?.mainScenario.map(ReviewStroke.supportsPosition) == true
     }
 
+    private func saveHand(_ entry: StrokeReview) {
+        if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
+            selectRow()
+        } else if !model.editPointReason(entry, for: point, player: player) {
+            model.errorMessage = "该球记录已变化，请重新核对手位。"
+        }
+    }
+
     private func handButton(_ entry: StrokeReview, showing hand: ReviewStroke.CourtPosition,
                             setTo target: ReviewStroke.CourtPosition) -> some View {
         let hint = hand == target ? "补记" + target.rawValue : "切换为" + target.rawValue
-        return Button {
-            if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
-                selectRow()
-            } else if !model.editPointReason(entry.atPosition(target), for: point, player: player) {
-                model.errorMessage = "该球记录已变化，请重新核对手位。"
-            }
-        } label: {
+        return Button { saveHand(entry.atPosition(target)) } label: {
             handBadge(hand)
                 .frame(minWidth: 30, minHeight: 22)
                 .contentShape(Rectangle())
@@ -8228,6 +8230,16 @@ private struct RallyReasonCell: View {
         if let hand = entry.recordedPosition {
             if canEditHand {
                 handButton(entry, showing: hand, setTo: hand == .forehand ? .backhand : .forehand)
+                Button { saveHand(entry.clearingPosition()) } label: {
+                    Image(systemName: "xmark.circle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(selected ? Color.white : steel)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("清除手位，保留得失分原因")
+                .accessibilityLabel("第\(number)球，清除手位，保留得失分原因")
             } else {
                 handBadge(hand).allowsHitTesting(false)
             }
