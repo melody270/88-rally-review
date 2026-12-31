@@ -4866,15 +4866,29 @@ private struct StudioView: View {
         let title = playing ? "暂停" : model.isRallyPreviewPaused ? "续播" :
             (here && model.atRallyEnd(clip) ? "再看" : (here && model.position > clip.start + 0.05 ? "继续" : "看本球"))
         return Button { model.toggleRallyPlayback(clip) } label: {
-            Image(systemName: playing ? "pause.fill" : title == "再看" ? "arrow.counterclockwise" : "play.fill")
+            Image(systemName: playing ? "pause.fill" : "play.fill")
                 .font(.system(size: 17, weight: .bold))
-                .offset(x: !playing && title != "再看" ? 1 : 0)
+                .offset(x: playing ? 0 : 1)
                 .frame(width: 42, height: 42).foregroundStyle(.white)
                 .background(accent, in: Circle()).contentShape(Circle())
         }
         .accessibilityLabel(title)
         .help(model.autoplay != nil || model.isPreviewingRallies ? "暂停或继续连播" : "暂停后从当前位置继续，播到本球末尾停下")
         .font(.callout.bold()).buttonStyle(.plain).fixedSize()
+    }
+
+    private func replayButton(_ clip: Rally) -> some View {
+        Button { model.preview(clip) } label: {
+            VStack(spacing: 1) {
+                Image(systemName: "arrow.counterclockwise").font(.system(size: 15, weight: .semibold))
+                Text("重播").font(.caption2.weight(.medium))
+            }
+            .frame(width: 34, height: 40).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(accent)
+        .accessibilityLabel("重播本球")
+        .help(model.autoplay == nil ? "从本球起点重新播放，到终点停下" : "从本球起点重播，然后按当前设置连播")
+        .disabled(pictureTrimID != nil || !model.playbackReady || model.operation != nil)
     }
 
     @ViewBuilder private func boundaryButton(_ clip: Rally, compact: Bool = false) -> some View {
@@ -4903,6 +4917,7 @@ private struct StudioView: View {
     private func rallyTransport(_ clip: Rally) -> some View {
         HStack(spacing: 5) {
             rallyPlayButton(clip)
+            replayButton(clip)
             pictureAutoplay
             if !showsEditingTimeline || checkingCuts != nil { boundaryButton(clip) }
         }
@@ -4932,9 +4947,9 @@ private struct StudioView: View {
 
     private func pictureTeam(_ side: MatchSide, clip: Rally, turn: Scoreboard.ServiceTurn?) -> some View {
         PictureScoreButton(model: model, clip: clip, side: side, turn: turn, number: rallyNumber(clip),
-            canScore: model.isPadCandidate(clip), winner: pictureDraft?.winner, opensDown: expandedTimeline,
+            canScore: model.isPadCandidate(clip), winner: pictureDraft?.winner, compact: compactReviewTools,
             score: { scorePictureOnly(side, for: clip) },
-            edit: { selectPictureWinner(side, for: clip) },
+            edit: { selectPictureWinner($0, for: clip) },
             cancel: { pictureDraft = nil })
             .frame(maxWidth: 354)
             .disabled(pictureTrimID != nil)
@@ -4950,6 +4965,7 @@ private struct StudioView: View {
                 }
                 .disabled(index == 0 || pictureDraft != nil).accessibilityLabel("上一球").help("播放上一球")
                 rallyPlayButton(clip)
+                replayButton(clip)
                 Button { model.preview(rows[index + 1]) } label: {
                     Image(systemName: "forward.end.fill").frame(width: 28, height: 36).contentShape(Rectangle())
                 }
@@ -5022,7 +5038,8 @@ private struct StudioView: View {
                                 .shadow(color: .black.opacity(0.14), radius: 4, y: 2)
                         }
                         .fixedSize(horizontal: false, vertical: true)
-                        .offset(y: 56)
+                        // Compact transport stacks the 42 pt player and 28 pt autoplay row.
+                        .offset(y: (compactReviewTools ? 70 : 50) + 6)
                 }
             }
             .zIndex(1)
@@ -8483,7 +8500,12 @@ private struct RallyReasonCell: View {
             }
         } label: {
             if compact {
-                Text(action).font(.caption.bold()).frame(width: 46, height: 48).contentShape(Rectangle())
+                VStack(spacing: 1) {
+                    Text(model.scoreboard.markedPlayer == nil ? "对方失分" : (won ? "得分原因" : "失分原因"))
+                        .font(.caption.bold())
+                    Text(action).font(.caption2).foregroundStyle(steel)
+                }
+                .frame(width: 58, height: 48).contentShape(Rectangle())
             } else { label }
         }
         .buttonStyle(.plain)
@@ -9165,8 +9187,6 @@ private struct RallyReasonEditor: View {
     let save: (StrokeReview) -> Void
     let close: () -> Void
     @AppStorage("review.reasonPins.v1") private var pins = Data()
-    @State private var catalog = false
-    @State private var pending: StrokeReview?
 
     private var won: Bool { winner == player }
     var draftLabel: String? = nil
@@ -9182,36 +9202,6 @@ private struct RallyReasonEditor: View {
         return entries
     }
 
-    private func option(_ entry: StrokeReview) -> some View {
-        let current = existing?.stroke == entry.stroke && existing?.mainScenario == entry.mainScenario
-        let supportsHand = entry.mainScenario.map(ReviewStroke.supportsPosition) == true
-        return HStack(spacing: 5) {
-            Button { save(entry) } label: {
-                HStack(spacing: 4) {
-                    if current { Image(systemName: "checkmark").foregroundStyle(accent) }
-                    Text(entry.padTitle).lineLimit(1).minimumScaleFactor(0.8)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 6).frame(height: 30).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).help(draftLabel == nil ? "保存原因，不标位置" : "选中原因，不标位置")
-            if supportsHand {
-                ForEach(ReviewStroke.CourtPosition.allCases, id: \.self) { hand in
-                    let active = current && existing?.recordedPosition == hand
-                    Button { save(entry.atPosition(hand)) } label: {
-                        Text(hand == .forehand ? "正手" : "反手")
-                            .frame(width: 44, height: 26)
-                            .foregroundStyle(active ? Color.white : accent)
-                            .background(active ? accent : panel, in: RoundedRectangle(cornerRadius: 5))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).accessibilityLabel(entry.padTitle + "，" + hand.rawValue)
-                }
-            }
-        }
-        .padding(.trailing, 3).background(canvas, in: RoundedRectangle(cornerRadius: 6))
-    }
-
     var body: some View {
         VStack(spacing: 7) {
             HStack {
@@ -9220,29 +9210,16 @@ private struct RallyReasonEditor: View {
                 if let scoreOnly {
                     Button("只记分", action: scoreOnly).fixedSize().controlSize(.small)
                 }
-                Button("全部原因") { catalog = true }
-                    .fixedSize().controlSize(.small)
-                    .popover(isPresented: $catalog) {
-                        ReasonCatalog(won: won, ranked: ranked, title: title) { entry in
-                            catalog = false
-                            if entry.mainScenario.map(ReviewStroke.supportsPosition) == true {
-                                pending = entry
-                            } else { save(entry) }
-                        }
-                    }
+                AllReasonsButton(won: won, ranked: ranked, title: title, choose: save)
                 Button(action: close) { Image(systemName: "xmark").frame(width: 24, height: 24) }
                     .buttonStyle(.plain).accessibilityLabel("取消")
             }
-            if let pending {
-                VStack(spacing: 10) {
-                    option(pending)
-                    Button("返回常用原因") { self.pending = nil }.controlSize(.small)
-                }
-                .frame(maxHeight: .infinity)
-            } else {
-                ForEach(choices, id: \.self) { entry in option(entry) }
+            ForEach(choices, id: \.self) { entry in
+                let current = existing?.stroke == entry.stroke && existing?.mainScenario == entry.mainScenario
+                ReasonChoice(entry: entry, label: entry.padTitle, current: current,
+                             hand: current ? existing?.recordedPosition : nil, choose: save)
             }
-            Text(draftLabel == nil ? "点原因直接保存，或点正手、反手一起记录" : "点原因或正反手预览，确认后一起保存").font(.caption).foregroundStyle(steel)
+            Text(draftLabel == nil ? "移到原因上选正反手，点原因可只记原因" : "移到原因上选正反手，确认后一起保存").font(.caption).foregroundStyle(steel)
         }
         .font(.callout).foregroundStyle(accent).frame(width: 322, height: CGFloat(choices.count * 37 + 44))
         .padding(10).background(panel)
@@ -9255,63 +9232,34 @@ private struct PictureReasonStrip: View {
     let ranked: [StrokeReview]
     let save: (StrokeReview) -> Void
     @AppStorage("review.reasonPins.v1") private var saved = Data()
-    @State private var catalog = false
-
-    private var title: String { name + (draft.won ? "得分" : "失分") }
-
-    private func handButton(_ hand: ReviewStroke.CourtPosition, for entry: StrokeReview) -> some View {
-        let label: String = hand == .forehand ? "正手" : "反手"
-        let description = "\(entry.padTitle) · \(hand.rawValue)"
-        return Button(label) { save(entry.atPosition(hand)) }
-            .buttonStyle(RallyReviewButtonStyle())
-            .accessibilityLabel(Text(title + "，" + description))
-            .help(description + "，记分并继续")
-    }
-
-    private func hands(for entry: StrokeReview) -> some View {
-        HStack(spacing: 3) {
-            handButton(.forehand, for: entry)
-            handButton(.backhand, for: entry)
-        }
-    }
-
-    private func choice(_ entry: StrokeReview, index: Int) -> some View {
-        let supportsHand = entry.mainScenario.map(ReviewStroke.supportsPosition) == true
-        return VStack(spacing: 2) {
-            Button { save(entry) } label: {
-                ReasonButtonTitle(title: entry.padTitle)
-                    .font(.callout.weight(.semibold)).foregroundStyle(accent)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(entry.stroke.rawValue + " · " + entry.padTitle + "，直接保存原因，不标手位")
-            .contextMenu {
-                ReasonPinAction(index: index, won: draft.won, side: draft.winner, ranked: ranked)
-            }
-            if supportsHand { hands(for: entry) }
-        }
-        .padding(3).background(canvas, in: RoundedRectangle(cornerRadius: 7))
-    }
-
     var body: some View {
         let pins = ReasonPins(data: saved).entries(won: draft.won, side: draft.winner, ranked: ranked)
+        let title = name + (draft.won ? "得分" : "失分")
         HStack(spacing: 6) {
-            VStack(spacing: 5) {
+            VStack(spacing: 3) {
                 Text(title).font(.callout.bold()).lineLimit(1).foregroundStyle(accent)
                     .truncationMode(.middle).help(title)
-                Button("全部原因") { catalog = true }
-                    .popover(isPresented: $catalog) {
-                        ReasonCatalog(won: draft.won, ranked: ranked, title: title + "原因") { entry in
-                            catalog = false
-                            save(entry)
+                Text("常用原因").font(.caption2).foregroundStyle(steel)
+            }
+            .frame(width: 70)
+            Grid(horizontalSpacing: 4, verticalSpacing: 3) {
+                ForEach(0..<2, id: \.self) { row in
+                    GridRow {
+                        ForEach(0..<2, id: \.self) { column in
+                            let index = row * 2 + column
+                            let entry = pins[index]
+                            ReasonChoice(entry: entry, label: entry.padTitle, choose: save)
+                                .contextMenu {
+                                    ReasonPinAction(index: index, won: draft.won, side: draft.winner, ranked: ranked)
+                                }
                         }
                     }
+                }
             }
-            .frame(width: 78)
-            ForEach(pins.indices, id: \.self) { index in
-                choice(pins[index], index: index)
-            }
+            AllReasonsButton(won: draft.won, ranked: ranked, title: title + "原因", choose: save)
         }
+        .frame(maxWidth: 565)
+        .frame(maxWidth: .infinity, alignment: draft.player == .left ? .leading : .trailing)
         .frame(height: 61).controlSize(.small)
     }
 }
@@ -9324,9 +9272,9 @@ private struct PictureScoreButton: View {
     let number: Int
     let canScore: Bool
     let winner: MatchSide?
-    let opensDown: Bool
+    let compact: Bool
     let score: () -> Void
-    let edit: () -> Void
+    let edit: (MatchSide) -> Void
     let cancel: () -> Void
 
     private var name: String { model.scoreboard.lineupName(side, in: model.reviewGame) }
@@ -9348,10 +9296,10 @@ private struct PictureScoreButton: View {
         Button {
             model.setPictureServer(side, for: clip)
         } label: {
-            HStack(spacing: 9) {
-                Capsule().fill(teamColor).frame(width: 4, height: 28)
+            HStack(spacing: compact ? 0 : 6) {
+                if !compact { Capsule().fill(teamColor).frame(width: 4, height: 28) }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(name).font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                    Text(name).font(.system(size: 14, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.78).truncationMode(.middle)
                     HStack(spacing: 3) {
                         if serving { ServicePaddle().scaleEffect(0.8).frame(width: 14, height: 13) }
                         Text(serviceText)
@@ -9361,7 +9309,7 @@ private struct PictureScoreButton: View {
                     .lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
-            .padding(.leading, 10).padding(.trailing, 4)
+            .padding(.leading, compact ? 5 : 8).padding(.trailing, 3)
             .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading).contentShape(Rectangle())
         }
         .accessibilityLabel("第\(number)球，\(name)，\(serviceText)")
@@ -9377,32 +9325,49 @@ private struct PictureScoreButton: View {
         Rectangle().fill(teamInk.opacity(0.2)).frame(width: 1, height: 18)
     }
 
+    // Both choices live with the tracked player. Only the winner changes.
+    private func reasonChoice(for scorer: MatchSide, title: String) -> some View {
+        let active = winner == scorer
+        return Button {
+            if active { cancel() } else { edit(scorer) }
+        } label: {
+            Text(active ? "取消" : title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(active ? teamInk : accent)
+                .frame(width: 58, height: 24)
+                .background(active ? panel.opacity(0.85) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(active ? "取消，不记分" : name + title)
+        .help(active ? "取消本次选择，不记分" : name + title + "，选好原因后记分，也可以标正反手")
+    }
+
     @ViewBuilder private var scoring: some View {
-        Button(action: switching ? edit : score) {
+        Button {
+            if switching { edit(side) } else { score() }
+        } label: {
             Text(switching ? "改选" : selected ? "只记分" : "+1")
                 .font(winner == nil ? .title3.bold() : .callout.bold())
+                .lineLimit(1).minimumScaleFactor(0.8)
                 .foregroundStyle(side == .left ? Color.white : accent)
-                .frame(width: 54, height: 34)
+                .frame(width: compact ? 40 : 50, height: 34)
                 .background(teamColor, in: RoundedRectangle(cornerRadius: 8))
                 .frame(height: 50).contentShape(Rectangle())
         }
         .accessibilityLabel(switching ? "改选" + name : name + "得分，只记分")
         .help(switching ? "改选" + name + "，暂不记分" : name + "得分，不填原因并继续")
-        if !switching {
-            Button(action: selected ? cancel : edit) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 3) {
-                        Text(selected ? "取消" : "原因")
-                        Image(systemName: selected ? "xmark" : (opensDown ? "chevron.down" : "chevron.up"))
-                            .font(.caption.bold())
-                    }.fixedSize()
-                    Text(selected ? "取消" : "原因").fixedSize()
+        .padding(.trailing, compact ? 3 : 6)
+        if let player = model.scoreboard.markedPlayer {
+            if player == side {
+                separator
+                VStack(spacing: 0) {
+                    reasonChoice(for: side, title: "得分原因")
+                    Rectangle().fill(teamInk.opacity(0.18)).frame(width: 48, height: 1)
+                    reasonChoice(for: side.opposite, title: "失分原因")
                 }
-                .font(.callout.weight(.medium)).frame(width: 61, height: 50)
-                .contentShape(Rectangle())
             }
-            .accessibilityLabel(selected ? "取消，不记分" : name + "得分，选原因")
-            .help(selected ? "取消本次选择，不记分" : "暂停并选择得失分原因，可标正反手")
+        } else if !switching {
+            reasonChoice(for: side, title: "原因")
         }
     }
 
@@ -9410,21 +9375,20 @@ private struct PictureScoreButton: View {
         HStack(spacing: 0) {
             serviceButton
             if canScore {
-                scoring.padding(.trailing, switching ? 8 : 0)
+                scoring
             } else if let point = model.scoreboard.award(for: clip), !point.automatic {
                 if point.winner == side {
                     Label("+1", systemImage: "lock.fill").font(.callout.bold())
-                        .foregroundStyle(teamInk).frame(width: 54, height: 28)
+                        .foregroundStyle(teamInk).frame(width: compact ? 40 : 50, height: 28)
                         .background(panel.opacity(0.84), in: RoundedRectangle(cornerRadius: 7))
-                        .padding(.trailing, 8)
+                        .padding(.trailing, compact ? 3 : 6)
                         .accessibilityLabel(name + "得分，已锁定")
-                    if clip.isBoundaryConfirmed {
-                        separator
-                        RallyReasonCell(model: model, point: point, player: model.pointReasonPlayer(for: point),
-                            number: String(number), note: name + "得分", showsStroke: false, selected: false,
-                            selectRow: {}, compact: true)
-                            .padding(.horizontal, 7)
-                    }
+                }
+                if clip.isBoundaryConfirmed, (model.scoreboard.markedPlayer ?? point.winner) == side {
+                    separator
+                    RallyReasonCell(model: model, point: point, player: model.pointReasonPlayer(for: point),
+                        number: String(number), note: model.scoreboard.lineupName(point.winner, in: model.reviewGame) + "得分",
+                        showsStroke: false, selected: false, selectRow: {}, compact: true)
                 }
             } else {
                 separator
@@ -9504,7 +9468,7 @@ private struct QuickPointPanel: View {
     private struct Choice: Identifiable {
         let id = UUID()
         let side: MatchSide
-        let slot: Int?
+        let slot: Int
     }
 
     private var board: Scoreboard { model.scoreboard }
@@ -9587,15 +9551,13 @@ private struct QuickPointPanel: View {
         .padding(8).controlSize(.small)
         .popover(item: $picker) { request in
             ReasonCatalog(won: won(request.side), ranked: model.reasonFrequency.ranked(won: won(request.side)),
-                          title: request.slot == nil ? name(request.side) + (reasonsOnly ? " · 只补原因" : " +1") : "更换常用原因") { entry in
+                          title: "更换常用原因", offersHand: false) { entry in
                 picker = nil
-                if let index = request.slot {
-                    var pins = ReasonPins(data: saved)
-                    pins.replace(index, with: entry, won: won(request.side), side: request.side,
-                                 ranked: model.reasonFrequency.ranked(won: won(request.side)))
-                    saved = pins.data
-                    customizing = false
-                } else { apply(entry, to: request.side) }
+                var pins = ReasonPins(data: saved)
+                pins.replace(request.slot, with: entry, won: won(request.side), side: request.side,
+                             ranked: model.reasonFrequency.ranked(won: won(request.side)))
+                saved = pins.data
+                customizing = false
             }
         }
     }
@@ -9648,7 +9610,7 @@ private struct QuickPointPanel: View {
     }
 
     private func apply(_ entry: StrokeReview, to side: MatchSide) {
-        score(side, entry.atPosition(position))
+        score(side, entry.atPosition(entry.recordedPosition ?? position))
     }
 
     private func positionButtons(_ entry: StrokeReview, _ side: MatchSide) -> some View {
@@ -9698,8 +9660,10 @@ private struct QuickPointPanel: View {
                 }
             }
             if !customizing {
-                Button("全部原因…") { picker = Choice(side: side, slot: nil) }
-                    .buttonStyle(.link).font(.caption).padding(.vertical, 3)
+                AllReasonsButton(won: won(side), ranked: ranked,
+                                 title: name(side) + (reasonsOnly ? " · 只补原因" : " +1")) { entry in
+                    apply(entry, to: side)
+                }
             }
         }.frame(maxWidth: .infinity)
     }
@@ -9750,10 +9714,108 @@ private struct ReasonPinAction: View {
     }
 }
 
+// Only the final click writes a reason. Pointer movement is navigation only.
+private struct ReasonChoice: View {
+    let entry: StrokeReview
+    let label: String
+    var current = false
+    var hand: ReviewStroke.CourtPosition?
+    var offersHand = true
+    let choose: (StrokeReview) -> Void
+    @State private var hovering = false
+
+    private var canMark: Bool {
+        offersHand && entry.mainScenario.map(ReviewStroke.supportsPosition) == true
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Button { choose(entry) } label: {
+                HStack(spacing: 3) {
+                    if current { Image(systemName: "checkmark").font(.caption.bold()) }
+                    ReasonButtonTitle(title: label)
+                    Spacer(minLength: 0)
+                    if canMark && !hovering && hand == nil {
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(steel)
+                    }
+                }
+                .font(.callout.weight(.medium))
+                .padding(.leading, 6).padding(.trailing, 4)
+                .frame(maxWidth: .infinity, minHeight: 29).contentShape(Rectangle())
+            }
+            .accessibilityLabel(entry.padTitle + "，只记原因")
+            if canMark && (hovering || hand != nil) {
+                ForEach(ReviewStroke.CourtPosition.allCases, id: \.self) { position in
+                    Button { choose(entry.atPosition(position)) } label: {
+                        Text(position == .forehand ? "正手" : "反手").font(.caption.bold())
+                            .foregroundStyle(hand == position ? Color.white : accent)
+                            .frame(width: 32, height: 25)
+                            .background(hand == position ? accent : panel, in: RoundedRectangle(cornerRadius: 5))
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(entry.padTitle + "，" + position.rawValue)
+                }
+            }
+        }
+        .buttonStyle(.plain).foregroundStyle(accent)
+        .padding(.trailing, 2).frame(height: 29)
+        .background(hovering || current ? studioBlue.opacity(0.13) : canvas, in: RoundedRectangle(cornerRadius: 6))
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct AllReasonsButton: View {
+    let won: Bool
+    let ranked: [StrokeReview]
+    let title: String
+    let choose: (StrokeReview) -> Void
+    @State private var showing = false
+    @State private var hovering = false
+    @State private var inside = false
+    @State private var pinned = false
+
+    var body: some View {
+        Button {
+            pinned = true
+            showing = true
+        } label: {
+            HStack(spacing: 3) {
+                Text("全部").font(.callout.bold())
+                Image(systemName: "chevron.right").font(.caption2)
+            }
+            .foregroundStyle(accent).frame(width: 54, height: 29)
+            .background(studioBlue.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityLabel("全部原因")
+        .onHover { hovering = $0 }
+        .task(id: hovering) {
+            guard hovering, !showing else { return }
+            try? await Task.sleep(for: .milliseconds(160))
+            if !Task.isCancelled && hovering { showing = true }
+        }
+        .popover(isPresented: $showing) {
+            ReasonCatalog(won: won, ranked: ranked, title: title) { entry in
+                showing = false
+                choose(entry)
+            }
+            .onHover { inside = $0 }
+            .onDisappear { inside = false; pinned = false }
+        }
+        .task(id: showing && !hovering && !inside && !pinned) {
+            guard showing, !hovering, !inside, !pinned else { return }
+            try? await Task.sleep(for: .milliseconds(450))
+            if !Task.isCancelled && !hovering && !inside && !pinned { showing = false }
+        }
+    }
+}
+
 private struct ReasonCatalog: View {
     let won: Bool
     let ranked: [StrokeReview]
     let title: String
+    var offersHand = true
     let choose: (StrokeReview) -> Void
     @State private var query = ""
     @State private var selected: ReviewStroke?
@@ -9780,36 +9842,39 @@ private struct ReasonCatalog: View {
         return common + options.filter { !common.contains($0) }
     }
 
-    private var stageTabs: some View {
-        HStack(spacing: 3) {
-            ForEach(stages, id: \.self) { stage in
-                let current = stage == active
-                Button { selected = stage } label: {
-                    Text(stage.pickerTitle).font(.callout.bold()).lineLimit(1)
-                        .foregroundStyle(current ? Color.white : accent)
-                        .frame(maxWidth: .infinity, minHeight: 30)
-                        .background(current ? accent : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).accessibilityAddTraits(current ? .isSelected : [])
-            }
-        }
-        .padding(3).background(canvas, in: RoundedRectangle(cornerRadius: 8))
-    }
-
     private func choice(_ entry: StrokeReview) -> some View {
-        Button { choose(entry) } label: {
-            Text(label(entry)).lineLimit(1).minimumScaleFactor(0.84)
-                .frame(maxWidth: .infinity, minHeight: 29)
-        }
-        .buttonStyle(RallyReviewButtonStyle())
-        .accessibilityLabel(entry.scenario == nil ? label(entry) : entry.stroke.pickerTitle + "，" + label(entry))
+        ReasonChoice(entry: entry, label: label(entry), offersHand: offersHand, choose: choose)
     }
 
     private func grid(_ entries: [StrokeReview]) -> some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 2), spacing: 5) {
+        VStack(spacing: 2) {
             ForEach(entries, id: \.self) { choice($0) }
         }
+    }
+
+    private var stageList: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(stages, id: \.self) { stage in
+                let current = stage == active
+                Button { selected = stage } label: {
+                    HStack {
+                        Text(stage.pickerTitle)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption2)
+                    }
+                    .font(.callout.weight(.semibold))
+                    .padding(.horizontal, 7).frame(height: 30)
+                    .foregroundStyle(current ? Color.white : accent)
+                    .background(current ? accent : canvas, in: RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).accessibilityAddTraits(current ? .isSelected : [])
+                .onHover { if $0 { selected = stage } }
+            }
+            Divider().padding(.vertical, 4)
+            grid(ReasonPins.catalog(won: won).filter { $0.scenario == nil })
+        }
+        .frame(width: 110)
     }
 
     private var searchResults: some View {
@@ -9845,18 +9910,18 @@ private struct ReasonCatalog: View {
                 }
             }
             if search.isEmpty {
-                stageTabs
-                grid(entries(for: active))
-                Spacer(minLength: 0)
-                Divider()
-                HStack(spacing: 6) {
-                    ForEach(ReasonPins.catalog(won: won).filter { $0.scenario == nil }, id: \.self) { choice($0) }
+                HStack(alignment: .top, spacing: 8) {
+                    stageList
+                    Divider()
+                    ScrollView {
+                        grid(entries(for: active))
+                    }.id(active)
                 }
             } else {
                 searchResults
             }
         }
-        .padding(12).frame(width: 418, height: 352, alignment: .topLeading)
+        .padding(12).frame(width: 426, height: 403, alignment: .topLeading)
         .background(panel)
     }
 }

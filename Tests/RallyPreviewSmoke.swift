@@ -308,8 +308,15 @@ struct RallyPreviewSmoke {
             guard model.rallies == saved else { throw StateError("restore normal speed") }
 
             model.setPlaybackRate(2)
+            model.select(first, at: first.start + 0.7)
             model.preview(first)
+            try await waitForPlayback("replay restarts from the in point") {
+                model.player.rate > 0 && abs(model.player.currentTime().seconds - first.start) < 0.3
+            }
             try await verifyBoundedPreview(model, first: first, next: next)
+            guard model.rallies == saved, model.scoreboard.awards.isEmpty else {
+                throw StateError("replay must not edit the rally or score")
+            }
 
             let finding = CoverageFinding(kind: .preparation, range: AnalysisRange(start: first.start, end: first.end),
                                           rally: first.id)
