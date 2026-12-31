@@ -156,6 +156,7 @@ struct RallyPreviewSmoke {
         model.openCrop()
         model.openGameSetup()
         model.enterEditor()
+        try await waitForPlayback("range editor ready") { model.playbackReady }
         guard model.addManual(in: AnalysisRange(start: 1.5, end: 3)), let clip = model.selection else {
             throw StateError("fixture rally was not added")
         }
@@ -164,6 +165,22 @@ struct RallyPreviewSmoke {
         let cuts = model.rallies
         let awards = model.scoreboard.awards
         guard awards.count == 1 else { throw StateError("fixture score was not recorded") }
+
+        // Correct the point in place, including after a manual timing change.
+        model.moveRallyScore(clip, to: 2.123)
+        let stamp = model.position
+        guard let edited = model.scoreboard.award(for: clip), edited.time == 2.123,
+              edited.timingEdited, model.correctRallyWinner(edited),
+              !model.correctRallyWinner(edited), model.scoreboard.awards.count == 1,
+              let flipped = model.scoreboard.award(for: clip), flipped.winner == .right,
+              flipped.time == edited.time, flipped.timingEdited, !flipped.automatic,
+              model.rallies == cuts, model.position == stamp, model.selectedID == clip.id else {
+            throw StateError("row correction must keep the exact marker and reject stale clicks")
+        }
+        model.undoEdit()
+        guard model.scoreboard.award(for: clip) == edited else { throw StateError("undo correction") }
+        model.undoEdit()
+        guard model.scoreboard.awards == awards else { throw StateError("undo marker change") }
 
         // A highlight is independent of export inclusion, scoring and selection.
         let playhead = model.position

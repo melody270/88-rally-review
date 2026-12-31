@@ -6708,6 +6708,21 @@ final class StudioModel: ObservableObject {
         }
     }
 
+    // A list correction targets the displayed point, even while a different rally plays.
+    // Reject a stale row rather than flipping the point a second time.
+    @discardableResult
+    func correctRallyWinner(_ point: PointAward) -> Bool {
+        guard operation == nil, clipMode == .allRallies, !point.automatic,
+              let clip = rallies.first(where: { $0.id == point.id }),
+              !clip.excludedAsDuplicate, !scoreboard.isNonPoint(clip),
+              scoreboard.gameID(at: clip.pointTime) == reviewGame.id,
+              scoreboard.award(for: clip) == point else { return false }
+        let winner = point.winner.opposite
+        recordEdit { scoreboard.setWinner(winner, for: clip, automatic: false) }
+        status = "已改判给\(scoreboard.lineupName(winner, in: reviewGame)) · 记分时间未变，可撤销"
+        return true
+    }
+
     func markWinner(_ winner: MatchSide, for rally: Rally) {
         guard operation == nil, let rally = rallies.first(where: { $0.id == rally.id }), rally.isBoundaryConfirmed else { return }
         let wasPending = needsReview(rally)

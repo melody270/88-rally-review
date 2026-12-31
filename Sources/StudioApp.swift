@@ -4044,6 +4044,36 @@ private struct StudioView: View {
             .contentShape(Rectangle())
     }
 
+    private var canCorrectFromList: Bool {
+        model.operation == nil && betweenDraft == nil && selectedRallyIDs.count <= 1 &&
+            guided == nil && checkingCuts == nil && coverageReview == nil
+    }
+
+    private func correctionButton(_ rally: Rally, point: PointAward, selected: Bool, rowIDs: [UUID],
+                                  serving: Bool = false, fullColumn: Bool = false) -> some View {
+        let name = model.scoreboard.lineupName(point.winner.opposite, in: model.reviewGame)
+        return Button {
+            if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
+                selectRallyRow(rally, in: rowIDs)
+            } else if canCorrectFromList, model.correctRallyWinner(point) {
+                keepVisibleAfterScoreChange(rally)
+            }
+        } label: {
+            HStack(spacing: 2) {
+                if serving { ServicePaddle() }
+                Text("改判").font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                    .foregroundStyle(selected ? gold : steel)
+                    .frame(width: 25, height: 18)
+                    .overlay { RoundedRectangle(cornerRadius: 4).stroke((selected ? gold : steel).opacity(0.5)) }
+            }
+            .frame(width: fullColumn ? RallyLedgerLayout.team : 25, height: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("改判给" + name)
+        .help("改判给\(name)，保留记分时间，清除本球原得失分原因和手位。可撤销")
+    }
+
     @ViewBuilder private func recordDetails(_ rally: Rally, number: Int, turn: Scoreboard.ServiceTurn?,
                                             points: GamePoints?, note: String, warning: Bool,
                                             selected: Bool, rowIDs: [UUID]) -> some View {
@@ -4070,11 +4100,16 @@ private struct StudioView: View {
                 if rally.speed != .normal { Text(rally.speed.label).font(.caption2.bold()) }
             }.font(.caption.weight(.medium)).imageScale(.small).allowsHitTesting(false)
         } team: { side in
-            HStack(spacing: 2) {
-                if turn?.player == side && !noServe && !duplicate { ServicePaddle() }
-                if winner == side { pointBadge("+1") }
+            let serving = turn?.player == side && !noServe && !duplicate
+            if confirmed, let point, point.winner != side, canCorrectFromList {
+                correctionButton(rally, point: point, selected: selected, rowIDs: rowIDs, serving: serving, fullColumn: true)
+            } else {
+                HStack(spacing: 2) {
+                    if serving { ServicePaddle() }
+                    if winner == side { pointBadge("+1") }
+                }
+                .allowsHitTesting(false).accessibilityHidden(true)
             }
-            .allowsHitTesting(false).accessibilityHidden(true)
         } score: {
             if let points {
                 if selected, confirmed, let point {
@@ -4365,7 +4400,7 @@ private struct StudioView: View {
                             Color.clear.frame(width: 18, height: 18).allowsHitTesting(false)
                         }
                         rallyScoreCell(rally, side: side, name: name(side), award: award, suggestion: suggestion,
-                                       selected: selected, step: step)
+                                       selected: selected, step: step, rowIDs: rowIDs)
                     }
                 }
                 .font(.callout.weight(selected ? .semibold : .regular))
@@ -4412,7 +4447,7 @@ private struct StudioView: View {
     }
 
     @ViewBuilder private func rallyScoreCell(_ rally: Rally, side: MatchSide, name: String, award: PointAward?, suggestion: MatchSide?,
-                                             selected: Bool, step: RallyReviewStep) -> some View {
+                                             selected: Bool, step: RallyReviewStep, rowIDs: [UUID]) -> some View {
         if selected, step == .winner {
             let suggested = suggestion == side
             Button {
@@ -4431,6 +4466,9 @@ private struct StudioView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(name + "得分")
             .help(suggested ? "建议判给" + name + "，点选确认" : name + "得分")
+        } else if let award, !award.automatic, award.winner != side, step != .nonPoint,
+                  !rally.excludedAsDuplicate, canCorrectFromList {
+            correctionButton(rally, point: award, selected: selected, rowIDs: rowIDs)
         } else if selected, let award, !award.automatic, award.winner == side, step != .nonPoint {
             Button {
                 editingRallyScore = rally.id
@@ -4466,8 +4504,7 @@ private struct StudioView: View {
         return VStack(alignment: .leading, spacing: 7) {
             Button("改判给" + otherName) {
                 editingRallyScore = nil
-                model.markWinner(other, for: rally)
-                keepVisibleAfterScoreChange(rally)
+                if model.correctRallyWinner(award) { keepVisibleAfterScoreChange(rally) }
             }
             Button("撤销这个得分") {
                 editingRallyScore = nil
