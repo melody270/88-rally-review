@@ -165,6 +165,28 @@ struct RallyPreviewSmoke {
         let awards = model.scoreboard.awards
         guard awards.count == 1 else { throw StateError("fixture score was not recorded") }
 
+        // A highlight is independent of export inclusion, scoring and selection.
+        let playhead = model.position
+        model.reviewHighlight(clip.id, as: true)
+        var marked = cuts
+        marked[0].highlightReview = true
+        let highlights = await model.highlightLibrary()
+        guard model.rallies == marked, model.scoreboard.awards == awards,
+              model.selection?.id == clip.id, model.position == playhead,
+              highlights.contains(where: { $0.clip.id == clip.id }) else {
+            throw StateError("highlight confirmation changed the edit or missed the library")
+        }
+        model.reviewHighlight(clip.id, as: nil)
+        let cleared = await model.highlightLibrary()
+        guard model.rallies == cuts, model.scoreboard.awards == awards,
+              !cleared.contains(where: { $0.clip.id == clip.id }) else {
+            throw StateError("clearing a highlight must restore an unrated manual rally")
+        }
+        model.undoEdit()
+        guard model.rallies == marked else { throw StateError("undo lost highlight confirmation") }
+        model.undoEdit()
+        guard model.rallies == cuts else { throw StateError("undo did not restore original rally") }
+
         // The rally knife only commits after preview. An exact shared edge
         // is legal, but even one frame of overlap must leave the edit intact.
         let draft = AnalysisRange(start: clip.end, end: 3.8)

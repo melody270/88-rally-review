@@ -312,6 +312,7 @@ private struct StudioView: View {
     @State private var showingClipSettings = false
     @AppStorage("review.showStrokeInList") private var showStrokeInList = false
     @State private var narrowRallyList = false
+    @State private var compactReviewTools = false
     @State private var hoveredBoundary: RallyListRow.ID?
     @State private var reasonShortcuts: RallyListRow.ID?
     @AppStorage("workspaceSidebarWidth") private var sidebarWidth = 0.0
@@ -1419,7 +1420,8 @@ private struct StudioView: View {
                 let width = WorkspaceSizing.clamp(showingSequence ? max(preferredWidth, 400) : preferredWidth, to: limits)
                 HStack(spacing: 0) {
                     previewPane(availableHeight: available.height)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                        .onGeometryChange(for: Bool.self) { $0.size.width < 710 } action: { compactReviewTools = $0 }
                     WorkspaceDivider(axis: .horizontal, label: "右侧面板宽度", size: width,
                                      limits: limits, reversed: true,
                                      change: { sidebarWidth = $0 }, reset: { sidebarWidth = 0 })
@@ -1718,7 +1720,7 @@ private struct StudioView: View {
             }
         } else if model.showingEditor {
             resizableTrack($editTrackHeight, initial: 84, minimum: 66, availableHeight: availableHeight) { height in
-                RallyEditTimeline(model: model, trackHeight: height, selectedRange: $timelineSelection,
+                RallyEditTimeline(compactReviewTools: compactReviewTools, model: model, trackHeight: height, selectedRange: $timelineSelection,
                                   knife: $knife, knifeAvailable: activePair == nil && betweenDraft == nil && exportPicks == nil && coverageReview == nil,
                                   foldedClock: foldedClock, reviewing: guided != nil,
                                   hasGameTabs: model.editorPane == .rallies && model.clipMode == .allRallies &&
@@ -4008,7 +4010,7 @@ private struct StudioView: View {
             team(.right).frame(width: RallyLedgerLayout.team)
             score().frame(width: RallyLedgerLayout.score)
             reason().frame(maxWidth: .infinity, alignment: .leading)
-            include().frame(width: 26)
+            include().frame(width: 56)
         }
         .lineLimit(1).padding(.horizontal, 4)
     }
@@ -4027,7 +4029,7 @@ private struct StudioView: View {
         } reason: {
             Text(label).truncationMode(.middle).help(label)
         } include: {
-            Text("成片")
+            rallyFlagHeaders
         }
         .font(.caption.weight(.medium)).foregroundStyle(steel)
         .padding(.horizontal, 6).padding(.vertical, 6)
@@ -4060,8 +4062,9 @@ private struct StudioView: View {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(selected ? gold : amberInk)
                     } else if let color = rally.labelColor {
                         Circle().fill(color.swatch).frame(width: 7, height: 7)
-                    } else if rally.starRating != nil || HighlightFilter.kind(of: rally, board: board) != nil {
-                        Image(systemName: "star.fill").foregroundStyle(selected ? gold : steel)
+                    } else if let rating = rally.starRating {
+                        Image(systemName: "\(rating).circle.fill").font(.caption2).foregroundStyle(selected ? gold : amberInk)
+                            .accessibilityLabel("\(rating) 星评级")
                     }
                 }
                 if rally.speed != .normal { Text(rally.speed.label).font(.caption2.bold()) }
@@ -4108,12 +4111,12 @@ private struct StudioView: View {
                     .allowsHitTesting(false)
             }
         } include: {
-            rallyInclusionButton(rally, number: String(number), selected: selected)
+            rallyFlags(rally, number: String(number), selected: selected)
         }
         .font(.callout.weight(.medium)).foregroundStyle(selected ? Color.white : accent)
     }
 
-    private func rallyColumns<Cell: View>(_ index: String, note: String, symbol: String?, highlight: Bool = false,
+    private func rallyColumns<Cell: View>(_ index: String, note: String, symbol: String?,
                                           marks: Rally? = nil, confirm: (() -> Void)? = nil, choosingWinner: Bool = false,
                                           selected: Bool = false, selectRow: (() -> Void)? = nil,
                                           @ViewBuilder cell: (MatchSide) -> Cell) -> some View {
@@ -4136,11 +4139,6 @@ private struct StudioView: View {
                         RallyReviewCue(.winner)
                             .allowsHitTesting(false)
                     } else {
-                        if highlight && marks?.starRating == nil {
-                            Image(systemName: "star.fill").font(.system(size: 9))
-                                .foregroundStyle(selected ? gold : accent)
-                                .accessibilityHidden(true).allowsHitTesting(false)
-                        }
                         if let marks { RallyMarkBadge(rally: marks, showsColor: false).allowsHitTesting(false) }
                     }
                 }
@@ -4170,10 +4168,9 @@ private struct StudioView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
                 if let marks {
-                    rallyInclusionButton(marks, number: index, selected: selected)
+                    rallyFlags(marks, number: index, selected: selected)
                 } else {
-                    Text("成片").font(.caption2).fixedSize().frame(width: 28)
-                        .help("勾选要加入成片的回合")
+                    rallyFlagHeaders
                 }
             }
             if below, let point, let selectRow {
@@ -4192,6 +4189,39 @@ private struct StudioView: View {
                                note: note, showsStroke: showStrokeInList, selected: selected, selectRow: selectRow, ledger: ledger, legacyStage: legacyStage,
                                editable: editable && selectedRallyIDs.count <= 1)
             .id(player)
+    }
+
+    private var rallyFlagHeaders: some View {
+        HStack(spacing: 0) {
+            Text("精彩").frame(width: 28).help("点星星确认精彩球，再点撤销。与成片勾选相互独立")
+            Text("成片").frame(width: 28).help("勾选要加入成片的回合")
+        }
+        .font(.caption).fixedSize()
+    }
+
+    private func rallyFlags(_ rally: Rally, number: String, selected: Bool) -> some View {
+        let confirmed = rally.highlightReview == true
+        let suggested = !confirmed && HighlightFilter.kind(of: rally, board: model.scoreboard) != nil
+        let ink = selected ? gold : Color(red: 0.89, green: 0.58, blue: 0.04)
+        let action = confirmed ? "撤销精彩球确认" : "确认精彩球"
+        return HStack(spacing: 0) {
+            Button { model.reviewHighlight(rally.id, as: confirmed ? nil : true) } label: {
+                Image(systemName: confirmed ? "star.fill" : "star")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(confirmed || suggested ? ink : (selected ? Color.white : steel).opacity(0.76))
+                    .frame(width: 28, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.operation != nil || rally.excludedAsDuplicate)
+            .accessibilityLabel("第 \(number) 球，" + action)
+            .accessibilityAddTraits(confirmed ? .isSelected : [])
+            .help(rally.excludedAsDuplicate ? "先恢复重复回合" :
+                  confirmed ? "已确认精彩球，点此撤销" :
+                  suggested ? "精彩候选，点此确认并加入精彩球库" : "确认精彩球并加入精彩球库")
+            rallyInclusionButton(rally, number: number, selected: selected)
+        }
+        .fixedSize()
     }
 
     private func rallyInclusionButton(_ rally: Rally, number: String, selected: Bool = false) -> some View {
@@ -4238,9 +4268,12 @@ private struct StudioView: View {
             }
             .buttonStyle(.plain)
             .accessibilityHint(rally.markDescription)
-            Button(confirmed ? "已确认" : "确认") {
+            Button {
                 model.reviewHighlight(rally.id, as: confirmed ? nil : true)
+            } label: {
+                Label(confirmed ? "已确认" : "确认精彩", systemImage: confirmed ? "star.fill" : "star")
             }
+            .disabled(model.operation != nil || rally.excludedAsDuplicate)
             .help(confirmed ? "撤销精彩球确认" : "确认这段为精彩球")
             Button(role: .destructive) {
                 if selectedRallyIDs.count > 1, selectedRallyIDs.contains(rally.id) {
@@ -4320,7 +4353,7 @@ private struct StudioView: View {
                               warning: needsReview || unclear, selected: selected, rowIDs: rowIDs)
             } else {
                 rallyColumns(String(number), note: note, symbol: symbol,
-                             highlight: HighlightFilter.kind(of: rally, board: board) != nil, marks: rally,
+                             marks: rally,
                              confirm: confirm, choosingWinner: selected && step == .winner && !rally.excludedAsDuplicate,
                              selected: selected, selectRow: { selectRallyRow(rally, in: rowIDs) }) { side in
                     HStack(spacing: 2) {
@@ -4871,22 +4904,29 @@ private struct StudioView: View {
     }
 
     private func pictureTransport(_ clip: Rally, rows: [Rally], index: Int) -> some View {
-        HStack(spacing: 5) {
-            pictureAutoplay.frame(width: 70)
-            Button { model.preview(rows[index - 1]) } label: {
-                Image(systemName: "backward.end.fill").frame(width: 28, height: 36).contentShape(Rectangle())
+        let layout = compactReviewTools ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 5))
+        return layout {
+            if !compactReviewTools { pictureAutoplay.frame(width: 70) }
+            HStack(spacing: 5) {
+                Button { model.preview(rows[index - 1]) } label: {
+                    Image(systemName: "backward.end.fill").frame(width: 28, height: 36).contentShape(Rectangle())
+                }
+                .disabled(index == 0 || pictureDraft != nil).accessibilityLabel("上一球").help("播放上一球")
+                rallyPlayButton(clip)
+                Button { model.preview(rows[index + 1]) } label: {
+                    Image(systemName: "forward.end.fill").frame(width: 28, height: 36).contentShape(Rectangle())
+                }
+                .disabled(index + 1 >= rows.count || pictureDraft != nil).accessibilityLabel("下一球").help("播放下一球")
             }
-            .disabled(index == 0 || pictureDraft != nil).accessibilityLabel("上一球").help("播放上一球")
-            rallyPlayButton(clip)
-            Button { model.preview(rows[index + 1]) } label: {
-                Image(systemName: "forward.end.fill").frame(width: 28, height: 36).contentShape(Rectangle())
+            HStack(spacing: 5) {
+                if compactReviewTools { pictureAutoplay }
+                Button { model.previewFinish(clip) } label: {
+                    Label("末拍", systemImage: "gobackward").font(.callout.weight(.medium))
+                        .frame(width: compactReviewTools ? 56 : 70, height: compactReviewTools ? 28 : 36)
+                        .contentShape(Rectangle())
+                }
+                .help("回看最后几拍")
             }
-            .disabled(index + 1 >= rows.count || pictureDraft != nil).accessibilityLabel("下一球").help("播放下一球")
-            Button { model.previewFinish(clip) } label: {
-                Label("末拍", systemImage: "gobackward").font(.callout.weight(.medium))
-                    .frame(width: 70, height: 36).contentShape(Rectangle())
-            }
-            .help("回看最后几拍")
         }
         .buttonStyle(.plain).foregroundStyle(accent).fixedSize()
     }
@@ -5930,8 +5970,9 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
     }
 
     static func kind(of rally: Rally, board: Scoreboard) -> Self? {
-        guard !rally.excludedAsDuplicate, !board.isNonPoint(rally) else { return nil }
+        guard !rally.excludedAsDuplicate else { return nil }
         if let review = rally.highlightReview { return review ? .confirmed : nil }
+        guard !board.isNonPoint(rally) else { return nil }
         if let type = pointType(board.award(for: rally)) { return type }
         if matchesType(.gamePoint, rally: rally, board: board) { return .gamePoint }
         if matchesType(.exchange, rally: rally, board: board) { return .exchange }
@@ -6026,6 +6067,7 @@ private struct RallyFilterOptions: View {
 
     var body: some View {
         option(.highlight(.all), title: HighlightFilter.all.rawValue)
+        option(.highlight(.confirmed), title: HighlightFilter.confirmed.rawValue)
         if let player = board.markedPlayer {
             option(.opponentServing, title: RallyListFilter.opponentServing.title(board: board))
             playerHighlights(player)
@@ -6044,7 +6086,7 @@ private struct RallyFilterOptions: View {
         techniqueMenu(won: true)
         techniqueMenu(won: false)
         Menu("精彩球与标记") {
-            ForEach(HighlightFilter.allCases.filter { $0 != .all }) { type in
+            ForEach(HighlightFilter.allCases.filter { $0 != .all && $0 != .confirmed }) { type in
                 option(.highlight(type), title: type.rawValue)
             }
         }
@@ -11147,6 +11189,7 @@ private struct RallyKnifeControls: View {
 }
 
 private struct RallyEditTimeline: View {
+    let compactReviewTools: Bool
     @ObservedObject var model: StudioModel
     let trackHeight: CGFloat
     @Binding var selectedRange: AnalysisRange?
@@ -11452,7 +11495,10 @@ private struct RallyEditTimeline: View {
                         .fixedSize().disabled(!model.playbackReady || drag != nil)
                         .help("在回合行点两次，或拖出范围，预览后再添加")
                     }
-                    if knife == nil { editTools }
+                    if knife == nil {
+                        if compactReviewTools { editTools.labelStyle(.iconOnly) }
+                        else { editTools }
+                    }
                 }
                 if !reviewing && (model.editorPane != .rallies || selectedRange != nil) {
                     playheadScoreMenu
@@ -12381,7 +12427,10 @@ private struct RallyEditTimeline: View {
             Button { adjust(marker, to: later) } label: { Image(systemName: "plus") }
                 .disabled(scoreTime(marker, near: later) == marker.time)
                 .help("推后一帧").accessibilityLabel("比分推后一帧")
-            Button("移到播放点") { adjust(marker, to: model.position) }
+            Button { adjust(marker, to: model.position) } label: {
+                if compactReviewTools { Image(systemName: "scope").accessibilityLabel("移到播放点") }
+                else { Text("移到播放点") }
+            }
                 .background(canvas, in: RoundedRectangle(cornerRadius: 6))
                 .disabled(scoreTime(marker, near: model.position) == marker.time)
                 .help("在当前播放位置显示这一分")
