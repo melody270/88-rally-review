@@ -4272,19 +4272,7 @@ enum PointDetector {
         transientStart: Double? = nil, netReview: NetReview? = nil
     ) throws -> (traces: [[BallSample]], flights: [[BallSample]], movement: [PlayerMotion], exchangeMotion: [PlayerMotion],
                  fartherExchangeMotion: [PlayerMotion], reachMotion: [PlayerMotion], transients: [[BallSample]], obstructions: [Double]) {
-        let reader = try AVAssetReader(asset: asset)
-        reader.timeRange = CMTimeRange(
-            start: CMTime(seconds: start, preferredTimescale: 60_000),
-            end: CMTime(seconds: end, preferredTimescale: 60_000)
-        )
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-        ])
-        output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else { throw MediaError.cannotTrackVideo }
-        reader.add(output)
-        guard reader.startReading() else { throw reader.error ?? MediaError.cannotTrackVideo }
-        defer { if reader.status == .reading { reader.cancelReading() } }
+        let reader = AnalysisVideoReader(asset, track: track, start: start, end: end)
 
         var previous: GrayFrame?
         var lastTime = -1.0
@@ -4326,8 +4314,17 @@ enum PointDetector {
         var movement: [PlayerMotion] = []
         var exchanges: [PlayerMotion] = []
         var fartherExchanges: [PlayerMotion] = []
-        while let frame = output.copyNextSampleBuffer() {
-            try Task.checkCancellation()
+        while let frame = try reader.next() {
+            if reader.discontinuity {
+                previous = nil
+                older = nil
+                motionFrame = nil
+                motionTick = -1
+                tracks.endSequences()
+                flights.endSequences()
+                transientTracks.endSequences()
+                netReview?.resetHistory()
+            }
             let time = frame.presentationTimeStamp.seconds
             guard time.isFinite, time >= start, time <= end, time - lastTime >= 1 / 74 else { continue }
             let tick = Int((time / motionInterval).rounded())
@@ -4390,7 +4387,6 @@ enum PointDetector {
             lastTime = time
         }
         try Task.checkCancellation()
-        guard reader.status == .completed else { throw reader.error ?? MediaError.cannotTrackVideo }
         return (tracks.traces, flights.traces, movement, exchanges, fartherExchanges, reachMotion, transientTracks.traces, obstructions)
     }
 }
@@ -4468,6 +4464,11 @@ private final class NetReview {
             best = max(best, Double(hits))
         }
         return best
+    }
+
+    func resetHistory() {
+        older = nil
+        previous = nil
     }
 
     func sample(_ frame: GrayFrame, time: Double) {
@@ -4704,6 +4705,11 @@ private struct BallTracks {
     init(minimumSamples: Int = 11) { self.minimumSamples = minimumSamples }
 
     var traces: [[BallSample]] { finished + active.filter { $0.count >= minimumSamples } }
+
+    mutating func endSequences() {
+        finished.append(contentsOf: active.filter { $0.count >= minimumSamples })
+        active.removeAll()
+    }
 
     mutating func add(_ spots: [CGPoint], at time: Double) {
         var available = spots

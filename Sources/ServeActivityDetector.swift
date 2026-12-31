@@ -69,28 +69,15 @@ enum ServeActivityDetector {
         _ asset: AVURLAsset, track: AVAssetTrack, scope: AnalysisRange, bounds: ServePoseBounds, display: CGAffineTransform = .identity,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws -> [Frame] {
-        let reader = try AVAssetReader(asset: asset)
-        let start = max(0, scope.start - 0.10)
-        reader.timeRange = CMTimeRange(
-            start: CMTime(seconds: start, preferredTimescale: 60_000),
-            end: CMTime(seconds: scope.end + 0.10, preferredTimescale: 60_000)
-        )
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        ])
-        output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else { throw MediaError.cannotTrackVideo }
-        reader.add(output)
-        guard reader.startReading() else { throw reader.error ?? MediaError.cannotTrackVideo }
-        defer { if reader.status == .reading { reader.cancelReading() } }
+        let reader = AnalysisVideoReader(asset, track: track, start: max(0, scope.start - 0.10),
+                                         end: scope.end + 0.10, pixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         let context = CIContext(options: [.cacheIntermediates: false])
         let nearRequest = VNDetectHumanBodyPoseRequest()
         let farRequest = VNDetectHumanBodyPoseRequest()
         var samples: [Frame] = []
         var lastTick = -1
         var lastProgress = 0.0
-        while let buffer = output.copyNextSampleBuffer() {
-            try Task.checkCancellation()
+        while let buffer = try reader.next() {
             let time = buffer.presentationTimeStamp.seconds
             guard time.isFinite, let pixels = buffer.imageBuffer else { continue }
             let tick = Int((time * 15).rounded())
@@ -111,7 +98,6 @@ enum ServeActivityDetector {
             }
         }
         try Task.checkCancellation()
-        guard reader.status == .completed else { throw reader.error ?? MediaError.cannotTrackVideo }
         await progress(1)
         return samples
     }

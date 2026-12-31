@@ -4551,7 +4551,7 @@ final class StudioModel: ObservableObject {
         }
         progress = 0
         status = ""
-        job = Task.detached(priority: .userInitiated) { [weak self] in
+        job = AnalysisVideoReport.job { [weak self] in
             do {
                 let audio: RallyDetector.AudioEvidence
                 do {
@@ -4648,6 +4648,7 @@ final class StudioModel: ObservableObject {
                     candidates = audio.rallies
                 }
                 try Task.checkCancellation()
+                try AnalysisVideoReport.current?.checkReadable()
                 if checkingOpenings, let table {
                     await self?.applyOpeningCheck(candidates, ranges: visualRanges, table: table)
                 } else {
@@ -4838,6 +4839,9 @@ final class StudioModel: ObservableObject {
             status = "只找到短回合。可切换到「每个回合」，或手动勾选。"
         } else {
             status = "找到 \(fresh.count) 段候选。可逐段预览，再拖动剪点、拆分或合并。"
+        }
+        if let notice = AnalysisVideoReport.current?.notice, !notice.isEmpty {
+            status = notice + " " + status
         }
         endOperation()
         if let reviewAfterCut {

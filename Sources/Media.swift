@@ -4,6 +4,7 @@ import CoreText
 import Foundation
 import ImageIO
 import QuartzCore
+import Synchronization
 import UniformTypeIdentifiers
 
 struct Rally: Identifiable, Equatable, Codable, Sendable {
@@ -446,7 +447,151 @@ final class ServeStudyPlayback: ObservableObject {
     private func time(_ seconds: Double) -> CMTime { CMTime(seconds: seconds, preferredTimescale: 60_000) }
 }
 
+// One report per analysis job, including its overlapping scans and short rechecks.
+// A window wholly inside a damaged GOP may be empty, but a wholly unreadable
+// recording must never replace the user's previous analysis with empty results.
+final class AnalysisVideoReport: Sendable {
+    @TaskLocal static var current: AnalysisVideoReport?
+    private struct State {
+        var decoded = false
+        var gaps: [AnalysisRange] = []
+    }
+    private let state = Mutex(State())
+
+    static func job(_ work: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        Task.detached(priority: .userInitiated) {
+            await $current.withValue(AnalysisVideoReport(), operation: work)
+        }
+    }
+
+    fileprivate func receivedVideo() { state.withLock { $0.decoded = true } }
+    fileprivate func record(_ gap: AnalysisRange) { state.withLock { $0.gaps.append(gap) } }
+    var gaps: [AnalysisRange] { AnalysisRange.merged(state.withLock { $0.gaps }) }
+
+    func checkReadable() throws {
+        if state.withLock({ !$0.decoded && !$0.gaps.isEmpty }) {
+            throw MediaError.unreadableSelection
+        }
+    }
+
+    var notice: String {
+        let ranges = gaps
+        guard !ranges.isEmpty else { return "" }
+        func stamp(_ time: Double) -> String {
+            let ticks = Int((time * 10).rounded())
+            return String(format: "%02d:%02d.%d", ticks / 600, ticks / 10 % 60, ticks % 10)
+        }
+        let times = ranges.prefix(3).map { stamp($0.start) + "–" + stamp($0.end) }.joined(separator: "、")
+        let more = ranges.count > 3 ? " 等共 \(ranges.count) 处" : ""
+        return "原片 \(times)\(more) 画面解码不完整，请核对附近回合。"
+    }
+}
+
+// A live recording may have broken video references across a stream restart.
+// Only ask for compressed sync samples after an actual decode failure. Never
+// advance the source clock by an assumed frame rate, or retime recovered frames.
+final class AnalysisVideoReader {
+    private let asset: AVURLAsset
+    private let track: AVAssetTrack
+    private let pixelFormat: OSType
+    private let end: CMTime
+    private var cursor: CMTime
+    private var input: (AVAssetReader, AVAssetReaderTrackOutput)?
+    private var receivedVideo = false
+    private(set) var discontinuity = false
+    private var gapStart: CMTime?
+    private var retries = 0
+
+    init(_ asset: AVURLAsset, track: AVAssetTrack, start: Double, end: Double,
+         pixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        self.asset = asset
+        self.track = track
+        self.pixelFormat = pixelFormat
+        cursor = CMTime(seconds: start, preferredTimescale: 60_000)
+        self.end = CMTime(seconds: end, preferredTimescale: 60_000)
+    }
+
+    deinit { input?.0.cancelReading() }
+
+    private func open(compressed: Bool) throws -> (AVAssetReader, AVAssetReaderTrackOutput) {
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = CMTimeRange(start: cursor, end: end)
+        let settings: [String: Any]? = compressed ? nil : [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw MediaError.cannotTrackVideo }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? MediaError.cannotTrackVideo }
+        return (reader, output)
+    }
+
+    private func nextSync() throws -> CMTime? {
+        let (reader, output) = try open(compressed: true)
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        while let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            let pts = sample.presentationTimeStamp
+            guard pts.isNumeric, pts > cursor, pts < end, sample.totalSampleSize > 0 else { continue }
+            let flags = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                         as? [[String: Any]])?.first
+            guard flags?[kCMSampleAttachmentKey_NotSync as String] as? Bool != true,
+                  flags?[kCMSampleAttachmentKey_DoNotDisplay as String] as? Bool != true else { continue }
+            // Round up so a conversion to the reader clock cannot seek back into the failed GOP.
+            let next = CMTimeConvertScale(pts, timescale: 60_000, method: .roundTowardPositiveInfinity)
+            if next > cursor && next < end { return next }
+        }
+        guard reader.status == .completed else { throw reader.error ?? MediaError.cannotTrackVideo }
+        return nil
+    }
+
+    private func finishGap(at time: CMTime) {
+        if let gapStart, gapStart < time {
+            AnalysisVideoReport.current?.record(AnalysisRange(start: gapStart.seconds, end: time.seconds))
+        }
+        gapStart = nil
+    }
+
+    func next() throws -> CMSampleBuffer? {
+        discontinuity = false
+        while cursor < end {
+            try Task.checkCancellation()
+            if input == nil { input = try open(compressed: false) }
+            guard let (reader, output) = input else { throw MediaError.cannotTrackVideo }
+            if let frame = output.copyNextSampleBuffer() {
+                let pts = frame.presentationTimeStamp
+                guard pts.isNumeric, pts < end, frame.imageBuffer != nil else { continue }
+                if !receivedVideo {
+                    AnalysisVideoReport.current?.receivedVideo()
+                    receivedVideo = true
+                }
+                discontinuity = gapStart != nil
+                finishGap(at: pts)
+                retries = 0
+                cursor = max(cursor, pts)
+                return frame
+            }
+            try Task.checkCancellation()
+            if reader.status == .completed { break }
+            let failure = reader.error ?? MediaError.cannotTrackVideo
+            guard reader.status == .failed, let failureCode = (failure as? AVError)?.code,
+                  failureCode == .decodeFailed, retries < 12 else { throw failure }
+            input = nil
+            if gapStart == nil { gapStart = cursor }
+            guard let sync = try nextSync() else {
+                if !receivedVideo && AnalysisVideoReport.current == nil { throw failure }
+                break
+            }
+            retries += 1
+            cursor = sync
+        }
+        finishGap(at: end)
+        cursor = end
+        return nil
+    }
+}
+
 enum MediaError: LocalizedError {
+    case unreadableSelection
     case noVideo, noAudio, cannotReadAudio, cannotTrackVideo, cannotExport, noSelection, unsupportedServeView, unsupportedHighlightView
 
     var errorDescription: String? {
@@ -457,6 +602,7 @@ enum MediaError: LocalizedError {
         case .noAudio: "这段录像没有音轨。仍然可以播放视频并手动添加片段。"
         case .cannotReadAudio: "无法读取录像的音轨。可以尝试其他文件或手动添加片段。"
         case .cannotTrackVideo: "无法读取这段录像的画面用于判分。"
+        case .unreadableSelection: "所选时段没有可解码的画面。请调整分析范围，原回合和记分已保留。"
         case .cannotExport: "无法导出这段视频。请检查视频格式和可用磁盘空间。"
         case .noSelection: "请先勾选要导出的片段。"
         }
