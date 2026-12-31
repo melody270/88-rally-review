@@ -165,6 +165,30 @@ struct RallyPreviewSmoke {
         let awards = model.scoreboard.awards
         guard awards.count == 1 else { throw StateError("fixture score was not recorded") }
 
+        // The rally knife only commits after preview. An exact shared edge
+        // is legal, but even one frame of overlap must leave the edit intact.
+        let draft = AnalysisRange(start: clip.end, end: 3.8)
+        model.player.isMuted = true
+        guard !model.addManual(in: AnalysisRange(start: clip.end - model.frameStep, end: draft.end)),
+              !model.canInsertRally(in: AnalysisRange(start: clip.end, end: 4.5)),
+              model.canInsertRally(in: draft) else { throw StateError("invalid knife bounds") }
+        model.previewTimelineRange(draft)
+        try await waitForPlayback("knife preview starts") { model.player.rate > 0 }
+        guard let out = model.player.currentItem?.forwardPlaybackEndTime, abs(out.seconds - draft.end) < 0.001 else {
+            throw StateError("knife preview did not use the selected end")
+        }
+        try await waitForPlayback("knife preview stops") { model.player.rate == 0 }
+        guard model.rallies == cuts, model.scoreboard.awards == awards,
+              model.addManual(in: draft), model.rallies.count == cuts.count + 1,
+              model.selection?.start == draft.start, model.selection?.end == draft.end,
+              model.rallies.first == cuts.first, model.scoreboard.awards == awards else {
+            throw StateError("preview or adding a rally affected a previously scored clip")
+        }
+        model.undoEdit()
+        guard model.rallies == cuts, model.scoreboard.awards == awards else {
+            throw StateError("one undo must remove only the inserted rally")
+        }
+
         let replacement = AnalysisRange(start: 4.5, end: 5.8)
         model.editorPane = .scope
         model.trimRange(replacement, replacing: original)

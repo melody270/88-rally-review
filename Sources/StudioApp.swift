@@ -236,6 +236,7 @@ private struct StudioView: View {
     @State private var showingBoardSettings = false
     @State private var previousTool: EditorPane = .rallies
     @State private var timelineSelection: AnalysisRange?
+    @State private var knife: RallyKnife?
     private struct BetweenDraft {
         let gap: AnalysisRange
         let merge: StudioModel.MergePreview?
@@ -753,6 +754,29 @@ private struct StudioView: View {
         selectedRallyFilter = .highlight(.all)
     }
 
+    private func closeKnife() {
+        model.pausePlayback()
+        knife = nil
+    }
+
+    private func commitKnife() {
+        guard let range = knife?.range, knife?.problem(model) == nil else { return }
+        model.pausePlayback()
+        if model.addManual(in: range) {
+            knife = nil
+            revealNewRally()
+        }
+    }
+
+    private func previewKnife() {
+        if model.isPlaying { model.pausePlayback() }
+        else if let range = knife?.range, model.canInsertRally(in: range) {
+            model.previewTimelineRange(range)
+        } else if let start = knife?.start, model.position >= start {
+            model.playPreview(from: model.position, to: model.gameRange(model.reviewGame).end)
+        } else { model.togglePlayback() }
+    }
+
     private func quickAddRally() {
         if let draft = betweenDraft {
             guard draft.merge == nil, draft.junction == nil else { return }
@@ -819,6 +843,21 @@ private struct StudioView: View {
             case 123, 124:
                 let delta = modifiers.contains(.shift) ? 1 : model.frameStep
                 model.movePlayhead(by: key == 123 ? -delta : delta)
+            default: return false
+            }
+            return true
+        }
+        if knife != nil {
+            switch key {
+            case 53: closeKnife()
+            case 34, 31:
+                model.pausePlayback()
+                knife?.mark(model.position, start: key == 34)
+            case 49: previewKnife()
+            case 36, 76: commitKnife()
+            case 123, 124:
+                let step = modifiers.contains(.shift) ? 1 : model.frameStep
+                model.movePlayhead(by: key == 123 ? -step : step)
             default: return false
             }
             return true
@@ -1530,7 +1569,7 @@ private struct StudioView: View {
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(line).allowsHitTesting(false) }
             .frame(minHeight: 100, maxHeight: .infinity)
             .background {
-                if canUsePointPad { VideoPointMenu(show: videoAction) }
+                if knife == nil && canUsePointPad { VideoPointMenu(show: videoAction) }
             }
             .popover(isPresented: Binding(get: { videoPad != nil }, set: { if !$0 { videoPad = nil } }),
                      attachmentAnchor: .point(padAnchor)) {
@@ -1547,7 +1586,10 @@ private struct StudioView: View {
                     gapControls(draft)
                 }
             } else if model.source != nil {
-                if let gap = model.currentGap {
+                if knife != nil {
+                    RallyKnifeControls(model: model, draft: $knife, preview: previewKnife,
+                                       commit: commitKnife, cancel: closeKnife)
+                } else if let gap = model.currentGap {
                     gapPreviewControls(gap)
                 } else if simpleReview, canUsePointPad {
                     if let clip = model.selection { pictureControls(clip) }
@@ -1562,7 +1604,7 @@ private struct StudioView: View {
                     workspaceTimeline(availableHeight: availableHeight, foldedClock: foldedClock)
                 }
                 HStack {
-                    if model.currentGap == nil && !hasPictureTransport {
+                    if knife == nil && model.currentGap == nil && !hasPictureTransport {
                         Button { model.togglePlayback() } label: {
                             let title = model.isPreviewingRallies ? (model.isRallyPreviewPaused ? "继续" : "暂停") :
                                 (model.isPlaying ? "暂停" : (foldedClock == nil || model.autoplay != nil ? "播放" : "播到球尾"))
@@ -1677,6 +1719,7 @@ private struct StudioView: View {
         } else if model.showingEditor {
             resizableTrack($editTrackHeight, initial: 84, minimum: 66, availableHeight: availableHeight) { height in
                 RallyEditTimeline(model: model, trackHeight: height, selectedRange: $timelineSelection,
+                                  knife: $knife, knifeAvailable: activePair == nil && betweenDraft == nil && exportPicks == nil && coverageReview == nil,
                                   foldedClock: foldedClock, reviewing: guided != nil,
                                   hasGameTabs: model.editorPane == .rallies && model.clipMode == .allRallies &&
                                       guided == nil && coverageReview == nil,
@@ -11022,10 +11065,93 @@ private struct QuickAddRallyButton: View {
     }
 }
 
+// Draft endpoints are source times. Nothing goes into the edit history until Add.
+private struct RallyKnife {
+    var start: Double?
+    var end: Double?
+
+    var range: AnalysisRange? {
+        guard let start, let end, start < end else { return nil }
+        return AnalysisRange(start: start, end: end)
+    }
+
+    mutating func mark(_ time: Double, start first: Bool) {
+        if first { start = time } else { end = time }
+    }
+
+    @MainActor func problem(_ model: StudioModel) -> String? {
+        if let start, model.rallies.contains(where: { !$0.excludedAsDuplicate && $0.start <= start && start < $0.end }) {
+            return "起点在已有回合内，请在空档重新选起点。"
+        }
+        guard start != nil, end != nil else { return nil }
+        guard let range, range.duration >= Rally.minimumLength else { return "终点要比起点晚至少 0.15 秒。" }
+        return model.canInsertRally(in: range) ? nil : "请选同一局、同一选段内的空档，不能覆盖已有回合。"
+    }
+
+    @MainActor func hint(_ model: StudioModel) -> String {
+        if let problem = problem(model) { return problem }
+        if start == nil { return end == nil ? "在回合行点起点，或直接拖出整球范围。" : "再点一下定起点。" }
+        if end == nil { return "再点一下定终点，也可以移动播放线后点「设终点」。" }
+        return "拖动起终点微调 · 预览满意后点「添加回合」"
+    }
+}
+
+private struct RallyKnifeControls: View {
+    @ObservedObject var model: StudioModel
+    @Binding var draft: RallyKnife?
+    let preview: () -> Void
+    let commit: () -> Void
+    let cancel: () -> Void
+
+    private func endpoint(_ first: Bool) -> some View {
+        let time = first ? draft?.start : draft?.end
+        return Button {
+            model.pausePlayback()
+            draft?.mark(model.position, start: first)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: first ? "arrow.right.to.line" : "arrow.left.to.line")
+                Text(first ? "设起点" : "设终点")
+                Text(time.map { formatTime(model.navigationOffset(at: $0), precise: true) } ?? "—")
+                    .monospacedDigit().foregroundStyle(steel)
+            }
+            .frame(minWidth: 138, minHeight: 34)
+            .background(canvas, in: RoundedRectangle(cornerRadius: 7))
+        }.help(first ? "用当前画面设起点（I）" : "用当前画面设终点（O）")
+    }
+
+    var body: some View {
+        let ready = draft?.range != nil && draft?.problem(model) == nil
+        HStack(spacing: 8) {
+            endpoint(true)
+            endpoint(false)
+            if let range = draft?.range {
+                Text(String(format: "%.2f 秒", range.duration)).monospacedDigit().foregroundStyle(steel)
+            }
+            Spacer(minLength: 2)
+            Button(action: preview) {
+                Label(model.isPlaying ? "暂停" : ready ? "预览本球" : "播放",
+                      systemImage: model.isPlaying ? "pause.fill" : "play.fill")
+                    .frame(width: 84, height: 34).contentShape(Rectangle())
+            }
+            Button(action: commit) {
+                Label("添加回合", systemImage: "plus")
+                    .frame(width: 96, height: 34).foregroundStyle(Color.white)
+                    .background(ready ? accent : steel.opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
+            }.disabled(!ready)
+            Button("取消", action: cancel).padding(.horizontal, 6).help("放弃选段（Esc）")
+        }
+        .font(.callout.weight(.semibold)).foregroundStyle(accent).buttonStyle(.plain)
+        .frame(height: 50)
+    }
+}
+
 private struct RallyEditTimeline: View {
     @ObservedObject var model: StudioModel
     let trackHeight: CGFloat
     @Binding var selectedRange: AnalysisRange?
+    @Binding var knife: RallyKnife?
+    let knifeAvailable: Bool
     let foldedClock: VideoRangeClock?
     let reviewing: Bool
     let hasGameTabs: Bool
@@ -11037,6 +11163,7 @@ private struct RallyEditTimeline: View {
     @State private var pinchStart: Double?
     @State private var activeScore: ScoreMarker.ID?
     @State private var drag: EditDrag?
+    @GestureState private var knifeOrigin: RallyKnife?
     @State private var showsEventTrack = false
     @State private var automaticWindow: AnalysisRange?
     @State private var eventFilter: TimelineEvent.Kind?
@@ -11238,7 +11365,7 @@ private struct RallyEditTimeline: View {
         VStack(spacing: 5) {
             HStack(spacing: 6) {
                 Text("时间轴").font(.headline).foregroundStyle(accent).fixedSize()
-                if model.editorPane == .rallies, let clip = model.selection,
+                if knife == nil, model.editorPane == .rallies, let clip = model.selection,
                    let index = model.visibleRallies.firstIndex(where: { $0.id == clip.id }) {
                     replayButton(clip, number: index + 1)
                         .padding(.horizontal, 7).frame(height: 24)
@@ -11314,13 +11441,28 @@ private struct RallyEditTimeline: View {
             panTrack
             HStack(spacing: 4) {
                 if model.editorPane == .rallies && selectedRange == nil && model.currentGap == nil {
-                    editTools
+                    if knifeAvailable && foldedClock == nil && !reviewing {
+                        Button {
+                            model.pausePlayback()
+                            activeScore = nil
+                            activeEvent = nil
+                            knife = knife == nil ? RallyKnife() : nil
+                        } label: { Label("回合刀", systemImage: "scissors") }
+                        .buttonStyle(RailToolStyle(highlighted: knife != nil))
+                        .fixedSize().disabled(!model.playbackReady || drag != nil)
+                        .help("在回合行点两次，或拖出范围，预览后再添加")
+                    }
+                    if knife == nil { editTools }
                 }
                 if !reviewing && (model.editorPane != .rallies || selectedRange != nil) {
                     playheadScoreMenu
                 }
                 Spacer(minLength: 2)
-                if foldedClock != nil {
+                if let knife {
+                    Text(knife.hint(model)).foregroundStyle(knife.problem(model) == nil ? steel : pointRed)
+                        .lineLimit(1)
+                    Spacer()
+                } else if foldedClock != nil {
                     if activeScore != nil, let marker = focusedMarker {
                         scoreTools(marker)
                     } else {
@@ -11361,6 +11503,12 @@ private struct RallyEditTimeline: View {
         .controlSize(.small)
         .disabled(model.operation != nil)
         // Keep the default viewport local, separate from a saved zoom or gap preview.
+        .onDisappear { knife = nil }
+        .onChange(of: knifeAvailable && !reviewing) { if !knifeAvailable || reviewing { knife = nil } }
+        .onChange(of: model.editorPane) { knife = nil }
+        .onChange(of: model.reviewGame.id) { knife = nil }
+        .onChange(of: model.operation) { knife = nil }
+        .onChange(of: model.currentGap) { if model.currentGap != nil { knife = nil } }
         .onChange(of: editingBounds, initial: true) { _, bounds in
             automaticWindow = bounds?.editingWindow(around: railOffset(model.position))
         }
@@ -11378,6 +11526,7 @@ private struct RallyEditTimeline: View {
             }
         }
         .onChange(of: model.foldsRallyTimeline) {
+            knife = nil
             selectedRange = nil
             drag = nil
             activeScore = nil
@@ -11450,7 +11599,7 @@ private struct RallyEditTimeline: View {
                     .disabled(!model.canSetRallyEdgeAtPlayhead(start: false))
                 Button {
                     requestSplit()
-                } label: { Label("拆分", systemImage: "scissors") }
+                } label: { Label("拆分", systemImage: "rectangle.split.2x1") }
                     .help("从播放线拆分（S）").disabled(!model.canSplitSelection)
                 Button("微调") { showingTrimTools.toggle() }
                     .help("逐帧调整入点和出点")
@@ -11747,6 +11896,7 @@ private struct RallyEditTimeline: View {
             }
             ForEach(markers.filter { rail.contains(displayTime($0)) }) { marker in
                 scoreMarker(marker, rail: rail, focused: marker.id == focusedID)
+                    .allowsHitTesting(knife == nil)
                     .zIndex(marker.id == focusedID ? 4 : 3)
             }
             if rail.eventHeight > 0, let interval = activeEvent?.interval {
@@ -11769,6 +11919,9 @@ private struct RallyEditTimeline: View {
                         .allowsHitTesting(false).accessibilityHidden(true).zIndex(3)
                 }
             }
+            if let knife {
+                knifeOverlay(knife, rail: rail).zIndex(6)
+            }
             if rail.contains(model.position) {
                 Circle().fill(studioBlue).frame(width: 7, height: 7)
                     .position(x: rail.x(model.position), y: rail.rulerHeight)
@@ -11780,6 +11933,78 @@ private struct RallyEditTimeline: View {
             }
         }
         .coordinateSpace(name: "rallyTimeline")
+    }
+
+    // Decide which handle was grabbed from the original bounds, even when
+    // the pointer moves past the opposite handle or the viewport edge.
+    private func knifeDrag(_ value: DragGesture.Value, from original: RallyKnife, rail: Rail) -> RallyKnife {
+        let anchor = value.startLocation.x, x = value.location.x
+        func distance(_ time: Double?) -> CGFloat {
+            guard let time, rail.contains(time) else { return .infinity }
+            return abs(rail.x(time) - anchor)
+        }
+        let left = distance(original.start), right = distance(original.end)
+        if min(left, right) <= 9 && original.start != nil && original.end != nil {
+            var result = original
+            result.mark(sourceTime(rail.timeOffset(at: x), preferPreviousEnd: right < left), start: left <= right)
+            return result
+        }
+        return RallyKnife(start: rail.time(at: min(anchor, x)),
+                          end: sourceTime(rail.timeOffset(at: max(anchor, x)), preferPreviousEnd: true))
+    }
+
+    // Only intercept the rally lane. The ruler and other lanes remain scrub surfaces.
+    private func knifeOverlay(_ draft: RallyKnife, rail: Rail) -> some View {
+        let color = draft.problem(model) == nil ? studioBlue : pointRed
+        return ZStack(alignment: .topLeading) {
+            Color.clear.frame(width: rail.width, height: rail.laneHeight)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .updating($knifeOrigin) { _, origin, _ in
+                        if origin == nil { origin = draft }
+                    }
+                    .onChanged { value in
+                        guard knife != nil else { return }
+                        drag = .playhead
+                        model.seek(to: rail.time(at: value.location.x))
+                        if abs(value.translation.width) >= 4 {
+                            knife = knifeDrag(value, from: knifeOrigin ?? draft, rail: rail)
+                        }
+                    }
+                    .onEnded { value in
+                        defer { drag = nil }
+                        guard knife != nil else { return }
+                        if abs(value.translation.width) >= 4 { return }
+                        let initial = knifeOrigin ?? draft
+                        let x = value.location.x
+                        let time = rail.time(at: x)
+                        let first: Bool
+                        if let start = initial.start, let end = initial.end {
+                            first = abs(time - start) < abs(time - end)
+                        } else {
+                            first = initial.start == nil || initial.problem(model) != nil
+                        }
+                        knife?.mark(sourceTime(rail.timeOffset(at: x), preferPreviousEnd: !first), start: first)
+                    })
+            if let range = draft.range {
+                let a = rail.x(range.start), b = rail.x(range.end)
+                RoundedRectangle(cornerRadius: 4).fill(color.opacity(0.2))
+                    .overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(color, lineWidth: 1.5) }
+                    .frame(width: max(0, b - a), height: rail.laneHeight - 2)
+                    .offset(x: a, y: 1).allowsHitTesting(false)
+            }
+            ForEach([true, false], id: \.self) { first in
+                if let edge = first ? draft.start : draft.end, rail.contains(edge) {
+                    Text(first ? "起" : "终").font(.caption.bold()).foregroundStyle(.white)
+                        .frame(width: 18, height: rail.laneHeight - 2)
+                        .background(color, in: RoundedRectangle(cornerRadius: 4))
+                        .position(x: rail.x(edge), y: rail.laneHeight / 2)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .frame(width: rail.width, height: rail.laneHeight)
+        .position(x: rail.width / 2, y: rail.rallyY)
     }
 
     private func railDrag(_ rail: Rail, selectsRange: Bool) -> some Gesture {
@@ -11997,7 +12222,7 @@ private struct RallyEditTimeline: View {
         let bounds = clipBounds(clip)
         let startX = rail.x(bounds.start), endX = rail.x(bounds.end)
         let enclosed = selectedRange.map { $0.start <= clip.start && clip.end <= $0.end } ?? false
-        let selected = selectedRange == nil && model.selectedID == clip.id
+        let selected = knife == nil && selectedRange == nil && model.selectedID == clip.id
         let step = model.reviewStep(for: clip)
         let noServe = model.scoreboard.isNoServeSegment(clip)
         let marks = clip.markDescription
