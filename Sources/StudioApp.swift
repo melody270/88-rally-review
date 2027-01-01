@@ -9848,10 +9848,15 @@ private struct PictureScoreButton: View {
     private var rule: RaceService { model.scoreboard.serviceRule(for: model.reviewGame) }
     private var confirmedServer: Bool { serving && turn?.isConfirmed(for: clip) == true }
 
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var overScore = false
+    @State private var overPaddle = false
+
     private func scoreLabel(filled: Bool) -> some View {
-        Text("+1").font(.system(size: compact ? 14 : 16, weight: .bold))
+        let idle = contrast == .increased ? 0.68 : 0.17
+        return Text("+1").font(.system(size: compact ? 14 : 16, weight: .bold))
             .frame(width: compact ? 30 : 39, height: 38)
-            .foregroundStyle(filled ? Color.white : accent)
+            .foregroundStyle(filled ? Color.white : accent.opacity(overScore ? 1 : idle))
             .background(filled ? pointRed : Color.clear)
             .contentShape(Rectangle())
     }
@@ -9870,12 +9875,15 @@ private struct PictureScoreButton: View {
     private var serviceButton: some View {
         let title = serving ? serveStatus : "改为" + name + "发球"
         return Button { showService = true } label: {
-            ServicePaddle(outline: serving ? amberInk : steel, fill: serving ? gold : Color.white)
+            ServicePaddle(outline: serving ? gold : steel, fill: serving ? gold : Color.clear)
+                .scaleEffect(serving ? 1.38 : 1)
+                .opacity(serving || overPaddle || contrast == .increased ? 1 : 0.26)
                 .frame(width: compact ? 23 : 27, height: 34)
-                .background(Color.white.opacity(serving ? 0.83 : 0.42), in: RoundedRectangle(cornerRadius: 6))
+                .background(serving ? accent : Color.white.opacity(overPaddle ? 0.8 : 0.2), in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
         }
         .disabled(winner != nil)
+        .onHover { overPaddle = $0 }
         .accessibilityLabel("第\(number)球，\(title)，查看发球选项")
         .help(title + "，点击查看发球选项")
         .popover(isPresented: $showService) {
@@ -9946,7 +9954,9 @@ private struct PictureScoreButton: View {
                 .lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
                 .frame(maxWidth: .infinity, minHeight: 38)
                 .help(name)
-            scoreButton.background(Color.white.opacity(0.6))
+            scoreButton
+                .background(Color.white.opacity(overScore ? 0.85 : 0.18))
+                .onHover { overScore = $0 }
         }
         .id(clip.id)
         .buttonStyle(.plain).foregroundStyle(accent)
