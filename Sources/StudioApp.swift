@@ -1713,6 +1713,7 @@ private struct StudioView: View {
                         }
                         .disabled(!model.playbackReady || model.operation != nil || knife != nil ||
                                   pictureTrimID != nil || pictureDraft != nil || exportPicks != nil)
+                        if offersGameStart { gameStartButton }
                     }
                     if knife == nil && model.currentGap == nil && !hasPictureTransport {
                         Button { model.togglePlayback() } label: {
@@ -2605,6 +2606,86 @@ private struct StudioView: View {
             }
         }
         .font(.caption).controlSize(.small)
+    }
+
+    @State private var gameStartTarget: Double?
+
+    private var offersGameStart: Bool {
+        model.showingEditor && model.editorPane == .rallies && model.clipMode == .allRallies &&
+            model.selectedGames.count > 1 && splitDraft == nil && betweenDraft == nil
+    }
+
+    private var canAdjustGameStart: Bool {
+        model.playbackReady && model.operation == nil && knife == nil && pictureTrimID == nil &&
+            pictureDraft == nil && exportPicks == nil && model.currentGap == nil && coverageReview == nil
+    }
+
+    private func proposeGameStart(at time: Double) {
+        model.pausePlayback()
+        gameStartTarget = time
+    }
+
+    private var gameStartButton: some View {
+        Button {
+            let time = model.position
+            let clip = model.rallies.first { $0.start <= time && time < $0.end } ?? model.selection.flatMap { time == $0.end ? $0 : nil }
+            proposeGameStart(at: clip?.start ?? time)
+        } label: {
+            Label("调" + model.scoreboard.unit + "起点", systemImage: "flag")
+        }
+        .controlSize(.small).fixedSize()
+        .help("在回合内按这球的起点分局，在空档按播放位置分局")
+        .disabled(!canAdjustGameStart)
+        .popover(isPresented: Binding(get: { gameStartTarget != nil }, set: { if !$0 { gameStartTarget = nil } })) {
+            if let start = gameStartTarget { gameStartPanel(at: start) }
+        }
+    }
+
+    private func gameStartPanel(at start: Double) -> some View {
+        let unit = model.scoreboard.unit
+        let changes = model.gameStartChanges(at: start)
+        let clip = model.rallies.first { $0.start == start }
+        let time = formatTime(model.navigationOffset(at: start), precise: true)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(clip == nil ? "播放位置" : "这球起点").fontWeight(.semibold)
+                Text(time).monospacedDigit().foregroundStyle(steel)
+                Spacer()
+                Button("取消") { gameStartTarget = nil }.controlSize(.small)
+            }
+            if changes.isEmpty {
+                Text("这里已是分界或无法移动。请另选回合或空档，避开换边和首发标记。")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(changes, id: \.number) { change in
+                let n = change.number
+                let other = start < change.original.start ? n : n - 1
+                Button {
+                    gameStartTarget = nil
+                    if model.moveGameStart(change) {
+                        timelineSelection = nil
+                        selectedRallyIDs.removeAll()
+                        selectedRallyFilter = nil
+                    }
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("第\(n)\(unit)从" + (clip == nil ? "这里" : "这球") + "开始").fontWeight(.semibold)
+                            Text("原起点 " + formatTime(model.navigationOffset(at: change.original.start), precise: true) +
+                                 (change.moved.isEmpty ? "  ·  回合归属不变" : "  ·  \(change.moved.count) 球移到第\(other)\(unit)"))
+                                .font(.caption).foregroundStyle(steel)
+                        }
+                        Spacer()
+                        Image(systemName: "arrow.right")
+                    }
+                    .padding(10).foregroundStyle(accent).background(canvas, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Text("只改分界，剪点与逐球记分保留。可用 ⌘Z 撤销。").font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(width: 300).padding(14)
     }
 
     private func gameButtons(inGrid: Bool = false) -> some View {
@@ -4556,6 +4637,10 @@ private struct StudioView: View {
                 showingSequence = true
             }
             Button("预览回合") { model.preview(rally) }
+            if offersGameStart {
+                Button("从这球调" + model.scoreboard.unit + "起点…") { proposeGameStart(at: rally.start) }
+                    .disabled(!canAdjustGameStart)
+            }
             rallyMarkActions(rally)
             highlightReviewActions(rally)
             Divider()

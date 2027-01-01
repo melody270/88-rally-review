@@ -470,7 +470,7 @@ struct GameLineup: Equatable, Codable, Sendable {
 }
 
 struct GameMark: Identifiable, Equatable, Codable, Sendable {
-    let start: Double
+    var start: Double
     var expected: GamePoints?
     var openingServeTime: Double?
     var openingServer: MatchSide?
@@ -640,6 +640,42 @@ struct Scoreboard: Equatable, Codable, Sendable {
 
     func gameFraming(for rally: Rally) -> CGRect? {
         gameFraming(from: rally.start, to: rally.end)
+    }
+
+    // Moving a divider only changes game membership. In particular, never run
+    // awardTime/updateReviewTime here: even a manually nudged point must stay put.
+    struct GameStartChange: Equatable {
+        let original: GameMark
+        let replacement: GameMark
+        let number: Int
+        let moved: [UUID]
+    }
+
+    func gameStartChange(from old: Double, to start: Double, number: Int, rallies: [Rally]) -> GameStartChange? {
+        guard start.isFinite, start != old, let i = games.firstIndex(where: { $0.id == old }), i > 0,
+              start > games[i - 1].start, i + 1 == games.count || start < games[i + 1].start else { return nil }
+        let previous = games[i - 1], game = games[i]
+        guard previous.openingServeTime.map({ $0 < start }) ?? true,
+              !(previous.stripSwitches ?? []).contains(where: { $0 >= start }),
+              !(game.stripSwitches ?? []).contains(where: { $0 != old && $0 <= start }) else { return nil }
+
+        let crossed = min(old, start)..<max(old, start)
+        var moved: [UUID] = []
+        let times = Dictionary(awards.map { ($0.id, $0.time) }, uniquingKeysWith: { first, _ in first })
+        for rally in rallies {
+            guard rally.start >= start || (rally.end <= start && rally.pointTime < start) else { return nil }
+            let changesGame = crossed.contains(rally.pointTime)
+            if changesGame { moved.append(rally.id) }
+            if let time = times[rally.id], (time < start) != (rally.pointTime < start) { return nil }
+        }
+        var replacement = game
+        replacement.start = start
+        replacement.stripSwitches = game.stripSwitches?.map { $0 == old ? start : $0 }
+        // An explicit opening marker must not exclude a newly assigned first ball.
+        if let opening = game.openingServeTime, opening < start || (start < old && !moved.isEmpty) {
+            replacement.openingServeTime = start
+        }
+        return GameStartChange(original: game, replacement: replacement, number: number, moved: moved)
     }
 
     var gameStarts: [Double] { games.dropFirst().map(\.start) }

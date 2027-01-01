@@ -19,6 +19,7 @@ struct GuidedReviewSmoke {
         checkMergePreview()
         checkSplitPreview()
         checkListNumbering()
+        checkGameStartChanges()
         for won in [true, false] {
             var pins = ReasonPins(data: Data())
             let defaults = pins.entries(won: won, side: .left)
@@ -770,6 +771,37 @@ struct GuidedReviewSmoke {
             try await waitForPlayback(false)
             precondition(model.rallies == cuts && model.scoreboard == before)
         }
+    }
+
+    private static func checkGameStartChanges() {
+        let clips = [2.0, 12, 23, 32, 46].map { Rally(start: $0, end: $0 + 4, score: 0, impulseCount: 0) }
+        var board = Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true)
+        board.games = [GameMark(start: 0), GameMark(start: 20, openingServeTime: 23,
+            openingServer: .right, stripSwitches: [20, 38]), GameMark(start: 42)]
+        board.setWinner(.left, for: clips[1], automatic: false)
+        board.moveAward(for: clips[1], to: 15.123)
+        board.setStrokeReview(StrokeReview(stroke: .third, scenario: "拉球得分").atPosition(.forehand),
+                              for: clips[1].id, player: .left)
+        board.setWinner(.right, for: clips[2], automatic: false)
+        let original = board
+        func proposal(_ time: Double) -> Scoreboard.GameStartChange? {
+            board.gameStartChange(from: 20, to: time, number: 2, rallies: clips)
+        }
+        for time in [0.0, 13, 20, 24, 38, 42, 47, .nan] { precondition(proposal(time) == nil) }
+        precondition(board.gameStartChange(from: 0, to: 12, number: 1, rallies: clips) == nil)
+        precondition(proposal(19)?.moved == [])
+        let earlier = proposal(12)!, later = proposal(32)!
+        precondition(earlier.moved == [clips[1].id] && later.moved == [clips[2].id])
+        precondition(earlier.replacement.stripSwitches == [12, 38] && later.replacement.stripSwitches == [32, 38])
+        precondition(earlier.replacement.openingServeTime == 12 && later.replacement.openingServeTime == 32)
+        precondition(original == board)
+        for change in [earlier, later] {
+            board.games[1] = change.replacement
+            precondition(board.games[1].openingServer == .right && board.awards == original.awards)
+            precondition(board.score(at: 33).left == (change == earlier ? 1 : 0))
+            precondition(board.score(at: 33).right == (change == earlier ? 1 : 0))
+        }
+        print("Moving game starts preserves manual times, reasons, service and strip switches")
     }
 
     private static func checkListNumbering() {

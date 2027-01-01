@@ -3330,6 +3330,45 @@ final class StudioModel: ObservableObject {
         rallies.filter { scoreboard.gameID(at: $0.pointTime) == game.id }
     }
 
+    func gameStartChanges(at start: Double) -> [Scoreboard.GameStartChange] {
+        guard showingEditor, editorPane == .rallies, clipMode == .allRallies, operation == nil,
+              start.isFinite, start > 0, start < duration,
+              analysisRanges.isEmpty || analysisRanges.contains(where: { $0.start <= start && start < $0.end })
+        else { return [] }
+        let games = selectedGames
+        // Only the dividers immediately before and after this location can move.
+        return games.indices.dropFirst().compactMap { index in
+            let previous = games[index - 1], game = games[index]
+            guard gameRange(previous).end == game.start,
+                  let first = selectedSpans(for: previous).first, let last = selectedSpans(for: game).last,
+                  start > first.start, start < last.end,
+                  navigationOffset(at: start) - navigationOffset(at: first.start) >= 0.5,
+                  navigationOffset(at: last.end) - navigationOffset(at: start) >= 0.5 else { return nil }
+            return scoreboard.gameStartChange(from: game.start, to: start, number: index + 1, rallies: rallies)
+        }
+    }
+
+    @discardableResult
+    func moveGameStart(_ change: Scoreboard.GameStartChange) -> Bool {
+        let start = change.replacement.start
+        guard gameStartChanges(at: start).contains(change),
+              let i = scoreboard.games.firstIndex(of: change.original) else { return false }
+        pausePlayback()
+        recordEdit {
+            scoreboard.games[i] = change.replacement
+            matchReview = nil
+            coverageCandidates[change.original.id] = nil
+            coverageCandidates[scoreboard.games[i - 1].id] = nil
+        }
+        timelineWindow = nil
+        reviewGameStart = start
+        selectedID = rallies(in: change.replacement).first?.id
+        seek(to: start)
+        updatePlaybackCrop()
+        status = "已调整第 \(change.number) \(scoreboard.unit)起点 · ⌘Z 撤销"
+        return true
+    }
+
     func splitGamesFromScores() {
         let starts = scoreboard.inferredGameStarts(in: rallies)
         guard !starts.isEmpty else { return }
@@ -7384,6 +7423,7 @@ final class StudioModel: ObservableObject {
         pausePlayback()
         if !playerNameDrafts.isEmpty { playerNameDrafts = [:] }
         let refresh = crop != edit.crop || scoreboard.turns != edit.scoreboard.turns || scoreboard.leveling != edit.scoreboard.leveling ||
+            scoreboard.gameStarts != edit.scoreboard.gameStarts ||
             scoreboard.games.map(\.framing) != edit.scoreboard.games.map(\.framing) ||
             rallies.filter { $0.framing != nil } != edit.rallies.filter { $0.framing != nil }
         if analysisRanges != edit.ranges { timelineWindow = nil; coverageCandidates = [:] }
