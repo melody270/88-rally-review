@@ -1700,6 +1700,15 @@ private struct StudioView: View {
                     workspaceTimeline(availableHeight: availableHeight, foldedClock: foldedClock)
                 }
                 HStack {
+                    if model.showingEditor && model.editorPane != .scope {
+                        ReviewGameStepper(games: model.selectedGames, currentID: model.reviewGame.id,
+                                          unit: model.scoreboard.unit, compact: compactReviewTools) { id in
+                            timelineSelection = nil
+                            model.showReviewGame(id)
+                        }
+                        .disabled(!model.playbackReady || model.operation != nil || knife != nil ||
+                                  pictureTrimID != nil || pictureDraft != nil || exportPicks != nil)
+                    }
                     if knife == nil && model.currentGap == nil && !hasPictureTransport {
                         Button { model.togglePlayback() } label: {
                             let title = model.isPreviewingRallies ? (model.isRallyPreviewPaused ? "继续" : "暂停") :
@@ -6138,6 +6147,53 @@ private struct StudioView: View {
         .font(.caption)
         .padding(.horizontal, 19)
         .frame(height: 37)
+    }
+}
+
+private struct ReviewGameStepper: View {
+    let games: [GameMark]
+    let currentID: Double
+    let unit: String
+    let compact: Bool
+    let select: (Double) -> Void
+
+    var body: some View {
+        if games.count > 1, let index = games.firstIndex(where: { $0.id == currentID }) {
+            HStack(spacing: 0) {
+                step(from: index, forward: false)
+                Text("第\(index + 1)\(unit)")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .frame(minWidth: games.count > 9 ? 40 : 33)
+                    .foregroundStyle(steel)
+                step(from: index, forward: true)
+            }
+            .buttonStyle(.plain)
+            .background(canvas, in: RoundedRectangle(cornerRadius: 6))
+            .fixedSize()
+        }
+    }
+
+    private func step(from index: Int, forward: Bool) -> some View {
+        let target = index + (forward ? 1 : -1)
+        let available = games.indices.contains(target)
+        let title = (forward ? "下一" : "上一") + unit
+        return Button {
+            if available { select(games[target].id) }
+        } label: {
+            HStack(spacing: 3) {
+                if !forward { Image(systemName: "chevron.left") }
+                if !compact { Text(title) }
+                if forward { Image(systemName: "chevron.right") }
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(accent.opacity(available ? 1 : 0.32))
+            .padding(.horizontal, compact ? 8 : 7)
+            .frame(minHeight: 24)
+            .contentShape(Rectangle())
+        }
+        .disabled(!available)
+        .accessibilityLabel(title)
+        .help(available ? title + " · 第\(target + 1)\(unit)" : title)
     }
 }
 
