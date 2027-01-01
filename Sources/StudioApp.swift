@@ -5110,7 +5110,7 @@ private struct StudioView: View {
             .disabled(pictureTrimID != nil)
     }
 
-    private func pictureTransport(_ clip: Rally, rows: [Rally], index: Int) -> some View {
+    private func pictureTransport(_ clip: Rally, rows: [Rally], index: Int, compact: Bool = false) -> some View {
         let stars = model.autoplay?.starsOnly == true
         let previous = stars ? model.highlightNeighbor(of: clip, previous: true) : (index > 0 ? rows[index - 1] : nil)
         let next = stars ? model.highlightNeighbor(of: clip, previous: false) : (index + 1 < rows.count ? rows[index + 1] : nil)
@@ -5120,6 +5120,7 @@ private struct StudioView: View {
             }
             .disabled(previous == nil || pictureDraft != nil).accessibilityLabel(stars ? "上一个精彩球" : "上一球").help(stars ? "上一个精彩球" : "播放上一球")
             rallyPlayButton(clip)
+            replayButton(clip, compact: compact)
             Button { if let next { model.preview(next) } } label: {
                 Image(systemName: "forward.end.fill").frame(width: 26, height: 36).contentShape(Rectangle())
             }
@@ -5175,9 +5176,8 @@ private struct StudioView: View {
                         reasonToggle(clip, point: point, open: open)
                             .frame(width: tight ? 41 : compact ? 78 : 114)
                     }.frame(width: wing, alignment: .leading)
-                    pictureTransport(clip, rows: rows, index: index)
+                    pictureTransport(clip, rows: rows, index: index, compact: tight)
                     Spacer(minLength: 0)
-                    replayButton(clip, compact: tight)
                     pictureAutoplay(compact: tight)
                     if !tight { Divider().frame(height: 20).padding(.horizontal, compact ? 2 : 10) }
                     PictureStars(model: model, clip: clip, compact: tight)
@@ -5216,7 +5216,6 @@ private struct StudioView: View {
             } else {
                 HStack(spacing: 6) {
                     pictureTransport(clip, rows: rows, index: index)
-                    replayButton(clip)
                     pictureAutoplay()
                     if current?.id != clip.id {
                         if let current, rows.contains(where: { $0.id == current.id }) {
@@ -9542,13 +9541,13 @@ private struct PictureReasonStrip: View {
         let pins = ReasonPins(data: saved).entries(won: draft.won, side: draft.winner, ranked: ranked)
         HStack(spacing: 6) {
             Text(title).font(.callout.bold()).lineLimit(1).truncationMode(.middle)
-                .frame(maxWidth: 90).help(title)
+                .frame(maxWidth: 90, alignment: .leading).help(title)
+            AllReasonsButton(won: draft.won, ranked: ranked, title: title + "原因", choose: choose)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
                     ForEach(pins.indices, id: \.self) { i in option(pins[i], index: i) }
                 }.fixedSize()
             }
-            AllReasonsButton(won: draft.won, ranked: ranked, title: title + "原因", choose: choose)
             Divider().frame(height: 19)
             HStack(spacing: 0) {
                 ForEach(ReviewStroke.CourtPosition.allCases, id: \.self) { pos in
