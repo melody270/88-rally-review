@@ -1492,6 +1492,41 @@ private struct StudioView: View {
         .disabled(!model.playbackReady || model.operation != nil)
     }
 
+    @ViewBuilder private func pictureHighlight(showsControls: Bool) -> some View {
+        if model.showingEditor, model.playbackReady, model.playbackFailure == nil,
+           model.operation == nil, splitDraft == nil, betweenDraft == nil, knife == nil,
+           pictureTrimID == nil, model.currentGap == nil, coverageReview == nil,
+           let clip = model.pictureRally {
+            let marked = clip.highlightReview == true
+            let atTop = model.scoreboard.enabled && model.scoreboard.position == .bottomLeft
+            Button {
+                // Playback can cross a cut while the mouse is down.
+                guard let current = model.pictureRally, current.id == clip.id else { return }
+                model.reviewHighlight(current.id, as: current.highlightReview == true ? nil : true)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: marked ? "star.fill" : "star")
+                    Text(marked ? "已标精彩" : "精彩")
+                }
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(marked ? accent : Color.white)
+                .frame(width: 88, height: 32)
+                .background(marked ? gold : accent.opacity(0.84), in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.3)))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(marked ? "取消本球精彩标记" : "标记本球为精彩球")
+            .accessibilityAddTraits(marked ? .isSelected : [])
+            .help(marked ? "取消本球精彩标记，保留成片勾选" : "确认画面中的精彩球，保留成片勾选")
+            .id(clip.id)
+            .padding(.leading, 12)
+            .padding(.top, atTop ? 12 : 0)
+            .padding(.bottom, atTop ? 0 : (showsControls ? 48 : 12))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: atTop ? .topLeading : .bottomLeading)
+        }
+    }
+
     private func previewPane(availableHeight: CGFloat) -> some View {
         let foldedClock = model.foldedRallyClock
         let playbackDuration = foldedClock?.duration ?? model.navigationDuration
@@ -1542,11 +1577,13 @@ private struct StudioView: View {
                     let split = splitDraft.flatMap { model.splitPlayback($0) }
                     let insertion = insertionPlayback
                     let board = split?.board ?? merged?.board ?? insertion?.board ?? model.scoreboard
+                    let showsControls = splitDraft == nil && betweenDraft == nil && foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies
                     PlayerSurface(player: model.player,
                                   scoreboard: model.showingEditor && board.enabled ? board : nil,
                                   score: board.displayScore(at: model.position), sourceTime: model.position,
                                   rallies: split?.rallies ?? merged?.rallies ?? insertion?.rallies ?? model.rallies,
-                                  showControls: splitDraft == nil && betweenDraft == nil && foldedClock == nil && !model.usesSelectionClock && !model.isPreviewingRallies)
+                                  showControls: showsControls)
+                        .overlay { pictureHighlight(showsControls: showsControls) }
                 }
                 if let reason = model.playbackFailure {
                     ContentUnavailableView(
