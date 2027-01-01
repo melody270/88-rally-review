@@ -214,6 +214,8 @@ private struct StudioView: View {
     @State private var guided: GuidedReview?
     @State private var videoPad: Rally?
     @State private var pictureDraft: PicturePointDraft?
+    @State private var hoverPoint: PicturePointDraft?
+    @State private var hoveredWinner: MatchSide?
     @State private var reasonRailID: UUID?
     @State private var pictureTrimID: UUID?
     @State private var keepPadOpen = false
@@ -508,6 +510,7 @@ private struct StudioView: View {
         .onChange(of: model.selectedID) { _, id in
             if id != nil { betweenDraft = nil }
             if videoPad?.id != id { videoPad = nil }
+            if hoverPoint?.clipID != id { hoverPoint = nil; hoveredWinner = nil }
             if pictureDraft?.clipID != id { pictureDraft = nil }
             if reasonRailID != id { reasonRailID = nil }
             padPosition = nil
@@ -875,6 +878,7 @@ private struct StudioView: View {
             if key == 53 { exportPicks = nil; return true }
             guard [49, 123, 124].contains(key) else { return false }
         }
+        if rallyTools, key == 53, hoverPoint != nil { hoverPoint = nil; return true }
         if rallyTools, key == 53, pictureDraft != nil || reasonRailID != nil, videoPad == nil {
             reasonRailID = nil
             pictureDraft = nil
@@ -4837,13 +4841,15 @@ private struct StudioView: View {
               model.pictureRally?.id == clip.id, model.isPadCandidate(clip) else { return }
         model.pausePlayback()
         videoPad = nil
+        hoverPoint = nil
         pictureDraft = PicturePointDraft(clipID: clip.id, winner: side,
                                          player: model.scoreboard.markedPlayer ?? side.opposite)
     }
 
     private func savePicturePoint(_ draft: PicturePointDraft, for clip: Rally, reason: StrokeReview?) {
         guard simpleReview, canUsePointPad, model.pictureRally?.id == clip.id,
-              draft.clipID == clip.id, pictureDraft == draft,
+              pictureTrimID == nil, draft.clipID == clip.id,
+              pictureDraft == draft || (reason != nil && pictureDraft == nil && hoverPoint == draft),
               draft.player == (model.scoreboard.markedPlayer ?? draft.winner.opposite),
               model.quickScore(clip, winner: draft.winner, reason: reason, inferReason: reason == nil) else { return }
         closeReasonRail()
@@ -5074,42 +5080,49 @@ private struct StudioView: View {
     }
 
     private func closeReasonRail() {
+        hoverPoint = nil
         reasonRailID = nil
         pictureDraft = nil
     }
 
-    @ViewBuilder private func railReasons(_ clip: Rally, point: PointAward?) -> some View {
+    @ViewBuilder private func pictureReasons(_ clip: Rally, point: PointAward?) -> some View {
         let board = model.scoreboard
-        if let point, !point.automatic, clip.isBoundaryConfirmed {
+        if let point, !point.automatic, clip.isBoundaryConfirmed, reasonRailID == clip.id {
             let player = model.pointReasonPlayer(for: point)
             let draft = PicturePointDraft(clipID: clip.id, winner: point.winner, player: player)
-            PictureReasonStrip(draft: draft, name: board.lineupName(player, in: model.reviewGame),
+            PictureReasonMenu(draft: draft, pinned: true, overButton: false,
+                winner: board.lineupName(point.winner, in: model.reviewGame),
+                player: board.lineupName(player, in: model.reviewGame),
                 ranked: model.reasonFrequency.ranked(won: draft.won),
                 existing: point.strokeReviews?[player.rawValue], close: closeReasonRail) { entry in
-                    guard model.pictureRally?.id == clip.id, model.selectedID == clip.id else { return }
+                    guard model.pictureRally?.id == clip.id, model.selectedID == clip.id,
+                          reasonRailID == clip.id else { return }
                     if !model.editPointReason(entry, for: point, player: player) {
                         model.errorMessage = "本球记录已变化，请重新核对原因。"
                     }
                 }
         } else if model.isPadCandidate(clip) {
-            if let draft = pictureDraft, draft.clipID == clip.id,
+            if let draft = pictureDraft ?? hoverPoint, draft.clipID == clip.id,
                draft.player == (board.markedPlayer ?? draft.winner.opposite) {
-                PictureReasonStrip(draft: draft, name: board.lineupName(draft.player, in: model.reviewGame),
-                    ranked: model.reasonFrequency.ranked(won: draft.won), existing: nil, pendingScore: true,
-                    close: closeReasonRail) { entry in
+                PictureReasonMenu(draft: draft, pinned: pictureDraft != nil, overButton: hoveredWinner == draft.winner,
+                    winner: board.lineupName(draft.winner, in: model.reviewGame),
+                    player: board.lineupName(draft.player, in: model.reviewGame),
+                    ranked: model.reasonFrequency.ranked(won: draft.won),
+                    existing: nil, close: {
+                        if (pictureDraft ?? hoverPoint) == draft { closeReasonRail() }
+                    }) { entry in
                         savePicturePoint(draft, for: clip, reason: entry)
                     }.id(draft.winner)
-            } else {
-                HStack(spacing: 8) {
+            } else if reasonRailID == clip.id {
+                HStack(spacing: 6) {
                     ForEach([MatchSide.left, .right], id: \.self) { side in
-                        let player = board.markedPlayer ?? side
-                        let title = board.lineupName(player, in: model.reviewGame) + (side == player ? "得分" : "失分")
-                        Button(title) { selectPictureWinner(side, for: clip) }
-                            .buttonStyle(.bordered).lineLimit(1)
+                        Button(board.lineupName(side, in: model.reviewGame) + "得分") {
+                            selectPictureWinner(side, for: clip)
+                        }.buttonStyle(.bordered).lineLimit(1)
                     }
-                    Spacer()
-                    Button("收起", action: closeReasonRail).buttonStyle(.plain)
-                }.foregroundStyle(accent).frame(height: 32)
+                    Button("取消", action: closeReasonRail).buttonStyle(.plain)
+                }
+                .padding(8).foregroundStyle(accent).background(panel, in: RoundedRectangle(cornerRadius: 8))
             }
         }
     }
@@ -5124,6 +5137,13 @@ private struct StudioView: View {
         PictureScoreButton(model: model, clip: clip, side: side, turn: turn, number: rallyNumber(clip),
             canScore: model.isPadCandidate(clip), winner: pictureDraft?.winner, compact: compact,
             score: { selectPictureWinner(side, for: clip) },
+            preview: { inside in
+                if inside {
+                    if hoverPoint?.winner != side { hoverPoint = nil }
+                    hoveredWinner = side
+                } else if hoveredWinner == side { hoveredWinner = nil }
+            },
+            showingPreview: hoverPoint?.winner == side,
             correct: { point in
                 guard canUsePointPad, pictureTrimID == nil, pictureDraft == nil,
                       model.selectedID == point.id, model.pictureRally?.id == point.id,
@@ -5162,6 +5182,7 @@ private struct StudioView: View {
             if open { closeReasonRail() }
             else {
                 model.pausePlayback()
+                hoverPoint = nil
                 reasonRailID = clip.id
             }
         } label: {
@@ -5192,7 +5213,7 @@ private struct StudioView: View {
             }
             .buttonStyle(.plain).disabled(pictureTrimID != nil)
             .accessibilityLabel("确认给" + name + "记分")
-            .help("确认" + name + "得分，或在下方选原因直接保存")
+            .help("确认" + name + "得分，或在上方选原因直接保存")
         } else {
             reasonToggle(clip, point: point, open: open)
         }
@@ -5226,13 +5247,30 @@ private struct StudioView: View {
                 }
                 .frame(width: width, height: 42)
             }.frame(height: 42)
-            if open {
-                railReasons(clip, point: point)
+        }
+        .task(id: hoveredWinner) {
+            guard let side = hoveredWinner, hoverPoint?.winner != side else { return }
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            guard hoveredWinner == side, pictureDraft == nil, reasonRailID == nil, pictureTrimID == nil,
+                  videoPad == nil, model.selection == clip, model.pictureRally?.id == clip.id,
+                  model.isPadCandidate(clip) else { return }
+            hoverPoint = PicturePointDraft(clipID: clip.id, winner: side,
+                                           player: model.scoreboard.markedPlayer ?? side.opposite)
+        }
+        .overlay(alignment: .bottomLeading) {
+            if (open || hoverPoint?.clipID == clip.id), pictureTrimID == nil, videoPad == nil {
+                pictureReasons(clip, point: point)
                     .id(clip.id)
-                    .disabled(pictureTrimID != nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .offset(y: -42)
             }
         }
-        .onDisappear { if reasonRailID == clip.id || pictureDraft?.clipID == clip.id { closeReasonRail() } }
+        .onDisappear {
+            hoveredWinner = nil
+            if reasonRailID == clip.id || pictureDraft?.clipID == clip.id || hoverPoint?.clipID == clip.id {
+                closeReasonRail()
+            }
+        }
     }
 
     @ViewBuilder private func pictureControls(_ clip: Rally) -> some View {
@@ -9533,82 +9571,79 @@ private struct RallyReasonEditor: View {
                 ReasonChoice(entry: entry, label: entry.padTitle, current: current,
                              hand: current ? existing?.recordedPosition : nil, choose: save)
             }
-            Text(draftLabel == nil ? "移到原因上选正反手，点原因可只记原因" : "移到原因上选正反手，确认后一起保存").font(.caption).foregroundStyle(steel)
+            Text(draftLabel == nil ? "点原因可只记原因，点正手或反手一起记" : "点原因或旁边的正反手，确认后一起保存").font(.caption).foregroundStyle(steel)
         }
         .font(.callout).foregroundStyle(accent).frame(width: 322, height: CGFloat(choices.count * 37 + 44))
         .padding(10).background(panel)
     }
 }
 
-private struct PictureReasonStrip: View {
+// A preview is never a selected winner. Keep the score rail and the video
+// stationary, including while the pointer crosses into the full catalog.
+private struct PictureReasonMenu: View {
     let draft: PicturePointDraft
-    let name: String
+    let pinned: Bool
+    let overButton: Bool
+    let winner: String
+    let player: String
     let ranked: [StrokeReview]
     let existing: StrokeReview?
-    var pendingScore = false
     let close: () -> Void
     let save: (StrokeReview) -> Void
-    @AppStorage("review.reasonPins.v1") private var saved = Data()
-    @State private var pendingHand: ReviewStroke.CourtPosition?
+    @AppStorage("review.reasonPins.v1") private var pins = Data()
+    @State private var inside = false
+    @State private var catalog = false
 
-    private var hand: ReviewStroke.CourtPosition? { existing?.recordedPosition ?? pendingHand }
-    private var canUseHand: Bool { existing?.mainScenario.map(ReviewStroke.supportsPosition) ?? true }
-    private var title: String { name + (draft.won ? "得分" : "失分") }
+    private var away: Bool { !pinned && !overButton && !inside && !catalog }
+    private var title: String { winner + " +1" + (draft.won ? "" : " · " + player + "失分") }
 
     private func choose(_ entry: StrokeReview) {
-        // Opening the strip can put a reason under the original +1 click.
-        if pendingScore, let event = NSApp.currentEvent,
-           event.type == .leftMouseUp || event.type == .leftMouseDown,
-           event.clickCount > 1 { return }
-        save(entry.recordedPosition == nil ? entry.atPosition(hand) : entry)
-        pendingHand = nil
+        save(entry.recordedPosition == nil ? entry.atPosition(existing?.recordedPosition) : entry)
     }
 
-    private func option(_ entry: StrokeReview, index: Int) -> some View {
-        let active = existing?.stroke == entry.stroke && existing?.mainScenario == entry.mainScenario
-        let label = entry.mainScenario.map { entry.stageLabel + " · " + ReviewStroke.sceneLabel($0) } ?? entry.stroke.pickerTitle
-        return Button { choose(entry) } label: {
-            Text(label).font(.callout.weight(.medium)).lineLimit(1)
-                .padding(.horizontal, 8).frame(height: 29)
-                .background(active ? gold.opacity(0.46) : canvas, in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
-        }
-        .help(entry.stroke.pickerTitle + " · " + label)
-        .contextMenu {
-            ReasonPinAction(index: index, won: draft.won, side: draft.winner, ranked: ranked)
-        }
+    private func row(_ entry: StrokeReview, current: Bool) -> some View {
+        let label = entry.mainScenario.map { entry.stageLabel + " · " + ReviewStroke.sceneLabel($0) }
+        return ReasonChoice(entry: entry, label: label ?? entry.padTitle, current: current,
+                            hand: current ? existing?.recordedPosition : nil, choose: choose,
+                            clearHand: { if let existing { save(existing.clearingPosition()) } })
     }
 
     var body: some View {
-        let pins = ReasonPins(data: saved).entries(won: draft.won, side: draft.winner, ranked: ranked)
-        HStack(spacing: 6) {
-            Text(title).font(.callout.bold()).lineLimit(1).truncationMode(.middle)
-                .frame(maxWidth: 90, alignment: .leading).help(title)
-            AllReasonsButton(won: draft.won, ranked: ranked, title: title + "原因", choose: choose)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    ForEach(pins.indices, id: \.self) { i in option(pins[i], index: i) }
-                }.fixedSize()
+        let choices = ReasonPins(data: pins).entries(won: draft.won, side: draft.winner, ranked: ranked)
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                Text(title).font(.callout.bold()).lineLimit(1).help(title)
+                Spacer(minLength: 0)
+                AllReasonsButton(won: draft.won, ranked: ranked, title: title,
+                                 visibilityChanged: { catalog = $0 }, choose: choose)
+                Button(action: close) { Image(systemName: "xmark").frame(width: 24, height: 26) }
+                    .buttonStyle(.plain).accessibilityLabel("关闭快捷原因")
             }
-            Divider().frame(height: 19)
-            HStack(spacing: 0) {
-                ForEach(ReviewStroke.CourtPosition.allCases, id: \.self) { pos in
-                    Button {
-                        let next = pos == hand ? nil : pos
-                        if let existing { save(existing.clearingPosition().atPosition(next)) }
-                        else { pendingHand = next }
-                    } label: {
-                        Text(pos == .forehand ? "正手" : "反手").font(.caption.bold())
-                            .frame(width: 38, height: 28)
-                            .foregroundStyle(pos == hand ? Color.white : accent)
-                            .background(pos == hand ? accent : canvas, in: RoundedRectangle(cornerRadius: 5))
-                            .contentShape(Rectangle())
-                    }.help(existing == nil ? "可先选手位，再点原因保存" : "再点一次清除手位，保留原因")
-                }
-            }.disabled(!canUseHand)
-            Button(pendingScore ? "取消" : "收起", action: close).font(.caption).padding(.horizontal, 4)
+            if let existing, existing.complete(won: draft.won),
+               !choices.contains(where: { $0.stroke == existing.stroke && $0.mainScenario == existing.mainScenario }) {
+                row(existing.clearingPosition(), current: true)
+            }
+            ForEach(choices.indices, id: \.self) { i in
+                let entry = choices[i]
+                row(entry, current: existing?.stroke == entry.stroke && existing?.mainScenario == entry.mainScenario)
+                    .contextMenu {
+                        ReasonPinAction(index: i, won: draft.won, side: draft.winner, ranked: ranked)
+                    }
+            }
         }
-        .buttonStyle(.plain).foregroundStyle(accent).frame(height: 32)
+        .foregroundStyle(accent).padding(8).frame(width: 304)
+        .background {
+            RoundedRectangle(cornerRadius: 10).fill(panel)
+                .shadow(color: .black.opacity(0.16), radius: 7, y: 2)
+        }
+        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(line).allowsHitTesting(false) }
+        .padding(.bottom, 3).contentShape(Rectangle())
+        .onHover { inside = $0 }
+        .task(id: away) {
+            guard away else { return }
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            if away { close() }
+        }
     }
 }
 
@@ -9658,6 +9693,8 @@ private struct PictureScoreButton: View {
     let winner: MatchSide?
     let compact: Bool
     let score: () -> Void
+    let preview: (Bool) -> Void
+    let showingPreview: Bool
     let correct: (PointAward) -> Void
 
     private var name: String { model.scoreboard.lineupName(side, in: model.reviewGame) }
@@ -9722,7 +9759,14 @@ private struct PictureScoreButton: View {
                 scoreLabel(filled: selected)
             }
             .accessibilityLabel((switching ? "改选" : "选择") + name + "得分")
-            .help("先选" + name + "得分，再点确认或选原因保存")
+            .help("悬停后点原因，直接记分。单击 +1 可先选人")
+            .onHover(perform: preview)
+            .overlay(alignment: .top) {
+                if showingPreview {
+                    Image(systemName: "arrowtriangle.down.fill").font(.caption)
+                        .foregroundStyle(accent).allowsHitTesting(false)
+                }
+            }
         } else if let point = model.scoreboard.award(for: clip), !point.automatic {
             let scored = point.winner == side
             Button {
@@ -10124,6 +10168,7 @@ private struct ReasonChoice: View {
     var hand: ReviewStroke.CourtPosition?
     var offersHand = true
     let choose: (StrokeReview) -> Void
+    var clearHand: (() -> Void)? = nil
     @State private var hovering = false
 
     private var canMark: Bool {
@@ -10137,24 +10182,25 @@ private struct ReasonChoice: View {
                     if current { Image(systemName: "checkmark").font(.caption.bold()) }
                     ReasonButtonTitle(title: label)
                     Spacer(minLength: 0)
-                    if canMark && !hovering && hand == nil {
-                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(steel)
-                    }
                 }
                 .font(.callout.weight(.medium))
                 .padding(.leading, 6).padding(.trailing, 4)
                 .frame(maxWidth: .infinity, minHeight: 29).contentShape(Rectangle())
             }
             .accessibilityLabel(entry.padTitle + "，只记原因")
-            if canMark && (hovering || hand != nil) {
+            if canMark {
                 ForEach(ReviewStroke.CourtPosition.allCases, id: \.self) { position in
-                    Button { choose(entry.atPosition(position)) } label: {
+                    Button {
+                        if hand == position, let clearHand { clearHand() }
+                        else { choose(entry.atPosition(position)) }
+                    } label: {
                         Text(position == .forehand ? "正手" : "反手").font(.caption.bold())
                             .foregroundStyle(hand == position ? Color.white : accent)
                             .frame(width: 32, height: 25)
                             .background(hand == position ? accent : panel, in: RoundedRectangle(cornerRadius: 5))
                             .contentShape(Rectangle())
                     }
+                    .help(hand == position && clearHand != nil ? "清除手位，保留原因" : entry.padTitle + " · " + position.rawValue)
                     .accessibilityLabel(entry.padTitle + "，" + position.rawValue)
                 }
             }
@@ -10172,6 +10218,7 @@ private struct AllReasonsButton: View {
     let won: Bool
     let ranked: [StrokeReview]
     let title: String
+    var visibilityChanged: ((Bool) -> Void)? = nil
     let choose: (StrokeReview) -> Void
     @State private var showing = false
     @State private var hovering = false
@@ -10192,6 +10239,7 @@ private struct AllReasonsButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).accessibilityLabel("全部原因")
+        .onChange(of: showing) { _, value in visibilityChanged?(value) }
         .onHover { hovering = $0 }
         .task(id: hovering) {
             guard hovering, !showing else { return }
