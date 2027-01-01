@@ -221,6 +221,8 @@ private struct StudioView: View {
     @State private var padPosition: ReviewStroke.CourtPosition?
     @State private var detailID: UUID?
     @State private var expandedTimeline = true
+    @State private var rallyListCollapsed = false
+    @State private var wideTimeline = false
     @State private var editingPins = false
     @State private var focusReview = false
     @State private var quickQueue: [UUID] = []
@@ -477,7 +479,11 @@ private struct StudioView: View {
         .background(StudioKeyboard(handle: handleWorkspaceKey))
         .contentShape(Rectangle())
         .tint(accent)
-        .onChange(of: model.playbackID) { expandedTimeline = true }
+        .onChange(of: model.playbackID) {
+            expandedTimeline = true
+            rallyListCollapsed = false
+            wideTimeline = false
+        }
         .onChange(of: model.source) { _, _ in
             showingSequence = false
             showsSourceClock = false
@@ -1408,6 +1414,37 @@ private struct StudioView: View {
         .disabled(model.operation != nil)
     }
 
+    private var canCollapseRallyList: Bool {
+        model.showingEditor && model.editorPane == .rallies && !showingSequence &&
+            guided == nil && coverageReview == nil && checkingCuts == nil && exportPicks == nil
+    }
+
+    private var listHidden: Bool { rallyListCollapsed && canCollapseRallyList }
+
+    private var rallyListToggle: some View {
+        let title = listHidden ? "展开列表" : "收起列表"
+        return Button {
+            // Never remove a live selection or knife by switching layouts.
+            if knife != nil || timelineSelection != nil {
+                if listHidden { expandedTimeline = true } else { wideTimeline = true }
+            }
+            rallyListCollapsed.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "sidebar.right")
+                if !compactReviewTools { Text(title) }
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(listHidden ? Color.white : accent)
+            .padding(.horizontal, 7).frame(height: 22)
+            .background(listHidden ? accent : canvas, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).fixedSize()
+        .accessibilityLabel(listHidden ? "展开回合列表" : "收起回合列表")
+        .help(listHidden ? "展开右侧回合列表" : "收起右侧回合列表，放大画面")
+    }
+
     private var workspace: some View {
         GeometryReader { geometry in
             let available = geometry.size
@@ -1422,31 +1459,36 @@ private struct StudioView: View {
                     previewPane(availableHeight: available.height)
                         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                         .onGeometryChange(for: Bool.self) { $0.size.width < 710 } action: { compactReviewTools = $0 }
-                    WorkspaceDivider(axis: .horizontal, label: "右侧面板宽度", size: width,
-                                     limits: limits, reversed: true,
-                                     change: { sidebarWidth = $0 }, reset: { sidebarWidth = 0 })
-                    Group {
-                        switch model.page {
-                        case .selectRanges: selectionSidebar
-                        case .markGames: gameMarkerSidebar
-                        case .editor, .importVideo:
-                            if showingSequence, let rally = model.selection {
-                                RallySequenceView(model: model, rally: rally) { showingSequence = false }
-                                    .id(rally.id)
-                            } else {
-                                editorSidebar
+                    if !listHidden {
+                        WorkspaceDivider(axis: .horizontal, label: "右侧面板宽度", size: width,
+                                         limits: limits, reversed: true,
+                                         change: { sidebarWidth = $0 }, reset: { sidebarWidth = 0 })
+                        Group {
+                            switch model.page {
+                            case .selectRanges: selectionSidebar
+                            case .markGames: gameMarkerSidebar
+                            case .editor, .importVideo:
+                                if showingSequence, let rally = model.selection {
+                                    RallySequenceView(model: model, rally: rally) { showingSequence = false }
+                                        .id(rally.id)
+                                } else {
+                                    editorSidebar
+                                }
+                            case .cropFrame: EmptyView()
                             }
-                        case .cropFrame: EmptyView()
                         }
+                        .frame(width: width)
+                        .frame(maxHeight: .infinity, alignment: .top)
                     }
-                    .frame(width: width)
-                    .frame(maxHeight: .infinity, alignment: .top)
                 }
             }
         }
     }
 
     private func resetWorkspaceLayout() {
+        rallyListCollapsed = false
+        wideTimeline = false
+        expandedTimeline = true
         sidebarWidth = 0
         editTrackHeight = 84
         trimTrackHeight = 33
@@ -1561,6 +1603,7 @@ private struct StudioView: View {
                    (showsSourceClock && (foldedClock != nil || model.usesSelectionClock)) {
                     Text((foldedClock != nil ? "回合 " : model.usesSelectionClock ? "选段 " : "") + formatTime(playbackDuration)).monospacedDigit().foregroundStyle(.secondary)
                 }
+                if canCollapseRallyList { rallyListToggle }
             }
             ZStack(alignment: .topLeading) {
                 canvas
@@ -1720,9 +1763,9 @@ private struct StudioView: View {
                     Text(formatTime((foldedClock != nil || model.usesSelectionClock) && showsSourceClock ? model.duration : playbackDuration))
                         .monospacedDigit().foregroundStyle(.secondary)
                     if simpleReview {
-                        Button(expandedTimeline ? "收起时间轴" : "时间轴") {
-                            if expandedTimeline { timelineSelection = nil }
-                            expandedTimeline.toggle()
+                        Button(showsEditingTimeline ? "收起时间轴" : "时间轴") {
+                            if showsEditingTimeline { timelineSelection = nil }
+                            if listHidden { wideTimeline.toggle() } else { expandedTimeline.toggle() }
                         }
                         .fixedSize().controlSize(.small)
                         .help("展开或收起剪辑时间轴，保留剪点")
@@ -1761,7 +1804,7 @@ private struct StudioView: View {
                                   knife: $knife, knifeAvailable: activePair == nil && betweenDraft == nil && exportPicks == nil && coverageReview == nil,
                                   foldedClock: foldedClock, reviewing: guided != nil,
                                   hasGameTabs: model.editorPane == .rallies && model.clipMode == .allRallies &&
-                                      guided == nil && coverageReview == nil,
+                                      guided == nil && coverageReview == nil && !listHidden,
                                   quickAdd: quickAddRally,
                                   requestDeletion: { requestDeletion($0) }, requestMerge: { requestRallyMerge($0) }, requestSplit: beginSplit) {
                     revealNewRally()
@@ -4673,7 +4716,7 @@ private struct StudioView: View {
     }
 
     // The timeline and the single-rally strip edit the same bounds.
-    private var showsEditingTimeline: Bool { !inFocus && (!simpleReview || expandedTimeline) }
+    private var showsEditingTimeline: Bool { !inFocus && (!simpleReview || (listHidden ? wideTimeline : expandedTimeline)) }
 
     private var simpleReview: Bool {
         model.showingEditor && model.clipMode == .allRallies && model.editorPane == .rallies &&
@@ -4880,11 +4923,15 @@ private struct StudioView: View {
                     }
                     .disabled(target == .checked ? model.includedCount == 0 : !model.canFoldRallyTimeline)
                 }
-                if hasPictureTransport, model.selection != nil, !active, model.foldedRallyClock == nil {
+                if hasPictureTransport, let clip = model.selection {
                     Divider()
-                    Button("从当前位置播放（含空档）") {
-                        model.pausePlayback()
-                        model.togglePlayback()
+                    Button("看末拍") { model.previewFinish(clip) }
+                        .disabled(pictureTrimID != nil)
+                    if !active, model.foldedRallyClock == nil {
+                        Button("从当前位置播放（含空档）") {
+                            model.pausePlayback()
+                            model.togglePlayback()
+                        }
                     }
                 }
             } label: { Image(systemName: "chevron.down").font(.caption2) }
@@ -4986,6 +5033,12 @@ private struct StudioView: View {
         PictureScoreButton(model: model, clip: clip, side: side, turn: turn, number: rallyNumber(clip),
             canScore: model.isPadCandidate(clip), winner: pictureDraft?.winner, compact: compactReviewTools,
             score: { scorePictureOnly(side, for: clip) },
+            correct: { point in
+                guard canUsePointPad, pictureTrimID == nil, pictureDraft == nil,
+                      model.selectedID == point.id, model.pictureRally?.id == point.id,
+                      point.winner.opposite == side, model.correctRallyWinner(point) else { return }
+                keepVisibleAfterScoreChange(clip)
+            },
             edit: { selectPictureWinner($0, for: clip) },
             cancel: { pictureDraft = nil })
             .frame(maxWidth: 354)
@@ -5008,15 +5061,7 @@ private struct StudioView: View {
                 }
                 .disabled(index + 1 >= rows.count || pictureDraft != nil).accessibilityLabel("下一球").help("播放下一球")
             }
-            HStack(spacing: 5) {
-                if compactReviewTools { pictureAutoplay }
-                Button { model.previewFinish(clip) } label: {
-                    Label("末拍", systemImage: "gobackward").font(.callout.weight(.medium))
-                        .frame(width: compactReviewTools ? 56 : 70, height: compactReviewTools ? 28 : 36)
-                        .contentShape(Rectangle())
-                }
-                .help("回看最后几拍")
-            }
+            if compactReviewTools { pictureAutoplay }
         }
         .buttonStyle(.plain).foregroundStyle(accent).fixedSize()
     }
@@ -5067,7 +5112,7 @@ private struct StudioView: View {
             // In short windows the expanded timeline leaves no room to shrink the video.
             // Float over the top of the track so the scoring row stays under the cursor.
             .overlay(alignment: .top) {
-                if expandedTimeline, pictureDraft != nil {
+                if showsEditingTimeline, pictureDraft != nil {
                     pictureReasons(clip, current: current)
                         .padding(.vertical, 6)
                         .background {
@@ -9312,6 +9357,7 @@ private struct PictureScoreButton: View {
     let winner: MatchSide?
     let compact: Bool
     let score: () -> Void
+    let correct: (PointAward) -> Void
     let edit: (MatchSide) -> Void
     let cancel: () -> Void
 
@@ -9416,11 +9462,22 @@ private struct PictureScoreButton: View {
                 scoring
             } else if let point = model.scoreboard.award(for: clip), !point.automatic {
                 if point.winner == side {
-                    Label("+1", systemImage: "lock.fill").font(.callout.bold())
+                    Text("已得分").font(.caption.bold())
                         .foregroundStyle(teamInk).frame(width: compact ? 40 : 50, height: 28)
                         .background(panel.opacity(0.84), in: RoundedRectangle(cornerRadius: 7))
                         .padding(.trailing, compact ? 3 : 6)
-                        .accessibilityLabel(name + "得分，已锁定")
+                        .accessibilityLabel(name + "已得分")
+                } else {
+                    Button { correct(point) } label: {
+                        Text("改判").font(.callout.weight(.semibold))
+                            .frame(width: compact ? 40 : 50, height: 28)
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(teamInk.opacity(0.55)))
+                            .frame(height: 40).contentShape(Rectangle())
+                    }
+                    .id(point.id)
+                    .accessibilityLabel("第\(number)球，改判给\(name)")
+                    .help("改判给\(name)，保留记分时间，清除本球原得失分原因和手位。可撤销")
+                    .padding(.trailing, compact ? 3 : 6)
                 }
                 if clip.isBoundaryConfirmed, (model.scoreboard.markedPlayer ?? point.winner) == side {
                     separator
