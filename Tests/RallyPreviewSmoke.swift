@@ -503,6 +503,45 @@ struct RallyPreviewSmoke {
                   model.rallies.map(\.start) == foldedCuts.map(\.start), model.rallies.map(\.end) == foldedCuts.map(\.end) else {
                 throw StateError("autoplay changed edits")
             }
+            try await checkHighlightAutoplay(model)
+        }
+    }
+
+    private static func checkHighlightAutoplay(_ model: StudioModel) async throws {
+        let first = model.rallies[0], next = model.rallies[1]
+        model.toggleAutoplay(.highlights)
+        guard model.autoplay == nil else { throw StateError("no stars must not start playback") }
+        if first.included { model.toggle(first.id) }
+        model.togglePictureHighlight(first.id, double: false)
+        model.togglePictureHighlight(next.id, double: true)
+        let cuts = model.rallies, points = model.scoreboard.awards
+        guard model.autoplayCount(.highlights) == 2, model.autoplayCount(.exceptional) == 1,
+              !cuts[0].included, cuts[0].doubleHighlight == nil else {
+            throw StateError("legacy stars are independent of export checks")
+        }
+        model.select(cuts[0], at: first.start + 0.25)
+        model.toggleAutoplay(.highlights)
+        try await waitForPlayback("highlight resumes at playhead") {
+            model.selectedID == first.id && model.player.rate > 0 && model.player.currentTime().seconds >= first.start + 0.25
+        }
+        model.toggleRallyPlayback(cuts[0])
+        let paused = model.player.currentTime().seconds
+        try await Task.sleep(for: .milliseconds(100))
+        guard model.isRallyPreviewPaused, abs(model.player.currentTime().seconds - paused) < 0.04,
+              model.highlightNeighbor(of: first, previous: false)?.id == next.id else {
+            throw StateError("paused highlight moved or lost its neighbor")
+        }
+        model.togglePlayback()
+        try await waitForPlayback("next double star plays across the gap") { model.selectedID == next.id && model.player.rate > 0 }
+        try await waitForPlayback("stop after last star") { !model.isPreviewingRallies }
+        model.select(cuts[0])
+        model.toggleAutoplay(.exceptional)
+        try await waitForPlayback("only double stars") { model.selectedID == next.id && model.player.rate > 0 }
+        guard model.highlightNeighbor(of: next, previous: true) == nil else { throw StateError("double-star navigation") }
+        model.togglePlayback()
+        model.toggleAutoplay(.exceptional)
+        guard model.autoplay == nil, model.player.rate == 0, model.rallies == cuts, model.scoreboard.awards == points else {
+            throw StateError("highlight playback modified the project or resumed on cancel")
         }
     }
 

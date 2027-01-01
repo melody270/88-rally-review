@@ -4905,31 +4905,46 @@ private struct StudioView: View {
     // always turns off the current mode, including checked-only playback.
     private func pictureAutoplay(compact: Bool = false) -> some View {
         let mode = model.autoplay ?? .all
+        let icon: String
+        let title: String
+        switch mode {
+        case .all: (icon, title) = ("repeat", "连播")
+        case .checked: (icon, title) = ("checklist", "连播勾选")
+        case .highlights: (icon, title) = ("star.fill", "连播精彩")
+        case .exceptional: (icon, title) = ("star.fill", "只播双星")
+        }
         let active = model.autoplay != nil
         return HStack(spacing: 0) {
             Button { model.toggleAutoplay(mode) } label: {
                 HStack(spacing: 3) {
-                    Image(systemName: mode == .checked ? "checklist" : "repeat")
-                    if !compact { Text(mode == .checked ? "连播勾选" : "连播") }
+                    Image(systemName: icon)
+                    if compact && mode == .exceptional { Image(systemName: icon) }
+                    if !compact { Text(title) }
                 }
                 .padding(.horizontal, 5).frame(height: 28).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(mode == .checked ? "连播勾选" : "连播")
+            .accessibilityLabel(title)
             .accessibilityAddTraits(active ? .isSelected : [])
             .help(active ? "关闭连播，暂停和换球不会关闭连播" : "从当前位置连播全部回合")
             .disabled(!active && !model.canFoldRallyTimeline)
             Rectangle().fill((active ? Color.white : accent).opacity(0.25)).frame(width: 1, height: 12)
             Menu {
-                ForEach([StudioModel.Autoplay.all, .checked], id: \.self) { target in
+                ForEach(StudioModel.Autoplay.allCases, id: \.self) { target in
+                    let count = model.autoplayCount(target)
+                    let label = switch target {
+                    case .all: "连播全部回合"
+                    case .checked: "只连播成片勾选"
+                    case .highlights: "★ 连播精彩球（含双星） · \(count) 球"
+                    case .exceptional: "★★ 只播非常精彩 · \(count) 球"
+                    }
                     Button {
                         if model.autoplay != target { model.toggleAutoplay(target) }
                     } label: {
-                        let title = target == .checked ? "只连播成片勾选" : "连播全部回合"
-                        if model.autoplay == target { Label(title, systemImage: "checkmark") }
-                        else { Text(title) }
+                        if model.autoplay == target { Label(label, systemImage: "checkmark") }
+                        else { Text(label) }
                     }
-                    .disabled(target == .checked ? model.includedCount == 0 : !model.canFoldRallyTimeline)
+                    .disabled(count == 0)
                 }
                 if hasPictureTransport, let clip = model.selection {
                     Divider()
@@ -5077,16 +5092,19 @@ private struct StudioView: View {
     }
 
     private func pictureTransport(_ clip: Rally, rows: [Rally], index: Int) -> some View {
-        HStack(spacing: 4) {
-            Button { model.preview(rows[index - 1]) } label: {
+        let stars = model.autoplay?.starsOnly == true
+        let previous = stars ? model.highlightNeighbor(of: clip, previous: true) : (index > 0 ? rows[index - 1] : nil)
+        let next = stars ? model.highlightNeighbor(of: clip, previous: false) : (index + 1 < rows.count ? rows[index + 1] : nil)
+        return HStack(spacing: 4) {
+            Button { if let previous { model.preview(previous) } } label: {
                 Image(systemName: "backward.end.fill").frame(width: 26, height: 36).contentShape(Rectangle())
             }
-            .disabled(index == 0 || pictureDraft != nil).accessibilityLabel("上一球").help("播放上一球")
+            .disabled(previous == nil || pictureDraft != nil).accessibilityLabel(stars ? "上一个精彩球" : "上一球").help(stars ? "上一个精彩球" : "播放上一球")
             rallyPlayButton(clip)
-            Button { model.preview(rows[index + 1]) } label: {
+            Button { if let next { model.preview(next) } } label: {
                 Image(systemName: "forward.end.fill").frame(width: 26, height: 36).contentShape(Rectangle())
             }
-            .disabled(index + 1 >= rows.count || pictureDraft != nil).accessibilityLabel("下一球").help("播放下一球")
+            .disabled(next == nil || pictureDraft != nil).accessibilityLabel(stars ? "下一个精彩球" : "下一球").help(stars ? "下一个精彩球" : "播放下一球")
         }
         .buttonStyle(.plain).foregroundStyle(accent).fixedSize()
     }

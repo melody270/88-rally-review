@@ -1492,7 +1492,11 @@ final class StudioModel: ObservableObject {
     var currentGap: AnalysisRange? { previewingGap ?? pausedGap }
     @Published private(set) var isPreviewingRallies = false
     // The switch belongs to the editor session, not to a particular AVPlayer seek.
-    enum Autoplay { case all, checked }
+    enum Autoplay: CaseIterable {
+        case all, checked, highlights, exceptional
+
+        var starsOnly: Bool { self == .highlights || self == .exceptional }
+    }
     @Published private(set) var autoplay: Autoplay?
     @Published private(set) var isAutoplaying = false
     @Published private(set) var isRallyPreviewPaused = false
@@ -5001,6 +5005,8 @@ final class StudioModel: ObservableObject {
             toggleRallySequencePlayback()
         } else if player.timeControlStatus != .paused || previewRequest != nil || previewEnd != nil {
             pausePlayback()
+        } else if let autoplay, autoplay.starsOnly {
+            startAutoplay()
         } else {
             playFromRally(clip, from: atRallyEnd(clip) ? nil : position)
         }
@@ -5043,7 +5049,23 @@ final class StudioModel: ObservableObject {
         switch mode {
         case .all: return isFoldableRally(clip)
         case .checked: return clip.included && canExportRally(clip)
+        case .highlights: return clip.highlightStars > 0 && isFoldableRally(clip)
+        case .exceptional: return clip.highlightStars == 2 && isFoldableRally(clip)
         }
+    }
+
+    func autoplayCount(_ mode: Autoplay) -> Int {
+        rallies.lazy.filter { self.eligibleForAutoplay($0, mode: mode) }.count
+    }
+
+    // Playback may skip ordinary rallies. Editing always uses the real neighbors.
+    func highlightNeighbor(of clip: Rally, previous: Bool) -> Rally? {
+        guard let autoplay, autoplay.starsOnly,
+              let i = rallies.firstIndex(where: { $0.id == clip.id }) else { return nil }
+        if previous {
+            return rallies[..<i].last { eligibleForAutoplay($0, mode: autoplay) }
+        }
+        return rallies[(i + 1)...].first { eligibleForAutoplay($0, mode: autoplay) }
     }
 
     private func startAutoplay() {
@@ -5055,7 +5077,12 @@ final class StudioModel: ObservableObject {
         }
         let first = selected ?? rallies.first { playhead < rallyPreviewEnd($0) && eligibleForAutoplay($0, mode: autoplay) }
         pausePlayback()
-        if let first { playFromRally(first, from: position) }
+        if let first {
+            playFromRally(first, from: position)
+        } else if autoplay.starsOnly, let restart = rallies.first(where: { eligibleForAutoplay($0, mode: autoplay) }) {
+            // Only an explicit play action can restart after the last highlight.
+            playFromRally(restart)
+        }
     }
 
     private func playFromRally(_ clip: Rally, from start: Double? = nil) {
