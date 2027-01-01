@@ -1175,7 +1175,7 @@ private struct StudioView: View {
                     }
                 }
                 HStack(spacing: 5) {
-                    let exportRanges = model.includedCount == 0 && model.canExportSourceRanges
+                    let exportRanges = model.includedCount == 0 && model.canExportSourceRanges && !model.hasPlayableHighlights
                     Button {
                         if exportRanges { model.requestExport(.sourceRanges) }
                         else { showingShareExport = true }
@@ -1196,6 +1196,16 @@ private struct StudioView: View {
                         .disabled(model.includedCount == 0 || model.operation != nil)
                         .help("一键导出已勾选片段，附记分牌和整场分析片尾")
                     Menu {
+                        ForEach(HighlightScope.allCases, id: \.self) { scope in
+                            let count = model.highlightExport(scope).clips.count
+                            Button("\(scope.label) · \(count) 球…") {
+                                let board = UserDefaults.standard.object(forKey: "shareVideoScoreboard") as? Bool ?? true
+                                model.requestExport(.highlights(scope, scoreboard: board && model.scoreboard.sourceRegion == nil,
+                                                                analysis: false))
+                            }
+                            .disabled(count == 0)
+                        }
+                        Divider()
                         let current = model.reviewGame.id
                         let title = "第\(model.selectedGameNumber(at: current))\(model.scoreboard.unit)"
                         Button(title + "回合视频…") { model.requestGameExport(current, analysis: false) }
@@ -6426,6 +6436,16 @@ private struct ShareExportPane: View {
         case game = "本局"
         case checked = "已勾选"
         case all = "整场回合"
+        case highlights = "★ 全部精彩球"
+        case exceptional = "★★ 非常精彩"
+
+        var stars: HighlightScope? {
+            switch self {
+            case .highlights: return .all
+            case .exceptional: return .exceptional
+            default: return nil
+            }
+        }
     }
 
     @ObservedObject var model: StudioModel
@@ -6435,10 +6455,11 @@ private struct ShareExportPane: View {
     @AppStorage("shareStudioLogo") private var studioLogo = true
     @AppStorage("shareVideoAnalysis") private var analysis = true
     @State private var scope = Scope.checked
+    @State private var highlightAnalysis = false
 
     private var ids: Set<UUID>? {
         switch scope {
-        case .game: return nil
+        case .game, .highlights, .exceptional: return nil
         case .current: return Set([model.selection?.id].compactMap { $0 })
         case .checked: return nil
         case .all: return Set(model.rallies.map(\.id))
@@ -6447,9 +6468,11 @@ private struct ShareExportPane: View {
 
     var body: some View {
         let game = scope == .game ? model.reviewGame.id : nil
-        let clips = game.map(model.gameExportClips) ?? model.exportClips(ids: ids)
+        let stars = scope.stars.map(model.highlightExport)
+        let clips = stars?.clips ?? game.map(model.gameExportClips) ?? model.exportClips(ids: ids)
+        let includeAnalysis = stars == nil ? $analysis : $highlightAnalysis
         let footage = model.exportDuration(for: clips)
-        let tail = analysis && !clips.isEmpty ? model.analysisTailDuration(game: game) : 0
+        let tail = includeAnalysis.wrappedValue && !clips.isEmpty ? model.analysisTailDuration(game: game) : 0
         let estimatedSize = max(1_000_000, Int64((footage + tail) * ShareVideo.bytesPerSecond))
         let size = model.shareResolution
         return VStack(alignment: .leading, spacing: 16) {
@@ -6462,9 +6485,15 @@ private struct ShareExportPane: View {
                         Text(option == .game ? "第\(model.selectedGameNumber(at: model.reviewGame.id))\(model.scoreboard.unit)" : option.rawValue).tag(option)
                     }
                 }.labelsHidden().pickerStyle(.segmented)
-                if clips.isEmpty {
+                if let stars, stars.skipped > 0 {
+                    Text("\(stars.skipped) 球需先核对剪点，暂不导出。").font(.caption).foregroundStyle(stepInk)
+                }
+                if let stars, stars.clips.isEmpty && stars.skipped == 0 {
+                    Text(scope == .exceptional ? "还没有标为 ★★ 的回合。" : "还没有标为 ★ 或 ★★ 的回合。")
+                        .font(.caption).foregroundStyle(stepInk)
+                } else if clips.isEmpty && stars == nil {
                     Text("这个范围没有可导出的片段。").font(.caption).foregroundStyle(stepInk)
-                } else {
+                } else if !clips.isEmpty {
                     Text("\(clips.count) 段 · 画面 \(formatTime(footage))").font(.caption.monospacedDigit()).foregroundStyle(steel)
                 }
             }
@@ -6474,7 +6503,7 @@ private struct ShareExportPane: View {
                 } else {
                     Label("保留原片比分", systemImage: "rectangle.inset.filled")
                 }
-                Toggle(game == nil ? "整场分析片尾" : "本" + model.scoreboard.unit + "分析片尾", isOn: $analysis)
+                Toggle(game == nil ? "整场分析片尾" : "本" + model.scoreboard.unit + "分析片尾", isOn: includeAnalysis)
                 Toggle("88studio", isOn: $studioLogo)
             }.font(.callout)
             VStack(alignment: .leading, spacing: 5) {
@@ -6493,14 +6522,26 @@ private struct ShareExportPane: View {
                 Button("取消", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("导出 MP4…") {
-                    export(.share(scoreboard: scoreboard && model.scoreboard.sourceRegion == nil, analysis: analysis, game: game), ids)
+                    let board = scoreboard && model.scoreboard.sourceRegion == nil
+                    if let stars = scope.stars {
+                        export(.highlights(stars, scoreboard: board, analysis: highlightAnalysis), nil)
+                    } else {
+                        export(.share(scoreboard: board, analysis: analysis, game: game), ids)
+                    }
                 }
                 .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                 .disabled(clips.isEmpty)
             }
         }
-        .padding(20).frame(width: 430)
+        .padding(20).frame(width: 560)
         .foregroundStyle(accent).tint(accent)
+        .onAppear {
+            if model.autoplay == .exceptional && model.autoplayCount(.exceptional) > 0 {
+                scope = .exceptional
+            } else if (model.autoplay == .highlights || model.includedCount == 0) && model.hasPlayableHighlights {
+                scope = .highlights
+            }
+        }
     }
 }
 

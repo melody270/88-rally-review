@@ -202,9 +202,17 @@ enum ClipMode: String, Hashable, Codable {
     case allRallies = "每个回合"
 }
 
+enum HighlightScope: String, CaseIterable {
+    case all = "全部精彩球"
+    case exceptional = "非常精彩"
+
+    var label: String { self == .all ? "★ 全部精彩球" : "★★ 只导出非常精彩" }
+}
+
 enum ExportMode: Equatable {
     case combined, separate, original, highQualityBoard, analysisVideo
     case sourceRanges
+    case highlights(HighlightScope, scoreboard: Bool, analysis: Bool)
     case share(scoreboard: Bool, analysis: Bool, game: Double? = nil)
 
     static let checkedShare = Self.share(scoreboard: true, analysis: true)
@@ -215,6 +223,7 @@ enum ExportMode: Equatable {
     }
 
     var includesAnalysis: Bool {
+        if case .highlights(_, _, let analysis) = self { return analysis }
         if case .share(_, let analysis, _) = self { return analysis }
         return self == .analysisVideo
     }
@@ -7427,11 +7436,24 @@ final class StudioModel: ObservableObject {
 
     func exportClips(ids: Set<UUID>?) -> [Rally] {
         rallies.compactMap { clip in
-            guard canExportRally(clip), ids?.contains(clip.id) ?? clip.included else { return nil }
+            guard ids?.contains(clip.id) ?? clip.included, canExportRally(clip) else { return nil }
             var chosen = clip
             chosen.included = true
             return chosen
         }
+    }
+
+    var hasPlayableHighlights: Bool {
+        rallies.contains { eligibleForAutoplay($0, mode: .highlights) }
+    }
+
+    // Start with the same ordered set as playback. Only the exported copies
+    // receive an inclusion flag, even when every original is unchecked.
+    func highlightExport(_ scope: HighlightScope) -> (clips: [Rally], skipped: Int) {
+        let mode: Autoplay = scope == .all ? .highlights : .exceptional
+        let ids = Set(rallies.lazy.filter { self.eligibleForAutoplay($0, mode: mode) }.map(\.id))
+        let clips = exportClips(ids: ids)
+        return (clips, ids.count - clips.count)
     }
 
     var canExportSourceRanges: Bool {
@@ -7463,13 +7485,29 @@ final class StudioModel: ObservableObject {
             return
         }
         guard showingEditor, operation == nil else { return }
-        let selection = mode.gameID.map(gameExportClips) ?? exportClips(ids: ids)
+        let selection: [Rally]
+        var notes: [String] = []
+        if case .highlights(let scope, _, _) = mode {
+            let result = highlightExport(scope)
+            selection = result.clips
+            if result.skipped > 0 {
+                notes.append("有 \(result.skipped) 个精彩球需先核对剪点，继续将只导出其余 \(selection.count) 球")
+            }
+            guard !selection.isEmpty else {
+                errorMessage = result.skipped > 0 ? "精彩球剪点待核对，请先确认后再导出。" : "没有符合星级的精彩球。"
+                return
+            }
+            pausePlayback()
+        } else {
+            selection = mode.gameID.map(gameExportClips) ?? exportClips(ids: ids)
+        }
         guard !selection.isEmpty else {
             if mode.gameID != nil { errorMessage = "本" + scoreboard.unit + "没有可导出的回合，请先核对剪点。" }
             return
         }
-        if mode != .original, let notice = exportReviewNotice(for: selection) {
-            pendingExportReview = ScoreExportReview(mode: mode, clips: selection, notice: notice)
+        if mode != .original, let notice = exportReviewNotice(for: selection) { notes.append(notice) }
+        if !notes.isEmpty {
+            pendingExportReview = ScoreExportReview(mode: mode, clips: selection, notice: notes.joined(separator: "。"))
         } else {
             chooseExportDestination(mode, selection: selection)
         }
@@ -7602,6 +7640,9 @@ final class StudioModel: ObservableObject {
         case .highQualityBoard: format = "-高清记分牌.mp4"; shareScoreboard = nil
         case .analysisVideo: format = "-赛后分析.mp4"; shareScoreboard = nil
         case .sourceRanges: format = "-原片选段.mp4"; shareScoreboard = false
+        case let .highlights(scope, board, analysis):
+            format = "-" + scope.rawValue + (analysis ? "-含分析片尾.mp4" : ".mp4")
+            shareScoreboard = board
         case let .share(board, analysis, _):
             format = analysis ? "-赛后分析.mp4" : "-高清分享.mp4"
             shareScoreboard = board

@@ -510,7 +510,10 @@ struct RallyPreviewSmoke {
     private static func checkHighlightAutoplay(_ model: StudioModel) async throws {
         let first = model.rallies[0], next = model.rallies[1]
         model.toggleAutoplay(.highlights)
-        guard model.autoplay == nil else { throw StateError("no stars must not start playback") }
+        guard model.autoplay == nil, model.highlightExport(.all).clips.isEmpty,
+              model.highlightExport(.exceptional).clips.isEmpty else {
+            throw StateError("empty highlights must not fall back to checked clips")
+        }
         if first.included { model.toggle(first.id) }
         model.togglePictureHighlight(first.id, double: false)
         model.togglePictureHighlight(next.id, double: true)
@@ -519,6 +522,18 @@ struct RallyPreviewSmoke {
               !cuts[0].included, cuts[0].doubleHighlight == nil else {
             throw StateError("legacy stars are independent of export checks")
         }
+        let highlights = model.highlightExport(.all)
+        let exceptional = model.highlightExport(.exceptional)
+        guard highlights.clips.map(\.id) == [first.id, next.id], exceptional.clips.map(\.id) == [next.id],
+              highlights.clips.allSatisfy(\.included), exceptional.clips.allSatisfy(\.included),
+              highlights.skipped == 0, exceptional.skipped == 0, model.rallies == cuts, model.scoreboard.awards == points else {
+            throw StateError("highlight export must select stars in order without changing checks or scores")
+        }
+        model.togglePictureHighlight(next.id, double: true)
+        guard model.highlightExport(.all).clips.map(\.id) == [first.id], model.highlightExport(.exceptional).clips.isEmpty else {
+            throw StateError("a checked rally with its star removed must not be exported as a highlight")
+        }
+        model.undoEdit()
         model.select(cuts[0], at: first.start + 0.25)
         model.toggleAutoplay(.highlights)
         try await waitForPlayback("highlight resumes at playhead") {
