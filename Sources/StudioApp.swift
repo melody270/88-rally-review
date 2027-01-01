@@ -1465,7 +1465,8 @@ private struct StudioView: View {
                 previewPane(availableHeight: available.height)
             } else {
                 let limits = WorkspaceSizing.sidebarLimits(for: available.width)
-                let defaultWidth = model.showingEditor && model.editorPane == .rallies ? 345.0 : 330.0
+                let listWidth = min(395.0, max(345.0, available.width - 910.0))
+                let defaultWidth = model.showingEditor && model.editorPane == .rallies ? listWidth : 330.0
                 let preferredWidth = sidebarWidth > 0 ? sidebarWidth : defaultWidth
                 let width = WorkspaceSizing.clamp(showingSequence ? max(preferredWidth, 400) : preferredWidth, to: limits)
                 HStack(spacing: 0) {
@@ -2602,7 +2603,7 @@ private struct StudioView: View {
         .font(.caption).controlSize(.small)
     }
 
-    private var gameButtons: some View {
+    private func gameButtons(inGrid: Bool = false) -> some View {
         ForEach(model.selectedGames) { game in
             let active = model.reviewGame.id == game.id
             Button {
@@ -2610,7 +2611,8 @@ private struct StudioView: View {
             } label: {
                 Text("第\(model.selectedGameNumber(at: game.start))\(model.scoreboard.unit)")
                     .font(.caption.weight(.semibold))
-                    .frame(minWidth: 46, minHeight: 23)
+                    .lineLimit(1).minimumScaleFactor(0.85)
+                    .frame(minWidth: inGrid ? 0 : 46, maxWidth: inGrid ? .infinity : nil, minHeight: 24)
                     .foregroundStyle(active ? gold : accent)
                     .background(active ? accent : canvas, in: RoundedRectangle(cornerRadius: 5))
             }
@@ -2757,7 +2759,7 @@ private struct StudioView: View {
                 HStack {
                     if let review {
                         if inlineGames {
-                            HStack(spacing: 4) { gameButtons }
+                            HStack(spacing: 4) { gameButtons() }
                         }
                         if let ledger {
                             playerTag(.left)
@@ -2807,8 +2809,12 @@ private struct StudioView: View {
                         .help(matchup)
                 }
                 if review != nil, !inlineGames {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 4)], alignment: .leading, spacing: 4) {
-                        gameButtons
+                    let games = model.selectedGames.count
+                    let rows = max(1, (games + 5) / 6)
+                    let columns = max(1, (games + rows - 1) / rows)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 4), count: columns),
+                              alignment: .leading, spacing: 4) {
+                        gameButtons(inGrid: true)
                     }
                 }
                 ViewThatFits(in: .horizontal) {
@@ -3985,7 +3991,8 @@ private struct StudioView: View {
                    rally.isBoundaryConfirmed, !rally.excludedAsDuplicate, !board.isNonPoint(rally),
                    let point = board.award(for: rally), !point.automatic {
                     RallyReasonShortcuts(model: model, point: point, player: model.pointReasonPlayer(for: point),
-                                         number: item.number, selectRow: { selectRallyRow(rally, in: ids) },
+                                         number: item.number, legacyStage: rally.lossStage,
+                                         selectRow: { selectRallyRow(rally, in: ids) },
                                          dismiss: { reasonShortcuts = nil })
                 } else if let actions {
                     rallyBoundary(item, actions: actions, groups: groups, expanded: expanded)
@@ -4103,17 +4110,27 @@ private struct StudioView: View {
 
     // Keep the score and player columns aligned even when a team has both symbols.
     private func recordColumns<Index: View, Team: View, Score: View, Reason: View, Include: View>(
+        reasonBelow: Bool = false,
         @ViewBuilder index: () -> Index, @ViewBuilder team: (MatchSide) -> Team,
         @ViewBuilder score: () -> Score, @ViewBuilder reason: () -> Reason,
         @ViewBuilder include: () -> Include
     ) -> some View {
-        HStack(spacing: RallyLedgerLayout.spacing) {
-            index().frame(width: 30, alignment: .leading)
-            team(.left).frame(width: RallyLedgerLayout.team)
-            team(.right).frame(width: RallyLedgerLayout.team)
-            score().frame(width: RallyLedgerLayout.score)
-            reason().frame(maxWidth: .infinity, alignment: .leading)
-            include().frame(width: 56)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: RallyLedgerLayout.spacing) {
+                index().frame(width: 30, alignment: .leading)
+                team(.left).frame(width: RallyLedgerLayout.team)
+                team(.right).frame(width: RallyLedgerLayout.team)
+                score().frame(width: RallyLedgerLayout.score)
+                if reasonBelow {
+                    Spacer(minLength: 0)
+                } else {
+                    reason().frame(maxWidth: .infinity, alignment: .leading)
+                }
+                include().frame(width: 56)
+            }
+            if reasonBelow {
+                reason().padding(.leading, 30 + RallyLedgerLayout.spacing)
+            }
         }
         .lineLimit(1).padding(.horizontal, 4)
     }
@@ -4127,24 +4144,29 @@ private struct StudioView: View {
             let name = board.lineupName(side, in: model.reviewGame)
             Text(name).font(.caption.bold()).minimumScaleFactor(0.82)
                 .foregroundStyle(accent).truncationMode(.middle).help(name)
+                .padding(.leading, 8)
         } score: {
             Text("比分").help("本球结束后的已确认比分")
         } reason: {
-            Text(label).truncationMode(.middle).help(label)
+            Text(narrowRallyList ? "原因" : label).truncationMode(.middle).help(label)
         } include: {
             rallyFlagHeaders
         }
-        .font(.caption.weight(.medium)).foregroundStyle(steel)
-        .padding(.horizontal, 6).padding(.vertical, 6)
+        .font(.caption.weight(.semibold)).foregroundStyle(steel)
+        .padding(.horizontal, 6).frame(height: 28)
         .background(canvas.opacity(0.65))
         .overlay(alignment: .bottom) { Divider().overlay(line) }
     }
 
     private func recordScore(_ points: GamePoints) -> some View {
-        Text("\(points.left):\(points.right)")
-            .font(.callout.monospacedDigit().weight(.semibold))
-            .minimumScaleFactor(0.76).frame(maxWidth: .infinity, minHeight: 25)
-            .contentShape(Rectangle())
+        HStack(spacing: 1) {
+            Text(String(points.left)).frame(maxWidth: .infinity, alignment: .trailing)
+            Text(":").fixedSize()
+            Text(String(points.right)).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.callout.monospacedDigit().weight(.semibold))
+        .minimumScaleFactor(0.76).frame(minHeight: 25)
+        .contentShape(Rectangle())
     }
 
     private var canCorrectFromList: Bool {
@@ -4163,7 +4185,7 @@ private struct StudioView: View {
             }
         } label: {
             HStack(spacing: 2) {
-                if serving { ServicePaddle() }
+                if fullColumn { ServicePaddle().opacity(serving ? 1 : 0).accessibilityHidden(true) }
                 Text("改判").font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
                     .foregroundStyle(selected ? gold : steel)
                     .frame(width: 25, height: 18)
@@ -4187,7 +4209,7 @@ private struct StudioView: View {
         let nonPoint = board.isNonPoint(rally)
         let confirmed = point?.automatic == false && !nonPoint && !duplicate
         let winner = confirmed ? point?.winner : nil
-        recordColumns {
+        recordColumns(reasonBelow: narrowRallyList && confirmed) {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 2) {
                     Text(String(number)).monospacedDigit()
@@ -4208,8 +4230,9 @@ private struct StudioView: View {
                 correctionButton(rally, point: point, selected: selected, rowIDs: rowIDs, serving: serving, fullColumn: true)
             } else {
                 HStack(spacing: 2) {
-                    if serving { ServicePaddle() }
+                    ServicePaddle().opacity(serving ? 1 : 0)
                     if winner == side { pointBadge("+1") }
+                    else { Color.clear.frame(width: 25, height: 18) }
                 }
                 .allowsHitTesting(false).accessibilityHidden(true)
             }
@@ -4251,6 +4274,7 @@ private struct StudioView: View {
         } include: {
             rallyFlags(rally, number: String(number), selected: selected)
         }
+        .frame(minHeight: narrowRallyList ? 50 : 34)
         .font(.callout.weight(.medium)).foregroundStyle(selected ? Color.white : accent)
     }
 
@@ -8606,7 +8630,7 @@ private enum RallyLedgerLayout {
     static let spacing: CGFloat = 2
     static let team: CGFloat = 45
     static let score: CGFloat = 42
-    static let gap: CGFloat = 16
+    static let gap: CGFloat = 20
 }
 
 private struct RallyReasonCell: View {
@@ -8622,7 +8646,6 @@ private struct RallyReasonCell: View {
     var ledger = false
     var legacyStage: LossStage?
     var editable = true
-    @State private var hovering = false
     @State private var editing: PointAward?
 
     private var review: StrokeReview? { point.strokeReviews?[player.rawValue] }
@@ -8638,87 +8661,14 @@ private struct RallyReasonCell: View {
 
     private func handBadge(_ hand: ReviewStroke.CourtPosition) -> some View {
         Text(hand == .forehand ? "正手" : "反手")
-            .font(ledger ? .system(size: 10, weight: .semibold) : .caption.weight(.semibold)).fixedSize()
+            .font(.caption.weight(.semibold)).fixedSize()
             .foregroundStyle(selected ? gold : accent)
-            .padding(.horizontal, ledger ? 1 : 3).padding(.vertical, 2)
+            .padding(.horizontal, 3).padding(.vertical, 2)
             .background((selected ? gold : accent).opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
     }
 
     private var detail: String? {
         review.map(reason) ?? (won ? point.winningPlay?.rawValue : legacyStage?.rawValue)
-    }
-
-    private var hoverDetail: String? {
-        guard ledger, editable || review?.recordedPosition != nil else { return nil }
-        return detail
-    }
-
-    private var clearReasonButton: some View {
-        Button {
-            if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
-                selectRow()
-            } else if !model.clearPointReason(for: point, player: player, legacyStage: legacyStage) {
-                model.errorMessage = "该球记录已变化，请重新核对原因。"
-            }
-        } label: {
-            Text("清原因")
-                .font(.system(size: 9, weight: .medium)).fixedSize()
-                .foregroundStyle(selected ? Color.white : steel)
-                .frame(width: 31, height: 22)
-                .background((selected ? Color.white : steel).opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(ReasonClickStyle())
-        .help("清除本方原因和手位，保留得分和记分时间")
-        .accessibilityLabel("第\(number)球，清除本方原因和手位，保留得分和记分时间")
-    }
-
-    private var canEditHand: Bool {
-        editable && recorded && review?.mainScenario.map(ReviewStroke.supportsPosition) == true
-    }
-
-    private func saveReview(_ entry: StrokeReview) {
-        if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
-            selectRow()
-        } else if !model.editPointReason(entry, for: point, player: player) {
-            model.errorMessage = "该球记录已变化，请重新核对原因。"
-        }
-    }
-
-    private func handButton(_ entry: StrokeReview, showing hand: ReviewStroke.CourtPosition,
-                            setTo target: ReviewStroke.CourtPosition) -> some View {
-        let hint = hand == target ? "补记" + target.rawValue : "切换为" + target.rawValue
-        return Button { saveReview(entry.atPosition(target)) } label: {
-            handBadge(hand)
-                .frame(minWidth: 22, minHeight: 22)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(ReasonClickStyle())
-        .help(hint)
-        .accessibilityLabel("第\(number)球，\(hint)")
-    }
-
-    @ViewBuilder private func handControls(_ entry: StrokeReview) -> some View {
-        if let hand = entry.recordedPosition {
-            if canEditHand {
-                handButton(entry, showing: hand, setTo: hand == .forehand ? .backhand : .forehand)
-                Button { saveReview(entry.clearingPosition()) } label: {
-                    Image(systemName: "xmark.circle")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(selected ? Color.white : steel)
-                        .frame(width: 18, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(ReasonClickStyle())
-                .help("清除手位，保留得失分原因")
-                .accessibilityLabel("第\(number)球，清除手位，保留得失分原因")
-            } else {
-                handBadge(hand).allowsHitTesting(false)
-            }
-        } else if canEditHand {
-            handButton(entry, showing: .forehand, setTo: .forehand)
-            handButton(entry, showing: .backhand, setTo: .backhand)
-        }
     }
 
     private var label: some View {
@@ -8732,11 +8682,11 @@ private struct RallyReasonCell: View {
             }
             if ledger {
                 Text(detail ?? "补原因")
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
                     .foregroundStyle(selected ? Color.white : (detail == nil ? steel : accent))
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .opacity(hovering && editing == nil && hoverDetail != nil ? 0 : 1)
             } else if let review, recorded {
                 Text(reason(review)).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
@@ -8791,28 +8741,9 @@ private struct RallyReasonCell: View {
     }
 
     var body: some View {
-        if ledger && (editable || review?.recordedPosition != nil) {
-            reasonButton
-                .overlay {
-                    if hovering && editing == nil, let detail = hoverDetail {
-                        HStack(spacing: 1) {
-                            Text(detail)
-                                .font(.caption).lineLimit(2).minimumScaleFactor(0.76)
-                                .foregroundStyle(selected ? Color.white : accent)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .allowsHitTesting(false).accessibilityHidden(true)
-                            if let review { handControls(review) }
-                            if editable { clearReasonButton }
-                        }
-                    }
-                }
-                .onHover { hovering = $0 }
-                .onDisappear { hovering = false }
-        } else {
-            reasonButton
-                .allowsHitTesting(editable)
-                .help("第\(number)球 · \(note)，点此\(action)，不跳转画面")
-        }
+        reasonButton
+            .allowsHitTesting(editable)
+            .help(editable ? "第\(number)球 · \(note)，点此\(action)，不跳转画面" : note)
     }
 }
 
@@ -8821,6 +8752,7 @@ private struct RallyReasonShortcuts: View {
     let point: PointAward
     let player: MatchSide
     let number: Int
+    let legacyStage: LossStage?
     let selectRow: () -> Void
     let dismiss: () -> Void
     @AppStorage("review.reasonPins.v1") private var pins = Data()
@@ -8828,6 +8760,84 @@ private struct RallyReasonShortcuts: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var leadingIndex: Int?
     private let visibleCount = 3
+
+    private var review: StrokeReview? { point.strokeReviews?[player.rawValue] }
+
+    private func handBadge(_ hand: ReviewStroke.CourtPosition) -> some View {
+        Text(hand == .forehand ? "正手" : "反手")
+            .font(.system(size: 10, weight: .semibold)).fixedSize()
+            .foregroundStyle(accent)
+            .padding(.horizontal, 2).padding(.vertical, 2)
+            .background(accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+    }
+
+    private var clearReasonButton: some View {
+        Button {
+            if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
+                selectRow()
+            } else if !model.clearPointReason(for: point, player: player, legacyStage: legacyStage) {
+                model.errorMessage = "该球记录已变化，请重新核对原因。"
+            }
+        } label: {
+            Text("清原因")
+                .font(.system(size: 9, weight: .medium)).fixedSize()
+                .foregroundStyle(steel)
+                .frame(width: 31, height: RallyLedgerLayout.gap)
+                .background(steel.opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(ReasonClickStyle())
+        .help("清除本方原因和手位，保留得分和记分时间")
+        .accessibilityLabel("第\(number)球，清除本方原因和手位，保留得分和记分时间")
+    }
+
+    private var canEditHand: Bool {
+        review?.complete(won: point.winner == player) == true && review?.mainScenario.map(ReviewStroke.supportsPosition) == true
+    }
+
+    private func saveReview(_ entry: StrokeReview) {
+        if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
+            selectRow()
+        } else if !model.editPointReason(entry, for: point, player: player) {
+            model.errorMessage = "该球记录已变化，请重新核对原因。"
+        }
+    }
+
+    private func handButton(_ entry: StrokeReview, showing hand: ReviewStroke.CourtPosition,
+                            setTo target: ReviewStroke.CourtPosition) -> some View {
+        let hint = hand == target ? "补记" + target.rawValue : "切换为" + target.rawValue
+        return Button { saveReview(entry.atPosition(target)) } label: {
+            handBadge(hand)
+                .frame(minWidth: 22, minHeight: RallyLedgerLayout.gap)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(ReasonClickStyle())
+        .help(hint)
+        .accessibilityLabel("第\(number)球，\(hint)")
+    }
+
+    @ViewBuilder private func handControls(_ entry: StrokeReview) -> some View {
+        if let hand = entry.recordedPosition {
+            if canEditHand {
+                handButton(entry, showing: hand, setTo: hand == .forehand ? .backhand : .forehand)
+                Button { saveReview(entry.clearingPosition()) } label: {
+                    Image(systemName: "xmark.circle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(steel)
+                        .frame(width: 18, height: RallyLedgerLayout.gap)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(ReasonClickStyle())
+                .help("清除手位，保留得失分原因")
+                .accessibilityLabel("第\(number)球，清除手位，保留得失分原因")
+            } else {
+                handBadge(hand).allowsHitTesting(false)
+            }
+        } else if canEditHand {
+            handButton(entry, showing: .forehand, setTo: .forehand)
+            handButton(entry, showing: .backhand, setTo: .backhand)
+        }
+    }
 
     private func arrow(forward: Bool, first: Int, last: Int) -> some View {
         let label = forward ? "下一组原因" : "上一组原因"
@@ -8868,6 +8878,10 @@ private struct RallyReasonShortcuts: View {
             arrow(forward: false, first: first, last: last)
             strip(choices, won: won)
             arrow(forward: true, first: first, last: last)
+            if let review { handControls(review) }
+            if review != nil || (won ? point.winningPlay != nil : legacyStage != nil) {
+                clearReasonButton
+            }
         }
     }
 
@@ -8902,7 +8916,7 @@ private struct RallyReasonShortcuts: View {
             }
             .scrollTargetLayout()
         }
-        // A persistent macOS scroll bar would consume 15 of the 16 points.
+        // Keep the shortcut strip usable with persistent macOS scroll bars.
         .scrollIndicators(.never, axes: .horizontal)
         .scrollTargetBehavior(.viewAligned(limitBehavior: .alwaysByFew))
         .scrollPosition(id: $leadingIndex, anchor: .leading)
