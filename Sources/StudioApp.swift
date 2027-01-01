@@ -1540,7 +1540,7 @@ private struct StudioView: View {
            pictureTrimID == nil, model.currentGap == nil, coverageReview == nil,
            let clip = model.pictureRally {
             let marked = clip.highlightReview == true
-            let atTop = model.scoreboard.enabled && model.scoreboard.position == .bottomLeft
+            let atTop = model.scoreboard.enabled && model.scoreboard.position == .bottomRight
             Button {
                 // Playback can cross a cut while the mouse is down.
                 guard let current = model.pictureRally, current.id == clip.id else { return }
@@ -1562,10 +1562,10 @@ private struct StudioView: View {
             .accessibilityAddTraits(marked ? .isSelected : [])
             .help(marked ? "取消本球精彩标记，保留成片勾选" : "确认画面中的精彩球，保留成片勾选")
             .id(clip.id)
-            .padding(.leading, 12)
+            .padding(.trailing, 12)
             .padding(.top, atTop ? 12 : 0)
             .padding(.bottom, atTop ? 0 : (showsControls ? 48 : 12))
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: atTop ? .topLeading : .bottomLeading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: atTop ? .topTrailing : .bottomTrailing)
         }
     }
 
