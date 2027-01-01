@@ -8392,7 +8392,7 @@ private struct RallyReasonCell: View {
                 .background((selected ? Color.white : steel).opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ReasonClickStyle())
         .help("清除本方原因和手位，保留得分和记分时间")
         .accessibilityLabel("第\(number)球，清除本方原因和手位，保留得分和记分时间")
     }
@@ -8417,7 +8417,7 @@ private struct RallyReasonCell: View {
                 .frame(minWidth: 22, minHeight: 22)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ReasonClickStyle())
         .help(hint)
         .accessibilityLabel("第\(number)球，\(hint)")
     }
@@ -8433,7 +8433,7 @@ private struct RallyReasonCell: View {
                         .frame(width: 18, height: 22)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ReasonClickStyle())
                 .help("清除手位，保留得失分原因")
                 .accessibilityLabel("第\(number)球，清除手位，保留得失分原因")
             } else {
@@ -8482,6 +8482,7 @@ private struct RallyReasonCell: View {
             player: player, name: model.scoreboard.lineupName(player, in: model.reviewGame),
             ranked: model.reasonFrequency.ranked(won: original.winner == player), scoreOnly: nil,
             save: { reason in
+                guard editing == original, point == original else { return }
                 if !model.editPointReason(reason, for: original, player: player) {
                     model.errorMessage = "该球记录已变化，请重新打开原因。"
                 }
@@ -8617,7 +8618,7 @@ private struct RallyReasonShortcuts: View {
                             .background(Color(red: 0.87, green: 0.93, blue: 0.99), in: RoundedRectangle(cornerRadius: 4))
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ReasonClickStyle())
                     .containerRelativeFrame(.horizontal, count: visibleCount, span: 1, spacing: spacing)
                     .help(title + (entry.recordedPosition.map { "，保留" + $0.rawValue } ?? "") + " · 双指左右滑动查看更多")
                     .accessibilityLabel("第\(number)球，\(won ? "得分" : "失分")原因改为\(title)")
@@ -9714,6 +9715,45 @@ private struct ReasonPinAction: View {
     }
 }
 
+// Hover can reveal hand controls under the pointer. Commit only a complete
+// press and release on the same visible target, never a drag across choices.
+private struct ReasonClickStyle: PrimitiveButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Target(configuration: configuration)
+    }
+
+    private struct Target: View {
+        let configuration: PrimitiveButtonStyleConfiguration
+        @Environment(\.isEnabled) private var enabled
+        @GestureState private var cancelled = false
+
+        var body: some View {
+            configuration.label
+                .contentShape(Rectangle())
+                .overlay {
+                    GeometryReader { geometry in
+                        let bounds = CGRect(origin: .zero, size: geometry.size)
+                        Color.clear.contentShape(Rectangle())
+                            .gesture(DragGesture(minimumDistance: 0)
+                                .updating($cancelled) { value, invalid, _ in
+                                    if !isClick(value, in: bounds) { invalid = true }
+                                }
+                                .onEnded { value in
+                                    guard enabled, !cancelled, isClick(value, in: bounds) else { return }
+                                    configuration.trigger()
+                                })
+                    }
+                }
+                .accessibilityAction { if enabled { configuration.trigger() } }
+        }
+
+        private func isClick(_ value: DragGesture.Value, in bounds: CGRect) -> Bool {
+            bounds.contains(value.startLocation) && bounds.contains(value.location) &&
+                hypot(value.translation.width, value.translation.height) <= 5
+        }
+    }
+}
+
 // Only the final click writes a reason. Pointer movement is navigation only.
 private struct ReasonChoice: View {
     let entry: StrokeReview
@@ -9757,11 +9797,12 @@ private struct ReasonChoice: View {
                 }
             }
         }
-        .buttonStyle(.plain).foregroundStyle(accent)
+        .buttonStyle(ReasonClickStyle()).foregroundStyle(accent)
         .padding(.trailing, 2).frame(height: 29)
         .background(hovering || current ? studioBlue.opacity(0.13) : canvas, in: RoundedRectangle(cornerRadius: 6))
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
+        .id(entry)
     }
 }
 
@@ -9797,6 +9838,7 @@ private struct AllReasonsButton: View {
         }
         .popover(isPresented: $showing) {
             ReasonCatalog(won: won, ranked: ranked, title: title) { entry in
+                guard showing else { return }
                 showing = false
                 choose(entry)
             }
