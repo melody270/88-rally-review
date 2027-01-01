@@ -4846,12 +4846,13 @@ private struct StudioView: View {
                                          player: model.scoreboard.markedPlayer ?? side.opposite)
     }
 
-    private func savePicturePoint(_ draft: PicturePointDraft, for clip: Rally, reason: StrokeReview?) {
+    private func savePicturePoint(_ draft: PicturePointDraft, for clip: Rally, reason: StrokeReview?,
+                                  inferReason: Bool = true) {
         guard simpleReview, canUsePointPad, model.pictureRally?.id == clip.id,
               pictureTrimID == nil, draft.clipID == clip.id,
-              pictureDraft == draft || (reason != nil && pictureDraft == nil && hoverPoint == draft),
+              (pictureDraft ?? hoverPoint) == draft,
               draft.player == (model.scoreboard.markedPlayer ?? draft.winner.opposite),
-              model.quickScore(clip, winner: draft.winner, reason: reason, inferReason: reason == nil) else { return }
+              model.quickScore(clip, winner: draft.winner, reason: reason, inferReason: inferReason && reason == nil) else { return }
         closeReasonRail()
         advancePad(after: clip)
     }
@@ -5108,7 +5109,9 @@ private struct StudioView: View {
                     winner: board.lineupName(draft.winner, in: model.reviewGame),
                     player: board.lineupName(draft.player, in: model.reviewGame),
                     ranked: model.reasonFrequency.ranked(won: draft.won),
-                    existing: nil, close: {
+                    existing: nil, scoreOnly: {
+                        savePicturePoint(draft, for: clip, reason: nil, inferReason: false)
+                    }, close: {
                         if (pictureDraft ?? hoverPoint) == draft { closeReasonRail() }
                     }) { entry in
                         savePicturePoint(draft, for: clip, reason: entry)
@@ -9588,6 +9591,7 @@ private struct PictureReasonMenu: View {
     let player: String
     let ranked: [StrokeReview]
     let existing: StrokeReview?
+    var scoreOnly: (() -> Void)? = nil
     let close: () -> Void
     let save: (StrokeReview) -> Void
     @AppStorage("review.reasonPins.v1") private var pins = Data()
@@ -9614,6 +9618,17 @@ private struct PictureReasonMenu: View {
             HStack(spacing: 6) {
                 Text(title).font(.callout.bold()).lineLimit(1).help(title)
                 Spacer(minLength: 0)
+                if let scoreOnly {
+                    Button(action: scoreOnly) {
+                        Text("只记分").font(.callout.bold()).foregroundStyle(Color.white)
+                            .frame(width: 58, height: 29)
+                            .background(accent, in: RoundedRectangle(cornerRadius: 6))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(ReasonClickStyle())
+                    .accessibilityLabel("只记分，" + winner + "得分，进入下一球")
+                    .help("给" + winner + "记一分并进入下一球，不自动填原因和手位")
+                }
                 AllReasonsButton(won: draft.won, ranked: ranked, title: title,
                                  visibilityChanged: { catalog = $0 }, choose: choose)
                 Button(action: close) { Image(systemName: "xmark").frame(width: 24, height: 26) }
