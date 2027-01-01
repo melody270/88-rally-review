@@ -906,6 +906,25 @@ struct GuidedReviewSmoke {
         print("Split gap playback, score conflict, stale draft, manual points on both sides, undo passed")
     }
 
+    static func checkPictureStars(_ model: StudioModel) throws {
+        guard let clip = model.visibleRallies.first(where: { !$0.excludedAsDuplicate && $0.highlightReview == nil })
+        else { return }
+        let saved = model.rallies, board = model.scoreboard
+        model.setRallyRating(5, for: clip.id)
+        let rated = model.rallies
+        for (double, expected) in [(false, 1), (true, 2), (true, 0)] {
+            model.togglePictureHighlight(clip.id, double: double)
+            let result = model.rallies.first { $0.id == clip.id }!
+            let decoded = try JSONDecoder().decode(Rally.self, from: JSONEncoder().encode(result))
+            precondition(decoded.highlightStars == expected && decoded.starRating == 5)
+            precondition(result.included == clip.included && result.start == clip.start && result.end == clip.end)
+            precondition(model.scoreboard == board)
+        }
+        precondition(model.rallies == rated)
+        for _ in 0..<4 { model.undoEdit() }
+        precondition(model.rallies == saved && model.scoreboard == board)
+    }
+
     private static func checkPictureService(_ model: StudioModel) {
         let saved = model.rallies, board = model.scoreboard
         let turns = board.serviceTurns(in: model.visibleRallies)
@@ -1696,6 +1715,7 @@ struct GuidedReviewSmoke {
             precondition(frames.count == 3 && frames.allSatisfy { $0.width > 0 && $0.height > 0 })
             print("Junction loupe loaded three frames")
         }
+        try checkPictureStars(model)
         checkPictureService(model)
         try await checkGapPlayback(model)
         try await checkGapContinuation(model)

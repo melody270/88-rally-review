@@ -15,6 +15,10 @@ struct Rally: Identifiable, Equatable, Codable, Sendable {
     var impulseCount: Int
     var isHighlightCandidate = true
     var highlightReview: Bool?
+    // Existing confirmed highlights are single stars. The optional upgrade
+    // leaves manual 1–5 ratings and inclusion in the export independent.
+    var doubleHighlight: Bool?
+    var highlightStars: Int { highlightReview == true ? (doubleHighlight == true ? 2 : 1) : 0 }
     var starRating: Int?
     var labelColor: RallyLabelColor?
     var framing: CGRect?

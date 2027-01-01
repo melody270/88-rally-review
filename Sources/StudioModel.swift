@@ -1685,7 +1685,7 @@ final class StudioModel: ObservableObject {
                 let crop = edit.crop.framed(rally.framing ?? board.gameFraming(for: rally), preserving: board.sourceRegion)
                 let clip = ClipCropDraft(id: rally.id, source: source, turns: board.turns, range: range,
                                          crop: crop, leveling: board.leveling, clipSpeed: rally.speed)
-                let mark = rally.starRating.map { "\($0) 星" } ??
+                let mark = rally.highlightStars == 2 ? "非常精彩" : rally.starRating.map { "\($0) 星" } ??
                     (rally.highlightReview == true ? "已确认" : "自动候选")
                 let item = HighlightLibraryClip(clip: clip, project: project.displayTitle, recordedAt: date, mark: mark)
                 if seen.insert(item.id).inserted { library.append(item) }
@@ -5837,6 +5837,10 @@ final class StudioModel: ObservableObject {
         if kept?.id == current.id || (kept == nil && next.lossStage == nil) {
             next.lossStage = current.lossStage
         }
+        if current.highlightStars > next.highlightStars {
+            next.highlightReview = true
+            next.doubleHighlight = current.doubleHighlight
+        }
         if let rating = current.starRating, rating > (next.starRating ?? 0) { next.starRating = rating }
         if next.labelColor == nil { next.labelColor = current.labelColor }
         if next.framing == nil { next.framing = current.framing }
@@ -5851,7 +5855,20 @@ final class StudioModel: ObservableObject {
 
     func reviewHighlight(_ id: UUID, as highlight: Bool?) {
         guard operation == nil, let index = rallies.firstIndex(where: { $0.id == id }) else { return }
-        recordEdit { rallies[index].highlightReview = highlight }
+        recordEdit {
+            rallies[index].highlightReview = highlight
+            if highlight != true { rallies[index].doubleHighlight = nil }
+        }
+    }
+
+    func togglePictureHighlight(_ id: UUID, double: Bool) {
+        guard operation == nil, let index = rallies.firstIndex(where: { $0.id == id }),
+              !rallies[index].excludedAsDuplicate else { return }
+        let clear = rallies[index].highlightStars == (double ? 2 : 1)
+        recordEdit {
+            rallies[index].highlightReview = clear ? nil : true
+            rallies[index].doubleHighlight = double && !clear ? true : nil
+        }
     }
 
     func setClipSpeed(_ speed: ClipSpeed, for id: UUID) {
