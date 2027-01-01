@@ -1646,6 +1646,9 @@ private struct StudioView: View {
                                   score: board.displayScore(at: model.position), sourceTime: model.position,
                                   rallies: split?.rallies ?? merged?.rallies ?? insertion?.rallies ?? model.rallies,
                                   showControls: showsControls)
+                        // Replacing AVKit controls on an attached view can re-enter
+                        // SwiftUI focus traversal while its graph is being updated.
+                        .id(showsControls)
                         .overlay { pictureHighlight(showsControls: showsControls) }
                 }
                 if let reason = model.playbackFailure {
@@ -1862,7 +1865,6 @@ private struct StudioView: View {
     }
 
     private func timeline(trackHeight: CGFloat) -> some View {
-        let length = max(0.001, model.navigationDuration)
         let next = model.selectedGameNumber(at:model.position) + 1
         let unit = model.scoreboard.unit
         let singleGame = !model.scoreboard.canMarkMultiple
@@ -1872,44 +1874,14 @@ private struct StudioView: View {
         }
         let markedNumber = marked.map { model.selectedGameNumber(at: $0.start) }
         return VStack(alignment:.leading,spacing:6) {
-            HStack {
-                Text(unit == "段" ? "分段时间轴" : "分局时间轴").font(.callout.weight(.semibold))
-                Spacer()
-                Text("原片 " + formatTime(model.position)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
-            GeometryReader { geo in
-                let width = geo.size.width
-                let x = min(max(0,width-18),max(0,width * model.navigationOffset(at:model.position)/length - 9))
-                ZStack(alignment:.leading) {
-                    RoundedRectangle(cornerRadius:7).fill(canvas)
-                    ForEach(Array(model.selectedGames.enumerated()),id:\.element.id) { index,game in
-                        if let span = model.selectedSpans(for:game).first {
-                            let offset = model.navigationOffset(at:span.start)
-                            Label("\(index+1)", systemImage:"flag.fill")
-                                .font(.caption2.bold()).foregroundStyle(accent)
-                                .offset(x:min(max(0,width-32),width*offset/length+4),y:-5)
-                        }
-                    }
-                    VStack(spacing:0) {
-                        Image(systemName:"arrow.left.and.right").font(.system(size:10,weight:.heavy)).frame(width:18,height:14)
-                            .foregroundStyle(accent).background(gold,in:RoundedRectangle(cornerRadius:4))
-                        Rectangle().fill(gold).frame(width:3)
-                    }.offset(x:x)
-                }.contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance:0).onChanged { drag in
-                        model.seek(to:model.sourceTime(atOffset:length*drag.location.x/max(1,width)))
-                    })
-            }.frame(height: trackHeight)
-                .accessibilityElement(children:.ignore)
-                .accessibilityLabel("拖动播放线")
-                .accessibilityValue(formatTime(model.position))
-                .accessibilityAdjustableAction { direction in
-                    let delta: Double = direction == .increment ? 0.5 : -0.5
-                    model.seek(to:model.sourceTime(atOffset:model.navigationOffset(at:model.position)+delta))
-                }
+            GameMarkerRail(model: model, trackHeight: trackHeight) { model.seek(to: $0) }
+                .id(model.playbackID)
             HStack(spacing: 10) {
                 if singleGame {
                     Label("单局直接在右侧选择谁先发", systemImage: "person.fill")
+                } else if !model.canMarkGame, model.rallies.contains(where: { $0.start < model.position && model.position < $0.end }) {
+                    Label("当前在回合内，请移到这球起点或两球之间。", systemImage: "info.circle")
+                        .foregroundStyle(steel)
                 } else if let markedNumber, markedNumber > 1, !model.canMarkGame {
                     VStack(alignment: .leading, spacing: 2) {
                         Label("第 \(markedNumber) \(unit)起点已标记", systemImage: "checkmark.circle.fill")
@@ -2610,10 +2582,12 @@ private struct StudioView: View {
     }
 
     @State private var gameStartTarget: Double?
+    @State private var priorPlayhead: Double?
+    @State private var boundaryID: Double?
 
     private var offersGameStart: Bool {
-        model.showingEditor && model.editorPane == .rallies && model.clipMode == .allRallies &&
-            model.selectedGames.count > 1 && splitDraft == nil && betweenDraft == nil
+        model.showingEditor && (model.editorPane == .rallies || model.editorPane == .analysis) &&
+            model.clipMode == .allRallies && !model.selectedGames.isEmpty && splitDraft == nil && betweenDraft == nil
     }
 
     private var canAdjustGameStart: Bool {
@@ -2621,72 +2595,116 @@ private struct StudioView: View {
             pictureDraft == nil && exportPicks == nil && model.currentGap == nil && coverageReview == nil
     }
 
-    private func proposeGameStart(at time: Double) {
-        model.pausePlayback()
-        gameStartTarget = time
+    private func boundaryStart(_ game: GameMark) -> Double {
+        let start = model.selectedSpans(for: game).first?.start ?? game.start
+        return model.selectedGames.first?.id == game.id ? max(start, game.openingServeTime ?? start) : start
+    }
+
+    private func proposeGameStart(at time: Double, game: GameMark? = nil) {
+        if gameStartTarget == nil { priorPlayhead = model.position }
+        boundaryID = game?.id
+        model.seek(to: time)
+        gameStartTarget = model.position
+    }
+
+    private func closeGameStart(restore: Bool) {
+        if restore, let priorPlayhead { model.seek(to: priorPlayhead) }
+        priorPlayhead = nil
+        gameStartTarget = nil
+        boundaryID = nil
     }
 
     private var gameStartButton: some View {
         Button {
-            let time = model.position
-            let clip = model.rallies.first { $0.start <= time && time < $0.end } ?? model.selection.flatMap { time == $0.end ? $0 : nil }
-            proposeGameStart(at: clip?.start ?? time)
+            let game = model.reviewGame
+            proposeGameStart(at: boundaryStart(game), game: game)
         } label: {
             Label("调" + model.scoreboard.unit + "起点", systemImage: "flag")
         }
         .controlSize(.small).fixedSize()
-        .help("在回合内按这球的起点分局，在空档按播放位置分局")
+        .help("定位原起点，拖动或按 0.1 秒微调；确认后才生效")
         .disabled(!canAdjustGameStart)
-        .popover(isPresented: Binding(get: { gameStartTarget != nil }, set: { if !$0 { gameStartTarget = nil } })) {
+        .popover(isPresented: Binding(get: { gameStartTarget != nil }, set: { if !$0 { closeGameStart(restore: true) } })) {
             if let start = gameStartTarget { gameStartPanel(at: start) }
         }
     }
 
     private func gameStartPanel(at start: Double) -> some View {
         let unit = model.scoreboard.unit
-        let changes = model.gameStartChanges(at: start)
-        let clip = model.rallies.first { $0.start == start }
-        let time = formatTime(model.navigationOffset(at: start), precise: true)
+        let games = model.selectedGames
+        let target = games.first { $0.id == boundaryID }
+        let clip = model.rallies.first { $0.start <= start && start < $0.end }
+        let snapped = clip?.start ?? start
+        let changes = model.gameStartChanges(at: snapped).filter { boundaryID == nil || $0.original.id == boundaryID }
+        let clock = { (t: Double) in formatTime(model.navigationOffset(at: t), precise: true) }
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(clip == nil ? "播放位置" : "这球起点").fontWeight(.semibold)
-                Text(time).monospacedDigit().foregroundStyle(steel)
+                Menu {
+                    ForEach(Array(games.enumerated()), id: \.element.id) { index, game in
+                        Button("第 \(index + 1) \(unit)起点") { proposeGameStart(at: boundaryStart(game), game: game) }
+                    }
+                } label: {
+                    Text(target.map { "第 \(model.selectedGameNumber(at: $0.start)) \(unit)起点" } ?? "从这球分局")
+                        .fontWeight(.semibold)
+                }.fixedSize()
+                Text(clock(start)).monospacedDigit().foregroundStyle(accent)
                 Spacer()
-                Button("取消") { gameStartTarget = nil }.controlSize(.small)
+                Button("取消") { closeGameStart(restore: true) }.controlSize(.small)
             }
-            if changes.isEmpty {
-                Text("这里已是分界或无法移动。请另选回合或空档，避开换边和首发标记。")
-                    .fixedSize(horizontal: false, vertical: true)
+            GameMarkerRail(model: model, trackHeight: 30, draft: start) { time in
+                model.seek(to: time)
+                gameStartTarget = model.position
+            }
+            HStack {
+                if let target {
+                    Button("原起点 " + clock(boundaryStart(target))) {
+                        proposeGameStart(at: boundaryStart(target), game: target)
+                    }
+                }
+                Spacer()
+                if let priorPlayhead {
+                    Button("用播放点 " + clock(priorPlayhead)) { proposeGameStart(at: priorPlayhead, game: target) }
+                }
+            }.font(.caption).controlSize(.small)
+            if let target, target.id == games.first?.id {
+                Text("首\(unit)保留选段开头，只调整第一球标记。").font(.caption).foregroundStyle(steel)
+                Button("标记第一球 · " + clock(snapped)) {
+                    model.setOpeningServeTime(snapped, for: target)
+                    closeGameStart(restore: false)
+                }
+                .buttonStyle(.borderedProminent).tint(accent)
+                .disabled(!model.selectedSpans(for: target).contains { $0.start <= snapped && snapped < $0.end })
+            } else if changes.isEmpty {
+                Text(target?.start == snapped ? "拖动上方时间轴，或点左右箭头微调。" : "无法移到这里。请避开其他分界、换边和首发标记。")
+                    .font(.callout).foregroundStyle(steel)
+                    .frame(minHeight: 34)
             }
             ForEach(changes, id: \.number) { change in
                 let n = change.number
-                let other = start < change.original.start ? n : n - 1
+                let other = snapped < change.original.start ? n : n - 1
                 Button {
-                    gameStartTarget = nil
                     if model.moveGameStart(change) {
+                        closeGameStart(restore: false)
                         timelineSelection = nil
                         selectedRallyIDs.removeAll()
                         selectedRallyFilter = nil
                     }
                 } label: {
                     HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("第\(n)\(unit)从" + (clip == nil ? "这里" : "这球") + "开始").fontWeight(.semibold)
-                            Text("原起点 " + formatTime(model.navigationOffset(at: change.original.start), precise: true) +
-                                 (change.moved.isEmpty ? "  ·  回合归属不变" : "  ·  \(change.moved.count) 球移到第\(other)\(unit)"))
-                                .font(.caption).foregroundStyle(steel)
-                        }
+                        Text("确认第\(n)\(unit)从 " + clock(snapped) + " 开始").fontWeight(.semibold)
                         Spacer()
-                        Image(systemName: "arrow.right")
+                        Text(change.moved.isEmpty ? "回合归属不变" : "\(change.moved.count) 球移到第\(other)\(unit)")
+                            .font(.caption)
                     }
-                    .padding(10).foregroundStyle(accent).background(canvas, in: RoundedRectangle(cornerRadius: 7))
+                    .padding(10).foregroundStyle(.white).background(accent, in: RoundedRectangle(cornerRadius: 7))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
-            Text("只改分界，剪点与逐球记分保留。可用 ⌘Z 撤销。").font(.caption).foregroundStyle(.secondary)
+            Text("落在回合内时取该球起点。剪点与逐球记分保留，可用 ⌘Z 撤销。")
+                .font(.caption).foregroundStyle(.secondary)
         }
-        .frame(width: 300).padding(14)
+        .frame(width: 380).padding(14)
     }
 
     private func gameButtons(inGrid: Bool = false) -> some View {
@@ -10003,9 +10021,9 @@ private struct PictureScoreButton: View {
     private func scoreLabel(filled: Bool) -> some View {
         let idle = contrast == .increased ? 0.68 : 0.17
         return Text("+1").font(.system(size: compact ? 14 : 16, weight: .bold))
-            .frame(width: compact ? 30 : 39, height: 38)
+            .frame(width: compact ? 28 : 35, height: 30)
             .foregroundStyle(filled ? Color.white : accent.opacity(overScore ? 1 : idle))
-            .background(filled ? pointRed : Color.clear)
+            .background(filled ? pointRed : overScore ? Color.white : Color.clear, in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
     }
 
@@ -10026,8 +10044,8 @@ private struct PictureScoreButton: View {
             ServicePaddle(outline: serving ? gold : steel, fill: serving ? gold : Color.clear)
                 .scaleEffect(serving ? 1.38 : 1)
                 .opacity(serving || overPaddle || contrast == .increased ? 1 : 0.26)
-                .frame(width: compact ? 23 : 27, height: 34)
-                .background(serving ? accent : Color.white.opacity(overPaddle ? 0.8 : 0.2), in: RoundedRectangle(cornerRadius: 6))
+                .frame(width: compact ? 23 : 29, height: 30)
+                .background(serving ? accent : Color.white.opacity(overPaddle ? 0.9 : 0), in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
         }
         .disabled(winner != nil)
@@ -10097,19 +10115,25 @@ private struct PictureScoreButton: View {
 
     var body: some View {
         HStack(spacing: 3) {
-            serviceButton.padding(.leading, 2)
+            serviceButton
             Text(name).font(.system(size: compact ? 11 : 13, weight: .semibold))
                 .lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
-                .frame(maxWidth: .infinity, minHeight: 38)
+                .frame(maxWidth: .infinity, minHeight: 30)
                 .help(name)
+            Rectangle().fill(accent.opacity(0.12)).frame(width: 1, height: 16)
             scoreButton
-                .background(Color.white.opacity(overScore ? 0.85 : 0.18))
                 .onHover { overScore = $0 }
         }
         .id(clip.id)
         .buttonStyle(.plain).foregroundStyle(accent)
-        .background(side == .left ? Color(red: 0.78, green: 0.89, blue: 1) : Color(red: 1, green: 0.87, blue: 0.55))
-        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .padding(4)
+        .background(side == .left ? studioBlue.opacity(0.10) : gold.opacity(0.22),
+                    in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(side == .left ? studioBlue.opacity(0.18) : gold.opacity(0.48))
+                .allowsHitTesting(false)
+        }
     }
 }
 
@@ -13630,6 +13654,131 @@ private struct TrimViewport {
     }
 }
 
+// Both views operate on the concatenated selection clock. Only the final seek
+// is converted to source time, including when a drag crosses an omitted span.
+private struct GameMarkerRail: View {
+    @ObservedObject var model: StudioModel
+    let trackHeight: CGFloat
+    var draft: Double?
+    let seek: (Double) -> Void
+    private var editing: Bool { draft != nil }
+
+    @State private var viewport = TrimViewport()
+    @GestureState private var pinching = false
+    @State private var reference: AnalysisRange?
+    private var length: Double { max(0.001, model.navigationDuration) }
+    private var cursor: Double { model.navigationOffset(at: draft ?? model.position) }
+    private var visible: AnalysisRange { viewport.visible(duration: length) }
+
+    private func zoom(_ span: Double) {
+        viewport.show(span: span, anchor: viewport.anchor(at: cursor, duration: length), duration: length)
+    }
+
+    private func move(_ offset: Double) {
+        viewport.followsPlayhead = true
+        seek(model.sourceTime(atOffset: min(length, max(0, offset))))
+    }
+
+    private var controls: some View {
+        let ratio = max(1, length / 2)
+        let value = ratio > 1 ? min(1, max(0, log(length / visible.duration) / log(ratio))) : 0
+        return HStack(spacing: 5) {
+            if !editing {
+                Text(model.scoreboard.unit == "段" ? "分段时间轴" : "分局时间轴").font(.callout.bold())
+                Text("原片 " + formatTime(model.position, precise: true)).foregroundStyle(steel).monospacedDigit()
+                Spacer(minLength: 2)
+            }
+            Button { move(cursor - 0.1) } label: { Image(systemName: "chevron.left") }
+                .help("前移 0.1 秒").disabled(cursor <= 0)
+            Button { move(cursor + 0.1) } label: { Image(systemName: "chevron.right") }
+                .help("后移 0.1 秒").disabled(cursor >= length)
+            Button { zoom(visible.duration * 2) } label: { Image(systemName: "minus.magnifyingglass") }
+                .disabled(viewport.window == nil).help("缩小时间轴")
+            Slider(value: Binding(get: { value }, set: { zoom(length / pow(ratio, $0)) }), in: 0...1)
+                .frame(minWidth: 48, maxWidth: 132)
+                .accessibilityLabel("分局时间轴缩放").help("拖动缩放，或在时间轴上双指捏合、横滑")
+            Button { zoom(visible.duration / 2) } label: { Image(systemName: "plus.magnifyingglass") }
+                .disabled(visible.duration <= 2).help("放大时间轴")
+            Button("精调") { viewport.show(span: 10, anchor: cursor, duration: length) }
+                .help("放大到播放位置前后各 5 秒")
+            Button("全段") { viewport = TrimViewport() }.disabled(viewport.window == nil)
+        }.font(.caption).controlSize(.small)
+    }
+
+    private func rail(width: CGFloat) -> some View {
+        let window = visible
+        let span = window.duration
+        let marks = model.selectedGames.enumerated().compactMap { i, game -> (Int, CGFloat)? in
+            guard let start = model.selectedSpans(for: game).first?.start else { return nil }
+            let offset = model.navigationOffset(at: start)
+            guard window.start <= offset && offset <= window.end else { return nil }
+            return (i + 1, width * (offset - window.start) / span)
+        }
+        let steps = max(1, Int(width / 90))
+        return ZStack(alignment: .topLeading) {
+            RoundedRectangle(cornerRadius: 7).fill(canvas)
+            ForEach(0...steps, id: \.self) { i in
+                let x = width * CGFloat(i) / CGFloat(steps)
+                Text(formatTime(window.start + span * Double(i) / Double(steps)))
+                    .font(.caption2.monospacedDigit()).foregroundStyle(steel)
+                    .position(x: min(width - 30, max(30, x)), y: 9)
+            }
+            ForEach(marks, id: \.0) { mark in
+                Rectangle().fill(studioBlue).frame(width: 2, height: trackHeight)
+                    .offset(x: mark.1, y: 17)
+                Label("\(mark.0)", systemImage: "flag.fill")
+                    .font(.caption.bold()).foregroundStyle(accent)
+                    .offset(x: min(width - 36, mark.1 + 4), y: 17 + trackHeight / 2 - 7)
+            }
+            if cursor >= window.start && cursor <= window.end {
+                let x = width * (cursor - window.start) / span
+                Rectangle().fill(accent).frame(width: 2).offset(x: min(width-2, x))
+                Image(systemName: "arrow.left.and.right").font(.system(size: 10, weight: .heavy))
+                    .foregroundStyle(accent).frame(width: 20, height: 16)
+                    .background(gold, in: RoundedRectangle(cornerRadius: 4))
+                    .offset(x: min(width - 20, max(0, x - 10)), y: 17 + trackHeight / 2 - 8)
+            }
+        }
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+            guard !pinching else { return }
+            move(window.start + span * min(1, max(0, drag.location.x / width)))
+        })
+        .background(TimelineScrollMonitor { delta in
+            guard !pinching, viewport.pan(by: Double(delta / width) * span, duration: length) else { return false }
+            if model.isPlaying { model.pausePlayback() }
+            return true
+        })
+        .simultaneousGesture(MagnifyGesture().updating($pinching) { _, state, _ in state = true }
+            .onChanged { event in
+                if reference == nil { reference = window }
+                guard let origin = reference, event.magnification > 0 else { return }
+                let fraction = Double(event.startAnchor.x)
+                viewport.show(span: origin.duration / Double(event.magnification),
+                              anchor: origin.start + origin.duration * fraction, fraction: fraction, duration: length)
+            })
+        .accessibilityElement(children: .ignore).accessibilityLabel("拖动播放线")
+        .accessibilityValue(formatTime(cursor, precise: true))
+        .accessibilityAdjustableAction { move(cursor + ($0 == .increment ? 0.1 : -0.1)) }
+    }
+
+    var body: some View {
+        VStack(spacing: 5) {
+            controls
+            GeometryReader { geometry in rail(width: max(1, geometry.size.width)) }
+                .frame(height: trackHeight + 17)
+        }
+        .onAppear { if editing { zoom(10) } }
+        .onChange(of: pinching) { if !pinching { reference = nil } }
+        .onChange(of: cursor) {
+            viewport.followsPlayhead = true
+            viewport.follow(cursor, duration: length)
+        }
+        .onChange(of: length) { viewport = TrimViewport() }
+        .disabled(!model.playbackReady || model.operation != nil)
+    }
+}
+
 private struct TrimBoundaryButtons: View {
     let pending: Bool
     let fromBeginning: Bool
@@ -14078,6 +14227,10 @@ private struct MatchSetupControls: View {
                     ForEach(MatchFormat.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 .labelsHidden().fixedSize()
+            }
+            if board.format == .friendly {
+                Label("不限局数 · 每局从 0 开始 · 不计大比分", systemImage: "infinity")
+                    .font(.caption).foregroundStyle(steel)
             }
             if board.kind == .singles {
                 PlayerNamesEditor(model: model)
@@ -14984,8 +15137,6 @@ private struct PlayerSurface: NSViewRepresentable {
     }
 
     func updateNSView(_ view: AVPlayerView, context: Context) {
-        let controls: AVPlayerViewControlsStyle = showControls ? .inline : .none
-        if view.controlsStyle != controls { view.controlsStyle = controls }
         if view.player !== player { view.player = player }
         context.coordinator.update(player: view, board: scoreboard, score: score, time: sourceTime, rallies: rallies)
     }

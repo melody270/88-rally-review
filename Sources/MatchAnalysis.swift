@@ -55,7 +55,7 @@ struct MatchAnalysis {
         }
 
         func showsWins(board: Scoreboard) -> Bool {
-            !scoped && !cumulative && (board.format.showsGames || board.kind == .team)
+            !scoped && !cumulative && board.format != .friendly && (board.format.showsGames || board.kind == .team)
         }
 
         func notes(for games: [Game], board: Scoreboard) -> String {
@@ -74,6 +74,7 @@ struct MatchAnalysis {
                 }
                 return game.status
             }
+            if board.format == .friendly { return "友谊赛 · 共 \(games.count) 局 · 各局独立计分" }
             if let winner { return board.name(winner) + " 获胜" }
             if board.kind == .team && !cumulative && wins.left + wins.right > 0 {
                 return "已完成 \(wins.left + wins.right) 场"
@@ -151,6 +152,11 @@ struct MatchAnalysis {
                 return
             }
 
+            if board.format == .friendly {
+                wins = GamePoints()
+                winner = nil
+                return
+            }
             let required = board.format.winsRequired
             if board.kind == .team {
                 var matchups: [[Game]] = []

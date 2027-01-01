@@ -5,6 +5,7 @@ import QuartzCore
 
 enum MatchFormat: String, CaseIterable, Codable, Sendable {
     case singleGame = "单局"
+    case friendly = "友谊赛"
     case bestOfThree = "三局两胜"
 
     case bestOfFive = "五局三胜"
@@ -24,14 +25,14 @@ enum MatchFormat: String, CaseIterable, Codable, Sendable {
 
     var winsRequired: Int {
         switch self {
-        case .singleGame, .raceTo60, .raceTo100: 1
+        case .singleGame, .friendly, .raceTo60, .raceTo100: 1
         case .bestOfThree: 2
         case .bestOfFive: 3
         case .bestOfSeven: 4
         }
     }
 
-    var showsGames: Bool { self != .singleGame && pointTarget == nil }
+    var showsGames: Bool { self != .singleGame && self != .friendly && pointTarget == nil }
 }
 
 struct MatchScore: Equatable, Codable, Sendable {
@@ -592,7 +593,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
     }
 
     func startsNewMatchup(_ game: GameMark, after previous: GameMark) -> Bool {
-        kind == .team && (format == .singleGame || game.lineup == nil || previous.lineup != game.lineup)
+        kind == .team && (format == .singleGame || format == .friendly || game.lineup == nil || previous.lineup != game.lineup)
     }
     var openingScore = MatchScore()
     var position: ScoreboardPosition = .defaultPosition
@@ -651,6 +652,16 @@ struct Scoreboard: Equatable, Codable, Sendable {
         let moved: [UUID]
     }
 
+    func canDivide(at start: Double, rallies: [Rally]) -> Bool {
+        guard start.isFinite, !rallies.isEmpty else { return start.isFinite }
+        guard rallies.allSatisfy({ $0.start >= start || ($0.end <= start && $0.pointTime < start) }) else { return false }
+        let times = Dictionary(awards.map { ($0.id, $0.time) }, uniquingKeysWith: { first, _ in first })
+        return rallies.allSatisfy { rally in
+            guard let time = times[rally.id] else { return true }
+            return (time < start) == (rally.pointTime < start)
+        }
+    }
+
     func gameStartChange(from old: Double, to start: Double, number: Int, rallies: [Rally]) -> GameStartChange? {
         guard start.isFinite, start != old, let i = games.firstIndex(where: { $0.id == old }), i > 0,
               start > games[i - 1].start, i + 1 == games.count || start < games[i + 1].start else { return nil }
@@ -659,15 +670,9 @@ struct Scoreboard: Equatable, Codable, Sendable {
               !(previous.stripSwitches ?? []).contains(where: { $0 >= start }),
               !(game.stripSwitches ?? []).contains(where: { $0 != old && $0 <= start }) else { return nil }
 
+        guard canDivide(at: start, rallies: rallies) else { return nil }
         let crossed = min(old, start)..<max(old, start)
-        var moved: [UUID] = []
-        let times = Dictionary(awards.map { ($0.id, $0.time) }, uniquingKeysWith: { first, _ in first })
-        for rally in rallies {
-            guard rally.start >= start || (rally.end <= start && rally.pointTime < start) else { return nil }
-            let changesGame = crossed.contains(rally.pointTime)
-            if changesGame { moved.append(rally.id) }
-            if let time = times[rally.id], (time < start) != (rally.pointTime < start) { return nil }
-        }
+        let moved = rallies.filter { crossed.contains($0.pointTime) }.map(\.id)
         var replacement = game
         replacement.start = start
         replacement.stripSwitches = game.stripSwitches?.map { $0 == old ? start : $0 }
@@ -755,12 +760,13 @@ struct Scoreboard: Equatable, Codable, Sendable {
 
         let gameIndex: Int
         if games.count > 1 {
-            gameIndex = openingScore.leftGames + openingScore.rightGames + games.prefix { $0.start <= time }.count - 1
+            let priorGames = format == .friendly ? 0 : openingScore.leftGames + openingScore.rightGames
+            gameIndex = priorGames + games.prefix { $0.start <= time }.count - 1
         } else {
             let finished = format.showsGames && score.gameWinner != nil
             gameIndex = max(0, score.leftGames + score.rightGames - (finished ? 1 : 0))
         }
-        let changeAtFive = gameIndex == 2 * (format.winsRequired - 1) && max(score.left, score.right) >= 5
+        let changeAtFive = format != .friendly && gameIndex == 2 * (format.winsRequired - 1) && max(score.left, score.right) >= 5
         return ((firstGameLeftPlayer == .right) != !gameIndex.isMultiple(of: 2)) != changeAtFive
     }
 
@@ -786,7 +792,7 @@ struct Scoreboard: Equatable, Codable, Sendable {
     // Never persist an inferred opener over a user's selection.
     func opener(for game: GameMark) -> MatchSide? {
         if let side = game.openingServer { return side }
-        guard format.showsGames, serviceRule(for: game) != .manual,
+        guard format.showsGames || format == .friendly, serviceRule(for: game) != .manual,
               var index = games.firstIndex(where: { $0.id == game.id }) else { return nil }
         var flip = false
         while index > 0 {

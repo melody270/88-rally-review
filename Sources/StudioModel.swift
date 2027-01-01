@@ -2727,9 +2727,13 @@ final class StudioModel: ObservableObject {
         }
     }
     var canMarkGame: Bool {
-        scoreboard.canMarkMultiple && operation == nil && navigationOffset(at:position) >= 0.5 && navigationOffset(at:position) <= navigationDuration - 0.5 &&
-            (!scopedGameSetup || analysisRanges.contains { $0.start <= position && position < $0.end }) &&
-            !scoreboard.games.contains { abs($0.start - position) < 0.5 }
+        let start = position
+        guard scoreboard.canMarkMultiple, operation == nil, navigationOffset(at: start) >= 0.5,
+              navigationOffset(at: start) <= navigationDuration - 0.5,
+              !scopedGameSetup || analysisRanges.contains(where: { $0.start <= start && start < $0.end }),
+              !scoreboard.games.contains(where: { abs($0.start - start) < 0.5 }) else { return false }
+        // Never split a clip or separate a point from its manual timestamp.
+        return scoreboard.canDivide(at: start, rallies: rallies)
     }
     var selectedGames: [GameMark] {
         scoreboard.games.filter { !selectedSpans(for: $0).isEmpty }
@@ -3126,8 +3130,8 @@ final class StudioModel: ObservableObject {
     }
 
     func setOpeningServeTime(_ time: Double?, for game: GameMark) {
-        guard page == .markGames, operation == nil,
-              let index = scoreboard.games.firstIndex(where: { $0.id == game.id }) else { return }
+        guard page == .markGames || (showingEditor && selectedGames.first?.id == game.id),
+              operation == nil, let index = scoreboard.games.firstIndex(where: { $0.id == game.id }) else { return }
         if let time, !selectedSpans(for: game).contains(where: { $0.start <= time && time < $0.end }) { return }
         guard scoreboard.games[index].openingServeTime != time else { return }
         recordEdit { scoreboard.games[index].openingServeTime = time }
@@ -3289,11 +3293,10 @@ final class StudioModel: ObservableObject {
 
     func addGameMark() {
         guard page == .markGames, canMarkGame else { return }
-        let start = (position * 100).rounded(.down) / 100
+        let start = position
         recordEdit {
             scoreboard.games.append(GameMark(start: start))
             scoreboard.games.sort { $0.start < $1.start }
-            for rally in rallies { scoreboard.updateReviewTime(for: rally) }
         }
         status = "已标记第 \(selectedGameNumber(at: start)) \(scoreboard.unit)起点。"
     }
@@ -3302,7 +3305,6 @@ final class StudioModel: ObservableObject {
         guard page == .markGames, game.start > 0, operation == nil else { return }
         recordEdit {
             scoreboard.games.removeAll { $0.id == game.id }
-            for rally in rallies { scoreboard.updateReviewTime(for: rally) }
         }
         if reviewGameStart == game.id { reviewGameStart = 0 }
     }
@@ -3331,8 +3333,8 @@ final class StudioModel: ObservableObject {
     }
 
     func gameStartChanges(at start: Double) -> [Scoreboard.GameStartChange] {
-        guard showingEditor, editorPane == .rallies, clipMode == .allRallies, operation == nil,
-              start.isFinite, start > 0, start < duration,
+        guard showingEditor, editorPane == .rallies || editorPane == .analysis,
+              clipMode == .allRallies, operation == nil, start.isFinite, start > 0, start < duration,
               analysisRanges.isEmpty || analysisRanges.contains(where: { $0.start <= start && start < $0.end })
         else { return [] }
         let games = selectedGames
