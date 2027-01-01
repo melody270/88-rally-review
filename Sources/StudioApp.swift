@@ -8327,16 +8327,19 @@ private struct DraftTrimRail: View {
 }
 
 private struct ServicePaddle: View {
+    var outline: Color = amberInk
+    var fill: Color = gold
+
     var body: some View {
         Canvas { context, size in
             context.translateBy(x: size.width / 2, y: size.height / 2)
             context.rotate(by: .degrees(34))
             let handle = Path(roundedRect: CGRect(x: -1.5, y: 2, width: 3, height: 6), cornerRadius: 1)
             let head = Path(ellipseIn: CGRect(x: -5.3, y: -7.5, width: 10.6, height: 12))
-            context.stroke(handle, with: .color(amberInk), lineWidth: 1.4)
-            context.stroke(head, with: .color(amberInk), lineWidth: 1.4)
-            context.fill(handle, with: .color(gold))
-            context.fill(head, with: .color(gold))
+            context.stroke(handle, with: .color(outline), lineWidth: 1.4)
+            context.stroke(head, with: .color(outline), lineWidth: 1.4)
+            context.fill(handle, with: .color(fill))
+            context.fill(head, with: .color(fill))
         }.frame(width: 18, height: 18)
     }
 }
@@ -9372,45 +9375,49 @@ private struct PictureScoreButton: View {
 
     private var confirmedServer: Bool { serving && turn?.isConfirmed(for: clip) == true }
 
-    private var teamHeader: some View {
-        HStack(spacing: 4) {
-            Text(name).font(.callout.bold()).lineLimit(1).minimumScaleFactor(0.8).truncationMode(.middle)
-            Spacer(minLength: 0)
-            if serving, let order = turn?.numberInRun, rule.rawValue > 1 {
-                Text("第\(order)发").font(.caption2.bold()).foregroundStyle(teamInk).fixedSize()
-            }
-        }
-        .help(name)
+    private func actionLabel<Content: View>(filled: Bool, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(maxWidth: .infinity, minHeight: 34)
+            .foregroundStyle(filled && side == .left ? Color.white : accent)
+            .background(filled ? teamColor : panel, in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(teamInk.opacity(filled ? 0 : 0.22)))
+            .contentShape(Rectangle())
     }
 
-    private func actionLabel(_ text: String, symbol: String? = nil, filled: Bool = false,
-                             paddle: Bool = false) -> some View {
-        HStack(spacing: 3) {
-            if paddle { ServicePaddle().scaleEffect(0.8).frame(width: 13, height: 14) }
-            if let symbol { Image(systemName: symbol).font(.system(size: 10, weight: .bold)) }
-            Text(text).font(.callout.bold()).lineLimit(1).minimumScaleFactor(0.78)
+    private func scoreLabel(filled: Bool) -> some View {
+        actionLabel(filled: filled) { Text("+1").font(.system(size: 16, weight: .bold)) }
+    }
+
+    private var serveStatus: String {
+        let status = confirmedServer ? "发球已确认" : "发球待确认"
+        if let order = turn?.numberInRun, rule.rawValue > 1 {
+            return name + status + " · 第\(order)发"
         }
-        .frame(maxWidth: .infinity, minHeight: 30)
-        .foregroundStyle(filled && side == .left ? Color.white : accent)
-        .background(filled ? teamColor : panel, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(teamInk.opacity(filled ? 0.1 : 0.35)))
-        .contentShape(Rectangle())
+        return name + status
     }
 
     private var serveHint: String {
-        if confirmedServer { return name + "发球已确认，右键更正轮次" }
-        if serving { return "确认\(name)发球，保留当前轮次" }
+        if confirmedServer { return serveStatus + "，右键更正轮次" }
+        if serving { return serveStatus + "，点击确认并保留当前轮次" }
         let scope = rule == .manual ? "只改本球" : "从本球起" + rule.label
         return "\(name)发球 · \(scope)，不改比分"
     }
 
     private var serviceButton: some View {
-        let title = confirmedServer ? "\(name)发球已确认" : "确认\(name)发球"
+        let title = serving ? serveStatus : "改为\(name)发球"
         return Button {
             _ = model.setPictureServer(side, for: clip)
         } label: {
-            actionLabel("发球", symbol: confirmedServer ? "checkmark" : nil,
-                        filled: confirmedServer, paddle: serving && !confirmedServer)
+            actionLabel(filled: confirmedServer) {
+                if confirmedServer {
+                    let ink: Color = side == .left ? .white : accent
+                    ServicePaddle(outline: ink, fill: ink)
+                } else if serving {
+                    ServicePaddle()
+                } else {
+                    ServicePaddle(outline: steel, fill: panel)
+                }
+            }
         }
         .accessibilityLabel("第\(number)球，\(title)")
         .accessibilityAddTraits(confirmedServer ? .isSelected : [])
@@ -9446,8 +9453,7 @@ private struct PictureScoreButton: View {
             Button {
                 if switching { edit(side) } else { score() }
             } label: {
-                actionLabel(switching ? "改选" : selected ? "只记分" : (compact ? "得分" : "得分 +1"),
-                            filled: !switching)
+                scoreLabel(filled: selected)
             }
             .accessibilityLabel(switching ? "改选" + name : name + "得分，只记分")
             .help(switching ? "改选" + name + "，暂不记分" : name + "得分，不填原因并继续")
@@ -9456,15 +9462,15 @@ private struct PictureScoreButton: View {
             Button {
                 if !scored { correct(point) }
             } label: {
-                actionLabel(scored ? "得分" : "改判", symbol: scored ? "checkmark" : nil, filled: scored)
+                scoreLabel(filled: scored)
             }
             .id(point.id)
             .accessibilityLabel(scored ? "第\(number)球，\(name)已得分" : "第\(number)球，改判给\(name)")
             .accessibilityAddTraits(scored ? .isSelected : [])
-            .help(scored ? name + "已得分，点另一方的改判可更正" :
+            .help(scored ? name + "已得分，点另一方的 +1 可改判" :
                   "改判给\(name)，保留记分时间，清除本球原得失分原因和手位。可撤销")
         } else {
-            actionLabel("得分", symbol: "lock.fill").opacity(0.6).accessibilityLabel("已有记分记录")
+            scoreLabel(filled: false).opacity(0.45).accessibilityLabel("已有记分记录")
         }
     }
 
@@ -9491,13 +9497,28 @@ private struct PictureScoreButton: View {
         }
     }
 
+    private var teamName: some View {
+        Text(name).font(.callout.bold()).lineLimit(1).minimumScaleFactor(0.8)
+            .truncationMode(.middle).help(name)
+    }
+
+    private var actions: some View {
+        HStack(spacing: 4) {
+            serviceButton
+            scoreButton
+        }
+    }
+
     var body: some View {
         HStack(spacing: 0) {
-            VStack(spacing: 4) {
-                teamHeader
-                HStack(spacing: 4) {
-                    serviceButton
-                    scoreButton
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    teamName.frame(minWidth: 46, maxWidth: .infinity, alignment: .leading)
+                    actions.frame(width: compact ? 78 : 96)
+                }
+                VStack(spacing: 3) {
+                    teamName
+                    actions
                 }
             }
             .padding(.horizontal, compact ? 4 : 7)
