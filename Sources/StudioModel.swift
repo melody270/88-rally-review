@@ -6164,8 +6164,8 @@ final class StudioModel: ObservableObject {
             // Older reviews can contain just a terminal trace.
             if review.winnerEnd == nil { review.winnerEnd = ending.winner }
             guard review.consistentFinish(in: rally, serving: serving) else { return nil }
-            let hit = ending.strokes
-            let strokeNumber = hit.map { ending.kind == .unreturned ? (won ? $0 : $0 + 1) : (won ? $0 - 1 : $0) }
+            let hit = ending.playerStroke(won: won)
+            let strokeNumber = hit?.number
             if strokeNumber == 0 {
                 return proposal(StrokeReview(stroke: .opponentServe), evidence: "根据本球发球和末尾球路", time: ending.time)
             }
@@ -6173,8 +6173,14 @@ final class StudioModel: ObservableObject {
             if let stroke = trackedStroke ?? existing?.stroke,
                let reason = trackedReason(ending.kind, at: stroke, won: won,
                                           exactStroke: trackedStroke != nil, receive: rally.serveReceiveNote?.response) {
-                return proposal(StrokeReview(stroke: stroke, scenario: reason),
-                                evidence: "根据回合末尾可见的球路", time: ending.time)
+                var entry = StrokeReview(stroke: stroke, scenario: reason)
+                if stroke == .later { entry.exactStroke = strokeNumber }
+                if scoreboard.matchKind != .doubles, scoreboard.lineup(at: rally.pointTime)?.isDoubles != true,
+                   rally.reconstruction?.requiresReview != true, existing == nil {
+                    entry = entry.atPosition(hit?.hand)
+                }
+                let evidence = entry.position == nil ? "根据回合末尾可见的球路" : "球路与击球侧手腕、肩肘动作一致"
+                return proposal(entry, evidence: evidence, time: ending.time)
             }
             if let trackedStroke {
                 return proposal(StrokeReview(stroke: trackedStroke), evidence: "根据本球可辨认的发球和过网顺序", time: ending.time)

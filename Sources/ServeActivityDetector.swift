@@ -31,6 +31,8 @@ enum ServeActivityDetector {
         var rightWrist: Joint?
         var leftElbow: Joint?
         var rightElbow: Joint?
+        var leftShoulder: Joint?
+        var rightShoulder: Joint?
     }
 
     struct Frame: Sendable {
@@ -130,7 +132,8 @@ enum ServeActivityDetector {
         return Pose(neck: joint(.neck), head: joint(.nose), root: joint(.root),
                     leftHip: joint(.leftHip), rightHip: joint(.rightHip),
                     leftWrist: joint(.leftWrist), rightWrist: joint(.rightWrist),
-                    leftElbow: joint(.leftElbow), rightElbow: joint(.rightElbow))
+                    leftElbow: joint(.leftElbow), rightElbow: joint(.rightElbow),
+                    leftShoulder: joint(.leftShoulder), rightShoulder: joint(.rightShoulder))
     }
 
     static func tossSide(in poses: [Frame], bounds: ServePoseBounds) -> MatchSide? {
@@ -465,5 +468,64 @@ enum ServeActivityDetector {
         let sorted = values.sorted()
         let middle = sorted.count / 2
         return sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
+    }
+}
+
+// The two ends are physical image regions. Never map a forehand from screen
+// left/right alone: both handedness and a change of ends reverse that mapping.
+extension ServeActivityDetector {
+    static func strokePosition(in frames: [Frame], bounds: ServePoseBounds,
+                               side: MatchSide, ball: BallSample) -> ReviewStroke.CourtPosition? {
+        let near = (side == .left) == bounds.nearOnLeft
+        let aspect = Double(bounds.aspect)
+        let contact = Joint(x: ball.point.x, y: ball.point.y, confidence: 1)
+        let local = frames.filter { abs($0.time - ball.time) <= 0.19 }
+        func classify(right: Bool) -> ReviewStroke.CourtPosition? {
+            var samples: [(time: Double, x: Double, y: Double, distance: Double, offset: Double, scale: Double)] = []
+            for frame in local {
+                let body = near ? frame.near : frame.far
+                guard let leftShoulder = body.leftShoulder, let rightShoulder = body.rightShoulder,
+                      let root = body.root, let neck = body.neck,
+                      let wrist = right ? body.rightWrist : body.leftWrist,
+                      let elbow = right ? body.rightElbow : body.leftElbow,
+                      [leftShoulder, rightShoulder, root, neck, wrist, elbow].allSatisfy({ $0.confidence >= 0.5 })
+                else { continue }
+                let length = root.distance(from: neck, aspect: aspect)
+                let shoulder = right ? rightShoulder : leftShoulder
+                let other = right ? leftShoulder : rightShoulder
+                let dx = (shoulder.x - other.x) * aspect, dy = shoulder.y - other.y
+                let span = hypot(dx, dy)
+                guard length > 0.055, root.y > neck.y, (0.33...1.15).contains(span / length),
+                      abs(dx) > 1.5 * abs(dy),
+                      (0.10...0.85).contains(wrist.distance(from: elbow, aspect: aspect) / length),
+                      (0.10...0.90).contains(elbow.distance(from: shoulder, aspect: aspect) / length)
+                else { continue }
+                let x = (wrist.x - (shoulder.x + other.x) / 2) * aspect
+                let y = wrist.y - (shoulder.y + other.y) / 2
+                let distance = wrist.distance(from: contact, aspect: aspect) / length
+                if abs(frame.time - ball.time) <= 0.06,
+                   let free = right ? body.leftWrist : body.rightWrist, free.confidence > 0.4,
+                   free.distance(from: contact, aspect: aspect) / length < distance + 0.16 { return nil }
+                samples.append((frame.time, x / length, y / length, distance,
+                                (x * dx + y * dy) / (span * length), length))
+            }
+            guard let first = samples.first, let last = samples.last,
+                  first.time <= ball.time - 0.055, last.time >= ball.time + 0.035,
+                  samples.allSatisfy({ (0.78...1.28).contains($0.scale / first.scale) }),
+                  let hit = samples.min(by: { abs($0.time - ball.time) < abs($1.time - ball.time) }),
+                  abs(hit.time - ball.time) <= 0.052, hit.distance <= 0.46 else { return nil }
+            let close = samples.filter { abs($0.time - ball.time) <= 0.105 }
+            guard close.count >= 3, let start = close.first, let end = close.last,
+                  start.time < ball.time, end.time > ball.time,
+                  zip(close, close.dropFirst()).allSatisfy({ a, b in
+                      b.time - a.time <= 0.095 && hypot(b.x - a.x, b.y - a.y) <= 0.80
+                  }),
+                  hypot(end.x - start.x, end.y - start.y) >= 0.19 else { return nil }
+            if close.allSatisfy({ $0.offset >= 0.19 }) { return .forehand }
+            if close.allSatisfy({ $0.offset <= -0.17 }) { return .backhand }
+            return nil
+        }
+        let votes = [classify(right: true), classify(right: false)].compactMap { $0 }
+        return votes.count == 1 ? votes.first : nil
     }
 }

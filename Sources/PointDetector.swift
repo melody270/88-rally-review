@@ -293,6 +293,31 @@ struct TableLayout: Sendable {
         return ServePoseBounds(near: nearCrop, far: farCrop, nearOnLeft: nearOnLeft, aspect: frameAspect)
     }
 
+    // Arm motion needs the area behind each end line, including a wide
+    // follow-through. Do not change the narrower crops used for serve detection.
+    var strokeBounds: ServePoseBounds? {
+        let left = Self.midpoint(points[leftEdge], points[(leftEdge + 1) % 4])
+        let right = Self.midpoint(points[rightEdge], points[(rightEdge + 1) % 4])
+        let xs = points.map(\.x)
+        guard let low = xs.min(), let high = xs.max() else { return nil }
+        let span = high - low
+        guard span >= 0.15, abs(left.y - right.y) > span * 0.12,
+              right.x - left.x > span * 0.22 else { return nil }
+        let nearLeft = left.y > right.y
+        func region(_ centre: CGPoint, _ near: Bool) -> CGRect {
+            let sign: CGFloat = (near == nearLeft) ? -1 : 1
+            let width = span * (near ? 1.12 : 0.80)
+            let height = min(1, width * frameAspect * 1.45)
+            return CGRect(x: centre.x + sign * span * 0.24 - width / 2,
+                          y: 1 - centre.y - height * 0.44, width: width, height: height)
+                .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        }
+        let near = region(nearLeft ? left : right, true)
+        let far = region(nearLeft ? right : left, false)
+        guard !near.isEmpty, !far.isEmpty else { return nil }
+        return ServePoseBounds(near: near, far: far, nearOnLeft: nearLeft, aspect: frameAspect)
+    }
+
     private func scaled(_ point: CGPoint) -> CGPoint {
         CGPoint(x: point.x, y: point.y / frameAspect)
     }
@@ -912,6 +937,20 @@ enum PointDetector {
                 verified == nil && finish == nil && ending == nil
                 ? finishCue(paths: video.traces + video.flights + video.transients,
                             table: layout, rally: rally, signals: signals) : nil
+            if (automaticReview || refinePointReasons), restart == nil, var terminal = ending,
+               let bounds = layout.strokeBounds, rally.reconstruction?.trajectoryGaps?.isEmpty != false {
+                let contacts = strokeContacts(paths: video.traces + video.flights + video.transients,
+                                              table: layout, rally: rally, ending: terminal)
+                for (side, ball) in contacts {
+                    let window = AnalysisRange(start: max(rally.start, ball.time - 0.20),
+                                               end: min(rally.end, ball.time + 0.20))
+                    let frames = try await recheckPoses(asset, track: track, window: window, bounds: bounds, display: display)
+                    let hand = ServeActivityDetector.strokePosition(in: frames, bounds: bounds, side: side, ball: ball)
+                    if side == terminal.hitter { terminal.finalHand = hand }
+                    else { terminal.priorHand = hand }
+                }
+                ending = terminal
+            }
             results[rally.id] = RallyReviewSuggestion(exchange: exchange, finish: verified?.time ?? finish?.time,
                                                        winnerEnd: verified?.winner ?? finish?.winner, lastCrossing: verified == nil ? stroke : nil,
                                                        restart: restart, fastPasses: fastPasses, deepReturn: deepReturn,
@@ -921,6 +960,44 @@ enum PointDetector {
             await progress(completed / total)
         }
         return results
+    }
+
+    // Locate the outgoing ball just after contact. A net crossing alone
+    // cannot identify which arm struck it. Reject competing tracks.
+    static func strokeContacts(paths: [[BallSample]], table: TableLayout, rally: Rally,
+                               ending: RallyEndingEvidence) -> [(MatchSide, BallSample)] {
+        var launches: [(MatchSide, BallSample)] = []
+        for path in paths where path.count >= 5 {
+            for i in 0..<(path.count - 4) {
+                let first = path[i], last = path[i + 4]
+                guard first.time >= rally.start, last.time <= ending.time + 0.04,
+                      ending.time - first.time <= 1.65, (0.055...0.26).contains(last.time - first.time),
+                      table.netDistance(first.point) >= 0.24 * table.length else { continue }
+                let side = table.side(at: first.point)
+                let sign: CGFloat = side == .left ? 1 : -1
+                let samples = path[i...i + 4]
+                guard table.travel(from: first.point, to: last.point) * sign >= 0.16 * table.length,
+                      samples.contains(where: { table.contains($0.point, margin: table.length * 0.18) }),
+                      zip(samples, samples.dropFirst()).allSatisfy({ a, b in
+                          (0.001...0.08).contains(b.time - a.time) &&
+                          table.travel(from: a.point, to: b.point) * sign > 0
+                      }) else { continue }
+                launches.append((side, first))
+                break
+            }
+        }
+        func contact(_ side: MatchSide, before time: Double) -> BallSample? {
+            let matches = launches.filter { $0.0 == side && (0.09...0.85).contains(time - $0.1.time) }.map(\.1)
+            guard let hit = matches.min(by: { $0.time < $1.time }),
+                  matches.allSatisfy({ $0.time - hit.time < 0.12 &&
+                      abs($0.point.y - hit.point.y) < 0.14 * table.frameAspect * table.length }) else { return nil }
+            return hit
+        }
+        guard let last = contact(ending.hitter, before: ending.time) else { return [] }
+        var result = [(ending.hitter, last)]
+        if ending.kind != .unreturned, let prior = contact(ending.hitter.opposite, before: last.time),
+           last.time - prior.time >= 0.22 { result.append((ending.hitter.opposite, prior)) }
+        return result
     }
 
     private static func rallyEnding(in traces: [[BallSample]], table: TableLayout, rally: Rally,
@@ -937,6 +1014,7 @@ enum PointDetector {
         var result = endpoint
         if let serve = signals.first(where: { $0.kind == .serve && $0.time < endpoint.time }), let side = serve.fromSide,
            serve.time - rally.start <= 3.8,
+           !signals.contains(where: { $0.kind == .crossing && $0.time < serve.time - 0.15 }),
            !signals.contains(where: { $0.kind == .serve && $0.time > serve.time + 0.28 && $0.time < endpoint.time }),
            let crossings = rallyCrossings(in: signals, from: serve.time, to: endpoint.time),
            let first = crossings.first, let last = crossings.last, first.side == side,

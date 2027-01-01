@@ -218,6 +218,21 @@ struct StrokeReview: Codable, Hashable {
     var stroke: ReviewStroke
     var scenario: String?
     var position: ReviewStroke.CourtPosition? = nil
+    // The historic "第五板及以后" bucket does not imply exactly five.
+    var exactStroke: Int? = nil
+
+    var stageLabel: String {
+        switch stroke {
+        case .serve: return "第1板"
+        case .receive: return "第2板"
+        case .third: return "第3板"
+        case .fourth: return "第4板"
+        case .later:
+            if let exactStroke, exactStroke >= 5 { return "第\(exactStroke)板" }
+            return "第5板起"
+        default: return stroke.rawValue
+        }
+    }
 
     var mainScenario: String? { scenario.map(ReviewStroke.groupedScenario) }
     var recordedPosition: ReviewStroke.CourtPosition? { position ?? scenario.flatMap(ReviewStroke.CourtPosition.legacyLineChange) }

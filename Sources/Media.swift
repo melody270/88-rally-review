@@ -178,6 +178,9 @@ struct RallyEndingEvidence: Equatable, Codable, Sendable {
     let hitter: MatchSide
     var strokes: Int?
     var server: MatchSide?
+    // Relative to the physical final hitter, not the order of the scoreboard.
+    var finalHand: ReviewStroke.CourtPosition?
+    var priorHand: ReviewStroke.CourtPosition?
 
     var winner: MatchSide { kind == .unreturned ? hitter : hitter.opposite }
 }

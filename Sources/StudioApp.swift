@@ -313,7 +313,7 @@ private struct StudioView: View {
 
     @State private var trimViewport = TrimViewport()
     @State private var showingClipSettings = false
-    @AppStorage("review.showStrokeInList") private var showStrokeInList = false
+    @AppStorage("review.showStrokeInList") private var showStrokeInList = true
     @State private var narrowRallyList = false
     @State private var compactReviewTools = false
     @State private var hoveredBoundary: RallyListRow.ID?
@@ -4845,7 +4845,7 @@ private struct StudioView: View {
         guard simpleReview, canUsePointPad, model.pictureRally?.id == clip.id,
               draft.clipID == clip.id, pictureDraft == draft,
               draft.player == (model.scoreboard.markedPlayer ?? draft.winner.opposite),
-              model.quickScore(clip, winner: draft.winner, reason: reason, inferReason: false) else { return }
+              model.quickScore(clip, winner: draft.winner, reason: reason, inferReason: reason == nil) else { return }
         closeReasonRail()
         advancePad(after: clip)
     }
@@ -8671,9 +8671,9 @@ private struct RallyReasonCell: View {
     private var action: String { recorded ? "改原因" : "补原因" }
 
     private func reason(_ entry: StrokeReview) -> String {
-        guard let scene = entry.mainScenario, scene != "只记拍次" else { return entry.stroke.pickerTitle }
+        guard let scene = entry.mainScenario, scene != "只记拍次" else { return showsStroke ? entry.stageLabel : entry.stroke.pickerTitle }
         let text = ReviewStroke.sceneLabel(scene)
-        return showsStroke && !text.hasPrefix(entry.stroke.pickerTitle) ? entry.stroke.pickerTitle + " · " + text : text
+        return showsStroke ? entry.stageLabel + " · " + text : text
     }
 
     private func handBadge(_ hand: ReviewStroke.CourtPosition) -> some View {
@@ -8685,7 +8685,13 @@ private struct RallyReasonCell: View {
     }
 
     private var detail: String? {
-        review.map(reason) ?? (won ? point.winningPlay?.rawValue : legacyStage?.rawValue)
+        guard let review else { return won ? point.winningPlay?.rawValue : legacyStage?.rawValue }
+        let text = reason(review)
+        guard point.inferredReasonPlayer == player else { return text }
+        if let hand = review.recordedPosition { return text + " · " + hand.rawValue }
+        if let scene = review.mainScenario, review.stroke != .serve, ReviewStroke.supportsPosition(scene),
+           scene != ReviewStroke.unansweredLoss, scene != "漏接发球" { return text + " · 手位待定" }
+        return text
     }
 
     private var label: some View {
@@ -9560,7 +9566,7 @@ private struct PictureReasonStrip: View {
 
     private func option(_ entry: StrokeReview, index: Int) -> some View {
         let active = existing?.stroke == entry.stroke && existing?.mainScenario == entry.mainScenario
-        let label = entry.mainScenario.map(ReviewStroke.sceneLabel) ?? entry.stroke.pickerTitle
+        let label = entry.mainScenario.map { entry.stageLabel + " · " + ReviewStroke.sceneLabel($0) } ?? entry.stroke.pickerTitle
         return Button { choose(entry) } label: {
             Text(label).font(.callout.weight(.medium)).lineLimit(1)
                 .padding(.horizontal, 8).frame(height: 29)
@@ -10222,10 +10228,6 @@ private struct ReasonCatalog: View {
         ReviewStroke.stages(won: won).filter { !$0.selectableScenarios(won: won).isEmpty }
     }
 
-    private var active: ReviewStroke {
-        selected ?? ranked.first(where: { stages.contains($0.stroke) })?.stroke ?? .serve
-    }
-
     private var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func label(_ entry: StrokeReview) -> String {
@@ -10252,11 +10254,16 @@ private struct ReasonCatalog: View {
 
     private var stageList: some View {
         VStack(alignment: .leading, spacing: 3) {
+            Button("全部拍次") { selected = nil }
+                .buttonStyle(.plain).font(.callout.bold()).padding(.horizontal, 7)
+                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                .contentShape(Rectangle())
+                .onHover { if $0 { selected = nil } }
             ForEach(stages, id: \.self) { stage in
-                let current = stage == active
+                let current = stage == selected
                 Button { selected = stage } label: {
                     HStack {
-                        Text(stage.pickerTitle)
+                        Text(stage.rawValue).lineLimit(1).minimumScaleFactor(0.85)
                         Spacer()
                         Image(systemName: "chevron.right").font(.caption2)
                     }
@@ -10277,16 +10284,16 @@ private struct ReasonCatalog: View {
 
     private var searchResults: some View {
         let matches = ReasonPins.catalog(won: won).filter { entry in
-            let text = entry.stroke.rawValue + entry.stroke.pickerTitle + label(entry)
+            let text = entry.stageLabel + entry.stroke.rawValue + entry.stroke.pickerTitle + label(entry)
             return search.split(whereSeparator: { $0.isWhitespace }).allSatisfy { text.localizedStandardContains(String($0)) }
         }
         return ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 if matches.isEmpty { Text("没有匹配的原因").foregroundStyle(steel) }
                 ForEach(stages, id: \.self) { stage in
-                    let group = matches.filter { $0.stroke == stage }
+                    let group = search.isEmpty ? entries(for: stage) : matches.filter { $0.stroke == stage }
                     if !group.isEmpty {
-                        Text(stage.pickerTitle).font(.callout.bold()).foregroundStyle(accent)
+                        Text(stage.rawValue).font(.callout.bold()).foregroundStyle(accent)
                         grid(group)
                     }
                 }
@@ -10311,9 +10318,13 @@ private struct ReasonCatalog: View {
                 HStack(alignment: .top, spacing: 8) {
                     stageList
                     Divider()
-                    ScrollView {
-                        grid(entries(for: active))
-                    }.id(active)
+                    if let selected {
+                        ScrollView {
+                            grid(entries(for: selected))
+                        }.id(selected)
+                    } else {
+                        searchResults
+                    }
                 }
             } else {
                 searchResults

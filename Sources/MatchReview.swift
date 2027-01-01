@@ -179,3 +179,19 @@ enum MatchVideoReview {
         return Result(reviews: reviews, sourceScoreFailed: sourceScoreFailed)
     }
 }
+
+extension RallyEndingEvidence {
+    // The point reason describes the tracked player. On an opponent's
+    // error their previous shot is relevant, not the opponent's last swing.
+    func playerStroke(won: Bool) -> (number: Int, hand: ReviewStroke.CourtPosition?)? {
+        guard let count = strokes, count > 0, count < Int.max else { return nil }
+        if kind == .unreturned && !won {
+            // A missed return is a turn to play, not an observed racket contact.
+            return (count + 1, nil)
+        }
+        let last = kind == .unreturned || !won
+        let number = last ? count : count - 1
+        guard number > 1 else { return (number, nil) }
+        return (number, last ? finalHand : priorHand)
+    }
+}

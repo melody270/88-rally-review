@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 struct GuidedReviewSmoke {
     static func main() async throws {
+        try checkStrokeMotion()
         checkUncertainReturn()
         checkBrokenTracks()
         checkCharts()
@@ -71,6 +72,74 @@ struct GuidedReviewSmoke {
             try await checkProject(URL(fileURLWithPath: folder, isDirectory: true))
         }
         print("Guided review and chart checks passed")
+    }
+
+
+    static func checkStrokeMotion() throws {
+        typealias Pose = ServeActivityDetector.Pose
+        typealias Joint = ServeActivityDetector.Joint
+        let bounds = ServePoseBounds(near: .zero, far: .zero, nearOnLeft: true, aspect: 1)
+        func hand(leftHand: Bool, far: Bool, cross: Bool, still: Bool = false, weak: Bool = false,
+                  wrongBall: Bool = false, occluded: Bool = false) -> ReviewStroke.CourtPosition? {
+            let direction = (far ? -1.0 : 1.0) * (leftHand ? -1.0 : 1.0)
+            let contactX = 0.5 + direction * (cross ? -0.06 : 0.1)
+            let ball = BallSample(time: 1, point: CGPoint(x: wrongBall ? 0.96 : contactX, y: 0.46))
+            var frames: [ServeActivityDetector.Frame] = []
+            for i in -2...2 {
+                func joint(_ x: Double, _ y: Double) -> Joint { Joint(x: x, y: y, confidence: 0.95) }
+                var body = Pose(neck: joint(0.5, 0.36), root: joint(0.5, 0.56))
+                body.rightShoulder = joint(far ? 0.44 : 0.56, 0.36)
+                body.leftShoulder = joint(far ? 0.56 : 0.44, 0.36)
+                let wrist = Joint(x: contactX, y: 0.46 + (still ? 0 : Double(i) * 0.025), confidence: weak ? 0.2 : 0.96)
+                let elbow = joint(0.5 + direction * 0.035, 0.435)
+                if leftHand { body.leftWrist = wrist; body.leftElbow = elbow }
+                else { body.rightWrist = wrist; body.rightElbow = elbow }
+                if occluded { body.leftWrist = wrist }
+                frames.append(.init(time: 1 + Double(i) / 15, near: far ? Pose() : body, far: far ? body : Pose()))
+            }
+            return ServeActivityDetector.strokePosition(in: frames, bounds: bounds, side: far ? .right : .left, ball: ball)
+        }
+        for left in [true, false] {
+            for far in [true, false] {
+                precondition(hand(leftHand: left, far: far, cross: false) == .forehand)
+                precondition(hand(leftHand: left, far: far, cross: true) == .backhand)
+            }
+        }
+        precondition(hand(leftHand: false, far: true, cross: false, still: true) == nil)
+        precondition(hand(leftHand: false, far: true, cross: false, weak: true) == nil)
+        precondition(hand(leftHand: false, far: false, cross: true, wrongBall: true) == nil)
+        precondition(hand(leftHand: false, far: false, cross: true, occluded: true) == nil)
+        let net = RallyEndingEvidence(kind: .net, time: 4, hitter: .left, strokes: 7, server: .left,
+                                      finalHand: .forehand, priorHand: .backhand)
+        precondition(net.playerStroke(won: false)?.number == 7 && net.playerStroke(won: false)?.hand == .forehand)
+        precondition(net.playerStroke(won: true)?.number == 6 && net.playerStroke(won: true)?.hand == .backhand)
+        let layout = TableCorners(points: [CGPoint(x: 0.2, y: 0.5), CGPoint(x: 0.2, y: 0.7),
+                                          CGPoint(x: 0.8, y: 0.5), CGPoint(x: 0.8, y: 0.3)],
+                                  frameAspect: 1.8, ends: .firstAndThird).layout!
+        precondition(layout.strokeBounds?.nearOnLeft == true)
+        let clip = Rally(start: 1, end: 5, score: 0, impulseCount: 0)
+        func launch(_ start: Double, left: Bool) -> [BallSample] {
+            (0...4).map { i in
+                let x = 0.21 + Double(i) * 0.04
+                return BallSample(time: start + Double(i) * 0.03,
+                                  point: CGPoint(x: left ? x : 1 - x, y: left ? 0.57 : 0.43))
+            }
+        }
+        let paths = [launch(3.12, left: false), launch(3.62, left: true)]
+        let contacts = PointDetector.strokeContacts(paths: paths, table: layout, rally: clip, ending: net)
+        precondition(contacts.map { $0.0 } == [.left, .right])
+        let competing = paths + [launch(3.35, left: true)]
+        precondition(PointDetector.strokeContacts(paths: competing, table: layout, rally: clip, ending: net).isEmpty)
+        let miss = RallyEndingEvidence(kind: .unreturned, time: 3, hitter: .right, strokes: 3, server: .right,
+                                       finalHand: .forehand, priorHand: .backhand)
+        precondition(miss.playerStroke(won: true)?.number == 3 && miss.playerStroke(won: true)?.hand == .forehand)
+        precondition(miss.playerStroke(won: false)?.hand == nil)
+        let old = try JSONDecoder().decode(StrokeReview.self, from: Data(#"{"stroke":"⑤ 第五板及以后"}"#.utf8))
+        precondition(old.exactStroke == nil && old.stageLabel == "第5板起")
+        var seventh = old
+        seventh.exactStroke = 7
+        let saved = try JSONDecoder().decode(StrokeReview.self, from: JSONEncoder().encode(seventh))
+        precondition(saved.stageLabel == "第7板")
     }
 
     static func checkUncertainReturn() {
