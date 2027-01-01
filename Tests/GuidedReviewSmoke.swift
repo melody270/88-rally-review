@@ -908,13 +908,23 @@ struct GuidedReviewSmoke {
 
     private static func checkPictureService(_ model: StudioModel) {
         let saved = model.rallies, board = model.scoreboard
-        guard let clip = model.visibleRallies.first(where: {
-            !$0.excludedAsDuplicate && !board.isNoServeSegment($0)
-        }) else { return }
+        let turns = board.serviceTurns(in: model.visibleRallies)
+        let playable = model.visibleRallies.filter {
+            !$0.excludedAsDuplicate && !board.isNonPoint($0) && !board.isNoServeSegment($0)
+        }
+        // Confirming a projected second serve must not give this side a third.
+        let second = playable.first { turns[$0.id]?.numberInRun == 2 && turns[$0.id]?.isConfirmed(for: $0) == false }
+        guard let clip = second ?? playable.first else { return }
         model.select(clip, at: (clip.start + clip.end) / 2)
-        let turn = board.serviceTurns(in: model.visibleRallies)[clip.id]
+        let turn = turns[clip.id]
         if let turn {
-            precondition(!model.setPictureServer(turn.player, for: clip))
+            let confirmed = model.setPictureServer(turn.player, for: clip)
+            precondition(confirmed == !turn.isConfirmed(for: clip))
+            let current = model.selection!
+            let after = board.serviceTurns(in: model.visibleRallies)[current.id]
+            precondition(after?.isConfirmed(for: current) == true && after?.numberInRun == turn.numberInRun)
+            precondition(!model.setPictureServer(turn.player, for: current))
+            if confirmed { model.undoEdit() }
             precondition(saved == model.rallies)
         }
         let side = turn?.player.opposite ?? .left

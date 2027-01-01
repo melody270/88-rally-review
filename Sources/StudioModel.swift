@@ -6769,19 +6769,23 @@ final class StudioModel: ObservableObject {
         return latest < Int.max ? latest + 1 : latest
     }
 
-    // A team name sets the server, never the winner. Tapping the displayed
-    // server again must not restart a two-serve run at its second serve.
+    // Confirming a projected server keeps the run's position and precedence.
+    // Only switching sides should supersede later manual corrections.
     @discardableResult
     func setPictureServer(_ side: MatchSide, for clip: Rally) -> Bool {
         guard operation == nil, clipMode == .allRallies, selection == clip,
               pictureRally?.id == clip.id, scoreboard.gameID(at: clip.pointTime) == reviewGame.id,
-              !clip.excludedAsDuplicate, !scoreboard.isNoServeSegment(clip),
-              reviewTurn(for: clip)?.player != side else { return false }
-        setServer(side, for: clip)
+              !clip.excludedAsDuplicate, !scoreboard.isNonPoint(clip), !scoreboard.isNoServeSegment(clip) else { return false }
+        if let turn = reviewTurn(for: clip), turn.player == side {
+            guard !turn.isConfirmed(for: clip) else { return false }
+            setServer(side, for: clip, offset: max(0, (turn.numberInRun ?? 1) - 1), revision: turn.anchorRevision)
+        } else {
+            setServer(side, for: clip)
+        }
         return true
     }
 
-    func setServer(_ player: MatchSide?, for rally: Rally, offset: Int = 0) {
+    func setServer(_ player: MatchSide?, for rally: Rally, offset: Int = 0, revision: Int? = nil) {
         guard operation == nil, let i = rallies.firstIndex(where: { $0.id == rally.id }),
               !rallies[i].excludedAsDuplicate, !scoreboard.isNoServeSegment(rallies[i]) else { return }
         recordEdit {
@@ -6791,7 +6795,7 @@ final class StudioModel: ObservableObject {
                 rallies[i].serveReceiveNote?.server = nil
                 if rallies[i].serveReceiveNote?.hasDetails == false { rallies[i].serveReceiveNote = nil }
             }
-            rallies[i].serviceRunRevision = player == nil ? nil : nextServiceRevision
+            rallies[i].serviceRunRevision = player == nil ? nil : (revision ?? nextServiceRevision)
             rallies[i].serverOverride = player
             rallies[i].serviceRunOffset = player == nil ? nil : offset
         }

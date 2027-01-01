@@ -5121,7 +5121,7 @@ private struct StudioView: View {
                         }
                         .fixedSize(horizontal: false, vertical: true)
                         // Compact transport stacks the 42 pt player and 28 pt autoplay row.
-                        .offset(y: (compactReviewTools ? 70 : 50) + 6)
+                        .offset(y: (compactReviewTools ? 70 : 62) + 6)
                 }
             }
             .zIndex(1)
@@ -9370,36 +9370,51 @@ private struct PictureScoreButton: View {
     private var teamColor: Color { side == .left ? studioBlue : gold }
     private var teamInk: Color { side == .left ? studioBlue : amberInk }
 
-    private var serviceText: String {
-        guard serving else { return "设为发球" }
-        if let order = turn?.numberInRun, rule.rawValue > 1 { return "第 \(order) 发" }
-        return "发球"
+    private var confirmedServer: Bool { serving && turn?.isConfirmed(for: clip) == true }
+
+    private var teamHeader: some View {
+        HStack(spacing: 4) {
+            Text(name).font(.callout.bold()).lineLimit(1).minimumScaleFactor(0.8).truncationMode(.middle)
+            Spacer(minLength: 0)
+            if serving, let order = turn?.numberInRun, rule.rawValue > 1 {
+                Text("第\(order)发").font(.caption2.bold()).foregroundStyle(teamInk).fixedSize()
+            }
+        }
+        .help(name)
+    }
+
+    private func actionLabel(_ text: String, symbol: String? = nil, filled: Bool = false,
+                             paddle: Bool = false) -> some View {
+        HStack(spacing: 3) {
+            if paddle { ServicePaddle().scaleEffect(0.8).frame(width: 13, height: 14) }
+            if let symbol { Image(systemName: symbol).font(.system(size: 10, weight: .bold)) }
+            Text(text).font(.callout.bold()).lineLimit(1).minimumScaleFactor(0.78)
+        }
+        .frame(maxWidth: .infinity, minHeight: 30)
+        .foregroundStyle(filled && side == .left ? Color.white : accent)
+        .background(filled ? teamColor : panel, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(teamInk.opacity(filled ? 0.1 : 0.35)))
+        .contentShape(Rectangle())
+    }
+
+    private var serveHint: String {
+        if confirmedServer { return name + "发球已确认，右键更正轮次" }
+        if serving { return "确认\(name)发球，保留当前轮次" }
+        let scope = rule == .manual ? "只改本球" : "从本球起" + rule.label
+        return "\(name)发球 · \(scope)，不改比分"
     }
 
     private var serviceButton: some View {
-        Button {
-            model.setPictureServer(side, for: clip)
+        let title = confirmedServer ? "\(name)发球已确认" : "确认\(name)发球"
+        return Button {
+            _ = model.setPictureServer(side, for: clip)
         } label: {
-            HStack(spacing: compact ? 0 : 6) {
-                if !compact { Capsule().fill(teamColor).frame(width: 4, height: 28) }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(name).font(.system(size: 14, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.78).truncationMode(.middle)
-                    HStack(spacing: 3) {
-                        if serving { ServicePaddle().scaleEffect(0.8).frame(width: 14, height: 13) }
-                        Text(serviceText)
-                    }
-                    .foregroundStyle(serving ? teamInk : steel)
-                    .font(.caption.weight(serving ? .bold : .medium))
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                }
-            }
-            .padding(.leading, compact ? 5 : 8).padding(.trailing, 3)
-            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading).contentShape(Rectangle())
+            actionLabel("发球", symbol: confirmedServer ? "checkmark" : nil,
+                        filled: confirmedServer, paddle: serving && !confirmedServer)
         }
-        .accessibilityLabel("第\(number)球，\(name)，\(serviceText)")
-        .accessibilityAddTraits(serving ? .isSelected : [])
-        .help(serving ? name + "发球 · " + serviceText + "，右键更正轮次" :
-              name + "发球 · " + (rule == .manual ? "只改本球" : "从本球起" + rule.label) + "，不改比分")
+        .accessibilityLabel("第\(number)球，\(title)")
+        .accessibilityAddTraits(confirmedServer ? .isSelected : [])
+        .help(serveHint)
         .contextMenu {
             RallyServerMenu(model: model, game: model.reviewGame, clip: clip, turn: turn).choices
         }
@@ -9426,69 +9441,68 @@ private struct PictureScoreButton: View {
         .help(active ? "取消本次选择，不记分" : name + title + "，选好原因后记分，也可以标正反手")
     }
 
-    @ViewBuilder private var scoring: some View {
-        Button {
-            if switching { edit(side) } else { score() }
-        } label: {
-            Text(switching ? "改选" : selected ? "只记分" : "+1")
-                .font(winner == nil ? .title3.bold() : .callout.bold())
-                .lineLimit(1).minimumScaleFactor(0.8)
-                .foregroundStyle(side == .left ? Color.white : accent)
-                .frame(width: compact ? 40 : 50, height: 34)
-                .background(teamColor, in: RoundedRectangle(cornerRadius: 8))
-                .frame(height: 50).contentShape(Rectangle())
-        }
-        .accessibilityLabel(switching ? "改选" + name : name + "得分，只记分")
-        .help(switching ? "改选" + name + "，暂不记分" : name + "得分，不填原因并继续")
-        .padding(.trailing, compact ? 3 : 6)
-        if let player = model.scoreboard.markedPlayer {
-            if player == side {
-                separator
-                VStack(spacing: 0) {
-                    reasonChoice(for: side, title: "得分原因")
-                    Rectangle().fill(teamInk.opacity(0.18)).frame(width: 48, height: 1)
-                    reasonChoice(for: side.opposite, title: "失分原因")
-                }
+    @ViewBuilder private var scoreButton: some View {
+        if canScore {
+            Button {
+                if switching { edit(side) } else { score() }
+            } label: {
+                actionLabel(switching ? "改选" : selected ? "只记分" : (compact ? "得分" : "得分 +1"),
+                            filled: !switching)
             }
-        } else if !switching {
-            reasonChoice(for: side, title: "原因")
+            .accessibilityLabel(switching ? "改选" + name : name + "得分，只记分")
+            .help(switching ? "改选" + name + "，暂不记分" : name + "得分，不填原因并继续")
+        } else if let point = model.scoreboard.award(for: clip), !point.automatic {
+            let scored = point.winner == side
+            Button {
+                if !scored { correct(point) }
+            } label: {
+                actionLabel(scored ? "得分" : "改判", symbol: scored ? "checkmark" : nil, filled: scored)
+            }
+            .id(point.id)
+            .accessibilityLabel(scored ? "第\(number)球，\(name)已得分" : "第\(number)球，改判给\(name)")
+            .accessibilityAddTraits(scored ? .isSelected : [])
+            .help(scored ? name + "已得分，点另一方的改判可更正" :
+                  "改判给\(name)，保留记分时间，清除本球原得失分原因和手位。可撤销")
+        } else {
+            actionLabel("得分", symbol: "lock.fill").opacity(0.6).accessibilityLabel("已有记分记录")
+        }
+    }
+
+    @ViewBuilder private var reasons: some View {
+        if canScore {
+            if let player = model.scoreboard.markedPlayer {
+                if player == side {
+                    separator
+                    VStack(spacing: 0) {
+                        reasonChoice(for: side, title: "得分原因")
+                        Rectangle().fill(teamInk.opacity(0.18)).frame(width: 48, height: 1)
+                        reasonChoice(for: side.opposite, title: "失分原因")
+                    }
+                }
+            } else if !switching {
+                reasonChoice(for: side, title: "原因")
+            }
+        } else if let point = model.scoreboard.award(for: clip), !point.automatic,
+                  clip.isBoundaryConfirmed, (model.scoreboard.markedPlayer ?? point.winner) == side {
+            separator
+            RallyReasonCell(model: model, point: point, player: model.pointReasonPlayer(for: point),
+                number: String(number), note: model.scoreboard.lineupName(point.winner, in: model.reviewGame) + "得分",
+                showsStroke: false, selected: false, selectRow: {}, compact: true)
         }
     }
 
     var body: some View {
         HStack(spacing: 0) {
-            serviceButton
-            if canScore {
-                scoring
-            } else if let point = model.scoreboard.award(for: clip), !point.automatic {
-                if point.winner == side {
-                    Text("已得分").font(.caption.bold())
-                        .foregroundStyle(teamInk).frame(width: compact ? 40 : 50, height: 28)
-                        .background(panel.opacity(0.84), in: RoundedRectangle(cornerRadius: 7))
-                        .padding(.trailing, compact ? 3 : 6)
-                        .accessibilityLabel(name + "已得分")
-                } else {
-                    Button { correct(point) } label: {
-                        Text("改判").font(.callout.weight(.semibold))
-                            .frame(width: compact ? 40 : 50, height: 28)
-                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(teamInk.opacity(0.55)))
-                            .frame(height: 40).contentShape(Rectangle())
-                    }
-                    .id(point.id)
-                    .accessibilityLabel("第\(number)球，改判给\(name)")
-                    .help("改判给\(name)，保留记分时间，清除本球原得失分原因和手位。可撤销")
-                    .padding(.trailing, compact ? 3 : 6)
+            VStack(spacing: 4) {
+                teamHeader
+                HStack(spacing: 4) {
+                    serviceButton
+                    scoreButton
                 }
-                if clip.isBoundaryConfirmed, (model.scoreboard.markedPlayer ?? point.winner) == side {
-                    separator
-                    RallyReasonCell(model: model, point: point, player: model.pointReasonPlayer(for: point),
-                        number: String(number), note: model.scoreboard.lineupName(point.winner, in: model.reviewGame) + "得分",
-                        showsStroke: false, selected: false, selectRow: {}, compact: true)
-                }
-            } else {
-                separator
-                Image(systemName: "lock.fill").padding(.horizontal, 10).accessibilityLabel("已有记分记录")
             }
+            .padding(.horizontal, compact ? 4 : 7)
+            .padding(.vertical, 5)
+            reasons
         }
         .buttonStyle(.plain).foregroundStyle(accent)
         .frame(maxWidth: .infinity)

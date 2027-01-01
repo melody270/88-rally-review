@@ -720,6 +720,11 @@ struct Scoreboard: Equatable, Codable, Sendable {
         var supersedesEarlierEdit = false
         // Display only. This is never stored on a rally or in a score entry.
         var numberInRun: Int?
+        var anchorRevision = 0
+
+        func isConfirmed(for clip: Rally) -> Bool {
+            !supersedesEarlierEdit && (clip.serverOverride ?? clip.serveReceiveNote?.server) == player
+        }
     }
 
     func serviceRule(for game: GameMark) -> RaceService {
@@ -816,7 +821,8 @@ struct Scoreboard: Equatable, Codable, Sendable {
                 turns[rally.id] = ServiceTurn(player: expected,
                                               source: explicit != nil ? "手动确认" : "按上次更正自动换发",
                                               conflictsWithOpeningOrder: direct.map { $0 != expected } ?? false,
-                                              supersedesEarlierEdit: manualServer != nil && explicit == nil)
+                                              supersedesEarlierEdit: manualServer != nil && explicit == nil,
+                                              anchorRevision: correction.revision)
             } else if let opener = markedOpener, canInfer || rally.id == first.id {
                 let expected = reversed ? opener.opposite : opener
                 let source = !canInfer ? "本段首发" : pending > 0 ? "按本局轮次预排" : "按首发和比分推算"
