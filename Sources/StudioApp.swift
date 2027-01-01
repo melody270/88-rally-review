@@ -5095,7 +5095,7 @@ private struct StudioView: View {
             if let draft = pictureDraft, draft.clipID == clip.id,
                draft.player == (board.markedPlayer ?? draft.winner.opposite) {
                 PictureReasonStrip(draft: draft, name: board.lineupName(draft.player, in: model.reviewGame),
-                    ranked: model.reasonFrequency.ranked(won: draft.won), existing: nil,
+                    ranked: model.reasonFrequency.ranked(won: draft.won), existing: nil, pendingScore: true,
                     close: closeReasonRail) { entry in
                         savePicturePoint(draft, for: clip, reason: entry)
                     }.id(draft.winner)
@@ -5123,7 +5123,7 @@ private struct StudioView: View {
     private func pictureTeam(_ side: MatchSide, clip: Rally, turn: Scoreboard.ServiceTurn?, compact: Bool) -> some View {
         PictureScoreButton(model: model, clip: clip, side: side, turn: turn, number: rallyNumber(clip),
             canScore: model.isPadCandidate(clip), winner: pictureDraft?.winner, compact: compact,
-            score: { scorePictureOnly(side, for: clip) },
+            score: { selectPictureWinner(side, for: clip) },
             correct: { point in
                 guard canUsePointPad, pictureTrimID == nil, pictureDraft == nil,
                       model.selectedID == point.id, model.pictureRally?.id == point.id,
@@ -5181,6 +5181,23 @@ private struct StudioView: View {
         .disabled(pictureTrimID != nil || !(model.isPadCandidate(clip) || (point?.automatic == false && clip.isBoundaryConfirmed)))
     }
 
+    @ViewBuilder private func pictureDecision(_ clip: Rally, point: PointAward?, open: Bool, tight: Bool) -> some View {
+        if let draft = pictureDraft, draft.clipID == clip.id, model.isPadCandidate(clip) {
+            let name = model.scoreboard.lineupName(draft.winner, in: model.reviewGame)
+            Button { savePicturePoint(draft, for: clip, reason: nil) } label: {
+                Text(tight ? "确认" : "确认 +1").font(.callout.bold()).lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 34)
+                    .foregroundStyle(Color.white).background(accent, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).disabled(pictureTrimID != nil)
+            .accessibilityLabel("确认给" + name + "记分")
+            .help("确认" + name + "得分，或在下方选原因直接保存")
+        } else {
+            reasonToggle(clip, point: point, open: open)
+        }
+    }
+
     private func pictureRail(_ clip: Rally, turn: Scoreboard.ServiceTurn?, rows: [Rally], index: Int) -> some View {
         let point = model.scoreboard.award(for: clip)
         let open = reasonRailID == clip.id || pictureDraft?.clipID == clip.id
@@ -5197,7 +5214,7 @@ private struct StudioView: View {
                             pictureTeam(side, clip: clip, turn: turn, compact: compact)
                                 .frame(maxWidth: compact ? 105 : 130)
                         }
-                        reasonToggle(clip, point: point, open: open)
+                        pictureDecision(clip, point: point, open: open, tight: tight)
                             .frame(width: tight ? 41 : compact ? 78 : 114)
                     }.frame(width: wing, alignment: .leading)
                     pictureTransport(clip, rows: rows, index: index, compact: tight)
@@ -9522,6 +9539,7 @@ private struct PictureReasonStrip: View {
     let name: String
     let ranked: [StrokeReview]
     let existing: StrokeReview?
+    var pendingScore = false
     let close: () -> Void
     let save: (StrokeReview) -> Void
     @AppStorage("review.reasonPins.v1") private var saved = Data()
@@ -9532,6 +9550,10 @@ private struct PictureReasonStrip: View {
     private var title: String { name + (draft.won ? "得分" : "失分") }
 
     private func choose(_ entry: StrokeReview) {
+        // Opening the strip can put a reason under the original +1 click.
+        if pendingScore, let event = NSApp.currentEvent,
+           event.type == .leftMouseUp || event.type == .leftMouseDown,
+           event.clickCount > 1 { return }
         save(entry.recordedPosition == nil ? entry.atPosition(hand) : entry)
         pendingHand = nil
     }
@@ -9578,7 +9600,7 @@ private struct PictureReasonStrip: View {
                     }.help(existing == nil ? "可先选手位，再点原因保存" : "再点一次清除手位，保留原因")
                 }
             }.disabled(!canUseHand)
-            Button("收起", action: close).font(.caption).padding(.horizontal, 4)
+            Button(pendingScore ? "取消" : "收起", action: close).font(.caption).padding(.horizontal, 4)
         }
         .buttonStyle(.plain).foregroundStyle(accent).frame(height: 32)
     }
@@ -9655,29 +9677,32 @@ private struct PictureScoreButton: View {
         return name + status
     }
 
-    private var serveHint: String {
-        if confirmedServer { return serveStatus + "，右键更正轮次" }
-        if serving { return serveStatus + "，点击确认并保留当前轮次" }
-        let scope = rule == .manual ? "只改本球" : "从本球起" + rule.label
-        return "\(name)发球 · \(scope)，不改比分"
-    }
+    @State private var showService = false
+    @State private var correction: PointAward?
 
     private var serviceButton: some View {
-        let title = serving ? serveStatus : "改为\(name)发球"
-        return Button {
-            _ = model.setPictureServer(side, for: clip)
-        } label: {
-            HStack(spacing: 0) {
-                if serving { ServicePaddle(fill: Color(red: 1, green: 0.8, blue: 0.24)) }
-                Text(name).font(.system(size: compact ? 11 : 13, weight: .semibold))
-                    .lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
-            }
-            .frame(maxWidth: .infinity, minHeight: 38)
-            .contentShape(Rectangle())
+        let title = serving ? serveStatus : "改为" + name + "发球"
+        return Button { showService = true } label: {
+            ServicePaddle(outline: serving ? amberInk : steel, fill: serving ? gold : Color.white)
+                .frame(width: compact ? 23 : 27, height: 34)
+                .background(Color.white.opacity(serving ? 0.83 : 0.42), in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
         }
-        .accessibilityLabel("第\(number)球，\(title)")
-        .accessibilityAddTraits(confirmedServer ? .isSelected : [])
-        .help(serveHint)
+        .disabled(winner != nil)
+        .accessibilityLabel("第\(number)球，\(title)，查看发球选项")
+        .help(title + "，点击查看发球选项")
+        .popover(isPresented: $showService) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("第\(number)球 · " + (rule == .manual ? "只改本球" : rule.label)).font(.caption)
+                if !confirmedServer {
+                    Button(serving ? "确认" + name + "发球" : title) {
+                        showService = false
+                        _ = model.setPictureServer(side, for: clip)
+                    }.buttonStyle(.borderedProminent).tint(accent)
+                } else { Text(serveStatus) }
+                RallyServerMenu(model: model, game: model.reviewGame, clip: clip, turn: turn)
+            }.padding(12).fixedSize()
+        }
         .contextMenu {
             RallyServerMenu(model: model, game: model.reviewGame, clip: clip, turn: turn).choices
         }
@@ -9690,16 +9715,27 @@ private struct PictureScoreButton: View {
             } label: {
                 scoreLabel(filled: selected)
             }
-            .accessibilityLabel(switching ? "改选" + name : name + "得分，只记分")
-            .help(switching ? "改选" + name + "，暂不记分" : name + "得分，不填原因并继续")
+            .accessibilityLabel((switching ? "改选" : "选择") + name + "得分")
+            .help("先选" + name + "得分，再点确认或选原因保存")
         } else if let point = model.scoreboard.award(for: clip), !point.automatic {
             let scored = point.winner == side
             Button {
-                if !scored { correct(point) }
+                if !scored { correction = point }
             } label: {
                 scoreLabel(filled: scored)
             }
             .id(point.id)
+            .popover(item: $correction) { original in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("第\(number)球 · 改判给" + name + "？").font(.headline)
+                    Text("保留记分时间，清除本球原原因和手位。").font(.caption)
+                    HStack {
+                        Button("取消") { correction = nil }.buttonStyle(.bordered)
+                        Button("确认改判") { correction = nil; correct(original) }
+                            .buttonStyle(.borderedProminent).tint(accent)
+                    }
+                }.padding(12).fixedSize()
+            }
             .accessibilityLabel(scored ? "第\(number)球，\(name)已得分" : "第\(number)球，改判给\(name)")
             .accessibilityAddTraits(scored ? .isSelected : [])
             .help(scored ? name + "已得分，点另一方的 +1 可改判" :
@@ -9710,12 +9746,15 @@ private struct PictureScoreButton: View {
     }
 
     var body: some View {
-        let scored = canScore ? selected : model.scoreboard.award(for: clip)?.winner == side
-        return HStack(spacing: 0) {
-            if side == .left { serviceButton } else { scoreButton }
-            if !scored { Rectangle().fill(accent.opacity(0.18)).frame(width: 1, height: 19) }
-            if side == .left { scoreButton } else { serviceButton }
+        HStack(spacing: 3) {
+            serviceButton.padding(.leading, 2)
+            Text(name).font(.system(size: compact ? 11 : 13, weight: .semibold))
+                .lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
+                .frame(maxWidth: .infinity, minHeight: 38)
+                .help(name)
+            scoreButton.background(Color.white.opacity(0.6))
         }
+        .id(clip.id)
         .buttonStyle(.plain).foregroundStyle(accent)
         .background(side == .left ? Color(red: 0.78, green: 0.89, blue: 1) : Color(red: 1, green: 0.87, blue: 0.55))
         .clipShape(RoundedRectangle(cornerRadius: 9))
