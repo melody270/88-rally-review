@@ -318,7 +318,9 @@ private struct StudioView: View {
     @State private var trimViewport = TrimViewport()
     @State private var showingClipSettings = false
     @AppStorage("review.showStrokeInList") private var showStrokeInList = true
-    @State private var narrowRallyList = false
+    private var narrowRallyList: Bool { ledgerWidth < 325 }
+    @State private var ledgerWidth: CGFloat = 380
+    @State private var hoveredLedgerRow: RallyListRow.ID?
     @State private var compactReviewTools = false
     @State private var hoveredBoundary: RallyListRow.ID?
     @State private var reasonShortcuts: RallyListRow.ID?
@@ -2866,13 +2868,14 @@ private struct StudioView: View {
                             HStack(spacing: 4) { gameButtons() }
                         }
                         if let ledger {
-                            playerTag(.left)
-                            if let score = ledger.points(before: model.gameRange(model.reviewGame).end) {
+                            playerTag(ledgerFirst)
+                            if let total = ledger.points(before: model.gameRange(model.reviewGame).end) {
+                                let score = ledgerPoints(total)
                                 Text("\(score.left) : \(score.right)").font(.headline.monospacedDigit()).fixedSize()
                                     .foregroundStyle(gold).padding(.horizontal, 8).frame(height: 23)
                                     .background(accent, in: RoundedRectangle(cornerRadius: 5))
                             } else { Text("—").help("请核对本段起始比分") }
-                            playerTag(.right)
+                            playerTag(ledgerFirst.opposite)
                         } else if let score = review.roundListScore {
                             Text("\(score.left):\(score.right)").monospacedDigit()
                                 .help("本\(model.scoreboard.unit)已确认得分")
@@ -2998,12 +3001,8 @@ private struct StudioView: View {
             } else {
                 HStack(spacing: 5) {
                     if ledger != nil && picked.count <= 1 {
-                        HStack(spacing: 2) {
-                            ServicePaddle()
-                            Text("发球")
-                            pointBadge("+1").padding(.leading, 4)
-                            Text("得分")
-                        }.font(.caption).foregroundStyle(steel).fixedSize()
+                        Text("回合列表").font(.callout.bold()).foregroundStyle(accent)
+                            .fixedSize()
                         Spacer(minLength: 1)
                     }
                     if picked.count <= 1, ledger == nil {
@@ -3106,10 +3105,10 @@ private struct StudioView: View {
                             serviceHeader(clip, number: index + 1, turn: turns[clip.id])
                         }
                     }
-                    if betweenDraft == nil && splitDraft == nil {
-                        gapOverview(rows, actions: actions)
-                    }
                     if ledger != nil {
+                        if let expected = model.reviewGame.expected, let review, expected != review.confirmed {
+                            scoreDifference(expected: expected, recorded: review.confirmed)
+                        }
                         recordHeader
                     } else {
                         let label = board.markedPlayer.map { board.lineupName($0, in: model.reviewGame) + "得失分" } ?? "得失分原因"
@@ -3154,7 +3153,9 @@ private struct StudioView: View {
             }
         }
         .frame(maxHeight: .infinity)
-        .onGeometryChange(for: Bool.self) { $0.size.width < 325 } action: { narrowRallyList = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: {
+            ledgerWidth = $0
+        }
         .onChange(of: model.clipMode) { selectedRallyFilter = nil; exportPicks = nil }
         .onChange(of: rowIDs) {
             exportPicks?.formIntersection(rowIDs)
@@ -3370,27 +3371,56 @@ private struct StudioView: View {
         else { model.previewTimelineRange(bounds) }
     }
 
-    @ViewBuilder private func gapOverview(_ rows: [RallyListRow], actions: [UUID: BetweenRallyActions]) -> some View {
-        let items = rows.compactMap { row -> RallyGapOverview.Item? in
-            guard let gap = actions[row.rally.id]?.gap else { return nil }
-            return .init(row: row.id, range: gap, reviewed: model.isGapReviewed(gap))
-        }
-        if !items.isEmpty {
-            RallyGapOverview(items: items, selected: model.selectedID, current: model.currentGap,
-                             playing: model.previewingGap != nil, atEnd: model.gapAtEnd) { item in
-                guard model.rallyNumber(before: item.range) == item.row.number else { return }
-                model.toggleGapPreview(item.range)
+    private func gapButton(_ gap: AnalysisRange, after number: Int, compact: Bool = false) -> some View {
+        let active = model.currentGap == gap
+        let playing = model.previewingGap == gap
+        let elapsed = min(gap.duration, max(0, model.position - gap.start))
+        let duration = String(format: "%.1f", gap.duration)
+        let icon = playing ? "pause.fill" : active && model.gapAtEnd ? "arrow.counterclockwise" : "play.fill"
+        return Button {
+            guard model.rallyNumber(before: gap) == number else { return }
+            model.toggleGapPreview(gap)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                if active && !compact {
+                    Text(String(format: "%.1f / %@ 秒", elapsed, duration))
+                } else {
+                    Text((compact ? "" : "空档 ") + duration + " 秒")
+                }
             }
-            .id(model.reviewGame.id)
-            .disabled(!model.playbackReady || pictureDraft != nil || pictureTrimID != nil || knife != nil)
-            .onChange(of: model.currentGap) { _, gap in
-                guard let gap, let item = items.first(where: { $0.range == gap }) else { return }
-                timelineSelection = nil
-                selectedRallyIDs = [item.id]
-                rallySelectionAnchor = item.id
-                model.selectedID = item.id
+            .font(.caption.monospacedDigit().weight(.semibold)).fixedSize()
+            .frame(minHeight: 20).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(accent)
+        .disabled(!model.playbackReady || pictureDraft != nil || pictureTrimID != nil ||
+                  knife != nil || splitDraft != nil || betweenDraft != nil)
+        .accessibilityLabel("第 \(number) 球后空档 \(duration) 秒，" + (playing ? "暂停" : "播放"))
+        .help(playing ? "暂停空档预览" : "预览第 \(number) 球后的空档")
+    }
+
+    private func gapFooter(_ item: RallyListRow, pair: BetweenRallyActions,
+                           groups: [StudioModel.JunctionReview.Group]) -> some View {
+        let watching = pair.gap != nil && pair.gap == model.currentGap
+        return HStack(spacing: 5) {
+            Text("第 \(item.number) 球后").foregroundStyle(steel).fixedSize()
+            if let gap = pair.gap {
+                gapButton(gap, after: item.number, compact: narrowRallyList)
+            }
+            Spacer(minLength: 0)
+            if watching, let gap = pair.gap {
+                Button("＋补球") { beginGapInsertion(gap) }
+                    .disabled(!model.canInsertRally(in: gap))
+                Button("没漏球，下一处") { model.confirmGapAndAdvance(gap) }
+                    .buttonStyle(.borderedProminent).tint(accent)
+                    .disabled(!model.playbackReady)
+            } else if pair.hasTools {
+                betweenButtons(pair, after: item.number, groups: groups)
             }
         }
+        .font(.caption.weight(.medium)).controlSize(.small).lineLimit(1)
+        .padding(.horizontal, 7).frame(height: 34).background(panel)
+        .overlay(alignment: .top) { Divider() }
     }
 
     private func betweenButtons(_ actions: BetweenRallyActions, after number: Int,
@@ -3451,8 +3481,18 @@ private struct StudioView: View {
         return Color.clear
             .frame(height: 20)
             .overlay {
-                if expanded && actions.hasTools {
-                    betweenButtons(actions, after: item.number, groups: groups)
+                if expanded || (hoveredLedgerRow == item.id && betweenDraft == nil && splitDraft == nil) {
+                    // Keep the preview target under the pointer when edit tools appear.
+                    HStack(spacing: 3) {
+                        Spacer(minLength: 0)
+                        if expanded && actions.hasTools {
+                            betweenButtons(actions, after: item.number, groups: groups)
+                        }
+                        Spacer(minLength: 0)
+                        if let gap = actions.gap {
+                            gapButton(gap, after: item.number, compact: true).padding(.trailing, 5)
+                        }
+                    }
                 } else if pending || status?.checked == true {
                     Image(systemName: pending ? "circle.fill" : "checkmark")
                         .font(.system(size: 8, weight: .semibold))
@@ -4135,6 +4175,14 @@ private struct StudioView: View {
                             } else {
                                 row(rally, number: item.number, needsReview: risky.contains(rally.id),
                                     turn: turns[rally.id], rowIDs: ids, ledger: ledger)
+                                    .overlay(alignment: .trailing) {
+                                        if ledger != nil, let gap = actions[rally.id]?.gap,
+                                           gap.duration >= 15, !model.isGapReviewed(gap) {
+                                            Circle().fill(model.selectedID == rally.id ? gold : Color.orange)
+                                                .frame(width: 5, height: 5).padding(.trailing, 3)
+                                                .allowsHitTesting(false).accessibilityLabel("球后有较长空档")
+                                        }
+                                    }
                             }
                             if ledger != nil {
                                 ledgerGap(item, ids: ids, actions: actions[rally.id], groups: groups,
@@ -4147,9 +4195,12 @@ private struct StudioView: View {
                         // shortcut must not dismiss it in favour of the gap editing tools.
                         .contentShape(Rectangle())
                         .onHover { inside in
+                            if inside && fixedTools { hoveredLedgerRow = item.id }
+                            if !inside && hoveredLedgerRow == item.id { hoveredLedgerRow = nil }
                             if !inside && reasonShortcuts == item.id { reasonShortcuts = nil }
                         }
                         .onDisappear {
+                            if hoveredLedgerRow == item.id { hoveredLedgerRow = nil }
                             if reasonShortcuts == item.id { reasonShortcuts = nil }
                         }
                     }
@@ -4158,15 +4209,16 @@ private struct StudioView: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if fixedTools, let anchor, let item = rows.first(where: { $0.rally.id == anchor }),
-                   let pair = actions[anchor], pair.hasTools {
-                    HStack(spacing: 4) {
-                        Text("第 \(item.number) 球后").font(.caption.weight(.medium)).foregroundStyle(steel)
-                        Spacer(minLength: 0)
-                        betweenButtons(pair, after: item.number, groups: groups)
-                    }
-                    .padding(.horizontal, 9).frame(height: 30).background(panel)
-                    .overlay(alignment: .top) { Divider() }
+                   let pair = actions[anchor] {
+                    gapFooter(item, pair: pair, groups: groups)
                 }
+            }
+            .onChange(of: model.currentGap) { _, gap in
+                guard let gap, let item = rows.first(where: { actions[$0.rally.id]?.gap == gap }) else { return }
+                timelineSelection = nil
+                selectedRallyIDs = [item.rally.id]
+                rallySelectionAnchor = item.rally.id
+                model.selectedID = item.rally.id
             }
             .onChange(of: betweenDraft?.junction?.clip.id) { _, id in
                 if let target = scrollID(id) { reader.scrollTo(target) }
@@ -4226,52 +4278,95 @@ private struct StudioView: View {
             .help(name)
     }
 
-    // Keep the score and player columns aligned even when a team has both symbols.
-    private func recordColumns<Index: View, Team: View, Score: View, Reason: View, Include: View>(
-        reasonBelow: Bool = false,
-        @ViewBuilder index: () -> Index, @ViewBuilder team: (MatchSide) -> Team,
-        @ViewBuilder score: () -> Score, @ViewBuilder reason: () -> Reason,
+    // Reorder only the list. Project sides and the strip's end switches stay independent.
+    private var ledgerFirst: MatchSide {
+        let board = model.scoreboard
+        for side in [MatchSide.left, .right] where board.lineupName(side, in: model.reviewGame).contains("小八") {
+            return side
+        }
+        return board.name(.right).contains("小八") && !board.name(.left).contains("小八") ? .right : .left
+    }
+
+    private func ledgerPoints(_ points: GamePoints) -> GamePoints {
+        ledgerFirst == .left ? points : GamePoints(left: points.right, right: points.left)
+    }
+
+    private func scoreDifference(expected: GamePoints, recorded: GamePoints) -> some View {
+        let a = ledgerPoints(expected)
+        let b = ledgerPoints(recorded)
+        let delta = a.left + a.right - b.left - b.right
+        let title = min(a.left - b.left, a.right - b.right) >= 0 ? "少记 \(delta) 分" :
+            max(a.left - b.left, a.right - b.right) <= 0 ? "多记 \(-delta) 分" : "比分不符"
+        return Button { showingGameAudit = true } label: {
+            HStack(spacing: 6) {
+                Label(title, systemImage: "exclamationmark.circle").foregroundStyle(amberInk)
+                Text("现场 \(a.left):\(a.right) · 已记 \(b.left):\(b.right)").foregroundStyle(steel)
+                Spacer(minLength: 0)
+                Text("核对差异 ›").foregroundStyle(accent)
+            }
+            .font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.85)
+            .padding(.horizontal, 9).frame(height: 26).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    private func recordColumns<Index: View, Serve: View, Team: View, Score: View, Reason: View, Include: View>(
+        stage: String, hand: String,
+        @ViewBuilder index: () -> Index, @ViewBuilder serve: () -> Serve,
+        @ViewBuilder team: (MatchSide) -> Team, @ViewBuilder score: () -> Score,
+        @ViewBuilder reason: () -> Reason,
         @ViewBuilder include: () -> Include
     ) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: RallyLedgerLayout.spacing) {
-                index().frame(width: 30, alignment: .leading)
-                team(.left).frame(width: RallyLedgerLayout.team)
-                team(.right).frame(width: RallyLedgerLayout.team)
-                score().frame(width: RallyLedgerLayout.score)
-                if reasonBelow {
+        let first = ledgerFirst
+        let roomy = ledgerWidth >= 450
+        let teamWidth: CGFloat = roomy ? 43 : (ledgerWidth < 360 ? 28 : 30)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: roomy ? 4 : 1) {
+                index().frame(width: roomy ? 32 : 26)
+                serve().frame(width: roomy ? 32 : 23)
+                team(first).frame(width: teamWidth)
+                team(first.opposite).frame(width: teamWidth)
+                score().frame(width: roomy ? 48 : 40)
+                if showStrokeInList {
+                    Text(stage).font(.caption.monospacedDigit().weight(.semibold))
+                        .frame(width: roomy ? 32 : 25).allowsHitTesting(false)
+                }
+                Text(hand).font(.caption).frame(width: roomy ? 36 : 28).allowsHitTesting(false)
+                if narrowRallyList {
                     Spacer(minLength: 0)
                 } else {
                     reason().frame(maxWidth: .infinity, alignment: .leading)
                 }
                 include().frame(width: 56)
             }
-            if reasonBelow {
-                reason().padding(.leading, 30 + RallyLedgerLayout.spacing)
-            }
+            if narrowRallyList { reason().padding(.leading, 27).padding(.top, 4) }
         }
-        .lineLimit(1).padding(.horizontal, 4)
+        .lineLimit(1).padding(.leading, 2).padding(.trailing, 9)
     }
 
     private var recordHeader: some View {
         let board = model.scoreboard
         let label = board.markedPlayer.map { board.lineupName($0, in: model.reviewGame) + "得失分原因" } ?? "失分原因"
-        return recordColumns {
-            Text("回合")
+        return recordColumns(stage: "板次", hand: "手位") {
+            Text("球号")
+        } serve: {
+            Text("发球")
         } team: { side in
             let name = board.lineupName(side, in: model.reviewGame)
-            Text(name).font(.caption.bold()).minimumScaleFactor(0.82)
+            Text(name).font(.caption.bold()).minimumScaleFactor(0.78)
                 .foregroundStyle(accent).truncationMode(.middle).help(name)
-                .padding(.leading, 8)
+                .overlay(alignment: .bottom) {
+                    Capsule().fill(side == ledgerFirst ? gold : Color.blue)
+                        .frame(width: 14, height: 2).offset(y: 4)
+                }
         } score: {
             Text("比分").help("本球结束后的已确认比分")
         } reason: {
-            Text(narrowRallyList ? "原因" : label).truncationMode(.middle).help(label)
+            Text(ledgerWidth < 380 && !narrowRallyList ? "原因" : label).truncationMode(.middle).help(label)
         } include: {
             rallyFlagHeaders
         }
         .font(.caption.weight(.semibold)).foregroundStyle(steel)
-        .padding(.horizontal, 6).frame(height: 28)
+        .padding(.horizontal, 6).frame(height: narrowRallyList ? 40 : 28)
         .background(canvas.opacity(0.65))
         .overlay(alignment: .bottom) { Divider().overlay(line) }
     }
@@ -4292,8 +4387,7 @@ private struct StudioView: View {
             guided == nil && checkingCuts == nil && coverageReview == nil
     }
 
-    private func correctionButton(_ rally: Rally, point: PointAward, selected: Bool, rowIDs: [UUID],
-                                  serving: Bool = false, fullColumn: Bool = false) -> some View {
+    private func correctionButton(_ rally: Rally, point: PointAward, selected: Bool, rowIDs: [UUID]) -> some View {
         let name = model.scoreboard.lineupName(point.winner.opposite, in: model.reviewGame)
         return Button {
             if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
@@ -4302,16 +4396,36 @@ private struct StudioView: View {
                 keepVisibleAfterScoreChange(rally)
             }
         } label: {
-            HStack(spacing: 2) {
-                if fullColumn { ServicePaddle().opacity(serving ? 1 : 0).accessibilityHidden(true) }
-                CorrectionHint(selected: selected)
-            }
-            .frame(width: fullColumn ? RallyLedgerLayout.team : 25, height: 26)
-            .contentShape(Rectangle())
+            CorrectionHint(selected: selected)
+                .frame(width: 25, height: 26)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("改判给" + name)
         .help("改判给\(name)，保留记分时间，清除本球原得失分原因和手位。可撤销")
+    }
+
+    private func ledgerStage(_ review: StrokeReview?, legacy: LossStage?) -> String {
+        if let review {
+            switch review.stroke {
+            case .serve, .opponentServe: return "1"
+            case .receive: return "2"
+            case .third: return "3"
+            case .fourth: return "4"
+            case .later:
+                if let exact = review.exactStroke, exact >= 5 { return String(exact) }
+                return "5⁺"
+            case .opponentError, .unclear: return ""
+            }
+        }
+        switch legacy {
+        case .serve: return "1"
+        case .receive: return "2"
+        case .third: return "3"
+        case .fourth: return "4"
+        case .fifthOrLater: return "5⁺"
+        default: return ""
+        }
     }
 
     @ViewBuilder private func recordDetails(_ rally: Rally, number: Int, turn: Scoreboard.ServiceTurn?,
@@ -4324,33 +4438,50 @@ private struct StudioView: View {
         let nonPoint = board.isNonPoint(rally)
         let confirmed = point?.automatic == false && !nonPoint && !duplicate
         let winner = confirmed ? point?.winner : nil
-        recordColumns(reasonBelow: narrowRallyList && confirmed) {
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 2) {
-                    Text(String(number)).monospacedDigit()
-                    if warning {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(selected ? gold : amberInk)
-                    } else if let color = rally.labelColor {
-                        Circle().fill(color.swatch).frame(width: 7, height: 7)
-                    } else if let rating = rally.starRating {
-                        Image(systemName: "\(rating).circle.fill").font(.caption2).foregroundStyle(selected ? gold : amberInk)
-                            .accessibilityLabel("\(rating) 星评级")
-                    }
+        let player = point.map { model.pointReasonPlayer(for: $0) }
+        let review = player.flatMap { point?.strokeReviews?[$0.rawValue] }
+        let stage = ledgerStage(review, legacy: player == winner ? nil : rally.lossStage)
+        let hand = review?.recordedPosition.map { $0 == .forehand ? "正手" : "反手" }
+        recordColumns(stage: confirmed ? stage : "", hand: confirmed ? hand ?? "" : "") {
+            ZStack {
+                Circle().fill(LinearGradient(colors: selected ? [.white, gold, .orange] : [.white, canvas, line],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                Circle().strokeBorder(selected ? gold : line, lineWidth: 0.7)
+                Text(String(number)).font(.callout.monospacedDigit().bold())
+                    .foregroundStyle(accent).minimumScaleFactor(0.65).padding(1)
+            }
+            .frame(width: 24, height: 24)
+            .overlay(alignment: .topTrailing) {
+                if warning {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9))
+                        .foregroundStyle(selected ? gold : amberInk).offset(x: 3, y: -2)
+                } else if let color = rally.labelColor {
+                    Circle().fill(color.swatch).frame(width: 7, height: 7)
+                } else if let rating = rally.starRating {
+                    Image(systemName: "\(rating).circle.fill").font(.system(size: 9))
+                        .foregroundStyle(selected ? gold : amberInk).accessibilityLabel("\(rating) 星评级")
                 }
-                .allowsHitTesting(false)
-                if rally.speed != .normal { Text(rally.speed.label).font(.caption2.bold()).allowsHitTesting(false) }
-            }.font(.caption.weight(.medium)).imageScale(.small)
+            }
+            .overlay(alignment: .bottom) {
+                if rally.speed != .normal {
+                    Text(rally.speed.label).font(.system(size: 8).bold()).offset(y: 6)
+                }
+            }
+            .allowsHitTesting(false)
+        } serve: {
+            if !noServe && !duplicate {
+                RallyServerMenu(model: model, game: model.reviewGame, clip: rally, turn: turn,
+                                paddleOnly: true, first: ledgerFirst)
+                    .allowsHitTesting(selectedRallyIDs.count <= 1 && betweenDraft == nil && splitDraft == nil)
+                    .accessibilityLabel(turn.map { board.lineupName($0.player, in: model.reviewGame) + "发球" } ?? "设置发球方")
+            }
         } team: { side in
-            let serving = turn?.player == side && !noServe && !duplicate
             if confirmed, let point, point.winner != side, canCorrectFromList {
-                correctionButton(rally, point: point, selected: selected, rowIDs: rowIDs, serving: serving, fullColumn: true)
+                correctionButton(rally, point: point, selected: selected, rowIDs: rowIDs)
+            } else if winner == side {
+                pointBadge("+1").allowsHitTesting(false)
             } else {
-                HStack(spacing: 2) {
-                    ServicePaddle().opacity(serving ? 1 : 0)
-                    if winner == side { pointBadge("+1") }
-                    else { Color.clear.frame(width: 25, height: 18) }
-                }
-                .allowsHitTesting(false).accessibilityHidden(true)
+                Color.clear.frame(width: 25, height: 18).allowsHitTesting(false)
             }
         } score: {
             if let points {
@@ -4359,7 +4490,7 @@ private struct StudioView: View {
                         recordScore(points)
                     }
                     .buttonStyle(.plain).help("改判或撤销本球得分")
-                    .accessibilityLabel("第\\(number)球，\\(points.left)比\\(points.right)，改判")
+                    .accessibilityLabel("第\(number)球，\(points.left)比\(points.right)，改判")
                     .popover(isPresented: Binding(get: { editingRallyScore == rally.id },
                                                   set: { if !$0 { editingRallyScore = nil } })) {
                         scoreCorrection(rally, award: point)
@@ -4390,7 +4521,7 @@ private struct StudioView: View {
         } include: {
             rallyFlags(rally, number: String(number), selected: selected)
         }
-        .frame(minHeight: narrowRallyList ? 50 : 34)
+        .frame(minHeight: narrowRallyList ? 48 : 33)
         .font(.callout.weight(.medium)).foregroundStyle(selected ? Color.white : accent)
     }
 
@@ -4592,7 +4723,7 @@ private struct StudioView: View {
         let suggestion = ledger == nil ? model.suggestedRallyWinner(rally) : nil
         let winner = board.isNonPoint(rally) ? "不计分" : (award?.automatic == false ? award.map { name($0.winner) } :
             suggestion.map { name($0) + "（建议）" }) ?? "待判分"
-        let points = ledger?.after(rally)
+        let points = ledger?.after(rally).map(ledgerPoints)
         let scoreText = points.map { "，球后比分\($0.left)比\($0.right)" } ?? ""
         let selected = model.selectedID == rally.id
         let junction = betweenDraft?.junction
@@ -8763,6 +8894,7 @@ private struct RallyServerMenu: View {
     let clip: Rally
     let turn: Scoreboard.ServiceTurn?
     var paddleOnly = false
+    var first: MatchSide?
 
     @ViewBuilder var choices: some View {
         let board = model.scoreboard
@@ -8818,130 +8950,21 @@ private struct RallyServerMenu: View {
         .frame(width: paddleOnly ? 18 : nil, height: paddleOnly ? 22 : nil)
         .overlay {
             // AppKit omits custom Canvas content in a menu's native label.
-            if paddleOnly { ServicePaddle().allowsHitTesting(false) }
-        }
-        .help(rule == .manual ? "仅更改本球发球方" : (turn?.source ?? "可选首发") + " · 更正后本" + board.unit + "从这球起自动换发")
-    }
-}
-
-// Source times come exclusively from the adjacent, previewable pairs in the list.
-// The scale stays fixed while paging through a game.
-private struct RallyGapOverview: View {
-    struct Item: Identifiable, Equatable {
-        let row: RallyListRow.ID
-        let range: AnalysisRange
-        let reviewed: Bool
-        var id: UUID { row.rallyID }
-    }
-
-    let items: [Item]
-    let selected: UUID?
-    let current: AnalysisRange?
-    let playing: Bool
-    let atEnd: Bool
-    let preview: (Item) -> Void
-    @State private var leading: UUID?
-    @State private var hovered: UUID?
-
-    private var focus: UUID? {
-        if let current { return items.first { $0.range == current }?.id }
-        return selected
-    }
-
-    private func arrow(_ forward: Bool, first: Int, count: Int) -> some View {
-        let last = max(0, items.count - count)
-        let index = max(0, min(last, first + (forward ? count : -count)))
-        let title = forward ? "下一组空档" : "上一组空档"
-        return Button { leading = items[index].id } label: {
-            Image(systemName: forward ? "chevron.right" : "chevron.left")
-                .font(.caption.bold()).frame(width: 25, height: 19).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).disabled(index == first).accessibilityLabel(title).help(title)
-    }
-
-    private func cell(_ item: Item, scale: Double) -> some View {
-        let active = current == item.range
-        let focused = focus == item.id
-        let long = item.range.duration >= 15 && !item.reviewed
-        let seconds = String(format: item.range.duration < 0.1 ? "%.2f" : "%.1f", item.range.duration)
-        let title = "第\(item.row.number)球"
-        let action = !active ? "预览" : playing ? "暂停" : atEnd ? "重播" : "继续"
-        let hint = "\(action)第 \(item.row.number) 球后空档 \(seconds) 秒" + (item.reviewed ? " · 已确认没漏球" : "")
-        let color = focused ? gold : long ? amberInk : item.reviewed ? steel : studioBlue
-        return Button { preview(item) } label: {
-            VStack(spacing: 5) {
-                HStack(spacing: 3) {
-                    if active || item.reviewed {
-                        Image(systemName: active ? (playing ? "pause.fill" : "play.fill") : "checkmark")
-                            .font(.system(size: 9, weight: .bold))
-                    }
-                    Text(title)
-                    Spacer(minLength: 0)
-                    Text(seconds + "秒").monospacedDigit().fontWeight(.bold).foregroundStyle(color)
-                }
-                .font(.caption.weight(.medium)).foregroundStyle(focused ? Color.white : accent)
-                .lineLimit(1).minimumScaleFactor(0.75)
-                GeometryReader { geo in
-                    Capsule().fill(focused ? Color.white.opacity(0.22) : steel.opacity(0.16))
-                    Capsule().fill(focused || long ? gold : studioBlue.opacity(item.reviewed ? 0.28 : 0.58))
-                        .frame(width: max(4, geo.size.width * CGFloat(item.range.duration / scale)))
-                }.frame(height: 4)
-            }
-            .padding(.horizontal, 6).frame(height: 36)
-            .background(focused ? accent : hovered == item.id ? Color.white : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 6))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { inside in
-            if inside { hovered = item.id } else if hovered == item.id { hovered = nil }
-        }
-        .accessibilityLabel(hint).help(hint)
-    }
-
-    var body: some View {
-        GeometryReader { geo in
-            let count = min(5, max(1, Int(geo.size.width / 92)))
-            let first = leading.flatMap { id in items.firstIndex { $0.id == id } } ?? 0
-            let scale = max(1, items.map { $0.range.duration }.max() ?? 1)
-            VStack(spacing: 2) {
-                HStack(spacing: 2) {
-                    Text("球后空档").font(.caption.bold()).foregroundStyle(accent)
-                    Spacer(minLength: 0)
-                    Text("点秒数预览").font(.caption2).foregroundStyle(steel)
-                    if items.count > count {
-                        arrow(false, first: first, count: count)
-                        arrow(true, first: first, count: count)
-                    }
-                }
-                .padding(.leading, 6).padding(.trailing, 3).frame(height: 19)
-                ScrollView(.horizontal) {
-                    LazyHStack(spacing: 3) {
-                        ForEach(items) { item in
-                            cell(item, scale: scale)
-                                .containerRelativeFrame(.horizontal, count: count, span: 1, spacing: 3)
+            if paddleOnly {
+                Group {
+                    if let first {
+                        if let turn {
+                            if turn.player == first { ServicePaddle() }
+                            else { ServicePaddle(outline: accent, fill: Color(red: 0.32, green: 0.67, blue: 1)) }
+                        } else {
+                            Image(systemName: "questionmark.circle").font(.caption).opacity(0.65)
                         }
-                    }.scrollTargetLayout()
-                }
-                .scrollIndicators(.never, axes: .horizontal)
-                .scrollTargetBehavior(.viewAligned(limitBehavior: .alwaysByFew))
-                .scrollPosition(id: $leading, anchor: .leading)
-                .frame(height: 36)
-                .onChange(of: focus, initial: true) { _, id in
-                    follow(id, first: first, count: count)
-                }
-                .onChange(of: count) { follow(focus, first: first, count: count) }
+                    } else { ServicePaddle() }
+                }.allowsHitTesting(false)
             }
         }
-        .frame(height: 57).padding(5)
-        .background(canvas, in: RoundedRectangle(cornerRadius: 8))
-        .padding(.horizontal, 7).padding(.bottom, 5)
-    }
-
-    private func follow(_ id: UUID?, first: Int, count: Int) {
-        guard let id, let index = items.firstIndex(where: { $0.id == id }),
-              !(first..<(first + count)).contains(index) else { return }
-        leading = items[max(0, min(items.count - count, index - count / 2))].id
+        .help((turn.map { board.lineupName($0.player, in: game) + "发球 · " } ?? "") +
+              (rule == .manual ? "仅更改本球发球方" : (turn?.source ?? "可选首发") + " · 更正后本" + board.unit + "从这球起自动换发"))
     }
 }
 
@@ -8953,7 +8976,7 @@ private struct CorrectionHint: View {
     var body: some View {
         Text("+1").font(.caption.bold())
             .foregroundStyle(selected ? gold : accent)
-            .opacity(hovering || contrast == .increased ? 1 : 0.16)
+            .opacity(hovering || contrast == .increased ? 1 : 0)
             .frame(width: 25, height: 18)
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
@@ -8961,9 +8984,6 @@ private struct CorrectionHint: View {
 }
 
 private enum RallyLedgerLayout {
-    static let spacing: CGFloat = 2
-    static let team: CGFloat = 45
-    static let score: CGFloat = 42
     static let gap: CGFloat = 20
 }
 
@@ -9002,13 +9022,15 @@ private struct RallyReasonCell: View {
     }
 
     private var detail: String? {
-        guard let review else { return won ? point.winningPlay?.rawValue : legacyStage?.rawValue }
-        let text = reason(review)
-        guard point.inferredReasonPlayer == player else { return text }
-        if let hand = review.recordedPosition { return text + " · " + hand.rawValue }
-        if let scene = review.mainScenario, review.stroke != .serve, ReviewStroke.supportsPosition(scene),
-           scene != ReviewStroke.unansweredLoss, scene != "漏接发球" { return text + " · 手位待定" }
-        return text
+        guard let review else {
+            if won { return point.winningPlay?.rawValue }
+            return showsStroke ? nil : legacyStage?.rawValue
+        }
+        if let scene = review.mainScenario, scene != "只记拍次" { return ReviewStroke.sceneLabel(scene) }
+        switch review.stroke {
+        case .opponentError, .opponentServe, .unclear: return review.stroke.pickerTitle
+        default: return nil
+        }
     }
 
     private var label: some View {
