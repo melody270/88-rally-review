@@ -5,6 +5,7 @@ struct SegmentFlowSmoke {
     @MainActor static func main() throws {
         try checkFriendlyGames()
         try checkResultApproval()
+        try checkThirdBall()
         var board = Scoreboard(format: .raceTo60)
         board.games = [GameMark(start: 0), GameMark(start: 10, resumePoints: GamePoints(left: 42, right: 34))]
         let segment = board.games[1].id
@@ -28,6 +29,44 @@ struct SegmentFlowSmoke {
         precondition(regular.gameFlows[segment]?.phases[.opening]?.total == 6)
         precondition(regular.gameFlows[segment]?.phases[.late]?.total == 4)
         print("Segment and whole-match checks passed")
+    }
+
+    @MainActor static func checkThirdBall() throws {
+        var board = Scoreboard(format: .friendly, onlyConfirmedPoints: true)
+        board.games = [GameMark(start: 0), GameMark(start: 50)]
+        board.games[0].openingServer = .right
+        board.games[1].openingServer = .right
+        var rallies: [Rally] = []
+        for index in 0..<8 {
+            let start = Double(index * 4 + (index >= 5 ? 50 : 0) + 1)
+            var clip = Rally(start: start, end: start + 2, score: 1, impulseCount: 3, boundariesConfirmed: true)
+            clip.serverOverride = index == 7 ? .left : .right
+            board.setWinner(.left, for: clip, automatic: false)
+            rallies.append(clip)
+        }
+        let before = MatchAnalysis(board: board, rallies: rallies, games: board.games)
+        let initial = before.thirdBall[.right]!
+        precondition(initial.percentage == nil && initial.attempts == 0 && initial.queue.count == 7)
+        board.setStrokeReview(StrokeReview(stroke: .third, scenario: "拉球失误", position: .forehand), for: rallies[0].id, player: .right)
+        board.setStrokeReview(StrokeReview(stroke: .third, scenario: "防守失误", position: .backhand), for: rallies[1].id, player: .right)
+        let auto = MatchAnalysis(board: board, rallies: rallies, games: board.games).thirdBall[.right]!
+        precondition(auto.attempts == 1 && auto.missed == [rallies[0].id] && auto.estimated == 1)
+        precondition(auto.at(.forehand).attempts == 1 && auto.at(.backhand).attempts == 0)
+        let outcomes: [InitiativeReview.Landing] = [.landed, .missed, .unclear, .didNotAttack, .missed, .missed, .landed, .landed]
+        for (clip, outcome) in zip(rallies, outcomes) {
+            var review = InitiativeReview()
+            review.landing = .init(server: clip.serverOverride!, outcome: outcome)
+            board.setInitiative(review, for: clip.id)
+        }
+        let decoded = try JSONDecoder().decode(Scoreboard.self, from: JSONEncoder().encode(board))
+        let report = MatchAnalysis(board: decoded, rallies: rallies, games: board.games)
+        let metric = report.thirdBall[.right]!
+        precondition(report.players[.right]?.points == 0 && metric.landed.count == 2)
+        precondition(metric.estimated == 0 && metric.attempts == 5 && metric.percentage == 40 && metric.nextTen == 4)
+        precondition(report.thirdBall[.left]?.attempts == 1 && metric.queue.count == 0)
+        let first = MatchAnalysis(board: decoded, rallies: rallies, games: board.games, game: 0)
+        precondition(first.thirdBall[.right]?.attempts == 3 && first.thirdBall[.right]?.nextTen == 5)
+        print("Third-ball landing: lost rallies still count, 2/5, scoped games and Codable passed")
     }
 
     @MainActor static func checkResultApproval() throws {

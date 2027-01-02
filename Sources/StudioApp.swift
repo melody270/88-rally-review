@@ -2422,7 +2422,10 @@ private struct StudioView: View {
                                   saveGroup: { model.saveServeReviewGroup($0, ids: $1) },
                                   exportGame: { model.requestGameExport($0, analysis: $1) },
                                   setApproval: { ids, confirmed in model.setResultApproval(ids, confirmed: confirmed) },
-                                  approvalEnabled: model.operation == nil)
+                                  approvalEnabled: model.operation == nil,
+                                  recordLanding: { id, side, landing in
+                                      model.recordThirdBall(id, server: side, outcome: landing)
+                                  })
             }
         }
     }
@@ -6273,6 +6276,7 @@ private struct StudioView: View {
                     set: { value in
                         var next = review
                         next.thirdBall = value
+                        if value != review.thirdBall { next.landing = nil }
                         model.setInitiative(next, for: rally)
                     }
                 )) {

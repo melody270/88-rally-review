@@ -6567,6 +6567,14 @@ final class StudioModel: ObservableObject {
         recordEdit { scoreboard.setInitiative(review, for: clip.id) }
     }
 
+    func recordThirdBall(_ id: UUID, server: MatchSide, outcome: InitiativeReview.Landing?) {
+        guard let rally = rallies.first(where: { $0.id == id }),
+              let point = scoreboard.award(for: rally), !point.automatic else { return }
+        var review = point.initiative ?? InitiativeReview()
+        review.landing = outcome.map { .init(server: server, outcome: $0) }
+        setInitiative(review, for: rally)
+    }
+
     func setWinningPlay(_ play: WinningPlay?, for rally: Rally) {
         recordEdit { scoreboard.setWinningPlay(play, for: rally.id) }
     }

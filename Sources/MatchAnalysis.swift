@@ -630,6 +630,51 @@ struct MatchAnalysis {
         var unmarked: Int { total - stages.reduce(0) { $0 + $1.count } }
     }
 
+    struct ThirdBallSample: Identifiable {
+        let id: UUID
+        let game: Int
+        let number: Int
+        let priority: Bool
+        let outcome: InitiativeReview.Landing?
+        let estimated: Bool
+        let hasOverride: Bool
+        let hand: ReviewStroke.CourtPosition?
+
+        // Estimate only from a confirmed, explicit attacking stroke. A point
+        // played to a later stroke carries no evidence of the third-ball action.
+        static func estimate(_ point: PointAward, for side: MatchSide) -> InitiativeReview.Landing? {
+            guard !point.automatic, point.inferredReasonPlayer != side,
+                  let review = point.strokeReviews?[side.rawValue], review.stroke == .third else { return nil }
+            switch (review.mainScenario, point.winner == side) {
+            case ("拉球得分", true), ("攻球得分", true), ("抢攻得分", true): return .landed
+            case ("拉球失误", false), ("攻球失误", false), ("抢攻失误", false): return .missed
+            default: return nil
+            }
+        }
+    }
+
+    struct ThirdBallReport {
+        static let target = 40
+        var samples: [ThirdBallSample] = []
+        var landed: [UUID] { samples.filter { $0.outcome == .landed }.map(\.id) }
+        var missed: [UUID] { samples.filter { $0.outcome == .missed }.map(\.id) }
+        var attempts: Int { landed.count + missed.count }
+        var percentage: Double? { attempts > 0 ? Double(landed.count) * 100 / Double(attempts) : nil }
+        var estimated: Int { samples.count { $0.estimated } }
+        func at(_ position: ReviewStroke.CourtPosition) -> Self {
+            Self(samples: samples.filter { $0.hand == position })
+        }
+        var nextTen: Int {
+            max(0, Int(ceil(Double((attempts + 10) * Self.target) / 100)) - landed.count)
+        }
+        var queue: [UUID] {
+            let open = samples.filter { $0.outcome == nil }
+            return (open.filter(\.priority) + open.filter { !$0.priority }).map(\.id)
+        }
+    }
+
+    var thirdBall: [MatchSide: ThirdBallReport] = [:]
+
     var players: [MatchSide: Player] = [:]
 
     func techniqueBranches(for side: MatchSide) -> [TechniqueBranch] {
@@ -856,6 +901,7 @@ struct MatchAnalysis {
         let corrections = Dictionary(grouping: board.cues) { board.gameID(at: $0.time) }
         let confirmed = board.format.pointTarget == nil ? [] :
             board.confirmedGameScores(for: Set(context.values.flatMap { $0.map(\.id) }))
+        let allGroups = Dictionary(grouping: scoreContext ?? rallies) { board.gameID(at: $0.pointTime) }
         for mark in games where game == nil || game == mark.id {
             let id = mark.id
             guard let group = groups[id] else { continue }
@@ -865,6 +911,10 @@ struct MatchAnalysis {
             let opening = GamePoints(left: start.left, right: start.right)
             gameFlows[id] = Self.flow(in: context[id] ?? group, board: board, opening: opening, segment: segmentPhases,
                                       corrections: corrections[id] ?? [], included: Set(group.map(\.id)))
+            let number = (games.firstIndex(where: { $0.id == id }) ?? 0) + 1
+            let allClips = allGroups[id] ?? []
+            var numbers: [UUID: Int] = [:]
+            for (index, clip) in allClips.enumerated() { numbers[clip.id] = index + 1 }
             for rally in ordered where !board.isNonPoint(rally) {
                 guard let award = board.award(for: rally), !award.automatic else { pending += 1; continue }
                 sequences[id, default: []].append(award.winner)
@@ -875,6 +925,25 @@ struct MatchAnalysis {
                 if let note = rally.serveReceiveNote { notes[rally.id] = note }
                 let server = turns[rally.id]?.player
                 if let server { players[server, default: Player()].servingClips.append(rally.id) }
+                if rally.isBoundaryConfirmed, !board.isNoServeSegment(rally) {
+                    // An explicit third-stroke annotation is stronger than inferred serve
+                    // rotation across unreviewed gaps. Never replace a manual server.
+                    let tagged = [MatchSide.left, .right].filter { award.strokeReviews?[$0.rawValue]?.stroke == .third &&
+                        award.inferredReasonPlayer != $0 }
+                    let explicit = rally.serverOverride ?? rally.serveReceiveNote?.server
+                    let thirdSide = explicit ?? (tagged.count == 1 ? tagged.first : server)
+                    if let side = thirdSide {
+                        let reason = award.strokeReviews?[side.rawValue]
+                        let recorded = award.initiative?.landing(for: side)
+                        let estimate = ThirdBallSample.estimate(award, for: side)
+                        let sample = ThirdBallSample(id: rally.id, game: number, number: numbers[rally.id] ?? 0,
+                            priority: reason?.stroke == .third || award.initiative?.thirdBall == .attacked,
+                            outcome: recorded ?? estimate, estimated: recorded == nil && estimate != nil,
+                            hasOverride: award.initiative?.landing?.server == side,
+                            hand: reason?.stroke == .third ? reason?.recordedPosition : nil)
+                        thirdBall[side, default: ThirdBallReport()].samples.append(sample)
+                    }
+                }
                 if let review = award.initiative, !review.isEmpty {
                     initiativeMarked += 1
                     if let attacker = review.firstAttack?.player {
@@ -883,7 +952,7 @@ struct MatchAnalysis {
                     } else if review.firstAttack == .noAttack {
                         noAttackMarked += 1
                     }
-                    if let server, let third = review.thirdBall {
+                    if let server, let third = review.attackDecision(for: server) {
                         if third == .noOpportunity {
                             players[server, default: Player()].thirdBallWithoutOpportunity += 1
                             players[server, default: Player()].replay[.lacked, default: []].append(rally.id)
@@ -1164,17 +1233,23 @@ private struct MatchResultOverview: View {
         first == .left ? score.left - score.right : score.right - score.left
     }
 
-    private func total(_ side: MatchSide, score: GamePoints?) -> some View {
+    private func total(_ side: MatchSide, score: GamePoints?, compact: Bool) -> some View {
         let value = points(score, side).map(String.init) ?? "—"
         let name = HStack(spacing: 5) {
             if side == first { Circle().fill(bar(side)).frame(width: 7, height: 7) }
-            Text(players.name(side)).lineLimit(2).minimumScaleFactor(0.8)
+            Text(players.name(side)).lineLimit(1).minimumScaleFactor(0.8)
             if side != first { Image(systemName: "diamond.fill").font(.system(size: 8)).foregroundStyle(bar(side)) }
-        }.font(.body.weight(.semibold))
-        let number = Text(value).font(.system(size: 25, weight: .semibold)).monospacedDigit().fixedSize()
-        return HStack(spacing: 5) {
-            if side == first { name; Spacer(minLength: 0); number }
-            else { number; Spacer(minLength: 0); name }
+        }.font(compact ? .caption.bold() : .body.weight(.semibold))
+        let number = Text(value).font(.system(size: compact ? 21 : 25, weight: .semibold)).monospacedDigit().fixedSize()
+        return Group {
+            if compact {
+                VStack(spacing: 2) { name; number }
+            } else {
+                HStack(spacing: 5) {
+                    if side == first { name.fixedSize(); Spacer(minLength: 0); number }
+                    else { number; Spacer(minLength: 0); name.fixedSize() }
+                }
+            }
         }
         .foregroundStyle(ink(side))
         .frame(maxWidth: .infinity)
@@ -1182,17 +1257,25 @@ private struct MatchResultOverview: View {
 
     private func summary(pending: Int) -> some View {
         let score = result.totalPoints
-        return HStack(spacing: 8) {
-            total(first, score: score)
-            VStack(spacing: 2) {
-                Text(result.cumulative ? "累计总分" : pending > 0 ? "已记得分" : "总得分")
-                if let score {
-                    let gap = abs(margin(score))
-                    Text(gap == 0 ? "双方持平" : "相差 \(gap) 分").fontWeight(.medium)
-                }
+        let caption = VStack(spacing: 2) {
+            Text(result.cumulative ? "累计总分" : pending > 0 ? "已记得分" : "总得分")
+            if let score {
+                let gap = abs(margin(score))
+                Text(gap == 0 ? "双方持平" : "相差 \(gap) 分").fontWeight(.medium)
             }
-            .font(.caption).foregroundStyle(.secondary).fixedSize()
-            total(first.opposite, score: score)
+        }
+        .font(.caption).foregroundStyle(.secondary).fixedSize()
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                total(first, score: score, compact: false)
+                caption
+                total(first.opposite, score: score, compact: false)
+            }
+            HStack(spacing: 4) {
+                total(first, score: score, compact: true)
+                caption
+                total(first.opposite, score: score, compact: true)
+            }
         }
         .padding(.horizontal, 12).frame(minHeight: 56)
         .background(LinearGradient(colors: [bar(first).opacity(dark ? 0.19 : 0.09),
@@ -1603,6 +1686,238 @@ private struct PointColorLegend: View {
     }
 }
 
+private struct ThirdBallCard: View {
+    let data: MatchAnalysis.ThirdBallReport
+    let name: String
+    let unit: String
+    let play: (([UUID]) -> Void)?
+    let record: ((UUID, InitiativeReview.Landing?) -> Void)?
+    @State private var queue: [UUID] = []
+    @State private var cursor = 0
+    @Environment(\.colorScheme) private var scheme
+
+    private var blue: Color { scheme == .dark ? .cyan : Color(red: 0.11, green: 0.34, blue: 0.55) }
+    private var gold: Color { scheme == .dark ? .yellow : Color(red: 0.63, green: 0.39, blue: 0.06) }
+    private var target: Double { Double(MatchAnalysis.ThirdBallReport.target) }
+    private var current: MatchAnalysis.ThirdBallSample? {
+        guard queue.indices.contains(cursor) else { return nil }
+        return data.samples.first { $0.id == queue[cursor] }
+    }
+
+    private func start(_ ids: [UUID]) {
+        guard let first = ids.first else { return }
+        queue = ids
+        cursor = 0
+        play?([first])
+    }
+
+    private func move(_ offset: Int) {
+        let next = cursor + offset
+        guard queue.indices.contains(next) else { queue = []; return }
+        cursor = next
+        play?([queue[next]])
+    }
+
+    private var gauge: some View {
+        VStack(spacing: 4) {
+            GeometryReader { proxy in
+                let width = proxy.size.width
+                ZStack(alignment: .leading) {
+                    Capsule().fill(blue.opacity(0.11)).frame(height: 10)
+                    Capsule().fill(blue).frame(width: width * (data.percentage ?? 0) / 100, height: 10)
+                    Capsule().fill(gold).frame(width: 3, height: 18).offset(x: width * target / 100 - 1.5)
+                }
+            }.frame(height: 18)
+            HStack {
+                Text("0%")
+                Spacer()
+                Text("100%")
+            }.font(.caption2).foregroundStyle(.secondary)
+                .overlay {
+                    GeometryReader { proxy in
+                        Text("目标 40%").font(.caption2.bold()).foregroundStyle(gold)
+                            .position(x: proxy.size.width * target / 100, y: proxy.size.height / 2)
+                    }
+                }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var headline: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text("\(name) · 第三板主动进攻").font(.headline)
+            Spacer(minLength: 4)
+            Text("2027 目标 40%").font(.caption.bold()).foregroundStyle(gold).fixedSize()
+        }
+    }
+
+    private var progress: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if let percent = data.percentage {
+                Text(String(format: "%.1f%%", percent)).font(.system(size: 26, weight: .bold)).foregroundStyle(blue)
+                Text(data.estimated > 0 ? "上台率参考" : "上台率")
+                Spacer(minLength: 3)
+                Text(String(format: "失误 %.1f%%", 100 - percent)).font(.callout.bold()).foregroundStyle(gold)
+            } else {
+                Text("暂无可判断的进攻").foregroundStyle(.secondary)
+            }
+        }.monospacedDigit()
+    }
+
+    private func position(_ hand: ReviewStroke.CourtPosition) -> some View {
+        let row = data.at(hand)
+        return Button { play?(row.missed) } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 3) {
+                    Text(hand == .forehand ? "正手位失误" : "反手位失误")
+                    Spacer(minLength: 2)
+                    if !row.missed.isEmpty && play != nil { Image(systemName: "play.fill").font(.caption2) }
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(row.percentage.map { String(format: "%.1f%%",100 - $0) } ?? "—")
+                        .font(.headline.bold())
+                    Text("\(row.missed.count)/\(row.attempts)").foregroundStyle(.secondary)
+                }
+                GeometryReader { g in
+                    Capsule().fill(gold.opacity(0.13))
+                        .overlay(alignment: .leading) {
+                            Capsule().fill(gold).frame(width: g.size.width * CGFloat(row.missed.count) / CGFloat(max(1,row.attempts)))
+                        }
+                }.frame(height: 6)
+            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(row.missed.isEmpty || play == nil)
+        .help("连播\(hand.rawValue)第三板进攻失误")
+    }
+
+    @ViewBuilder private var guidance: some View {
+        let fore = data.at(.forehand)
+        let back = data.at(.backhand)
+        if fore.attempts > 0 || back.attempts > 0 {
+            HStack(spacing: 20) {
+                position(.forehand)
+                position(.backhand)
+            }.padding(.vertical, 3)
+            if let f = fore.percentage, let b = back.percentage, min(fore.attempts, back.attempts) >= 5, abs(f - b) >= 5 {
+                Text(String(format: "%@失误率高 %.1f 个百分点，优先回看这侧。", f < b ? "正手位" : "反手位", abs(f - b)))
+                    .fontWeight(.medium)
+            }
+        }
+        if data.attempts > 0 {
+            if let rate = data.percentage, rate >= target {
+                Text("下一组 10 次进攻，争取至少 4 次上台。")
+            } else if data.nextTen > 10 {
+                Text("下一组先争取 10 次进攻上台 4 次，再逐步追近目标。")
+            } else if data.nextTen > 0 {
+                Text("按当前样本，接下来 10 次进攻至少上台 \(data.nextTen) 次，合计可达 40%。")
+            }
+        }
+    }
+
+    private func replay(_ label: String, ids: [UUID]) -> some View {
+        Button { start(ids) } label: {
+            Text("\(label) \(ids.count)").fontWeight(.medium)
+        }
+        .buttonStyle(.link).disabled(ids.isEmpty || play == nil)
+    }
+
+    private func editor(_ sample: MatchAnalysis.ThirdBallSample) -> some View {
+        VStack(spacing: 7) {
+            HStack {
+                Text("第\(sample.game)\(unit) · 第\(sample.number)球").bold()
+                Spacer()
+                Button { move(-1) } label: { Image(systemName: "chevron.left") }.disabled(cursor == 0)
+                Button("重播") { move(0) }
+                Button { move(1) } label: { Image(systemName: "chevron.right") }.disabled(cursor + 1 >= queue.count)
+                Button("结束") { queue = [] }
+            }
+            HStack(spacing: 4) {
+                ForEach(InitiativeReview.Landing.allCases, id: \.self) { item in
+                    Button {
+                        record?(sample.id, item)
+                        move(1)
+                    } label: {
+                        Text(item.rawValue).frame(maxWidth: .infinity)
+                    }
+                    .foregroundStyle(sample.outcome == item ? blue : Color.primary)
+                }
+            }.disabled(record == nil)
+            if sample.hasOverride {
+                Button("清除本球上台标记") { record?(sample.id, nil) }.buttonStyle(.link)
+            }
+        }
+        .controlSize(.small)
+    }
+
+    @ViewBuilder private var gameChart: some View {
+        let groups = Dictionary(grouping: data.samples, by: \.game)
+        let games = groups.keys.sorted().filter { (groups[$0] ?? []).contains { $0.outcome == .landed || $0.outcome == .missed } }
+        if games.count > 1 {
+            DisclosureGroup("逐\(unit)上台率") {
+                ForEach(games, id: \.self) { game in
+                    let row = MatchAnalysis.ThirdBallReport(samples: groups[game] ?? [])
+                    HStack(spacing: 8) {
+                        Text("第\(game)\(unit)").frame(width: 48, alignment: .leading)
+                        GeometryReader { g in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(blue.opacity(0.1))
+                                Capsule().fill(blue).frame(width: g.size.width * (row.percentage ?? 0) / 100)
+                                Rectangle().fill(gold).frame(width: 2).offset(x: g.size.width * target / 100 - 1)
+                            }
+                        }.frame(height: 7)
+                        Text("\(row.landed.count)/\(row.attempts)").frame(width: 46, alignment: .trailing)
+                        Text(String(format: "%.0f%%", row.percentage ?? 0)).frame(width: 38, alignment: .trailing)
+                    }.monospacedDigit()
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            headline
+            progress
+            if data.attempts > 0 {
+                gauge
+                HStack {
+                    Text("上台 \(data.landed.count) 次")
+                    Spacer()
+                    Text("共 \(data.attempts) 次")
+                    Spacer()
+                    Text("失误 \(data.missed.count) 次")
+                }.monospacedDigit().foregroundStyle(.secondary)
+                guidance
+                if data.estimated > 0 {
+                    Text("其中 \(data.estimated) 次根据第三板进攻的得失分原因估算。上台后继续相持的球，未单独记录时不计入。")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text("只统计有明确进攻记录的第三板，上台后输掉回合也算上台。")
+                    .foregroundStyle(.secondary)
+            }
+            if let sample = current {
+                editor(sample)
+            } else {
+                gameChart
+                if play != nil && record != nil && !data.samples.isEmpty {
+                    DisclosureGroup("回看与修正") {
+                        HStack {
+                            replay("上台", ids: data.landed)
+                            replay("失误", ids: data.missed)
+                            replay("其他", ids: data.samples.filter { $0.outcome == .didNotAttack || $0.outcome == .unclear }.map(\.id))
+                            Spacer()
+                            Button("补记相持") { start(data.queue) }.disabled(data.queue.isEmpty).controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+        .font(.caption)
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(blue.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
 struct MatchAnalysisPane: View {
     let board: Scoreboard
     let rallies: [Rally]
@@ -1614,6 +1929,7 @@ struct MatchAnalysisPane: View {
     let exportGame: (Double, Bool) -> Void
     var setApproval: ((Set<Double>, Bool) -> Void)? = nil
     var approvalEnabled = true
+    var recordLanding: ((UUID, MatchSide, InitiativeReview.Landing?) -> Void)? = nil
     @AppStorage("shareStudioLogo") private var studioLogo = true
     @State private var game: Double?
     @State private var footage: AnalysisFootage?
@@ -1677,6 +1993,13 @@ struct MatchAnalysisPane: View {
                         .help("导出当前范围的图表报告")
                 }
                 resultActions(report.result).disabled(!approvalEnabled)
+                if let side = [MatchSide.left, .right].first(where: { ["小八", "小8"].contains(report.result.name($0, board: board)) }),
+                   report.points > 0 {
+                    ThirdBallCard(data: report.thirdBall[side] ?? .init(), name: report.result.name(side, board: board),
+                                  unit: board.unit, play: canPlay ? play : nil,
+                                  record: { id, result in recordLanding?(id, side, result) })
+                        .id(game).disabled(!approvalEnabled || recordLanding == nil)
+                }
                 MatchAnalysisContent(report: report, board: board, openFootage: { footage = $0 },
                                      playClips: canPlay ? play : nil, chooseGame: { number in
                     if games.indices.contains(number - 1) { game = games[number - 1].id }
@@ -1875,12 +2198,13 @@ private struct MatchComparison: View {
         VStack(alignment: .leading, spacing: 3) {
             if reading.available {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(reading.text).bold().fixedSize()
+                    Text(reading.text).font(reading.detail == nil ? .caption.bold() : .callout.bold())
+                        .foregroundStyle(reading.detail == nil ? Color.primary : players.color(side).ink).fixedSize()
                     if let detail = reading.detail {
                         Text(detail).font(.caption2).foregroundStyle(.secondary).fixedSize()
                     }
                 }
-                AnalysisMeter(reading: reading, color: players.color(side))
+                AnalysisMeter(reading: reading, color: players.color(side), height: reading.detail == nil ? 6 : 9)
             } else {
                 Text(reading.text).foregroundStyle(.secondary).fixedSize()
             }
@@ -1983,8 +2307,10 @@ private struct MatchAnalysisContent: View {
                 Text("追分走势").font(.headline)
                 MatchChases(report: report, players: players).font(.caption)
                 MatchFlowSection(report: report, players: players, printDetails: forExport)
-                ForEach(report.scoredGames, id: \.id) { game in
-                    trend(game.sequence, title: "第 \(game.number) \(board.unit)", game: game.id, scale: report.trendScale)
+                if !forExport && report.scoredGames.count > 1 {
+                    DisclosureGroup("逐\(board.unit)比分走势 · \(report.scoredGames.count) \(board.unit)") { scoreTrends }
+                } else {
+                    scoreTrends
                 }
                 Divider()
                 HStack {
@@ -2021,6 +2347,12 @@ private struct MatchAnalysisContent: View {
             }
         }
         .font(.callout)
+    }
+
+    private var scoreTrends: some View {
+        ForEach(report.scoredGames, id: \.id) { game in
+            trend(game.sequence, title: "第 \(game.number) \(board.unit)", game: game.id, scale: report.trendScale)
+        }
     }
 
     @ViewBuilder private var openingAnalysis: some View {

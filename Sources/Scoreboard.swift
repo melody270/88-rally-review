@@ -356,9 +356,34 @@ struct InitiativeReview: Equatable, Codable, Sendable {
         case attacked = "主动进攻", passed = "可攻未攻", noOpportunity = "没形成进攻机会"
     }
 
+    enum Landing: String, CaseIterable, Codable, Sendable {
+        case landed = "上台", missed = "未上台", didNotAttack = "未进攻", unclear = "看不清"
+    }
+
+    struct ThirdBallLanding: Equatable, Codable, Sendable {
+        let server: MatchSide
+        let outcome: Landing
+    }
+
     var firstAttack: FirstAttack?
     var thirdBall: ThirdBall?
-    var isEmpty: Bool { firstAttack == nil && thirdBall == nil }
+    var landing: ThirdBallLanding?
+    var isEmpty: Bool { firstAttack == nil && thirdBall == nil && landing == nil }
+
+    func attackDecision(for server: MatchSide) -> ThirdBall? {
+        guard let landing, landing.server == server else { return thirdBall }
+        switch landing.outcome {
+        case .landed, .missed: return .attacked
+        case .didNotAttack: return thirdBall == .attacked ? nil : thirdBall
+        case .unclear: return thirdBall
+        }
+    }
+
+    func landing(for server: MatchSide) -> Landing? {
+        if let landing, landing.server == server { return landing.outcome }
+        if thirdBall == .passed || thirdBall == .noOpportunity { return .didNotAttack }
+        return nil
+    }
 }
 
 struct PointAward: Equatable, Identifiable, Codable, Sendable {
