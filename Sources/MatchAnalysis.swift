@@ -870,6 +870,12 @@ struct MatchAnalysis {
     }
     var gameRates: [Double: [MatchSide: GameRate]] = [:]
 
+    // Aggregate points, not percentages. Games with more serves carry more weight.
+    func serviceTotal(side: MatchSide, serving: Bool) -> Rate {
+        let player = players[side] ?? Player()
+        return serving ? player.serve : player.receive
+    }
+
     var serviceRows: [ServiceRow] {
         var previous: [MatchSide: GameRate] = [:]
         return games.enumerated().compactMap { index, game in
@@ -1588,6 +1594,148 @@ private struct MatchFlowSection: View {
         }
         .font(.caption)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ServiceRateChart: View {
+    let rows: [MatchAnalysis.ServiceRow]
+    let players: AnalysisPlayers
+    let report: MatchAnalysis
+    let play: (([UUID]) -> Void)?
+    @State private var chosen: MatchSide?
+    @State private var hovered: Int?
+    @Environment(\.colorScheme) private var scheme
+
+    private var side: MatchSide {
+        chosen ?? [MatchSide.left, .right].first { ["小八", "小8"].contains(players.name($0)) }
+            ?? players.board.markedPlayer ?? .left
+    }
+
+    private func tint(_ serve: Bool) -> Color {
+        if serve { return scheme == .dark ? .cyan : Color(red: 0.12, green: 0.36, blue: 0.60) }
+        return scheme == .dark ? .yellow : Color(red: 0.83, green: 0.55, blue: 0.12)
+    }
+
+    private func value(_ row: MatchAnalysis.ServiceRow, serve: Bool) -> MatchAnalysis.ServiceResult {
+        let result = side == .left ? row.left : row.right
+        return serve ? result.serve : result.receive
+    }
+
+    private func summary(_ serve: Bool) -> some View {
+        let rate = report.serviceTotal(side: side, serving: serve)
+        return HStack(spacing: 5) {
+            RoundedRectangle(cornerRadius: 2).fill(tint(serve)).frame(width: 9, height: 9)
+            Text(serve ? "发球" : "接发")
+            Text(rate.percentage.map { "\($0)%" } ?? "—").font(.headline.monospacedDigit())
+        }
+        .help("整场" + (serve ? "发球" : "接发") + "得分 " + rate.label)
+    }
+
+    private func bar(_ row: MatchAnalysis.ServiceRow, serve: Bool) -> some View {
+        let result = value(row, serve: serve)
+        let name = serve ? "发球" : "接发"
+        return Button {
+            guard report.games.indices.contains(row.id - 1) else { return }
+            play?(report.serviceClips(game: report.games[row.id - 1].id, side: side, serving: serve))
+        } label: {
+            ZStack(alignment: .bottom) {
+                if let percent = result.rate.percentage {
+                    RoundedRectangle(cornerRadius: 2).fill(tint(serve))
+                        .frame(maxWidth: 14).frame(height: max(2, CGFloat(percent)))
+                } else {
+                    Text("–").foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 100, alignment: .bottom)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(play == nil || result.rate.total == 0)
+        .accessibilityLabel("第\(row.id)\(report.unit)\(name)得分 \(result.rate.label)")
+    }
+
+    private func detail(_ row: MatchAnalysis.ServiceRow, serve: Bool) -> some View {
+        let result = value(row, serve: serve)
+        return HStack(spacing: 3) {
+            Text(serve ? "发球" : "接发").foregroundStyle(.secondary)
+            Text(result.rate.label).bold()
+            if let arrow = result.arrowLabel { Text(arrow).foregroundStyle(.secondary) }
+        }
+    }
+
+    private var plot: some View {
+        HStack(spacing: 5) {
+            VStack(alignment: .trailing) {
+                Text("100%")
+                Spacer()
+                Text("50%")
+                Spacer()
+                Text("0%")
+            }.font(.caption2).foregroundStyle(.secondary).frame(height: 108).padding(.bottom, 19)
+            GeometryReader { geometry in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 0) {
+                        ForEach(rows) { row in
+                            VStack(spacing: 3) {
+                                HStack(spacing: 2) {
+                                    bar(row, serve: true)
+                                    bar(row, serve: false)
+                                }.padding(.horizontal, 3)
+                                Text("\(row.id)").font(.caption2.monospacedDigit()).frame(height: 16)
+                            }
+                            .frame(width: max(32, geometry.size.width / CGFloat(max(1, rows.count))))
+                            .background(Color.primary.opacity(hovered == row.id ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
+                            .contentShape(Rectangle())
+                            .onHover { inside in
+                                if inside { hovered = row.id } else if hovered == row.id { hovered = nil }
+                            }
+                        }
+                    }
+                    .background(alignment: .top) {
+                        VStack(spacing: 0) {
+                            Divider()
+                            Spacer()
+                            Divider()
+                            Spacer()
+                            Divider()
+                        }.frame(height: 100)
+                    }
+                }
+            }
+        }.frame(height: 124)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("逐\(report.unit)发接发得分率").font(.headline)
+                Spacer(minLength: 4)
+                Picker("选手", selection: Binding(get: { side }, set: { chosen = $0 })) {
+                    ForEach([MatchSide.left, .right], id: \.self) { player in
+                        Text(players.name(player)).tag(player)
+                    }
+                }
+                .labelsHidden().pickerStyle(.segmented).controlSize(.small).frame(maxWidth: 160)
+            }
+            HStack(spacing: 18) {
+                Text("整场").foregroundStyle(.secondary)
+                summary(true)
+                summary(false)
+            }
+            plot
+            HStack(spacing: 10) {
+                if let row = rows.first(where: { $0.id == hovered }) {
+                    Text("第\(row.id)\(report.unit)").bold()
+                    detail(row, serve: true)
+                    detail(row, serve: false)
+                } else {
+                    Text(play == nil ? "悬停查看每\(report.unit)得分和变化" : "悬停看明细 · 点柱子回看对应回合")
+                        .foregroundStyle(.secondary)
+                }
+            }.monospacedDigit().lineLimit(1).minimumScaleFactor(0.72).frame(height: 18)
+        }
+        .font(.caption).padding(10)
+        .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
     }
 }
 
@@ -2330,8 +2478,12 @@ private struct MatchAnalysisContent: View {
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 if !report.result.scoped && !report.serviceRows.isEmpty {
-                    Text("逐\(board.unit)发接发得分率").font(.headline)
-                    ServiceRateTable(rows: report.serviceRows, players: players, report: report, play: playClips).font(.caption)
+                    if forExport {
+                        Text("逐\(board.unit)发接发得分率").font(.headline)
+                        ServiceRateTable(rows: report.serviceRows, players: players, report: report).font(.caption)
+                    } else {
+                        ServiceRateChart(rows: report.serviceRows, players: players, report: report, play: playClips)
+                    }
                 }
                 Divider()
                 openingAnalysis
