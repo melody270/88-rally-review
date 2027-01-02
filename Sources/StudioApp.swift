@@ -4667,20 +4667,21 @@ private struct StudioView: View {
 
     private func correctionButton(_ rally: Rally, point: PointAward, selected: Bool, rowIDs: [UUID]) -> some View {
         let name = model.scoreboard.lineupName(point.winner.opposite, in: model.reviewGame)
-        return Button {
-            if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
-                selectRallyRow(rally, in: rowIDs)
-            } else if canCorrectFromList, model.correctRallyWinner(point) {
+        return DoubleClickButton {
+            guard NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty else { return }
+            if canCorrectFromList, model.correctRallyWinner(point) {
                 keepVisibleAfterScoreChange(rally)
             }
         } label: {
-            CorrectionHint(selected: selected)
-                .frame(width: 25, height: 26)
-                .contentShape(Rectangle())
+            CorrectionHint(selected: selected).frame(width: 25, height: 26)
         }
-        .buttonStyle(.plain)
+        .onTapGesture {
+            if !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
+                selectRallyRow(rally, in: rowIDs)
+            }
+        }
         .accessibilityLabel("改判给" + name)
-        .help("改判给\(name)，保留记分时间，清除本球原得失分原因和手位。可撤销")
+        .help("双击改判给\(name)，保留记分时间，清除本球原得失分原因和手位。可撤销")
     }
 
     private func ledgerStage(_ review: StrokeReview?, legacy: LossStage?) -> String {
@@ -5163,9 +5164,12 @@ private struct StudioView: View {
         let other = award.winner.opposite
         let otherName = other == .left ? model.scoreboard.leftName : model.scoreboard.rightName
         return VStack(alignment: .leading, spacing: 7) {
-            Button("改判给" + otherName) {
+            DoubleClickButton {
                 editingRallyScore = nil
                 if model.correctRallyWinner(award) { keepVisibleAfterScoreChange(rally) }
+            } label: {
+                Text("双击改判给" + otherName).padding(.horizontal, 6).frame(minHeight: 22)
+                    .background(canvas, in: RoundedRectangle(cornerRadius: 4))
             }
             Button("撤销这个得分") {
                 editingRallyScore = nil
@@ -9563,36 +9567,58 @@ private struct RallyServerMenu: View {
     var body: some View {
         let board = model.scoreboard
         let rule = board.serviceRule(for: game)
-        return Menu {
-            choices
-        } label: {
-            if paddleOnly {
-                Text(" ")
-            } else {
-                Text(turn.map { board.lineupName($0.player, in: game) + "发球" } ??
-                     (rule == .manual ? "本球发球方" : "选本局首发")).lineLimit(1)
-            }
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(paddleOnly ? .hidden : .automatic)
-        .frame(width: paddleOnly ? 18 : nil, height: paddleOnly ? 22 : nil)
-        .overlay {
-            // AppKit omits custom Canvas content in a menu's native label.
-            if paddleOnly {
+        if paddleOnly, let turn {
+            let next = turn.player.opposite
+            let name = board.lineupName(next, in: game)
+            DoubleClickButton {
+                guard model.reviewGame.id == game.id,
+                      model.scoreboard.serviceTurns(in: model.rallies(in: game))[clip.id]?.player == turn.player else { return }
+                model.setServer(next, for: clip)
+            } label: {
                 Group {
-                    if let first {
-                        if let turn {
-                            if turn.player == first { ServicePaddle() }
-                            else { ServicePaddle(outline: accent, fill: Color(red: 0.32, green: 0.67, blue: 1)) }
-                        } else {
-                            Image(systemName: "questionmark.circle").font(.caption).opacity(0.65)
-                        }
+                    if let first, first != turn.player {
+                        ServicePaddle(outline: accent, fill: Color(red: 0.32, green: 0.67, blue: 1))
                     } else { ServicePaddle() }
-                }.allowsHitTesting(false)
+                }.frame(width: 18, height: 22)
             }
+            .id(clip.id)
+            .contextMenu { choices }
+            .accessibilityLabel("换成" + name + "发球")
+            .help("双击换成" + name + "发球 · " + (rule == .manual ? "只改本球" : rule.label) + " · 右键更多选项")
+        } else {
+            Menu { choices } label: {
+                if paddleOnly { Text(" ") }
+                else {
+                    Text(turn.map { board.lineupName($0.player, in: game) + "发球" } ??
+                         (rule == .manual ? "本球发球方" : "选本局首发")).lineLimit(1)
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(paddleOnly ? .hidden : .automatic)
+            .frame(width: paddleOnly ? 18 : nil, height: paddleOnly ? 22 : nil)
+            .overlay {
+                if paddleOnly {
+                    Image(systemName: "questionmark.circle").font(.caption).opacity(0.65).allowsHitTesting(false)
+                }
+            }
+            .help("选择发球方和换发规则")
         }
-        .help((turn.map { board.lineupName($0.player, in: game) + "发球 · " } ?? "") +
-              (rule == .manual ? "仅更改本球发球方" : (turn?.source ?? "可选首发") + " · 更正后本" + board.unit + "从这球起自动换发"))
+    }
+}
+
+// Use the system double-click interval. No timer or shared first-click state:
+// changing rows, sides or controls must never complete a previous click.
+private struct DoubleClickButton<Content: View>: View {
+    let action: () -> Void
+    @ViewBuilder let label: () -> Content
+
+    var body: some View {
+        label()
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2, perform: action)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { action() }
     }
 }
 
@@ -10298,8 +10324,8 @@ private struct PreviewServerControl: View {
         let detail = order.map { "第 \($0) 发" } ?? ""
         let title = "\(server)发球 \(detail)"
         let hint = serviceRule == .manual ? "只改本球" : "从这球起" + serviceRule.label
-        let help = "\(title) · 点击换成\(name(turn.player.opposite))，\(hint)。右键查看更多选项"
-        return Button { changeServer(turn.player.opposite, false) } label: {
+        let help = "\(title) · 双击换成\(name(turn.player.opposite))，\(hint)。右键查看更多选项"
+        return DoubleClickButton { changeServer(turn.player.opposite, false) } label: {
             HStack(spacing: 2) {
                 ServicePaddle()
                 Text(server).lineLimit(1).truncationMode(.middle)
@@ -10442,7 +10468,7 @@ private struct JunctionPointControl: View {
 
     private func correctionButton(_ point: PointAward) -> some View {
         let target = name(point.winner.opposite)
-        return Button { reverseWinner(point) } label: {
+        return DoubleClickButton { reverseWinner(point) } label: {
             Label("改判", systemImage: "arrow.left.arrow.right")
                 .font(.caption.bold()).foregroundStyle(accent)
                 .padding(.horizontal, 6).frame(minHeight: 23)
@@ -10451,7 +10477,7 @@ private struct JunctionPointControl: View {
         }
         .buttonStyle(.plain).fixedSize()
         .accessibilityLabel("\(label)，改判给\(target)")
-        .help("改判给\(target)，保留记分时间，清除本球原得失分原因和手位。可撤销")
+        .help("双击改判给\(target)，保留记分时间，清除本球原得失分原因和手位。可撤销")
     }
 
     private var actions: some View {
@@ -10737,35 +10763,28 @@ private struct PictureScoreButton: View {
         return name + status
     }
 
-    @State private var showService = false
-    @State private var correction: PointAward?
+    private var paddle: some View {
+        ServicePaddle(outline: serving ? gold : PictureRailLayout.secondary, fill: serving ? gold : Color.clear)
+            .scaleEffect(serving ? 1.14 : 1)
+            .opacity(serving || overPaddle || contrast == .increased ? 1 : 0.52)
+            .frame(width: compact ? 21 : 25, height: 30)
+            .background(Color.white.opacity(overPaddle ? 0.14 : 0), in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+    }
 
     private var serviceButton: some View {
-        let title = serving ? serveStatus : "改为" + name + "发球"
-        return Button { showService = true } label: {
-            ServicePaddle(outline: serving ? gold : PictureRailLayout.secondary, fill: serving ? gold : Color.clear)
-                .scaleEffect(serving ? 1.14 : 1)
-                .opacity(serving || overPaddle || contrast == .increased ? 1 : 0.52)
-                .frame(width: compact ? 21 : 25, height: 30)
-                .background(Color.white.opacity(overPaddle ? 0.14 : 0), in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
+        let title = serving ? serveStatus : name + "发球"
+        return Group {
+            if turn == nil {
+                Button { _ = model.setPictureServer(side, for: clip) } label: { paddle }
+            } else {
+                DoubleClickButton { _ = model.setPictureServer(side, for: clip) } label: { paddle }
+            }
         }
         .disabled(winner != nil)
         .onHover { overPaddle = $0 }
-        .accessibilityLabel("第\(number)球，\(title)，查看发球选项")
-        .help(title + "，点击查看发球选项")
-        .popover(isPresented: $showService) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("第\(number)球 · " + (rule == .manual ? "只改本球" : rule.label)).font(.caption)
-                if !confirmedServer {
-                    Button(serving ? "确认" + name + "发球" : title) {
-                        showService = false
-                        _ = model.setPictureServer(side, for: clip)
-                    }.buttonStyle(.borderedProminent).tint(accent)
-                } else { Text(serveStatus) }
-                RallyServerMenu(model: model, game: model.reviewGame, clip: clip, turn: turn)
-            }.padding(12).fixedSize()
-        }
+        .accessibilityLabel("第\(number)球，\(title)")
+        .help((turn == nil ? "指定" : confirmedServer ? "" : serving ? "双击确认" : "双击换成") + title + " · 右键更多选项")
         .contextMenu {
             RallyServerMenu(model: model, game: model.reviewGame, clip: clip, turn: turn).choices
         }
@@ -10789,27 +10808,16 @@ private struct PictureScoreButton: View {
             }
         } else if let point = model.scoreboard.award(for: clip), !point.automatic {
             let scored = point.winner == side
-            Button {
-                if !scored { correction = point }
+            DoubleClickButton {
+                if !scored { correct(point) }
             } label: {
                 scoreLabel(filled: scored)
             }
             .id(point.id)
-            .popover(item: $correction) { original in
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("第\(number)球 · 改判给" + name + "？").font(.headline)
-                    Text("保留记分时间，清除本球原原因和手位。").font(.caption)
-                    HStack {
-                        Button("取消") { correction = nil }.buttonStyle(.bordered)
-                        Button("确认改判") { correction = nil; correct(original) }
-                            .buttonStyle(.borderedProminent).tint(accent)
-                    }
-                }.padding(12).fixedSize()
-            }
             .accessibilityLabel(scored ? "第\(number)球，\(name)已得分" : "第\(number)球，改判给\(name)")
             .accessibilityAddTraits(scored ? .isSelected : [])
-            .help(scored ? name + "已得分，点另一方的 +1 可改判" :
-                  "改判给\(name)，保留记分时间，清除本球原得失分原因和手位。可撤销")
+            .help(scored ? name + "已得分，双击另一方的 +1 可改判" :
+                  "双击改判给\(name)，保留记分时间，清除本球原得失分原因和手位。可撤销")
         } else {
             scoreLabel(filled: false).opacity(0.45).accessibilityLabel("已有记分记录")
         }
