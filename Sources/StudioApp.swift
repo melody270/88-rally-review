@@ -2760,6 +2760,7 @@ private struct StudioView: View {
         }
     }
 
+    @State private var columnFilters: [LedgerField: String] = [:]
     @State private var selectedRallyFilter: RallyListFilter?
     private var rallyFilter: RallyListFilter {
         selectedRallyFilter ?? .highlight(model.clipMode == .highlights ? .suggested : .all)
@@ -2868,6 +2869,38 @@ private struct StudioView: View {
         .accessibilityValue(picked ? "已选" : "未选")
     }
 
+    @ViewBuilder private func activeFilters(count: Int) -> some View {
+        if !columnFilters.isEmpty, exportPicks == nil {
+            HStack(spacing: 6) {
+                Text("\(count)/\(model.visibleRallies.count) 球").bold().monospacedDigit()
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach([LedgerField.number, .server, .player(ledgerFirst), .player(ledgerFirst.opposite),
+                                 .score, .stage, .hand, .reason, .highlight, .inclusion], id: \.self) { field in
+                            if let value = columnFilters[field] {
+                                Button { columnFilters[field] = nil } label: {
+                                    HStack(spacing: 3) {
+                                        Text(value)
+                                        Image(systemName: "xmark").font(.system(size: 8))
+                                    }
+                                    .padding(.horizontal, 6).frame(height: 20)
+                                    .background(studioBlue.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
+                                }
+                                .buttonStyle(.plain).help("移除筛选 · " + value)
+                            }
+                        }
+                    }
+                }
+                Button("清空筛选") {
+                    columnFilters.removeAll()
+                    selectedRallyFilter = .highlight(.all)
+                }.buttonStyle(.plain).foregroundStyle(studioBlue)
+            }
+            .font(.caption).foregroundStyle(accent).padding(.horizontal, 9).padding(.bottom, 4)
+            .frame(height: 25)
+        }
+    }
+
     private var sidebar: some View {
         let review = model.clipMode == .allRallies ? model.audit(for: model.reviewGame) : nil
         let ledger = simpleReview && exportPicks == nil
@@ -2882,9 +2915,14 @@ private struct StudioView: View {
                 result.merge(model.scoreboard.serviceTurns(in: model.rallies(in: game))) { first, _ in first }
             }
         }
-        let filtered = RallyListRow.numbered(model.visibleRallies).filter {
+        let baseRows = RallyListRow.numbered(model.visibleRallies).filter {
             rallyFilter.includes($0.rally, board: model.scoreboard, server: turns[$0.rally.id]?.player)
         }
+        let columnScores = ledger ?? (columnFilters.isEmpty ? nil :
+            RallyListScores(board: model.scoreboard, rallies: model.rallies, game: model.reviewGame))
+        let filtered = columnScores.map { scores in
+            columnFilters.isEmpty ? baseRows : baseRows.filter { ledgerMatches($0, scores: scores, turns: turns) }
+        } ?? baseRows
         let rows = hasVisualCandidates && rallyFilter == .highlight(.suggested)
             ? filtered.filter { ranks[$0.rally.id] != nil }.sorted { ranks[$0.rally.id, default: 0] < ranks[$1.rally.id, default: 0] }
             : filtered
@@ -3076,6 +3114,7 @@ private struct StudioView: View {
                     Menu {
                         RallyFilterOptions(selection: Binding(get: { rallyFilter }, set: { filter in
                             if betweenDraft?.review != nil && filter != rallyFilter { cancelBetweenPreview() }
+                            if filter == .highlight(.all) { columnFilters.removeAll() }
                             selectedRallyFilter = filter
                         }),
                                            board: model.scoreboard)
@@ -3093,7 +3132,7 @@ private struct StudioView: View {
                         Button("对比所选回合的发接发…") { openServeStudy(selected: picked) }
                             .disabled(picked.isEmpty || picked.count > ServeStudySettings.maxClips)
                     } label: {
-                        Label(rallyFilter.title(board: model.scoreboard), systemImage: "line.3.horizontal.decrease.circle").lineLimit(1)
+                        Label(columnFilters.isEmpty ? rallyFilter.title(board: model.scoreboard) : "筛选", systemImage: "line.3.horizontal.decrease.circle").lineLimit(1)
                     }
                     .menuStyle(.borderlessButton)
                     .help("筛选回合 · " + rallyFilter.title(board: model.scoreboard))
@@ -3102,11 +3141,12 @@ private struct StudioView: View {
                 .padding(.horizontal, 9).padding(.vertical, 5)
                 .disabled(model.operation != nil)
             }
+            activeFilters(count: rows.count)
             if rows.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "list.bullet.rectangle")
                         .font(.system(size: 29, weight: .light)).foregroundStyle(.tertiary)
-                    Text(rallyFilter == .highlight(.all) ? "还没有回合" : "没有符合筛选条件的回合")
+                    Text(columnFilters.isEmpty && rallyFilter == .highlight(.all) ? "还没有回合" : "没有符合筛选条件的回合")
                         .font(.callout.weight(.medium))
                     if rallyFilter == .highlight(.suggested), !model.visibleRallies.isEmpty {
                         Text(hasVisualCandidates ? "可切换精彩类型，或在「全部回合」里手动挑选。" :
@@ -3117,7 +3157,7 @@ private struct StudioView: View {
                         Text("在记分牌点一次「谁先发」，本局自动换发。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
-                    if rallyFilter == .highlight(.all), model.source != nil {
+                    if columnFilters.isEmpty, rallyFilter == .highlight(.all), model.source != nil {
                         Text(model.clipMode == .highlights ? "点「快速找精彩」筛选当前录像。" :
                              "点「自动剪辑」找出回合，\n也可以从播放位置添加片段。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -3138,11 +3178,11 @@ private struct StudioView: View {
                             serviceHeader(clip, number: index + 1, turn: turns[clip.id])
                         }
                     }
-                    if ledger != nil {
+                    if let ledger {
                         if let expected = model.reviewGame.expected, let review, expected != review.confirmed {
                             scoreDifference(expected: expected, recorded: review.confirmed)
                         }
-                        recordHeader
+                        recordHeader(baseRows, scores: ledger, turns: turns)
                     } else {
                         let label = board.markedPlayer.map { board.lineupName($0, in: model.reviewGame) + "得失分" } ?? "得失分原因"
                         rallyColumns("回合", note: label, symbol: nil) { side in
@@ -3189,7 +3229,9 @@ private struct StudioView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: {
             ledgerWidth = $0
         }
-        .onChange(of: model.clipMode) { selectedRallyFilter = nil; exportPicks = nil }
+        .onChange(of: model.clipMode) { selectedRallyFilter = nil; exportPicks = nil; columnFilters.removeAll() }
+        .onChange(of: model.reviewGame.id) { columnFilters.removeAll() }
+        .onChange(of: showStrokeInList) { if !showStrokeInList { columnFilters[.stage] = nil } }
         .onChange(of: rowIDs) {
             exportPicks?.formIntersection(rowIDs)
             selectedRallyIDs.formIntersection(rowIDs)
@@ -4338,7 +4380,7 @@ private struct StudioView: View {
     }
 
     private func recordColumns<Index: View, Serve: View, Team: View, Score: View, Reason: View, Include: View>(
-        stage: String, hand: String,
+        stage: String, hand: String, header: ((LedgerField, String) -> LedgerFilterButton)? = nil,
         @ViewBuilder index: () -> Index, @ViewBuilder serve: () -> Serve,
         @ViewBuilder team: (MatchSide) -> Team, @ViewBuilder score: () -> Score,
         @ViewBuilder reason: () -> Reason,
@@ -4355,10 +4397,15 @@ private struct StudioView: View {
                 team(first.opposite).frame(width: teamWidth)
                 score().frame(width: roomy ? 48 : 40)
                 if showStrokeInList {
-                    Text(stage).font(.caption.monospacedDigit().weight(.semibold))
-                        .frame(width: roomy ? 32 : 25).allowsHitTesting(false)
+                    Group {
+                        if let header { header(.stage, "板次") }
+                        else { Text(stage).font(.caption.monospacedDigit().weight(.semibold)).allowsHitTesting(false) }
+                    }.frame(width: roomy ? 32 : 25)
                 }
-                Text(hand).font(.caption).frame(width: roomy ? 36 : 28).allowsHitTesting(false)
+                Group {
+                    if let header { header(.hand, "手位") }
+                    else { Text(hand).font(.caption).allowsHitTesting(false) }
+                }.frame(width: roomy ? 36 : 28)
                 if narrowRallyList {
                     Spacer(minLength: 0)
                 } else {
@@ -4371,30 +4418,100 @@ private struct StudioView: View {
         .lineLimit(1).padding(.leading, 2).padding(.trailing, 9)
     }
 
-    private var recordHeader: some View {
+    private func ledgerValue(_ field: LedgerField, row: RallyListRow, scores: RallyListScores,
+                             turns: [UUID: Scoreboard.ServiceTurn]) -> String {
+        let clip = row.rally
+        let board = model.scoreboard
+        switch field {
+        case .number: return "第 \(row.number) 球"
+        case .server:
+            if clip.excludedAsDuplicate || board.isNoServeSegment(clip) { return "无发球" }
+            guard let side = turns[clip.id]?.player else { return "发球待定" }
+            return board.lineupName(side, in: model.reviewGame) + "发球"
+        case .highlight:
+            if clip.highlightStars == 2 { return "非常精彩" }
+            if clip.highlightStars == 1 { return "精彩" }
+            return HighlightFilter.kind(of: clip, board: board) == nil ? "未标星" : "精彩候选"
+        case .inclusion: return clip.included && model.canExportRally(clip) ? "已勾选" : "未勾选"
+        default: break
+        }
+        if field == .score, let points = scores.after(clip).map(ledgerPoints) {
+            return "\(points.left):\(points.right)"
+        }
+        if clip.excludedAsDuplicate { return "重复" }
+        if board.isNonPoint(clip) { return board.isServiceLet(clip) ? "重发" : "不计分" }
+        guard let point = board.award(for: clip), !point.automatic else {
+            return board.award(for: clip) == nil ? "待判" : "待确认"
+        }
+        if case .player(let side) = field {
+            return board.lineupName(side, in: model.reviewGame) + (point.winner == side ? "得分" : "失分")
+        }
+        let player = model.pointReasonPlayer(for: point)
+        let review = point.strokeReviews?[player.rawValue]
+        switch field {
+        case .stage:
+            let label = ledgerStage(review, legacy: player == point.winner ? nil : clip.lossStage)
+            return label.isEmpty ? "未填板次" : label == "5⁺" ? "第5板起（未细分）" : "第\(label)板"
+        case .hand: return review?.recordedPosition?.rawValue ?? "未填手位"
+        case .reason:
+            return ledgerReason(point: point, player: player, showsStroke: showStrokeInList,
+                                legacyStage: clip.lossStage) ?? "未填原因"
+        default: return "待核对"
+        }
+    }
+
+    private func ledgerMatches(_ row: RallyListRow, scores: RallyListScores,
+                               turns: [UUID: Scoreboard.ServiceTurn], except: LedgerField? = nil) -> Bool {
+        columnFilters.allSatisfy { field, value in
+            field == except || ledgerValue(field, row: row, scores: scores, turns: turns) == value
+        }
+    }
+
+    private func matchesActiveColumns(_ clip: Rally) -> Bool {
+        guard !columnFilters.isEmpty, model.clipMode == .allRallies else { return true }
+        let clips = model.visibleRallies
+        guard let index = clips.firstIndex(where: { $0.id == clip.id }) else { return false }
+        let board = model.scoreboard
+        return ledgerMatches(RallyListRow(rally: clip, number: index + 1),
+                             scores: RallyListScores(board: board, rallies: model.rallies, game: model.reviewGame),
+                             turns: board.serviceTurns(in: clips))
+    }
+
+    private func recordHeader(_ rows: [RallyListRow], scores: RallyListScores,
+                              turns: [UUID: Scoreboard.ServiceTurn]) -> some View {
         let board = model.scoreboard
         let label = board.markedPlayer.map { board.lineupName($0, in: model.reviewGame) + "得失分原因" } ?? "失分原因"
-        return recordColumns(stage: "板次", hand: "手位") {
-            Text("球号")
+        func header(_ field: LedgerField, _ title: String) -> LedgerFilterButton {
+            LedgerFilterButton(title: title, selected: columnFilters[field], options: {
+                rows.filter { ledgerMatches($0, scores: scores, turns: turns, except: field) }
+                    .map { ledgerValue(field, row: $0, scores: scores, turns: turns) }
+            }, select: { value in
+                if betweenDraft?.review != nil { cancelBetweenPreview() }
+                columnFilters[field] = value
+            })
+        }
+        return recordColumns(stage: "", hand: "", header: header) {
+            header(.number, "球号")
         } serve: {
-            Text("发球")
+            header(.server, "发球")
         } team: { side in
-            let name = board.lineupName(side, in: model.reviewGame)
-            Text(name).font(.caption.bold()).minimumScaleFactor(0.78)
-                .foregroundStyle(accent).truncationMode(.middle).help(name)
+            header(.player(side), board.lineupName(side, in: model.reviewGame))
                 .overlay(alignment: .bottom) {
                     Capsule().fill(side == ledgerFirst ? gold : Color.blue)
-                        .frame(width: 14, height: 2).offset(y: 4)
+                        .frame(width: 14, height: 2).offset(y: 2)
                 }
         } score: {
-            Text("比分").help("本球结束后的已确认比分")
+            header(.score, "比分")
         } reason: {
-            Text(ledgerWidth < 380 && !narrowRallyList ? "原因" : label).truncationMode(.middle).help(label)
+            header(.reason, ledgerWidth < 380 && !narrowRallyList ? "原因" : label)
         } include: {
-            rallyFlagHeaders
+            HStack(spacing: 0) {
+                header(.highlight, "精彩").frame(width: 28)
+                header(.inclusion, "成片").frame(width: 28)
+            }
         }
         .font(.caption.weight(.semibold)).foregroundStyle(steel)
-        .padding(.horizontal, 6).frame(height: narrowRallyList ? 40 : 28)
+        .padding(.horizontal, 6).frame(height: narrowRallyList ? 48 : 28)
         .background(canvas.opacity(0.65))
         .overlay(alignment: .bottom) { Divider().overlay(line) }
     }
@@ -5597,7 +5714,11 @@ private struct StudioView: View {
         let board = model.scoreboard
         let clips = model.visibleRallies
         let turns = board.serviceTurns(in: clips)
-        let rows = clips.filter { rallyFilter.includes($0, board: board, server: turns[$0.id]?.player) }
+        let scores = columnFilters.isEmpty ? nil : RallyListScores(board: board, rallies: model.rallies, game: model.reviewGame)
+        let rows = RallyListRow.numbered(clips).filter { row in
+            rallyFilter.includes(row.rally, board: board, server: turns[row.rally.id]?.player) &&
+                (scores.map { ledgerMatches(row, scores: $0, turns: turns) } ?? true)
+        }.map(\.rally)
         if let index = rows.firstIndex(where: { $0.id == clip.id }) {
             // A live extension can preview footage outside the saved cut.
             let current = pictureTrimID == clip.id ? clip : model.pictureRally
@@ -5639,7 +5760,7 @@ private struct StudioView: View {
             HStack {
                 rallyTransport(clip)
                 Text("这球不在筛选结果中").foregroundStyle(steel)
-                Button("显示全部回合") { selectedRallyFilter = .highlight(.all) }
+                Button("显示全部回合") { columnFilters.removeAll(); selectedRallyFilter = .highlight(.all) }
             }
         }
     }
@@ -5692,7 +5813,7 @@ private struct StudioView: View {
         if quickQueue.first == clip.id { advanceQuick(); return }
         let turns = model.scoreboard.serviceTurns(in: model.visibleRallies)
         let pending = model.quickPoints(in: model.reviewGame).filter {
-            $0.id != clip.id && rallyFilter.includes($0, board: model.scoreboard, server: turns[$0.id]?.player)
+            $0.id != clip.id && matchesActiveColumns($0) && rallyFilter.includes($0, board: model.scoreboard, server: turns[$0.id]?.player)
         }
         if let next = pending.first(where: { $0.start > clip.start }) ?? pending.first {
             model.preview(next)
@@ -5777,7 +5898,7 @@ private struct StudioView: View {
             case .score, .reason: break
             default: return false
             }
-        } else if !floating && (detailID == clip.id || !rallyFilter.includes(clip, board: model.scoreboard,
+        } else if !floating && (detailID == clip.id || !matchesActiveColumns(clip) || !rallyFilter.includes(clip, board: model.scoreboard,
                     server: model.scoreboard.serviceTurns(in: model.visibleRallies)[clip.id]?.player)) { return false }
         let reasonsOnly = guided?.current == .reason(clip.id)
         guard reasonsOnly || model.isPadCandidate(clip) else { return false }
@@ -6722,6 +6843,94 @@ private enum HighlightFilter: String, CaseIterable, Identifiable {
         case .third: return .thirdBall
         default: return nil
         }
+    }
+}
+
+// These selections belong to the current view, never to the saved edit.
+private enum LedgerField: Hashable {
+    case number, server, player(MatchSide), score, stage, hand, reason, highlight, inclusion
+}
+
+private struct LedgerFilterButton: View {
+    let title: String
+    let selected: String?
+    let options: () -> [String]
+    let select: (String?) -> Void
+    @State private var open = false
+    @State private var hovered = false
+
+    private var fill: Color {
+        if selected != nil { return accent }
+        return hovered || open ? accent.opacity(0.10) : Color.clear
+    }
+
+    private var heading: some View {
+        Text(title).lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
+            .foregroundStyle(selected == nil ? steel : Color.white)
+            .frame(maxWidth: .infinity, minHeight: 19)
+            .background(fill, in: RoundedRectangle(cornerRadius: 4))
+            .contentShape(Rectangle())
+    }
+
+    var body: some View {
+        let hint = "筛选" + title + (selected.map { " · " + $0 } ?? "")
+        return Button { open.toggle() } label: { heading }
+            .buttonStyle(.plain).onHover { hovered = $0 }
+            .help(hint)
+            .accessibilityLabel("筛选" + title).accessibilityValue(selected ?? "全部")
+            .popover(isPresented: $open, arrowEdge: .bottom) { choices }
+    }
+
+    private var choices: some View {
+        let values = options()
+        let counts: [String: Int] = Dictionary(grouping: values, by: { $0 }).mapValues { $0.count }
+        let keys: [String] = counts.keys.sorted { a, b in
+            if let x = counts[a], let y = counts[b], x != y && title.contains("原因") { return x > y }
+            return a.localizedStandardCompare(b) == .orderedAscending
+        }
+        return VStack(spacing: 3) {
+            choice("全部", count: values.count, value: nil)
+            Divider()
+            ScrollView {
+                VStack(spacing: 1) {
+                    ForEach(keys, id: \.self) { key in
+                        choice(key, count: counts[key, default: 0], value: key)
+                    }
+                }
+            }
+            .frame(height: CGFloat(min(keys.count, 11)) * 27)
+        }
+        .font(.callout).padding(7).frame(width: 226)
+    }
+
+    private func choice(_ name: String, count: Int, value: String?) -> some View {
+        Button {
+            open = false
+            select(value)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark").opacity(selected == value ? 1 : 0)
+                Text(name).lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+                Text("\(count)").monospacedDigit().foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 6).frame(height: 26)
+            .background(selected == value ? Color.accentColor.opacity(0.12) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+}
+
+private func ledgerReason(point: PointAward, player: MatchSide, showsStroke: Bool, legacyStage: LossStage?) -> String? {
+    guard let review = point.strokeReviews?[player.rawValue] else {
+        if player == point.winner { return point.winningPlay?.rawValue }
+        return showsStroke ? nil : legacyStage?.rawValue
+    }
+    if let scene = review.mainScenario, scene != "只记拍次" { return ReviewStroke.sceneLabel(scene) }
+    switch review.stroke {
+    case .opponentError, .opponentServe, .unclear: return review.stroke.pickerTitle
+    default: return nil
     }
 }
 
@@ -9127,15 +9336,7 @@ private struct RallyReasonCell: View {
     }
 
     private var detail: String? {
-        guard let review else {
-            if won { return point.winningPlay?.rawValue }
-            return showsStroke ? nil : legacyStage?.rawValue
-        }
-        if let scene = review.mainScenario, scene != "只记拍次" { return ReviewStroke.sceneLabel(scene) }
-        switch review.stroke {
-        case .opponentError, .opponentServe, .unclear: return review.stroke.pickerTitle
-        default: return nil
-        }
+        ledgerReason(point: point, player: player, showsStroke: showsStroke, legacyStage: legacyStage)
     }
 
     private var label: some View {

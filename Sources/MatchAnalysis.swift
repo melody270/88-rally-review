@@ -17,7 +17,8 @@ struct MatchAnalysis {
             let winner: MatchSide?
             let status: String
             let matchup: String?
-            var needsReview = false
+            var reviewDetail: String?
+            var needsReview: Bool { reviewDetail != nil }
         }
 
         let games: [Game]
@@ -104,7 +105,7 @@ struct MatchAnalysis {
                 let high = max(score.left, score.right)
                 let margin = abs(score.left - score.right)
                 let group = groups[mark.id] ?? []
-                let pending = group.contains { board.award(for: $0)?.automatic != false }
+                let pending = group.contains { !board.isConfirmed($0) }
                 let locallyScored = manualGames.contains(mark.id) || group.contains { board.award(for: $0)?.automatic == false }
                 let hasResult = mark.expected != nil || locallyScored
                 let finished: Bool
@@ -131,14 +132,27 @@ struct MatchAnalysis {
                 }
                 let winner: MatchSide? = finished ? (score.left > score.right ? .left : .right) : nil
                 let visibleScore = target != nil ? (hasResult ? score : nil) : (mark.expected != nil || high > 0 ? score : nil)
-                let needsReview = mark.expected == nil && winner == nil && (visibleScore == nil || target == nil || !reliable)
+                let detail: String?
+                if mark.expected != nil || winner != nil || (target != nil && reliable && visibleScore != nil) {
+                    detail = nil
+                } else if pending {
+                    let unscored = group.filter { !board.isConfirmed($0) }
+                    let candidates = unscored.count { !$0.isBoundaryConfirmed && board.award(for: $0) == nil }
+                    let undecided = unscored.count - candidates
+                    detail = [candidates > 0 ? "\(candidates) 个候选片段未核对" : nil,
+                              undecided > 0 ? "\(undecided) 球待判分" : nil].compactMap { $0 }.joined(separator: " · ")
+                } else if visibleScore == nil {
+                    detail = "待记录比分"
+                } else {
+                    detail = target == nil ? "已记比分未达到终局条件" : "累计比分待核对"
+                }
                 let status = if mark.expected != nil { "现场比分" }
                     else if winner != nil { "已结束" }
                     else if visibleScore != nil && target != nil && reliable { "累计比分" }
                     else if visibleScore != nil { "已确认部分" }
                     else { "待确认" }
                 return Game(id: index + 1, score: visibleScore, winner: winner, status: status,
-                            matchup: board.matchup(in: mark), needsReview: needsReview)
+                            matchup: board.matchup(in: mark), reviewDetail: detail)
             }
             if let selectedIndex {
                 let game = results[selectedIndex]
@@ -1217,7 +1231,7 @@ private struct MatchResultOverview: View {
         .onHover { inside in
             if inside { hovered = game.id } else if hovered == game.id { hovered = nil }
         }
-        .help("\(title) · \(game.status) · 查看本\(board.unit)分析")
+        .help("\(title) · \(game.reviewDetail ?? game.status) · 查看本\(board.unit)分析")
         .accessibilityLabel("\(title)，\(game.status)，\(players.name(first)) \(points(game.score, first).map(String.init) ?? "—")，\(players.name(first.opposite)) \(points(game.score, first.opposite).map(String.init) ?? "—")")
     }
 
@@ -1906,7 +1920,7 @@ private struct MatchAnalysisContent: View {
                 } else {
                     VStack(alignment: .leading, spacing: 9) {
                         Text(report.result.title(board: board)).font(.headline)
-                        Text(report.result.status(board: board)).fontWeight(.bold)
+                        Text((forExport ? nil : report.result.games.first?.reviewDetail) ?? report.result.status(board: board)).fontWeight(.bold)
                         ResultTable(result: report.result, games: report.result.games, players: players).font(.caption)
                     }
                 }
