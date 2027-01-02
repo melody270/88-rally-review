@@ -635,26 +635,16 @@ struct MatchAnalysis {
         let game: Int
         let number: Int
         let priority: Bool
-        let outcome: InitiativeReview.Landing?
-        enum Estimate { case reason, extendedRally }
-        let estimate: Estimate?
+        var outcome: InitiativeReview.Landing?
+        let finish: InitiativeReview.Landing?
+        let estimated: Bool
         let hasOverride: Bool
         let hand: ReviewStroke.CourtPosition?
 
-        // A later finishing stroke is a proxy for landing, never for the hand used.
-        static func extendedRally(_ point: PointAward, for server: MatchSide, legacyStage: LossStage?) -> Bool {
-            guard point.initiative?.firstAttack != .noAttack else { return false }
-            let own = point.strokeReviews?[server.rawValue]
-            if point.inferredReasonPlayer != server, own?.stroke == .third,
-               own?.mainScenario?.hasPrefix("搓球") == true { return false }
-            if point.strokeReviews?.isEmpty != false { return legacyStage == .fifthOrLater }
-            return [server, server.opposite].contains { side in
-                point.inferredReasonPlayer != side && point.strokeReviews?[side.rawValue]?.stroke == .later
-            }
-        }
-
-        static func fromReason(_ point: PointAward, for side: MatchSide) -> InitiativeReview.Landing? {
-            guard point.inferredReasonPlayer != side,
+        // Estimate only from a confirmed, explicit attacking stroke. A point
+        // played to a later stroke carries no evidence of the third-ball action.
+        static func estimate(_ point: PointAward, for side: MatchSide) -> InitiativeReview.Landing? {
+            guard !point.automatic, point.inferredReasonPlayer != side,
                   let review = point.strokeReviews?[side.rawValue], review.stroke == .third else { return nil }
             switch (review.mainScenario, point.winner == side) {
             case ("拉球得分", true), ("攻球得分", true), ("抢攻得分", true): return .landed
@@ -671,8 +661,18 @@ struct MatchAnalysis {
         var missed: [UUID] { samples.filter { $0.outcome == .missed }.map(\.id) }
         var attempts: Int { landed.count + missed.count }
         var percentage: Double? { attempts > 0 ? Double(landed.count) * 100 / Double(attempts) : nil }
-        var estimated: Int { samples.count { $0.estimate != nil } }
-        var extendedLanded: [UUID] { samples.filter { $0.estimate == .extendedRally }.map(\.id) }
+        var estimated: Int { samples.count { $0.estimated } }
+
+        // Landing annotations describe a different question. Only a direct attacking
+        // winner or error on stroke three belongs in the finishing percentage.
+        var finishes: Self {
+            Self(samples: samples.compactMap { sample in
+                guard let finish = sample.finish else { return nil }
+                var terminal = sample
+                terminal.outcome = finish
+                return terminal
+            })
+        }
         func at(_ position: ReviewStroke.CourtPosition) -> Self {
             Self(samples: samples.filter { $0.hand == position })
         }
@@ -948,16 +948,12 @@ struct MatchAnalysis {
                     if let side = thirdSide {
                         let reason = award.strokeReviews?[side.rawValue]
                         let recorded = award.initiative?.landing(for: side)
-                        let direct = ThirdBallSample.fromReason(award, for: side)
-                        let extended = recorded == nil && direct == nil && server == side &&
-                            ThirdBallSample.extendedRally(award, for: side, legacyStage: rally.lossStage)
-                        let estimate: ThirdBallSample.Estimate? = extended ? .extendedRally :
-                            (recorded == nil && direct != nil ? .reason : nil)
+                        let estimate = ThirdBallSample.estimate(award, for: side)
                         let sample = ThirdBallSample(id: rally.id, game: number, number: numbers[rally.id] ?? 0,
                             priority: reason?.stroke == .third || award.initiative?.thirdBall == .attacked,
-                            outcome: recorded ?? direct ?? (extended ? .landed : nil), estimate: estimate,
+                            outcome: recorded ?? estimate, finish: estimate, estimated: recorded == nil && estimate != nil,
                             hasOverride: award.initiative?.landing?.server == side,
-                            hand: reason?.stroke == .third && award.inferredReasonPlayer != side ? reason?.recordedPosition : nil)
+                            hand: reason?.stroke == .third ? reason?.recordedPosition : nil)
                         thirdBall[side, default: ThirdBallReport()].samples.append(sample)
                     }
                 }
@@ -1705,6 +1701,7 @@ private struct PointColorLegend: View {
 
 private struct ThirdBallCard: View {
     let data: MatchAnalysis.ThirdBallReport
+    let records: MatchAnalysis.ThirdBallReport
     let name: String
     let unit: String
     let play: (([UUID]) -> Void)?
@@ -1718,7 +1715,7 @@ private struct ThirdBallCard: View {
     private var target: Double { Double(MatchAnalysis.ThirdBallReport.target) }
     private var current: MatchAnalysis.ThirdBallSample? {
         guard queue.indices.contains(cursor) else { return nil }
-        return data.samples.first { $0.id == queue[cursor] }
+        return records.samples.first { $0.id == queue[cursor] }
     }
 
     private func start(_ ids: [UUID]) {
@@ -1762,7 +1759,7 @@ private struct ThirdBallCard: View {
 
     private var headline: some View {
         HStack(alignment: .firstTextBaseline) {
-            Text("\(name) · 第三板主动进攻").font(.headline)
+            Text("\(name) · 第三板进攻终结").font(.headline)
             Spacer(minLength: 4)
             Text("2027 目标 40%").font(.caption.bold()).foregroundStyle(gold).fixedSize()
         }
@@ -1772,11 +1769,11 @@ private struct ThirdBallCard: View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             if let percent = data.percentage {
                 Text(String(format: "%.1f%%", percent)).font(.system(size: 26, weight: .bold)).foregroundStyle(blue)
-                Text(data.estimated > 0 ? "上台率参考" : "上台率")
+                Text("终结成功率")
                 Spacer(minLength: 3)
                 Text(String(format: "失误 %.1f%%", 100 - percent)).font(.callout.bold()).foregroundStyle(gold)
             } else {
-                Text("暂无可判断的进攻").foregroundStyle(.secondary)
+                Text("暂无第三板进攻终结记录").foregroundStyle(.secondary)
             }
         }.monospacedDigit()
     }
@@ -1820,15 +1817,6 @@ private struct ThirdBallCard: View {
                     .fontWeight(.medium)
             }
         }
-        if data.attempts > 0 && data.extendedLanded.isEmpty {
-            if let rate = data.percentage, rate >= target {
-                Text("下一组 10 次进攻，争取至少 4 次上台。")
-            } else if data.nextTen > 10 {
-                Text("下一组先争取 10 次进攻上台 4 次，再逐步追近目标。")
-            } else if data.nextTen > 0 {
-                Text("按当前样本，接下来 10 次进攻至少上台 \(data.nextTen) 次，合计可达 40%。")
-            }
-        }
     }
 
     private func replay(_ label: String, ids: [UUID]) -> some View {
@@ -1859,9 +1847,6 @@ private struct ThirdBallCard: View {
                     .foregroundStyle(sample.outcome == item ? blue : Color.primary)
                 }
             }.disabled(record == nil)
-            if sample.estimate == .extendedRally {
-                Text("按相持推算上台。若第三板是搓球过渡，选「未进攻」。").foregroundStyle(.secondary)
-            }
             if sample.hasOverride {
                 Button("清除本球上台标记") { record?(sample.id, nil) }.buttonStyle(.link)
             }
@@ -1873,7 +1858,7 @@ private struct ThirdBallCard: View {
         let groups = Dictionary(grouping: data.samples, by: \.game)
         let games = groups.keys.sorted().filter { (groups[$0] ?? []).contains { $0.outcome == .landed || $0.outcome == .missed } }
         if games.count > 1 {
-            DisclosureGroup("逐\(unit)上台率") {
+            DisclosureGroup("逐\(unit)终结成功率") {
                 ForEach(games, id: \.self) { game in
                     let row = MatchAnalysis.ThirdBallReport(samples: groups[game] ?? [])
                     HStack(spacing: 8) {
@@ -1900,45 +1885,29 @@ private struct ThirdBallCard: View {
             if data.attempts > 0 {
                 gauge
                 HStack {
-                    Text("上台 \(data.landed.count) 次")
+                    Button("进攻得分 \(data.landed.count) 球") { play?(data.landed) }
+                        .disabled(play == nil || data.landed.isEmpty)
                     Spacer()
-                    Text("共 \(data.attempts) 次")
+                    Text("共终结 \(data.attempts) 球").foregroundStyle(.secondary)
                     Spacer()
-                    Text("失误 \(data.missed.count) 次")
-                }.monospacedDigit().foregroundStyle(.secondary)
-                let extended = data.extendedLanded
-                if !extended.isEmpty {
-                    HStack {
-                        Text("上台构成").foregroundStyle(.secondary)
-                        Text("第三板记录 \(data.landed.count - extended.count)  ·  相持推算 \(extended.count)").bold()
-                        Spacer(minLength: 2)
-                        if play != nil && current == nil {
-                            Button("回看推算球") { start(extended) }.buttonStyle(.link)
-                        }
-                    }
-                    Text("自己发球打到第 5 板起，默认第三板进攻上台，明确搓球过渡的除外。手位只看第三板记录。")
-                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                } else if data.estimated > 0 {
-                    Text("其中 \(data.estimated) 次根据第三板进攻的得失分原因估算。").foregroundStyle(.secondary)
-                }
+                    Button("进攻失误 \(data.missed.count) 球") { play?(data.missed) }
+                        .disabled(play == nil || data.missed.isEmpty)
+                }.buttonStyle(.link).monospacedDigit()
                 guidance
-            } else {
-                Text("统计第三板进攻记录及发球后打到第 5 板的相持，明确搓球过渡的除外。")
-                    .foregroundStyle(.secondary)
+                gameChart
             }
+            Text("第三板进攻得分 ÷（进攻得分 ＋ 进攻失误）。搓球、后续相持和单独的上台标记不计入。")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let sample = current {
                 editor(sample)
-            } else {
-                gameChart
-                if play != nil && record != nil && !data.samples.isEmpty {
-                    DisclosureGroup("回看与修正") {
-                        HStack {
-                            replay("上台", ids: data.landed)
-                            replay("失误", ids: data.missed)
-                            replay("其他", ids: data.samples.filter { $0.outcome == .didNotAttack || $0.outcome == .unclear }.map(\.id))
-                            Spacer()
-                            Button("补记相持") { start(data.queue) }.disabled(data.queue.isEmpty).controlSize(.small)
-                        }
+            } else if play != nil && record != nil && !records.samples.isEmpty {
+                DisclosureGroup("单独核对上台记录") {
+                    HStack {
+                        replay("上台", ids: records.landed)
+                        replay("失误", ids: records.missed)
+                        replay("其他", ids: records.samples.filter { $0.outcome == .didNotAttack || $0.outcome == .unclear }.map(\.id))
+                        Spacer()
+                        Button("补记相持") { start(records.queue) }.disabled(records.queue.isEmpty).controlSize(.small)
                     }
                 }
             }
@@ -2026,7 +1995,8 @@ struct MatchAnalysisPane: View {
                 resultActions(report.result).disabled(!approvalEnabled)
                 if let side = [MatchSide.left, .right].first(where: { ["小八", "小8"].contains(report.result.name($0, board: board)) }),
                    report.points > 0 {
-                    ThirdBallCard(data: report.thirdBall[side] ?? .init(), name: report.result.name(side, board: board),
+                    let records = report.thirdBall[side] ?? .init()
+                    ThirdBallCard(data: records.finishes, records: records, name: report.result.name(side, board: board),
                                   unit: board.unit, play: canPlay ? play : nil,
                                   record: { id, result in recordLanding?(id, side, result) })
                         .id(game).disabled(!approvalEnabled || recordLanding == nil)

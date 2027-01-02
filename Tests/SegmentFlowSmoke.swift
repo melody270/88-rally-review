@@ -77,28 +77,16 @@ struct SegmentFlowSmoke {
         let auto = MatchAnalysis(board: board, rallies: rallies, games: board.games).thirdBall[.right]!
         precondition(auto.attempts == 1 && auto.missed == [rallies[0].id] && auto.estimated == 1)
         precondition(auto.at(.forehand).attempts == 1 && auto.at(.backhand).attempts == 0)
-        var longBoard = board
-        let later = StrokeReview(stroke: .later, scenario: "拉球失误", position: .backhand)
-        for i in 2...7 {
-            longBoard.setStrokeReview(later, for: rallies[i].id, player: .right, inferred: i == 6)
-        }
-        longBoard.setStrokeReview(StrokeReview(stroke: .third, scenario: "搓球失误"), for: rallies[3].id, player: .right)
-        longBoard.setStrokeReview(StrokeReview(stroke: .later, scenario: "拉球得分"), for: rallies[3].id, player: .left)
-        // A push on the final stroke says nothing about the third stroke.
-        longBoard.setStrokeReview(StrokeReview(stroke: .later, scenario: "搓球失误"), for: rallies[4].id, player: .right)
-        longBoard.setInitiative(InitiativeReview(thirdBall: .passed), for: rallies[5].id)
-        let extended = MatchAnalysis(board: longBoard, rallies: rallies, games: board.games)
-        let serving = extended.thirdBall[.right]!
-        precondition(serving.extendedLanded == [rallies[2].id, rallies[4].id])
-        precondition(serving.attempts == 3 && serving.landed.count == 2 && serving.estimated == 3)
-        precondition(serving.at(.backhand).attempts == 0 && serving.at(.forehand).attempts == 1)
-        precondition(extended.thirdBall[.left]?.extendedLanded == [rallies[7].id])
-        for outcome in InitiativeReview.Landing.allCases {
-            longBoard.setInitiative(InitiativeReview(landing: .init(server: .right, outcome: outcome)), for: rallies[2].id)
-            let updated = MatchAnalysis(board: longBoard, rallies: rallies, games: board.games).thirdBall[.right]!
-            precondition(updated.extendedLanded == [rallies[4].id])
-            precondition(updated.samples.first { $0.id == rallies[2].id }?.outcome == outcome)
-        }
+        var terminalBoard = board
+        terminalBoard.setStrokeReview(StrokeReview(stroke: .later, scenario: "拉球失误"), for: rallies[2].id, player: .right)
+        terminalBoard.setStrokeReview(StrokeReview(stroke: .third, scenario: "搓球失误"), for: rallies[3].id, player: .right)
+        terminalBoard.setStrokeReview(StrokeReview(stroke: .third, scenario: "攻球失误"), for: rallies[4].id, player: .right, inferred: true)
+        terminalBoard.setWinner(.right, for: rallies[5], automatic: false)
+        terminalBoard.setStrokeReview(StrokeReview(stroke: .third, scenario: "拉球得分"), for: rallies[5].id, player: .right)
+        terminalBoard.setInitiative(InitiativeReview(landing: .init(server: .right, outcome: .landed)), for: rallies[2].id)
+        let terminal = MatchAnalysis(board: terminalBoard, rallies: rallies, games: board.games).thirdBall[.right]!.finishes
+        precondition(terminal.landed == [rallies[5].id] && terminal.missed == [rallies[0].id])
+        precondition(terminal.attempts == 2 && terminal.percentage == 50)
         let outcomes: [InitiativeReview.Landing] = [.landed, .missed, .unclear, .didNotAttack, .missed, .missed, .landed, .landed]
         for (clip, outcome) in zip(rallies, outcomes) {
             var review = InitiativeReview()
@@ -109,6 +97,7 @@ struct SegmentFlowSmoke {
         let report = MatchAnalysis(board: decoded, rallies: rallies, games: board.games)
         let metric = report.thirdBall[.right]!
         precondition(report.players[.right]?.points == 0 && metric.landed.count == 2)
+        precondition(metric.finishes.attempts == 1 && metric.finishes.missed == [rallies[0].id])
         precondition(metric.estimated == 0 && metric.attempts == 5 && metric.percentage == 40 && metric.nextTen == 4)
         precondition(report.thirdBall[.left]?.attempts == 1 && metric.queue.count == 0)
         let first = MatchAnalysis(board: decoded, rallies: rallies, games: board.games, game: 0)
