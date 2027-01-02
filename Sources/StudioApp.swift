@@ -1710,113 +1710,140 @@ private struct StudioView: View {
                 if showsEditingTimeline {
                     workspaceTimeline(availableHeight: availableHeight, foldedClock: foldedClock)
                 }
-                HStack {
-                    if model.showingEditor && model.editorPane != .scope {
-                        ReviewGameStepper(games: model.selectedGames, currentID: model.reviewGame.id,
-                                          unit: model.scoreboard.unit, compact: compactReviewTools) { id in
-                            timelineSelection = nil
-                            model.showReviewGame(id)
-                        }
-                        .disabled(!model.playbackReady || model.operation != nil || knife != nil ||
-                                  pictureTrimID != nil || pictureDraft != nil || exportPicks != nil)
-                        if offersGameStart { gameStartButton }
-                    }
-                    if knife == nil && model.currentGap == nil && !hasPictureTransport {
-                        Button { model.togglePlayback() } label: {
-                            let title = model.isPreviewingRallies ? (model.isRallyPreviewPaused ? "继续" : "暂停") :
-                                (model.isPlaying ? "暂停" : (foldedClock == nil || model.autoplay != nil ? "播放" : "播到球尾"))
-                            Label(title,
-                                  systemImage: model.isPlaying ? "pause.fill" : "play.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!model.playbackReady)
-                        .help("空格播放或暂停，暂停保留连播设置")
-                        if model.showingEditor && model.editorPane == .rallies {
-                            pictureAutoplay()
-                        }
-                    }
-                    if model.showingEditor {
-                        Button(model.editorPane == .scope ? "完成选段" : "分析范围") {
-                            if model.editorPane == .scope { model.editorPane = previousTool; model.seek(to:model.position) }
-                            else { model.pausePlayback(); previousTool = model.editorPane; model.editorPane = .scope }
-                        }
-                        .controlSize(.small)
-                    }
-                    Picker("播放速度", selection: Binding(get: { model.playbackRate }, set: { model.setPlaybackRate($0) })) {
-                        ForEach(StudioModel.playbackRates, id: \.self) { rate in
-                            Text(String(format: "%g×", rate)).tag(rate)
-                        }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    .controlSize(.small)
-                    .disabled(!model.playbackReady || model.operation != nil)
-                    if foldedClock != nil || model.usesSelectionClock {
-                        Button { showsSourceClock.toggle() } label: {
-                            HStack(spacing: 4) {
-                                Text(showsSourceClock ? "原片" : (foldedClock == nil ? "选段" : "回合")).foregroundStyle(steel)
-                                Text(formatTime(showsSourceClock ? model.position : playbackOffset))
-                            }.font(.caption.monospacedDigit())
-                        }
-                        .help("切换当前时间和原片时间")
-                        .accessibilityHint("切换时间读数")
-                    } else {
-                        Text(formatTime(model.position)).monospacedDigit()
-                            .frame(minWidth: 72, alignment: .leading)
-                    }
-                    if model.page == .markGames {
-                        Text("/").foregroundStyle(.secondary)
-                    } else {
-                        Slider(value: Binding(get: { playbackOffset }, set: { offset in
-                            let seconds = foldedClock?.sourceTime(at: offset) ?? model.sourceTime(atOffset: offset)
-                            if model.showingEditor && model.editorPane != .scope { model.scrubTimeline(to: seconds) }
-                            else {
-                                if usesTrimTimeline { trimViewport.followsPlayhead = true }
-                                model.seek(to: seconds)
+                let unified = simpleReview && showsEditingTimeline
+                if !unified || (knife == nil && model.currentGap == nil && !hasPictureTransport) {
+                    HStack {
+                        if !unified && model.showingEditor && model.editorPane != .scope {
+                            ReviewGameStepper(games: model.selectedGames, currentID: model.reviewGame.id,
+                                              unit: model.scoreboard.unit, compact: compactReviewTools) { id in
+                                timelineSelection = nil
+                                model.showReviewGame(id)
                             }
-                        }),
-                               in: 0...max(0.001, playbackDuration))
-                            .accessibilityLabel("播放位置")
-                            .overlay(alignment: .top) {
-                                if simpleReview, let clip = model.selection {
-                                    let start = foldedClock?.offset(at: clip.start) ?? model.navigationOffset(at: clip.start)
-                                    let end = foldedClock?.offset(at: clip.end) ?? model.navigationOffset(at: clip.end)
-                                    GeometryReader { proxy in
-                                        let width = proxy.size.width
-                                        let scale = width / max(0.001, playbackDuration)
-                                        let span = min(width, max(6, (end - start) * scale))
-                                        if end > start {
-                                            Capsule().fill(gold).overlay(Capsule().strokeBorder(amberInk, lineWidth: 0.6))
-                                                .frame(width: span, height: 5)
-                                                .offset(x: min(width - span, max(0, (start + end) * scale / 2 - span / 2)))
-                                        }
-                                    }
-                                    .padding(.horizontal, 9).offset(y: -4).allowsHitTesting(false)
+                            .disabled(!model.playbackReady || model.operation != nil || knife != nil ||
+                                      pictureTrimID != nil || pictureDraft != nil || exportPicks != nil)
+                            if offersGameStart { gameStartButton }
+                        }
+                        if knife == nil && model.currentGap == nil && !hasPictureTransport {
+                            Button { model.togglePlayback() } label: {
+                                let title = model.isPreviewingRallies ? (model.isRallyPreviewPaused ? "继续" : "暂停") :
+                                    (model.isPlaying ? "暂停" : (foldedClock == nil || model.autoplay != nil ? "播放" : "播到球尾"))
+                                Label(title,
+                                      systemImage: model.isPlaying ? "pause.fill" : "play.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!model.playbackReady)
+                            .help("空格播放或暂停，暂停保留连播设置")
+                            if model.showingEditor && model.editorPane == .rallies {
+                                pictureAutoplay()
+                            }
+                        }
+                        if !unified {
+                            if model.showingEditor {
+                                Button(model.editorPane == .scope ? "完成选段" : "分析范围") {
+                                    if model.editorPane == .scope { model.editorPane = previousTool; model.seek(to:model.position) }
+                                    else { model.pausePlayback(); previousTool = model.editorPane; model.editorPane = .scope }
+                                }
+                                .controlSize(.small)
+                            }
+                            Picker("播放速度", selection: Binding(get: { model.playbackRate }, set: { model.setPlaybackRate($0) })) {
+                                ForEach(StudioModel.playbackRates, id: \.self) { rate in
+                                    Text(String(format: "%g×", rate)).tag(rate)
                                 }
                             }
-                    }
-                    Text(formatTime((foldedClock != nil || model.usesSelectionClock) && showsSourceClock ? model.duration : playbackDuration))
-                        .monospacedDigit().foregroundStyle(.secondary)
-                    if simpleReview {
-                        Button(showsEditingTimeline ? "收起时间轴" : "时间轴") {
-                            if showsEditingTimeline { timelineSelection = nil }
-                            if listHidden { wideTimeline.toggle() } else { expandedTimeline.toggle() }
+                            .labelsHidden()
+                            .fixedSize()
+                            .controlSize(.small)
+                            .disabled(!model.playbackReady || model.operation != nil)
+                            if foldedClock != nil || model.usesSelectionClock {
+                                Button { showsSourceClock.toggle() } label: {
+                                    HStack(spacing: 4) {
+                                        Text(showsSourceClock ? "原片" : (foldedClock == nil ? "选段" : "回合")).foregroundStyle(steel)
+                                        Text(formatTime(showsSourceClock ? model.position : playbackOffset))
+                                    }.font(.caption.monospacedDigit())
+                                }
+                                .help("切换当前时间和原片时间")
+                                .accessibilityHint("切换时间读数")
+                            } else {
+                                Text(formatTime(model.position)).monospacedDigit()
+                                    .frame(minWidth: 72, alignment: .leading)
+                            }
+                            if model.page == .markGames {
+                                Text("/").foregroundStyle(.secondary)
+                            } else {
+                                Slider(value: Binding(get: { playbackOffset }, set: { offset in
+                                    let seconds = foldedClock?.sourceTime(at: offset) ?? model.sourceTime(atOffset: offset)
+                                    if model.showingEditor && model.editorPane != .scope { model.scrubTimeline(to: seconds) }
+                                    else {
+                                        if usesTrimTimeline { trimViewport.followsPlayhead = true }
+                                        model.seek(to: seconds)
+                                    }
+                                }),
+                                       in: 0...max(0.001, playbackDuration))
+                                    .accessibilityLabel("播放位置")
+                                    .overlay(alignment: .top) {
+                                        if simpleReview, let clip = model.selection {
+                                            let start = foldedClock?.offset(at: clip.start) ?? model.navigationOffset(at: clip.start)
+                                            let end = foldedClock?.offset(at: clip.end) ?? model.navigationOffset(at: clip.end)
+                                            GeometryReader { proxy in
+                                                let width = proxy.size.width
+                                                let scale = width / max(0.001, playbackDuration)
+                                                let span = min(width, max(6, (end - start) * scale))
+                                                if end > start {
+                                                    Capsule().fill(gold).overlay(Capsule().strokeBorder(amberInk, lineWidth: 0.6))
+                                                        .frame(width: span, height: 5)
+                                                        .offset(x: min(width - span, max(0, (start + end) * scale / 2 - span / 2)))
+                                                }
+                                            }
+                                            .padding(.horizontal, 9).offset(y: -4).allowsHitTesting(false)
+                                        }
+                                    }
+                            }
+                            Text(formatTime((foldedClock != nil || model.usesSelectionClock) && showsSourceClock ? model.duration : playbackDuration))
+                                .monospacedDigit().foregroundStyle(.secondary)
+                            if simpleReview {
+                                Button(showsEditingTimeline ? "收起时间轴" : "时间轴") {
+                                    if showsEditingTimeline { timelineSelection = nil }
+                                    if listHidden { wideTimeline.toggle() } else { expandedTimeline.toggle() }
+                                }
+                                .fixedSize().controlSize(.small)
+                                .help("展开或收起剪辑时间轴，保留剪点")
+                            }
+                            if foldedClock == nil && model.showingEditor && model.editorPane == .analysis && timelineSelection == nil && model.currentGap == nil {
+                                addRallyButton
+                            }
                         }
-                        .fixedSize().controlSize(.small)
-                        .help("展开或收起剪辑时间轴，保留剪点")
                     }
-                    if foldedClock == nil && model.showingEditor && model.editorPane == .analysis && timelineSelection == nil && model.currentGap == nil {
-                        addRallyButton
-                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(accent)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(accent)
-                .controlSize(.small)
             }
             if model.page == .cropFrame { cropControls }
         }
         .padding(14)
         .modifier(PanelStyle())
+    }
+
+    private var fixedTimelineActions: FixedTimelineActions? {
+        guard simpleReview && showsEditingTimeline else { return nil }
+        return FixedTimelineActions(
+            canSwitch: model.playbackReady && knife == nil && pictureTrimID == nil &&
+                pictureDraft == nil && exportPicks == nil,
+            canAdjustStart: canAdjustGameStart,
+            adjustStart: {
+                let game = model.reviewGame
+                proposeGameStart(at: boundaryStart(game), game: game)
+            },
+            showScope: {
+                model.pausePlayback()
+                previousTool = model.editorPane
+                model.editorPane = .scope
+            },
+            collapse: {
+                timelineSelection = nil
+                knife = nil
+                if listHidden { wideTimeline = false } else { expandedTimeline = false }
+            })
     }
 
     private var usesTrimTimeline: Bool {
@@ -1838,12 +1865,18 @@ private struct StudioView: View {
                 RallyEditTimeline(compactReviewTools: compactReviewTools, model: model, trackHeight: height, selectedRange: $timelineSelection,
                                   knife: $knife, knifeAvailable: activePair == nil && betweenDraft == nil && exportPicks == nil && coverageReview == nil,
                                   foldedClock: foldedClock, reviewing: guided != nil,
+                                  fixed: fixedTimelineActions, showsSourceClock: $showsSourceClock,
                                   hasGameTabs: model.editorPane == .rallies && model.clipMode == .allRallies &&
                                       guided == nil && coverageReview == nil && !listHidden,
                                   quickAdd: quickAddRally,
                                   requestDeletion: { requestDeletion($0) }, requestMerge: { requestRallyMerge($0) }, requestSplit: beginSplit) {
                     revealNewRally()
                 }.id(model.playbackID)
+                .popover(isPresented: Binding(get: { simpleReview && gameStartTarget != nil },
+                                               set: { if !$0 { closeGameStart(restore: true) } }),
+                         attachmentAnchor: .point(.topLeading)) {
+                    if let start = gameStartTarget { gameStartPanel(at: start) }
+                }
             }
         } else if model.page == .markGames {
             resizableTrack($gameTrackHeight, initial: 32, minimum: 24, availableHeight: availableHeight) { height in
@@ -6520,17 +6553,34 @@ private struct ReviewGameStepper: View {
     let currentID: Double
     let unit: String
     let compact: Bool
+    var adjust: (() -> Void)? = nil
+    var canAdjust = false
     let select: (Double) -> Void
 
     var body: some View {
-        if games.count > 1, let index = games.firstIndex(where: { $0.id == currentID }) {
+        if games.count > 1 || adjust != nil, let index = games.firstIndex(where: { $0.id == currentID }) {
             HStack(spacing: 0) {
-                step(from: index, forward: false)
-                Text("第\(index + 1)\(unit)")
+                if games.count > 1 { step(from: index, forward: false) }
+                let title = Text("第\(index + 1)\(unit)")
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .frame(minWidth: games.count > 9 ? 40 : 33)
-                    .foregroundStyle(steel)
-                step(from: index, forward: true)
+                if let adjust {
+                    Menu {
+                        Button("调" + unit + "起点…", action: adjust).disabled(!canAdjust)
+                        Divider()
+                        ForEach(Array(games.enumerated()), id: \.element.id) { j, game in
+                            Button { select(game.id) } label: {
+                                if j == index { Label("第\(j + 1)\(unit)", systemImage: "checkmark") }
+                                else { Text("第\(j + 1)\(unit)") }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 2) { title; Image(systemName: "chevron.down").font(.caption2) }
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .padding(.horizontal, 3).help("切换或调整本" + unit + "起点")
+                } else { title.foregroundStyle(steel) }
+                if games.count > 1 { step(from: index, forward: true) }
             }
             .buttonStyle(.plain)
             .background(canvas, in: RoundedRectangle(cornerRadius: 6))
@@ -12066,11 +12116,12 @@ private struct RailToolStyle: ButtonStyle {
 
 private struct QuickAddRallyButton: View {
     @ObservedObject var model: StudioModel
+    var shortTitle = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Label(model.rallyUnderPlayhead == nil ? "补球" : "球后补", systemImage: "plus")
+            Label(shortTitle || model.rallyUnderPlayhead == nil ? "补球" : "球后补", systemImage: "plus")
         }
         .buttonStyle(RailToolStyle(highlighted: true)).fixedSize()
         .disabled(model.quickRallyRange == nil)
@@ -12159,6 +12210,14 @@ private struct RallyKnifeControls: View {
     }
 }
 
+private struct FixedTimelineActions {
+    let canSwitch: Bool
+    let canAdjustStart: Bool
+    let adjustStart: () -> Void
+    let showScope: () -> Void
+    let collapse: () -> Void
+}
+
 private struct RallyEditTimeline: View {
     let compactReviewTools: Bool
     @ObservedObject var model: StudioModel
@@ -12168,6 +12227,11 @@ private struct RallyEditTimeline: View {
     let knifeAvailable: Bool
     let foldedClock: VideoRangeClock?
     let reviewing: Bool
+    let fixed: FixedTimelineActions?
+    @Binding var showsSourceClock: Bool
+    @State private var toolbarWidth: CGFloat = 0
+    @State private var scorePopover: ScoreMarker.ID?
+    @State private var fullOverview = false
     let hasGameTabs: Bool
     let quickAdd: () -> Void
     let requestDeletion: (Set<UUID>) -> Void
@@ -12294,7 +12358,13 @@ private struct RallyEditTimeline: View {
     }
 
     private var window: AnalysisRange {
-        if let manual = model.timelineWindow { return displayedRange(manual) }
+        if let manual = model.timelineWindow {
+            let visible = displayedRange(manual)
+            if fixed != nil && !fullOverview {
+                return navigationBounds.editingWindow(around: (visible.start + visible.end) / 2, span: visible.duration)
+            }
+            return visible
+        }
         guard let bounds = editingBounds else { return displayedRange(model.gameRange(model.reviewGame)) }
         return automaticWindow ?? bounds.editingWindow(around: railOffset(model.position))
     }
@@ -12364,169 +12434,47 @@ private struct RallyEditTimeline: View {
         }
     }
 
-    var body: some View {
+    private var timelineLayout: some View {
         let markers = markers
         let events = filteredEvents
         let eventHeight = hasEventTrack ? eventTrackHeight : 0
         let focusedID = activeScore ?? model.selectedID.map { ScoreMarker.ID.rally($0) }
         let focusedMarker = markers.first { $0.id == focusedID }
-        VStack(spacing: 5) {
-            HStack(spacing: 6) {
-                Text("时间轴").font(.headline).foregroundStyle(accent).fixedSize()
-                if knife == nil, model.editorPane == .rallies, let clip = model.selection,
-                   let index = model.visibleRallies.firstIndex(where: { $0.id == clip.id }) {
-                    rallyStatus(clip, number: index + 1)
-                        .padding(.horizontal, 7).frame(height: 24)
-                        .background(canvas, in: RoundedRectangle(cornerRadius: 6))
-                } else {
-                    Text(preciseTime(window.start, digits: 1) + " – " + preciseTime(window.end, digits: 1))
-                        .foregroundStyle(steel).monospacedDigit().lineLimit(1)
-                }
-                Spacer(minLength: 6)
-                Image(systemName: "minus.magnifyingglass").accessibilityHidden(true)
-                Slider(value: Binding(get: { zoomAmount }, set: { amount in zoom(to: amount) }), in: 0...1)
-                    .frame(minWidth: 55, idealWidth: 90, maxWidth: 120)
-                    .accessibilityLabel("时间轴缩放")
-                    .help("滑动缩放，也可以在时间轴上捏合")
-                Image(systemName: "plus.magnifyingglass").accessibilityHidden(true)
-                gameControl
-                Divider().frame(height: 14)
-                if model.editorPane == .rallies {
-                    Button {
-                        model.setFoldedRallyTimeline(!model.foldsRallyTimeline)
-                    } label: {
-                        Label(foldedClock == nil ? "折叠空档" : "展开空档",
-                              systemImage: foldedClock == nil ? "rectangle.split.3x1" : "arrow.left.and.right")
-                    }
-                    .buttonStyle(RailToolStyle(highlighted: foldedClock != nil))
-                    .accessibilityAddTraits(foldedClock == nil ? [] : .isSelected)
-                    .help(foldedClock == nil ? "折叠回合之间的空档，保留连播设置" : "切回原片时间轴")
-                    .disabled(!model.foldsRallyTimeline && !model.canFoldRallyTimeline)
-                }
-                if foldedClock == nil {
-                    eventMenu
-                    if hasEventTrack { TimelineEventLegendButton() }
-                }
-                Button("定位回合") {
-                    guard let clip = model.selection else { return }
-                    setWindow(span: clip.duration + 1.6, around: railOffset((clip.start + clip.end) / 2))
-                    if model.position < clip.start || model.position > clip.end { model.seek(to: clip.start) }
-                }
-                .disabled(model.selection == nil)
+        return VStack(spacing: 5) {
+            if let fixed { fixedToolbar(fixed) }
+            else { otherToolbar }
+            lanes(markers: markers, focusedID: focusedID, events: events, eventHeight: eventHeight)
+            if fixed != nil { overview } else { panTrack }
+            if fixed == nil || knife != nil || selectedRange != nil || hasEventTrack {
+                contextBar(events: events, focusedMarker: focusedMarker)
             }
-            .buttonStyle(RailToolStyle())
-            .foregroundStyle(steel)
-            HStack(alignment: .top, spacing: 8) {
-                VStack(spacing: 0) {
-                    Text("回合").frame(height: (trackHeight - 20) / 2)
-                    Text("比分").frame(height: (trackHeight - 20) / 2)
-                    if hasEventTrack {
-                        Text("画面").frame(height: 16)
-                        Text("推断").frame(height: 16)
-                        Text("声音").frame(height: 16)
-                    }
-                }
-                .font(.caption.weight(.medium)).foregroundStyle(steel)
-                .padding(.top, 20)
-                GeometryReader { geometry in
-                    let rail = renderedRail(width: geometry.size.width, height: geometry.size.height, eventHeight: eventHeight)
-                    track(rail, markers: markers, focusedID: focusedID, events: events)
-                        .popover(item: $openEventGroup) { eventGroupPanel($0) }
-                        .background(TimelineScrollMonitor { delta in
-                            guard model.operation == nil, drag == nil, window.duration < railDuration else { return false }
-                            pan(by: rail.offset(delta))
-                            return true
-                        })
-                        .simultaneousGesture(MagnifyGesture().onChanged { gesture in
-                            guard drag == nil else { return }
-                            if pinchStart == nil { pinchStart = window.duration }
-                            let span = (pinchStart ?? window.duration) / Double(gesture.magnification)
-                            setWindow(span: span, around: zoomAnchor)
-                        }.onEnded { _ in pinchStart = nil })
-                }
-                .frame(height: trackHeight + eventHeight)
-            }
-            panTrack
-            HStack(spacing: 4) {
-                if model.editorPane == .rallies && selectedRange == nil && model.currentGap == nil {
-                    if knifeAvailable && foldedClock == nil && !reviewing {
-                        Button {
-                            model.pausePlayback()
-                            activeScore = nil
-                            activeEvent = nil
-                            knife = knife == nil ? RallyKnife() : nil
-                        } label: { Label("回合刀", systemImage: "scissors") }
-                        .buttonStyle(RailToolStyle(highlighted: knife != nil))
-                        .fixedSize().disabled(!model.playbackReady || drag != nil)
-                        .help("在回合行点两次，或拖出范围，预览后再添加")
-                    }
-                    if knife == nil {
-                        if compactReviewTools { editTools.labelStyle(.iconOnly) }
-                        else { editTools }
-                    }
-                }
-                if !reviewing && (model.editorPane != .rallies || selectedRange != nil) {
-                    playheadScoreMenu
-                }
-                Spacer(minLength: 2)
-                if let knife {
-                    Text(knife.hint(model)).foregroundStyle(knife.problem(model) == nil ? steel : pointRed)
-                        .lineLimit(1)
-                    Spacer()
-                } else if foldedClock != nil {
-                    if activeScore != nil, let marker = focusedMarker {
-                        scoreTools(marker)
-                    } else {
-                        Label("空档已折叠 · 拖两端修剪", systemImage: "scissors")
-                            .foregroundStyle(steel).lineLimit(1)
-                        Spacer()
-                    }
-                } else if let selectedRange {
-                    let selectedTime = preciseTime(model.navigationOffset(at: selectedRange.start), digits: 2) + " – " +
-                        preciseTime(model.navigationOffset(at: selectedRange.end), digits: 2)
-                    Text(selectedTime)
-                        .fontWeight(.semibold).monospacedDigit().lineLimit(1)
-                        .accessibilityLabel("所选时间段 · " + selectedTime)
-                        .foregroundStyle(accent)
-                    Spacer(minLength: 0)
-                    Button { model.previewTimelineRange(selectedRange) } label: {
-                        Label("预览", systemImage: "play.fill")
-                    }
-                    rangeAction(selectedRange).buttonStyle(.borderedProminent)
-                    Menu("导出") { exportButtons(for: selectedRange) }
-                    removeEnclosedButton(selectedRange)
-                    Button { self.selectedRange = nil } label: { Image(systemName: "xmark") }
-                        .accessibilityLabel("清除时间段")
-                } else if hasEventTrack, activeEvent != nil || focusedMarker == nil {
-                    eventNavigation(events)
-                } else if let marker = focusedMarker {
-                    scoreTools(marker)
-                } else {
-                    Text("拖动回合行空白处选段，拖动回合两端调整长短")
-                        .foregroundStyle(.secondary).lineLimit(1)
-                    Spacer()
-                }
-            }
-            .buttonStyle(RailToolStyle())
-            .frame(minHeight: 28)
         }
         .font(.caption)
         .controlSize(.small)
         .disabled(model.operation != nil)
+    }
+
+    var body: some View {
+        timelineLayout
         // Keep the default viewport local, separate from a saved zoom or gap preview.
         .onDisappear { knife = nil }
         .onChange(of: knifeAvailable && !reviewing) { if !knifeAvailable || reviewing { knife = nil } }
         .onChange(of: model.editorPane) { knife = nil }
-        .onChange(of: model.reviewGame.id) { knife = nil }
+        .onChange(of: model.reviewGame.id) {
+            knife = nil
+            scorePopover = nil
+        }
         .onChange(of: model.operation) { knife = nil }
         .onChange(of: model.currentGap) { if model.currentGap != nil { knife = nil } }
+        .onChange(of: fullOverview) { if !fullOverview { showWholeGame() } }
         .onChange(of: editingBounds, initial: true) { _, bounds in
             automaticWindow = bounds?.editingWindow(around: railOffset(model.position))
         }
         .onChange(of: model.position) { _, seconds in
             guard drag == nil else { return }
-            if let range = model.timelineWindow {
-                if seconds < range.start || seconds > range.end {
+            if model.timelineWindow != nil {
+                let offset = railOffset(seconds)
+                if offset < window.start || offset > window.end {
                     setWindow(span: window.duration, around: railOffset(seconds))
                 }
             } else if let bounds = editingBounds {
@@ -12537,6 +12485,7 @@ private struct RallyEditTimeline: View {
             }
         }
         .onChange(of: model.foldsRallyTimeline) {
+            scorePopover = nil
             knife = nil
             selectedRange = nil
             drag = nil
@@ -12546,6 +12495,7 @@ private struct RallyEditTimeline: View {
         }
         .onChange(of: model.selectedID) { _, id in
             if let activeScore, activeScore != id.map({ .rally($0) }) { self.activeScore = nil }
+            if case let .rally(rallyID) = scorePopover, rallyID != id { scorePopover = nil }
             activeEvent = nil
         }
         .onChange(of: eventFilter) { _, _ in
@@ -12556,7 +12506,10 @@ private struct RallyEditTimeline: View {
             activeEvent = nil
             openEventGroup = nil
         }
-        .onChange(of: window) { _, _ in openEventGroup = nil }
+        .onChange(of: window) { _, _ in
+            openEventGroup = nil
+            scorePopover = nil
+        }
         .onChange(of: model.currentProjectHistoryID) {
             showsEventTrack = false
             eventFilter = nil
@@ -12576,6 +12529,354 @@ private struct RallyEditTimeline: View {
         }
     }
 
+    private func lanes(markers: [ScoreMarker], focusedID: ScoreMarker.ID?,
+                       events: [TimelineEvent], eventHeight: CGFloat) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            if fixed == nil || hasEventTrack {
+                VStack(spacing: 0) {
+                    Text("回合").frame(height: (trackHeight - 20) / 2)
+                    Text("比分").frame(height: (trackHeight - 20) / 2)
+                    if hasEventTrack {
+                        Text("画面").frame(height: 16)
+                        Text("推断").frame(height: 16)
+                        Text("声音").frame(height: 16)
+                    }
+                }
+                .font(.caption.weight(.medium)).foregroundStyle(steel)
+                .padding(.top, 20)
+            }
+            GeometryReader { geometry in
+                let rail = renderedRail(width: geometry.size.width, height: geometry.size.height, eventHeight: eventHeight)
+                track(rail, markers: markers, focusedID: focusedID, events: events)
+                    .popover(item: $openEventGroup) { eventGroupPanel($0) }
+                    .background(TimelineScrollMonitor { delta in
+                        guard model.operation == nil, drag == nil, window.duration < navigationBounds.duration else { return false }
+                        pan(by: rail.offset(delta))
+                        return true
+                    })
+                    .simultaneousGesture(MagnifyGesture().onChanged { gesture in
+                        guard drag == nil else { return }
+                        if pinchStart == nil { pinchStart = window.duration }
+                        let span = (pinchStart ?? window.duration) / Double(gesture.magnification)
+                        setWindow(span: span, around: zoomAnchor)
+                    }.onEnded { _ in pinchStart = nil })
+            }
+            .frame(height: trackHeight + eventHeight)
+        }
+    }
+
+    private func fixedToolbar(_ actions: FixedTimelineActions) -> some View {
+        let small = toolbarWidth < 810
+        let narrow = toolbarWidth < 610
+        return HStack(spacing: 4) {
+            ReviewGameStepper(games: model.selectedGames, currentID: model.reviewGame.id,
+                              unit: model.scoreboard.unit, compact: true,
+                              adjust: actions.adjustStart, canAdjust: actions.canAdjustStart) { id in
+                selectedRange = nil
+                model.showReviewGame(id)
+            }
+            .disabled(!actions.canSwitch)
+            if !narrow, let clip = model.selection,
+               let index = model.visibleRallies.firstIndex(where: { $0.id == clip.id }) {
+                Divider().frame(height: 15).padding(.horizontal, 5)
+                Text("第 \(index + 1) 球").fontWeight(.semibold).foregroundStyle(accent)
+                    .help(formatTime(railOffset(clip.start)) + " – " + formatTime(railOffset(clip.end)))
+                if !small {
+                    Text(String(format: "%.1f 秒", clip.duration)).foregroundStyle(steel).padding(.leading, 5)
+                }
+            }
+            Spacer(minLength: 0)
+            if knife == nil && selectedRange == nil && model.currentGap == nil {
+                if small { editTools.labelStyle(.iconOnly) } else { editTools }
+            }
+            Spacer(minLength: 0)
+            if !narrow {
+                rateMenu
+                Divider().frame(height: 15)
+            }
+            zoomTools
+            viewMenu(actions, narrow: narrow)
+        }
+        .monospacedDigit().lineLimit(1)
+        .buttonStyle(RailToolStyle())
+        .frame(height: 30)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { toolbarWidth = $0 }
+    }
+
+    private var rateMenu: some View {
+        Menu {
+            ForEach(StudioModel.playbackRates, id: \.self) { rate in
+                Button(String(format: "%g×", rate)) { model.setPlaybackRate(rate) }
+            }
+        } label: {
+            Text(String(format: "%g×", model.playbackRate))
+        }
+        .menuStyle(.borderlessButton).fixedSize().disabled(!model.playbackReady)
+        .accessibilityLabel("播放速度")
+    }
+
+    private var zoomTools: some View {
+        let label = window.duration >= 1 ? String(format: "%.0f 秒", window.duration) :
+            String(format: "%.1f 秒", window.duration)
+        return HStack(spacing: 0) {
+            if toolbarWidth >= 530 {
+                Button { setWindow(span: window.duration * 2, around: zoomAnchor) } label: {
+                    Image(systemName: "minus")
+                }.disabled(window.duration >= navigationBounds.duration).help("缩小时间轴")
+            }
+            Menu {
+                Button("整" + model.scoreboard.unit) { showWholeGame() }
+                if toolbarWidth < 610 {
+                    Button("定位本球", action: locateRally).disabled(model.selection == nil)
+                }
+                Divider()
+                ForEach([5, 15, 30, 60, 120], id: \.self) { seconds in
+                    Button("\(seconds) 秒") { setWindow(span: Double(seconds), around: zoomAnchor) }
+                }
+            } label: { Text(label) }
+            .menuStyle(.borderlessButton).fixedSize()
+            .padding(.horizontal, 6).frame(height: 24)
+            .background(canvas, in: RoundedRectangle(cornerRadius: 6))
+            .help("选择显示时长，也可以用触控板捏合缩放")
+            if toolbarWidth >= 530 {
+                Button { setWindow(span: window.duration / 2, around: zoomAnchor) } label: {
+                    Image(systemName: "plus")
+                }.disabled(window.duration <= minimumSpan).help("放大时间轴")
+            }
+            if toolbarWidth >= 610 {
+                Button(action: locateRally) { Image(systemName: "scope") }
+                    .disabled(model.selection == nil).help("定位本球")
+            }
+        }
+        .fixedSize()
+    }
+
+    private func locateRally() {
+        guard let clip = model.selection else { return }
+        setWindow(span: clip.duration + 1.6, around: railOffset((clip.start + clip.end) / 2))
+        if model.position < clip.start || model.position > clip.end { model.seek(to: clip.start) }
+    }
+
+    private func viewMenu(_ actions: FixedTimelineActions, narrow: Bool) -> some View {
+        Menu {
+            Button(foldedClock == nil ? "折叠空档" : "展开空档") {
+                model.setFoldedRallyTimeline(!model.foldsRallyTimeline)
+            }.disabled(!model.foldsRallyTimeline && !model.canFoldRallyTimeline)
+            if foldedClock == nil { eventMenu }
+            if narrow { rateMenu }
+            Toggle("缩略图显示全部选段", isOn: $fullOverview)
+            if model.usesSelectionClock || foldedClock != nil {
+                Toggle("播放线显示原片时间", isOn: $showsSourceClock)
+            }
+            Divider()
+            Button("分析范围", action: actions.showScope)
+            Button("收起时间轴", action: actions.collapse)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "slider.horizontal.3")
+                if !narrow { Text("视图") }
+            }
+        }
+        .menuStyle(.borderlessButton).fixedSize()
+        .accessibilityLabel("时间轴视图")
+        .help("折叠空档、事件、分析范围与收起时间轴")
+    }
+
+    private var navigationBounds: AnalysisRange {
+        fixed != nil && !fullOverview
+            ? displayedRange(model.gameRange(model.reviewGame))
+            : AnalysisRange(start: 0, end: railDuration)
+    }
+
+    private var overview: some View {
+        let bounds = navigationBounds
+        let clips = fullOverview ? model.rallies : model.visibleRallies
+        let visible = window
+        let length = max(0.001, bounds.duration)
+        let current = railOffset(model.position)
+        return HStack(spacing: 9) {
+            Text(preciseTime(bounds.start, digits: 0))
+            GeometryReader { proxy in
+                let width = max(1, proxy.size.width)
+                let scale = width / length
+                let left = max(0, (visible.start - bounds.start) * scale)
+                let right = min(width, (visible.end - bounds.start) * scale)
+                Canvas { context, size in
+                    for clip in clips {
+                        if foldedClock != nil && !model.isFoldableRally(clip) { continue }
+                        let x = (railOffset(clip.start) - bounds.start) * scale
+                        let w = (railOffset(clip.end) - railOffset(clip.start)) * scale
+                        let rect = CGRect(x: x, y: 5, width: max(2, w), height: size.height - 10)
+                        let color = clip.id == model.selectedID ? studioBlue : steel.opacity(0.35)
+                        context.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(color))
+                    }
+                    if right > left {
+                        let box = CGRect(x: left, y: 0.8, width: max(2, right - left), height: size.height - 1.6)
+                        let outline = Path(roundedRect: box, cornerRadius: 4)
+                        context.fill(outline, with: .color(studioBlue.opacity(0.10)))
+                        context.stroke(outline, with: .color(studioBlue.opacity(0.8)), lineWidth: 1.3)
+                    }
+                    let cursor = CGRect(x: (current - bounds.start) * scale - 1, y: 0, width: 2, height: size.height)
+                    context.fill(Path(cursor), with: .color(studioBlue))
+                }
+                .background(canvas).clipShape(RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard abs(value.translation.width) >= 3 else { return }
+                        let anchor: Double
+                        if case let .pan(original) = drag { anchor = original }
+                        else {
+                            guard drag == nil else { return }
+                            model.pausePlayback()
+                            let origin = value.startLocation.x
+                            anchor = origin >= left && origin <= right ?
+                                (visible.start + visible.end) / 2 : bounds.start + origin / scale
+                            drag = .pan(anchor)
+                        }
+                        let span = min(length, visible.duration)
+                        let target = anchor + value.translation.width / scale
+                        let center = min(bounds.end - span / 2, max(bounds.start + span / 2, target))
+                        setWindow(span: span, around: center)
+                    }
+                    .onEnded { value in
+                        if case .pan = drag { drag = nil; return }
+                        guard drag == nil, model.playbackReady else { return }
+                        let offset = min(bounds.end - 0.001, max(bounds.start, bounds.start + value.location.x / scale))
+                        model.scrubTimeline(to: sourceTime(offset))
+                    })
+            }
+            Text(preciseTime(bounds.end, digits: 0))
+        }
+        .frame(height: 19)
+        .font(.caption2.monospacedDigit()).foregroundStyle(steel)
+        .help("点击跳转，拖动蓝框平移时间轴。视图菜单可切换全部选段")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("缩略时间轴")
+        .accessibilityValue(preciseTime(current, digits: 1))
+        .accessibilityAdjustableAction { direction in
+            let delta = direction == .increment ? 1.0 : -1.0
+            model.scrubTimeline(to: sourceTime(min(bounds.end - 0.001, max(bounds.start, current + delta))))
+        }
+    }
+
+
+    private var otherToolbar: some View {
+        HStack(spacing: 6) {
+            Text("时间轴").font(.headline).foregroundStyle(accent).fixedSize()
+            if knife == nil, model.editorPane == .rallies, let clip = model.selection,
+               let index = model.visibleRallies.firstIndex(where: { $0.id == clip.id }) {
+                rallyStatus(clip, number: index + 1)
+                    .padding(.horizontal, 7).frame(height: 24)
+                    .background(canvas, in: RoundedRectangle(cornerRadius: 6))
+            } else {
+                Text(preciseTime(window.start, digits: 1) + " – " + preciseTime(window.end, digits: 1))
+                    .foregroundStyle(steel).monospacedDigit().lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            Image(systemName: "minus.magnifyingglass").accessibilityHidden(true)
+            Slider(value: Binding(get: { zoomAmount }, set: { amount in zoom(to: amount) }), in: 0...1)
+                .frame(minWidth: 55, idealWidth: 90, maxWidth: 120)
+                .accessibilityLabel("时间轴缩放")
+                .help("滑动缩放，也可以在时间轴上捏合")
+            Image(systemName: "plus.magnifyingglass").accessibilityHidden(true)
+            gameControl
+            Divider().frame(height: 14)
+            if model.editorPane == .rallies {
+                Button {
+                    model.setFoldedRallyTimeline(!model.foldsRallyTimeline)
+                } label: {
+                    Label(foldedClock == nil ? "折叠空档" : "展开空档",
+                          systemImage: foldedClock == nil ? "rectangle.split.3x1" : "arrow.left.and.right")
+                }
+                .buttonStyle(RailToolStyle(highlighted: foldedClock != nil))
+                .accessibilityAddTraits(foldedClock == nil ? [] : .isSelected)
+                .help(foldedClock == nil ? "折叠回合之间的空档，保留连播设置" : "切回原片时间轴")
+                .disabled(!model.foldsRallyTimeline && !model.canFoldRallyTimeline)
+            }
+            if foldedClock == nil {
+                eventMenu
+                if hasEventTrack { TimelineEventLegendButton() }
+            }
+            Button("定位回合") {
+                guard let clip = model.selection else { return }
+                setWindow(span: clip.duration + 1.6, around: railOffset((clip.start + clip.end) / 2))
+                if model.position < clip.start || model.position > clip.end { model.seek(to: clip.start) }
+            }
+            .disabled(model.selection == nil)
+        }
+        .buttonStyle(RailToolStyle())
+        .foregroundStyle(steel)
+    }
+
+    private func contextBar(events: [TimelineEvent], focusedMarker: ScoreMarker?) -> some View {
+        HStack(spacing: 4) {
+            if fixed == nil && model.editorPane == .rallies && selectedRange == nil && model.currentGap == nil {
+                if knifeAvailable && foldedClock == nil && !reviewing {
+                    Button {
+                        model.pausePlayback()
+                        activeScore = nil
+                        activeEvent = nil
+                        knife = knife == nil ? RallyKnife() : nil
+                    } label: { Label("回合刀", systemImage: "scissors") }
+                    .buttonStyle(RailToolStyle(highlighted: knife != nil))
+                    .fixedSize().disabled(!model.playbackReady || drag != nil)
+                    .help("在回合行点两次，或拖出范围，预览后再添加")
+                }
+                if knife == nil {
+                    if compactReviewTools { editTools.labelStyle(.iconOnly) }
+                    else { editTools }
+                }
+            }
+            if !reviewing && (model.editorPane != .rallies || selectedRange != nil) {
+                playheadScoreMenu
+            }
+            Spacer(minLength: 2)
+            if let knife {
+                Text(knife.hint(model)).foregroundStyle(knife.problem(model) == nil ? steel : pointRed)
+                    .lineLimit(1)
+                Spacer()
+            } else if fixed != nil, hasEventTrack, selectedRange == nil {
+                eventNavigation(events)
+                TimelineEventLegendButton()
+            } else if foldedClock != nil {
+                if activeScore != nil, let marker = focusedMarker {
+                    scoreTools(marker)
+                } else {
+                    Label("空档已折叠 · 拖两端修剪", systemImage: "scissors")
+                        .foregroundStyle(steel).lineLimit(1)
+                    Spacer()
+                }
+            } else if let selectedRange {
+                let selectedTime = preciseTime(model.navigationOffset(at: selectedRange.start), digits: 2) + " – " +
+                    preciseTime(model.navigationOffset(at: selectedRange.end), digits: 2)
+                Text(selectedTime)
+                    .fontWeight(.semibold).monospacedDigit().lineLimit(1)
+                    .accessibilityLabel("所选时间段 · " + selectedTime)
+                    .foregroundStyle(accent)
+                Spacer(minLength: 0)
+                Button { model.previewTimelineRange(selectedRange) } label: {
+                    Label("预览", systemImage: "play.fill")
+                }
+                rangeAction(selectedRange).buttonStyle(.borderedProminent)
+                Menu("导出") { exportButtons(for: selectedRange) }
+                removeEnclosedButton(selectedRange)
+                Button { self.selectedRange = nil } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("清除时间段")
+            } else if hasEventTrack, activeEvent != nil || focusedMarker == nil {
+                eventNavigation(events)
+            } else if let marker = focusedMarker {
+                scoreTools(marker)
+            } else {
+                Text("拖动回合行空白处选段，拖动回合两端调整长短")
+                    .foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+            }
+        }
+        .buttonStyle(RailToolStyle())
+        .frame(minHeight: 28)
+    }
+
     private var playheadScoreMenu: some View {
         Menu("播放点记分") {
             Button(model.scoreboard.leftName + "得分") { model.scoreAtPlayhead(.left) }
@@ -12590,7 +12891,7 @@ private struct RallyEditTimeline: View {
         let pending = clip.map { model.reviewStep(for: $0) == .boundaries } ?? false
         return HStack(spacing: 2) {
             if foldedClock == nil {
-                QuickAddRallyButton(model: model, action: quickAdd)
+                QuickAddRallyButton(model: model, shortTitle: fixed != nil, action: quickAdd)
             }
             Group {
                 if pending {
@@ -12610,19 +12911,26 @@ private struct RallyEditTimeline: View {
                     .disabled(!model.canSetRallyEdgeAtPlayhead(start: false))
                 Button {
                     requestSplit()
-                } label: { Label("拆分", systemImage: "rectangle.split.2x1") }
+                } label: { Label("拆分", systemImage: fixed == nil ? "rectangle.split.2x1" : "scissors") }
                     .help("从播放线拆分（S）").disabled(!model.canSplitSelection)
-                Button("微调") { showingTrimTools.toggle() }
-                    .help("逐帧调整入点和出点")
-                    .popover(isPresented: $showingTrimTools) {
-                        VStack(spacing: 8) {
-                            RallyBoundaryRow(model: model, start: true)
-                            RallyBoundaryRow(model: model, start: false)
-                        }
-                        .padding(12).frame(width: 285)
-                    }
+                if fixed == nil {
+                    Button("微调") { showingTrimTools.toggle() }
+                        .help("逐帧调整入点和出点")
+                }
             }.disabled(clip == nil || clip?.excludedAsDuplicate == true)
             Menu {
+                if fixed != nil {
+                    Button("逐帧微调…") { showingTrimTools = true }
+                        .disabled(clip == nil || clip?.excludedAsDuplicate == true)
+                    if knifeAvailable && foldedClock == nil && !reviewing {
+                        Button("回合刀 · 画出新回合") {
+                            model.pausePlayback()
+                            activeScore = nil
+                            activeEvent = nil
+                            knife = RallyKnife()
+                        }.disabled(!model.playbackReady)
+                    }
+                }
                 if !reviewing {
                     playheadScoreMenu
                     Divider()
@@ -12644,6 +12952,13 @@ private struct RallyEditTimeline: View {
         }
         .controlSize(.small).fixedSize()
         .disabled(drag != nil)
+        .popover(isPresented: $showingTrimTools) {
+            VStack(spacing: 8) {
+                RallyBoundaryRow(model: model, start: true)
+                RallyBoundaryRow(model: model, start: false)
+            }
+            .padding(12).frame(width: 285)
+        }
     }
 
     private var eventMenu: some View {
@@ -12803,9 +13118,8 @@ private struct RallyEditTimeline: View {
     }
 
     private func setWindow(span: Double, around center: Double) {
-        let length = min(railDuration, max(minimumSpan, span))
-        let start = max(0, min(railDuration - length, center - length / 2))
-        let range = AnalysisRange(start: sourceTime(start), end: sourceTime(start + length, preferPreviousEnd: true))
+        let view = navigationBounds.editingWindow(around: center, span: max(minimumSpan, span))
+        let range = AnalysisRange(start: sourceTime(view.start), end: sourceTime(view.end, preferPreviousEnd: true))
         if model.timelineWindow != range { model.timelineWindow = range }
     }
 
@@ -12934,7 +13248,7 @@ private struct RallyEditTimeline: View {
                 knifeOverlay(knife, rail: rail).zIndex(6)
             }
             if rail.contains(model.position) {
-                Text(preciseTime(model.navigationOffset(at: model.position), digits: 1))
+                Text(preciseTime(fixed != nil && showsSourceClock ? model.position : model.navigationOffset(at: model.position), digits: 1))
                     .font(.caption2.bold().monospacedDigit()).foregroundStyle(.white)
                     .padding(.horizontal, 5).frame(height: 17)
                     .background(accent, in: RoundedRectangle(cornerRadius: 4))
@@ -13435,15 +13749,25 @@ private struct RallyEditTimeline: View {
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("rallyTimeline"))
                 .onChanged { value in
                     let requested = rail.time(at: rail.x(marker.time) + value.translation.width)
+                    if fixed != nil && abs(value.translation.width) < 3 { return }
                     let time = abs(value.translation.width) >= 1 ? scoreTime(marker, near: requested) : nil
                     if let time { drag = .score(marker.id, time) }
                     focus(marker, at: time ?? marker.time)
                 }
                 .onEnded { value in
                     defer { drag = nil }
+                    if fixed != nil && abs(value.translation.width) < 3 {
+                        model.pausePlayback()
+                        scorePopover = marker.id
+                        return
+                    }
                     guard abs(value.translation.width) >= 1 else { return }
                     adjust(marker, to: rail.time(at: rail.x(marker.time) + value.translation.width))
                 })
+            .popover(isPresented: Binding(get: { scorePopover == marker.id }, set: { if !$0 { scorePopover = nil } })) {
+                HStack(spacing: 4) { scoreTools(marker) }
+                    .buttonStyle(RailToolStyle()).fixedSize().padding(10)
+            }
             .position(x: rail.x(displayTime(marker)), y: rail.scoreY)
             .help(marker.label + " · " + preciseTime(railOffset(marker.time)) + (editable ? "，拖动可调整" : "，确认回合和得分后可调"))
             .accessibilityElement(children: .ignore)
