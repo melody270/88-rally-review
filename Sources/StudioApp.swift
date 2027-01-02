@@ -330,6 +330,7 @@ private struct StudioView: View {
     @AppStorage("workspaceGameTrackHeight") private var gameTrackHeight = 32.0
     @AppStorage("workspaceRallyListHeight") private var rallyListHeight = 0.0
     @State private var showingDetectionSettings = false
+    @State private var highlightPicks = HighlightPicks()
     @State private var showingExportPicker = false
     @State private var showingShareExport = false
     @State private var projectSearch = ""
@@ -426,6 +427,7 @@ private struct StudioView: View {
             }
         }
         .onChange(of: model.analysisRanges) {
+            highlightPicks = HighlightPicks()
             betweenDraft = nil
             splitDraft = nil
             guided = nil
@@ -568,6 +570,7 @@ private struct StudioView: View {
             }, close: { showingMatchReview = false })
         }
         .onChange(of: model.currentProjectHistoryID) {
+            highlightPicks = HighlightPicks()
             betweenDraft = nil
             splitDraft = nil
             guided = nil
@@ -1182,15 +1185,18 @@ private struct StudioView: View {
                     }
                 }
                 HStack(spacing: 5) {
-                    let exportRanges = model.includedCount == 0 && model.canExportSourceRanges && !model.hasPlayableHighlights
+                    let batch = model.editorPane == .gameHighlights
+                    let exportRanges = !batch && model.includedCount == 0 && model.canExportSourceRanges && !model.hasPlayableHighlights
                     Button {
-                        if exportRanges { model.requestExport(.sourceRanges) }
+                        if batch { exportSelectedHighlights() }
+                        else if exportRanges { model.requestExport(.sourceRanges) }
                         else { showingShareExport = true }
                     } label: {
-                        Label(exportRanges ? "导出原片选段" : "导出视频", systemImage: "square.and.arrow.up")
+                        Label(batch ? "导出所选" : exportRanges ? "导出原片选段" : "导出视频", systemImage: "square.and.arrow.up")
                     }
                     .buttonStyle(.borderedProminent)
-                    .help(exportRanges ? "把前面裁好的原片选段导出为 MP4" : "打开视频导出设置")
+                    .disabled(batch && highlightPicks.ids.isEmpty)
+                    .help(batch ? "仅导出多局精彩中勾选的回合" : exportRanges ? "把前面裁好的原片选段导出为 MP4" : "打开视频导出设置")
                     Button {
                         model.requestExport(.checkedShare)
                     } label: {
@@ -1203,6 +1209,12 @@ private struct StudioView: View {
                         .disabled(model.includedCount == 0 || model.operation != nil)
                         .help("一键导出已勾选片段，附记分牌和整场分析片尾")
                     Menu {
+                        Button("多局精彩 · 挑选导出…") {
+                            showingSequence = false
+                            model.pausePlayback()
+                            model.editorPane = .gameHighlights
+                        }
+                        Divider()
                         ForEach(HighlightScope.allCases, id: \.self) { scope in
                             let count = model.highlightExport(scope).clips.count
                             Button("\(scope.label) · \(count) 球…") {
@@ -2354,6 +2366,23 @@ private struct StudioView: View {
         .help(confirmed == nil ? "选一次首发，按本局规则自动换发" : title + " · " + board.serviceRule(for: game).label + "，点此更改")
     }
 
+    private func exportSelectedHighlights() {
+        guard let games = highlightPicks.games else {
+            exportHighlights(highlightPicks.ids)
+            return
+        }
+        let visible = model.rallies.filter { games.contains(model.scoreboard.gameID(at: $0.pointTime)) }
+        exportHighlights(highlightPicks.ids.intersection(visible.map(\.id)))
+    }
+
+    private func exportHighlights(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let board = UserDefaults.standard.object(forKey: "shareVideoScoreboard") as? Bool ?? true
+        model.requestExport(.highlights(highlightPicks.scope,
+                                       scoreboard: board && model.scoreboard.sourceRegion == nil,
+                                       analysis: false), ids: ids)
+    }
+
     private var editorSidebar: some View {
         VStack(spacing: 10) {
             if !inFocus {
@@ -2379,8 +2408,14 @@ private struct StudioView: View {
                 }
                 .padding(10)
                 .modifier(PanelStyle())
-                Picker("剪辑工具", selection: Binding(get: { model.editorPane == .analysis ? EditorPane.analysis : .rallies }, set: { model.editorPane = $0 })) {
+                Picker("剪辑工具", selection: Binding(get: {
+                    model.editorPane == .gameHighlights || model.editorPane == .analysis ? model.editorPane : EditorPane.rallies
+                }, set: { pane in
+                    if pane == .gameHighlights || model.editorPane == .gameHighlights { model.pausePlayback() }
+                    model.editorPane = pane
+                })) {
                     Text("回合").tag(EditorPane.rallies)
+                    Text("多局精彩").tag(EditorPane.gameHighlights)
                     Text("比赛分析").tag(EditorPane.analysis)
                 }
                 .labelsHidden()
@@ -2412,6 +2447,8 @@ private struct StudioView: View {
                 } else {
                     sidebar
                 }
+            case .gameHighlights:
+                GameHighlightsPane(model: model, picks: $highlightPicks, export: exportSelectedHighlights)
             case .scoreboard:
                 ScoreboardPane(model: model)
             case .analysis:
@@ -2833,11 +2870,8 @@ private struct StudioView: View {
                     model.previewTimelineRange(AnalysisRange(start: pair.first.start, end: max(pair.first.end, pair.second.end)))
                 } label: { Label("试看", systemImage: "play.fill") }
                 .help("连同中间的画面一起预览，不修改剪点")
-            } else {
-                Button { model.toggleRallyPreview(ids: picks) } label: {
-                    Label("连播", systemImage: "play.fill")
-                }.disabled(picks.isEmpty || !canExport || !model.playbackReady)
             }
+            playListButton(picks.intersection(listedPreviewIDs), title: "连播")
             pickedExportButton(picks).disabled(!canExport)
         }
         .controlSize(.small).padding(.horizontal, 9).padding(.vertical, 5)
@@ -2874,9 +2908,24 @@ private struct StudioView: View {
         .accessibilityValue(picked ? "已选" : "未选")
     }
 
-    @ViewBuilder private func activeFilters(count: Int) -> some View {
-        if !columnFilters.isEmpty, exportPicks == nil {
+    @State private var listedPreviewIDs: Set<UUID> = []
+    private var filteringRallies: Bool { !columnFilters.isEmpty || rallyFilter != .highlight(.all) }
+
+    private func playListButton(_ ids: Set<UUID>, title: String) -> some View {
+        let active = !ids.isEmpty && model.listPreviewIDs == ids
+        let paused = active && model.isRallyPreviewPaused
+        let label = active ? (paused ? "继续" : "暂停") : title
+        return Button { model.toggleListPreview(ids) } label: {
+            Label(label, systemImage: active && !paused ? "pause.fill" : "play.fill")
+        }
+        .fixedSize().disabled(ids.isEmpty || !model.playbackReady || model.operation != nil)
+        .help("只按原片顺序播放这 \(ids.count) 个回合")
+    }
+
+    @ViewBuilder private func activeFilters(count: Int, ids: Set<UUID>) -> some View {
+        if filteringRallies, exportPicks == nil {
             HStack(spacing: 6) {
+                playListButton(ids, title: "连播筛选结果").controlSize(.small)
                 Text("\(count)/\(model.visibleRallies.count) 球").bold().monospacedDigit()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
@@ -2932,6 +2981,7 @@ private struct StudioView: View {
             ? filtered.filter { ranks[$0.rally.id] != nil }.sorted { ranks[$0.rally.id, default: 0] < ranks[$1.rally.id, default: 0] }
             : filtered
         let rowIDs = rows.map { $0.rally.id }
+        let playable = Set(rows.compactMap { model.isFoldableRally($0.rally) && model.includesRally($0.rally) ? $0.rally.id : nil })
         let actions = betweenRallyActions(rows)
         let picked = selectedRallyIDs.intersection(rowIDs)
         let canInclude = rows.contains { picked.contains($0.rally.id) && model.canExportRally($0.rally) }
@@ -3093,12 +3143,7 @@ private struct StudioView: View {
                     }
                     .disabled(rowIDs.isEmpty).fixedSize().help("点选多个回合，连播或合并导出")
                     if picked.count > 1 {
-                        Button { model.toggleRallyPreview(ids: picked) } label: {
-                            Label("连播", systemImage: "play.fill")
-                        }
-                        .fixedSize()
-                        .disabled(!canInclude || !model.playbackReady)
-                        .help("播放在这个列表中多选的片段")
+                        playListButton(picked.intersection(playable), title: "连播")
                         mergePickedButton(picked)
                         pickedExportButton(picked)
                         Button(role: .destructive) { requestDeletion(picked) } label: {
@@ -3130,8 +3175,7 @@ private struct StudioView: View {
                             rallySelectionAnchor = rowIDs.first
                         }
                         .keyboardShortcut("a", modifiers: .command).disabled(rowIDs.isEmpty)
-                        Button("连播所选回合") { model.toggleRallyPreview(ids: picked) }
-                            .disabled(!canInclude || !model.playbackReady)
+                        playListButton(picked.intersection(playable), title: "连播所选回合")
                         Button("加入所选回合到成片") { model.setIncluded(true, ids: picked) }.disabled(!canInclude)
                         Button("从成片移除所选回合") { model.setIncluded(false, ids: picked) }.disabled(!canInclude)
                         Button("对比所选回合的发接发…") { openServeStudy(selected: picked) }
@@ -3146,7 +3190,7 @@ private struct StudioView: View {
                 .padding(.horizontal, 9).padding(.vertical, 5)
                 .disabled(model.operation != nil)
             }
-            activeFilters(count: rows.count)
+            activeFilters(count: rows.count, ids: playable)
             if rows.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "list.bullet.rectangle")
@@ -3237,6 +3281,11 @@ private struct StudioView: View {
         .onChange(of: model.clipMode) { selectedRallyFilter = nil; exportPicks = nil; columnFilters.removeAll() }
         .onChange(of: model.reviewGame.id) { columnFilters.removeAll() }
         .onChange(of: showStrokeInList) { if !showStrokeInList { columnFilters[.stage] = nil } }
+        .onChange(of: playable, initial: true) {
+            listedPreviewIDs = playable
+            if !model.listPreviewIDs.isEmpty && !model.listPreviewIDs.isSubset(of: playable) { model.pausePlayback() }
+        }
+        .onDisappear { listedPreviewIDs = [] }
         .onChange(of: rowIDs) {
             exportPicks?.formIntersection(rowIDs)
             selectedRallyIDs.formIntersection(rowIDs)
@@ -5395,6 +5444,14 @@ private struct StudioView: View {
                     }
                     .disabled(count == 0)
                 }
+                if filteringRallies && !listedPreviewIDs.isEmpty {
+                    Divider()
+                    playListButton(listedPreviewIDs, title: "连播筛选结果 · \(listedPreviewIDs.count) 球")
+                }
+                let selected = (exportPicks ?? selectedRallyIDs).intersection(listedPreviewIDs)
+                if !selected.isEmpty && (exportPicks != nil || selected.count > 1) {
+                    playListButton(selected, title: "连播所选 · \(selected.count) 球")
+                }
                 if hasPictureTransport, let clip = model.selection {
                     Divider()
                     Button("看末拍") { model.previewFinish(clip) }
@@ -7116,6 +7173,203 @@ private struct RangeTimeFields: View {
     }
 }
 
+// Session-only picks. The scoreboard, star ratings and 成片 flags stay untouched.
+private struct HighlightPicks {
+    var games: Set<Double>?
+    var scope: HighlightScope = .all
+    var ids: Set<UUID> = []
+
+    mutating func toggleGame(_ id: Double) {
+        if games == nil { games = [id] }
+        else if games?.remove(id) == nil { games?.insert(id) }
+    }
+}
+
+private struct GameHighlightsPane: View {
+    @ObservedObject var model: StudioModel
+    @Binding var picks: HighlightPicks
+    let export: () -> Void
+    @AppStorage("shareVideoScoreboard") private var scoreboard = true
+
+    private struct SectionData: Identifiable {
+        let id: Double
+        let number: Int
+        let rows: [RallyListRow]
+    }
+
+    private var sections: [SectionData] {
+        let grouped = Dictionary(grouping: model.rallies) { model.scoreboard.gameID(at: $0.pointTime) }
+        return model.selectedGames.enumerated().map { index, game in
+            let rows = RallyListRow.numbered(grouped[game.id] ?? []).filter {
+                model.isHighlight($0.rally, in: picks.scope)
+            }
+            return SectionData(id: game.id, number: index + 1, rows: rows)
+        }
+    }
+
+    private func gameButton(_ section: SectionData) -> some View {
+        let unit = model.scoreboard.unit
+        let active = picks.games?.contains(section.id) == true
+        let hint = "第\(section.number)\(unit) · \(section.rows.count) 个精彩球"
+        return Button { picks.toggleGame(section.id) } label: {
+            HStack(spacing: 4) {
+                Text("\(section.number)\(unit)").fontWeight(.semibold)
+                Text("\(section.rows.count)").font(.caption2).foregroundStyle(active ? gold : steel)
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(active ? Color.white : accent)
+            .frame(maxWidth: .infinity, minHeight: 28)
+            .background(active ? accent : canvas, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(hint)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .help(hint)
+    }
+
+    private func games(_ sections: [SectionData]) -> some View {
+        let unit = model.scoreboard.unit
+        let description = picks.games.map { "已选 \($0.count) \(unit)" } ?? "可多选 · 数字为精彩球数"
+        let columns = [GridItem(.adaptive(minimum: 52), spacing: 5)]
+        let rowCount = min(3, max(1, (sections.count + 3) / 4))
+        return VStack(alignment: .leading, spacing: 8) {
+            Picker("精彩程度", selection: $picks.scope) {
+                Text("★ 全部精彩球").tag(HighlightScope.all)
+                Text("★★ 非常精彩").tag(HighlightScope.exceptional)
+            }.labelsHidden().pickerStyle(.segmented)
+            HStack {
+                Button("整场") { picks.games = nil }
+                    .buttonStyle(.plain).foregroundStyle(picks.games == nil ? accent : studioBlue)
+                    .fontWeight(picks.games == nil ? .bold : .regular)
+                Spacer()
+                Text(description).foregroundStyle(steel)
+            }.font(.callout)
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 5) {
+                    ForEach(sections) { section in gameButton(section) }
+                }
+            }.frame(height: CGFloat(rowCount * 33 - 5))
+        }
+    }
+
+    private func clipRow(_ row: RallyListRow, available: Bool) -> some View {
+        let clip = row.rally
+        let picked = picks.ids.contains(clip.id)
+        let current = model.selectedID == clip.id
+        return HStack(spacing: 6) {
+            Button {
+                if picked { picks.ids.remove(clip.id) } else { picks.ids.insert(clip.id) }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: picked ? "checkmark.square.fill" : "square")
+                        .font(.body).foregroundStyle(picked ? studioBlue : steel)
+                    Text("第\(row.number)球").fontWeight(.medium)
+                    Text(clip.highlightStars == 2 ? "★★" : "★").foregroundStyle(amberInk)
+                    Spacer(minLength: 0)
+                    Text(available ? formatTime(model.navigationOffset(at: clip.start)) : "待核对剪点")
+                        .font(.caption.monospacedDigit()).foregroundStyle(steel)
+                }
+                .frame(minHeight: 30).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).disabled(!available)
+            .accessibilityAddTraits(picked ? .isSelected : [])
+            Button {
+                model.toggleRallyPreview(ids: [clip.id])
+            } label: {
+                Image(systemName: "play.fill").frame(width: 25, height: 28).contentShape(Rectangle())
+            }.buttonStyle(.plain).help("只看这一球").disabled(!available || !model.playbackReady)
+        }
+        .padding(.horizontal, 7)
+        .background(current ? studioBlue.opacity(0.12) : picked ? canvas : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 5))
+    }
+
+    private func results(_ visible: [SectionData], available: Set<UUID>) -> some View {
+        ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if visible.isEmpty {
+                        Text(picks.games?.isEmpty == true ? "请选择比赛局次" : "所选范围没有符合星级的回合")
+                            .font(.callout).foregroundStyle(steel).padding(.vertical, 20)
+                            .frame(maxWidth: .infinity)
+                    }
+                    ForEach(visible) { section in
+                        Text("第 \(section.number) \(model.scoreboard.unit)  ·  \(section.rows.count) 球")
+                            .font(.caption.weight(.semibold)).foregroundStyle(steel)
+                            .padding(.top, 5).padding(.leading, 7)
+                        ForEach(section.rows) { row in
+                            clipRow(row, available: available.contains(row.rally.id)).id(row.rally.id)
+                        }
+                    }
+                }
+            }
+            .onChange(of: model.selectedID) { _, id in
+                if let id, model.listPreviewIDs.contains(id) { reader.scrollTo(id) }
+            }
+        }
+    }
+
+    private func actions(_ ids: Set<UUID>, available: Set<UUID>) -> some View {
+        let queue = ids.isEmpty ? available : ids
+        let running = !queue.isEmpty && model.listPreviewIDs == queue
+        let label = running ? (model.isRallyPreviewPaused ? "继续" : "暂停") : (ids.isEmpty ? "连播全部" : "连播所选")
+        return VStack(spacing: 9) {
+            HStack {
+                if model.scoreboard.sourceRegion == nil {
+                    Toggle("记分牌", isOn: $scoreboard)
+                }
+                Spacer()
+                Text("已选 \(ids.count) 球").monospacedDigit().fontWeight(.semibold)
+            }
+            HStack {
+                Button { model.toggleListPreview(queue) } label: {
+                    Label(label, systemImage: running && !model.isRallyPreviewPaused ? "pause.fill" : "play.fill")
+                }.disabled(queue.isEmpty || !model.playbackReady)
+                Spacer(minLength: 2)
+                Button(action: export) {
+                    Label("导出所选", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.borderedProminent).tint(accent).disabled(ids.isEmpty)
+                .help("按录像顺序合成一个 MP4，不改变成片勾选")
+            }
+        }
+    }
+
+    var body: some View {
+        let all = sections
+        let visible = all.filter { !$0.rows.isEmpty && (picks.games?.contains($0.id) ?? true) }
+        let clips = visible.flatMap { $0.rows.map(\.rally) }
+        let available = Set(clips.filter(model.canExportRally).map(\.id))
+        let selected = picks.ids.intersection(available)
+        return VStack(alignment: .leading, spacing: 9) {
+            games(all)
+            Divider()
+            HStack(spacing: 6) {
+                Text("\(available.count) 球可选").monospacedDigit()
+                Spacer(minLength: 2)
+                Button("全选") { picks.ids = available }
+                    .disabled(available.isEmpty || selected == available)
+                    .keyboardShortcut("a", modifiers: .command)
+                Button("清空") { picks.ids = [] }.disabled(selected.isEmpty)
+            }
+            if clips.count > available.count {
+                Text("\(clips.count - available.count) 球需先核对剪点，暂不导出").font(.caption).foregroundStyle(steel)
+            }
+            results(visible, available: available)
+            Divider()
+            actions(selected, available: available)
+        }
+        .controlSize(.small).font(.callout).foregroundStyle(accent)
+        .padding(10).modifier(PanelStyle())
+        .disabled(model.operation != nil)
+        .onChange(of: available, initial: true) { picks.ids.formIntersection(available) }
+        .onChange(of: selected.isEmpty ? available : selected) {
+            if !model.listPreviewIDs.isEmpty { model.pausePlayback() }
+        }
+    }
+}
+
 private struct ShareExportPane: View {
     private enum Scope: String, CaseIterable {
         case current = "当前片段"
@@ -7154,7 +7408,7 @@ private struct ShareExportPane: View {
 
     var body: some View {
         let game = scope == .game ? model.reviewGame.id : nil
-        let stars = scope.stars.map(model.highlightExport)
+        let stars = scope.stars.map { model.highlightExport($0) }
         let clips = stars?.clips ?? game.map(model.gameExportClips) ?? model.exportClips(ids: ids)
         let includeAnalysis = stars == nil ? $analysis : $highlightAnalysis
         let footage = model.exportDuration(for: clips)

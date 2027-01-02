@@ -522,8 +522,31 @@ struct RallyPreviewSmoke {
               !cuts[0].included, cuts[0].doubleHighlight == nil else {
             throw StateError("legacy stars are independent of export checks")
         }
+        let picks: Set<UUID> = [next.id]
+        model.toggleListPreview(picks)
+        try await waitForPlayback("filtered preview starts at the selected rally") {
+            model.selectedID == next.id && model.player.rate > 0
+        }
+        model.toggleListPreview(picks)
+        let stopped = model.player.currentTime().seconds
+        try await Task.sleep(for: .milliseconds(80))
+        guard model.isRallyPreviewPaused, model.listPreviewIDs == picks,
+              abs(model.player.currentTime().seconds - stopped) < 0.04 else {
+            throw StateError("filtered playback lost its selection or position")
+        }
+        model.toggleListPreview(picks)
+        try await waitForPlayback("filtered preview resumes") {
+            model.selectedID == next.id && model.player.currentTime().seconds > stopped
+        }
+        try await waitForPlayback("filtered preview ends") { model.listPreviewIDs.isEmpty }
         let highlights = model.highlightExport(.all)
         let exceptional = model.highlightExport(.exceptional)
+        guard model.highlightExport(.all, ids: []).clips.isEmpty,
+              model.highlightExport(.all, ids: [next.id]).clips.map(\.id) == [next.id],
+              model.highlightExport(.exceptional, ids: [first.id]).clips.isEmpty,
+              model.highlightExport(.exceptional, ids: [first.id, next.id]).clips.map(\.id) == [next.id] else {
+            throw StateError("explicit highlight picks must be intersected with the requested star level")
+        }
         guard highlights.clips.map(\.id) == [first.id, next.id], exceptional.clips.map(\.id) == [next.id],
               highlights.clips.allSatisfy(\.included), exceptional.clips.allSatisfy(\.included),
               highlights.skipped == 0, exceptional.skipped == 0, model.rallies == cuts, model.scoreboard.awards == points else {

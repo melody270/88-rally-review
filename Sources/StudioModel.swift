@@ -194,7 +194,7 @@ extension NSSavePanel {
 }
 
 enum EditorPane: String, Hashable, Codable {
-    case scope, rallies, scoreboard, analysis
+    case scope, rallies, scoreboard, analysis, gameHighlights
 }
 
 enum ClipMode: String, Hashable, Codable {
@@ -5082,6 +5082,22 @@ final class StudioModel: ObservableObject {
         playPreview(from: range.start, to: range.end)
     }
 
+    @Published private(set) var listPreviewIDs: Set<UUID> = []
+
+    // A list is a temporary playback queue, independent of the global autoplay
+    // mode and of the persistent export checkboxes.
+    func toggleListPreview(_ ids: Set<UUID>) {
+        guard !ids.isEmpty, showingEditor, playbackReady, operation == nil, editorPane != .scope else { return }
+        if isPreviewingRallies, listPreviewIDs == ids {
+            toggleRallySequencePlayback()
+            return
+        }
+        let clips = rallies.filter { ids.contains($0.id) && includesRally($0) && isFoldableRally($0) }
+        guard !clips.isEmpty else { return }
+        playRallySequence(clips)
+        listPreviewIDs = Set(clips.map(\.id))
+    }
+
     func toggleRallyPreview(ids: Set<UUID>? = nil) {
         guard showingEditor, playbackReady, operation == nil, editorPane != .scope else { return }
         if isPreviewingRallies, ids == nil {
@@ -7405,7 +7421,7 @@ final class StudioModel: ObservableObject {
                      checkedOpeningRanges: checkedOpeningRanges.isEmpty ? nil : checkedOpeningRanges,
                      selectedID: selectedID, ranges: analysisRanges,
                      rangeStart: rangeStart, focusedRangeStart: focusedRangeStart, crop: crop,
-                     scoreboard: scoreboard, pane: editorPane, mode: clipMode,
+                     scoreboard: scoreboard, pane: editorPane == .gameHighlights ? .rallies : editorPane, mode: clipMode,
                      supplementsScore: supplementsScore, matchReview: matchReview)
     }
 
@@ -7518,11 +7534,16 @@ final class StudioModel: ObservableObject {
         rallies.contains { eligibleForAutoplay($0, mode: .highlights) }
     }
 
+    func isHighlight(_ clip: Rally, in scope: HighlightScope) -> Bool {
+        eligibleForAutoplay(clip, mode: scope == .all ? .highlights : .exceptional)
+    }
+
     // Start with the same ordered set as playback. Only the exported copies
     // receive an inclusion flag, even when every original is unchecked.
-    func highlightExport(_ scope: HighlightScope) -> (clips: [Rally], skipped: Int) {
-        let mode: Autoplay = scope == .all ? .highlights : .exceptional
-        let ids = Set(rallies.lazy.filter { self.eligibleForAutoplay($0, mode: mode) }.map(\.id))
+    func highlightExport(_ scope: HighlightScope, ids picks: Set<UUID>? = nil) -> (clips: [Rally], skipped: Int) {
+        let ids = Set(rallies.lazy.filter {
+            (picks?.contains($0.id) ?? true) && self.isHighlight($0, in: scope)
+        }.map(\.id))
         let clips = exportClips(ids: ids)
         return (clips, ids.count - clips.count)
     }
@@ -7559,7 +7580,7 @@ final class StudioModel: ObservableObject {
         let selection: [Rally]
         var notes: [String] = []
         if case .highlights(let scope, _, _) = mode {
-            let result = highlightExport(scope)
+            let result = highlightExport(scope, ids: ids)
             selection = result.clips
             if result.skipped > 0 {
                 notes.append("有 \(result.skipped) 个精彩球需先核对剪点，继续将只导出其余 \(selection.count) 球")
@@ -7844,6 +7865,7 @@ final class StudioModel: ObservableObject {
         previewRallyID = nil
         previewRequest = nil
         remainingPreviewRallies = []
+        if !listPreviewIDs.isEmpty { listPreviewIDs = [] }
         if isRallyPreviewPaused { isRallyPreviewPaused = false }
         if isPreviewingRallies { isPreviewingRallies = false }
         if isAutoplaying { isAutoplaying = false }
