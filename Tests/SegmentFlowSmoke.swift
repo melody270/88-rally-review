@@ -6,6 +6,7 @@ struct SegmentFlowSmoke {
         try checkFriendlyGames()
         try checkResultApproval()
         try checkThirdBall()
+        checkListScope()
         var board = Scoreboard(format: .raceTo60)
         board.games = [GameMark(start: 0), GameMark(start: 10, resumePoints: GamePoints(left: 42, right: 34))]
         let segment = board.games[1].id
@@ -29,6 +30,30 @@ struct SegmentFlowSmoke {
         precondition(regular.gameFlows[segment]?.phases[.opening]?.total == 6)
         precondition(regular.gameFlows[segment]?.phases[.late]?.total == 4)
         print("Segment and whole-match checks passed")
+    }
+
+    @MainActor static func checkListScope() {
+        var board = Scoreboard(format: .friendly, onlyConfirmedPoints: true)
+        board.games = [GameMark(start: 0), GameMark(start: 30), GameMark(start: 60)]
+        board.games[0].openingServer = .right
+        board.games[2].openingServer = .left
+        let clips = [1.0, 6, 32, 61, 66].map {
+            Rally(start: $0, end: $0 + 3, score: 1, impulseCount: 3, boundariesConfirmed: true)
+        }
+        for (index, clip) in clips.enumerated() {
+            board.setWinner(index < 3 ? .right : .left, for: clip, automatic: false)
+        }
+        let scoped = RallyListScope(board: board, rallies: clips, gameIDs: [60, 0])
+        precondition(scoped.rows.map(\.number) == [1, 2, 1, 2])
+        precondition(scoped.rows.map { $0.rally.id } == [0, 1, 3, 4].map { clips[$0].id })
+        precondition(scoped.turns[clips[2].id] == nil)
+        let filtered = scoped.rows.filter { scoped.turns[$0.rally.id]?.player == .left }
+        precondition(filtered.map { $0.rally.id } == [clips[3].id, clips[4].id])
+        let scores = RallyListScores(board: board, rallies: clips, game: board.games[0])
+        precondition(scores.after(clips[1]) == GamePoints(left: 0, right: 2))
+        precondition(scores.after(clips[4]) == GamePoints(left: 2, right: 0))
+        precondition(RallyListScope(board: board, rallies: clips, gameIDs: []).rows.isEmpty)
+        precondition(RallyListScope(board: board, rallies: clips, gameIDs: nil).rows.map(\.number) == [1,2,3,4,5])
     }
 
     @MainActor static func checkThirdBall() throws {

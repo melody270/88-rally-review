@@ -428,6 +428,7 @@ private struct StudioView: View {
         }
         .onChange(of: model.analysisRanges) {
             highlightPicks = HighlightPicks()
+            listGameIDs = nil
             betweenDraft = nil
             splitDraft = nil
             guided = nil
@@ -482,7 +483,7 @@ private struct StudioView: View {
         }
     }
 
-    private var reviewWorkspace: some View {
+    private var playbackWorkspace: some View {
         exportPresentations
         .background(canvas)
         .background(StudioKeyboard(handle: handleWorkspaceKey))
@@ -527,11 +528,15 @@ private struct StudioView: View {
             if quickQueue.first != id { quickQueue = [] }
             if let step = guided?.current, step.rallyID != id { guided = nil }
         }
+    }
+
+    private var reviewWorkspace: some View {
+        playbackWorkspace
         .onChange(of: model.reviewGame.id) { _, id in
             betweenDraft = nil
             splitDraft = nil
             if checkingCuts != id { checkingCuts = nil }
-            exportPicks = nil
+            if listGameIDs == nil { exportPicks = nil }
             if guided?.game != id { guided = nil }
         }
         .onChange(of: model.coverageReviewReady) { _, value in
@@ -571,6 +576,7 @@ private struct StudioView: View {
         }
         .onChange(of: model.currentProjectHistoryID) {
             highlightPicks = HighlightPicks()
+            listGameIDs = nil
             betweenDraft = nil
             splitDraft = nil
             guided = nil
@@ -2784,11 +2790,24 @@ private struct StudioView: View {
         .frame(width: 380).padding(14)
     }
 
+    @State private var listGameIDs: Set<Double>?
+
+    private func setListGames(_ ids: Set<Double>?) {
+        if !model.listPreviewIDs.isEmpty { model.pausePlayback() }
+        listGameIDs = ids
+        exportPicks = nil
+        selectedRallyIDs = []
+        rallySelectionAnchor = nil
+    }
+
     private func gameButtons(inGrid: Bool = false) -> some View {
         ForEach(model.selectedGames) { game in
-            let active = model.reviewGame.id == game.id
+            let active = listGameIDs?.contains(game.id) ?? (model.reviewGame.id == game.id)
             Button {
-                if !active { model.showReviewGame(game.id) }
+                if var ids = listGameIDs {
+                    if active { ids.remove(game.id) } else { ids.insert(game.id) }
+                    setListGames(ids)
+                } else if !active { model.showReviewGame(game.id) }
             } label: {
                 Text("第\(model.selectedGameNumber(at: game.start))\(model.scoreboard.unit)")
                     .font(.caption.weight(.semibold))
@@ -2821,7 +2840,7 @@ private struct StudioView: View {
             selectedRallyIDs.formUnion(ids[min(first, last)...max(first, last)])
         } else if modifiers.contains(.command) {
             if selectedRallyIDs.remove(rally.id) != nil {
-                if let remaining = model.visibleRallies.first(where: { selectedRallyIDs.contains($0.id) }) {
+                if let remaining = model.rallies.first(where: { selectedRallyIDs.contains($0.id) && ids.contains($0.id) }) {
                     rallySelectionAnchor = remaining.id
                     model.select(remaining)
                 } else { rallySelectionAnchor = nil }
@@ -2864,8 +2883,8 @@ private struct StudioView: View {
             Button(all ? "清空" : "全选") { exportPicks = all ? [] : available }
                 .disabled(available.isEmpty).help("只选择列表中可导出的回合")
             Spacer(minLength: 0)
-            mergePickedButton(picks)
-            if let pair = model.mergePair(picks) {
+            if listGameIDs == nil { mergePickedButton(picks) }
+            if listGameIDs == nil, let pair = model.mergePair(picks) {
                 Button {
                     model.previewTimelineRange(AnalysisRange(start: pair.first.start, end: max(pair.first.end, pair.second.end)))
                 } label: { Label("试看", systemImage: "play.fill") }
@@ -2909,7 +2928,7 @@ private struct StudioView: View {
     }
 
     @State private var listedPreviewIDs: Set<UUID> = []
-    private var filteringRallies: Bool { !columnFilters.isEmpty || rallyFilter != .highlight(.all) }
+    private var filteringRallies: Bool { listGameIDs != nil || !columnFilters.isEmpty || rallyFilter != .highlight(.all) }
 
     private func playListButton(_ ids: Set<UUID>, title: String) -> some View {
         let active = !ids.isEmpty && model.listPreviewIDs == ids
@@ -2922,11 +2941,11 @@ private struct StudioView: View {
         .help("只按原片顺序播放这 \(ids.count) 个回合")
     }
 
-    @ViewBuilder private func activeFilters(count: Int, ids: Set<UUID>) -> some View {
+    @ViewBuilder private func activeFilters(count: Int, total: Int, ids: Set<UUID>) -> some View {
         if filteringRallies, exportPicks == nil {
             HStack(spacing: 6) {
                 playListButton(ids, title: "连播筛选结果").controlSize(.small)
-                Text("\(count)/\(model.visibleRallies.count) 球").bold().monospacedDigit()
+                Text("\(count)/\(total) 球").bold().monospacedDigit()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
                         ForEach([LedgerField.number, .server, .player(ledgerFirst), .player(ledgerFirst.opposite),
@@ -2945,10 +2964,12 @@ private struct StudioView: View {
                         }
                     }
                 }
-                Button("清空筛选") {
-                    columnFilters.removeAll()
-                    selectedRallyFilter = .highlight(.all)
-                }.buttonStyle(.plain).foregroundStyle(studioBlue)
+                if !columnFilters.isEmpty || rallyFilter != .highlight(.all) {
+                    Button("清空筛选") {
+                        columnFilters.removeAll()
+                        selectedRallyFilter = .highlight(.all)
+                    }.buttonStyle(.plain).foregroundStyle(studioBlue)
+                }
             }
             .font(.caption).foregroundStyle(accent).padding(.horizontal, 9).padding(.bottom, 4)
             .frame(height: 25)
@@ -2957,19 +2978,17 @@ private struct StudioView: View {
 
     private var sidebar: some View {
         let review = model.clipMode == .allRallies ? model.audit(for: model.reviewGame) : nil
-        let ledger = simpleReview && exportPicks == nil
+        let ledger = (simpleReview || listGameIDs != nil) && exportPicks == nil
             ? RallyListScores(board: model.scoreboard, rallies: model.rallies, game: model.reviewGame) : nil
-        let inlineGames = model.selectedGames.count <= (ledger == nil ? 2 : 1)
+        let inlineGames = listGameIDs == nil && model.selectedGames.count <= (ledger == nil ? 2 : 1)
         let ranked = model.clipMode == .highlights ? model.rankedHighlights : []
         let shortlist = Array(ranked.prefix(10))
         let ranks = Dictionary(uniqueKeysWithValues: ranked.enumerated().map { ($0.element.id, $0.offset + 1) })
         let hasVisualCandidates = model.clipMode == .highlights && model.rallies.contains { $0.reviewSuggestion?.exchange != nil }
-        let turns = model.scoreboard.games.reduce(into: [UUID: Scoreboard.ServiceTurn]()) { result, game in
-            if model.clipMode != .allRallies || game.id == model.reviewGame.id {
-                result.merge(model.scoreboard.serviceTurns(in: model.rallies(in: game))) { first, _ in first }
-            }
-        }
-        let baseRows = RallyListRow.numbered(model.visibleRallies).filter {
+        let gameIDs: Set<Double>? = model.clipMode == .allRallies ? (listGameIDs ?? [model.reviewGame.id]) : nil
+        let scope = RallyListScope(board: model.scoreboard, rallies: model.rallies, gameIDs: gameIDs)
+        let turns = scope.turns
+        let baseRows = scope.rows.filter {
             rallyFilter.includes($0.rally, board: model.scoreboard, server: turns[$0.rally.id]?.player)
         }
         let columnScores = ledger ?? (columnFilters.isEmpty ? nil :
@@ -2982,14 +3001,18 @@ private struct StudioView: View {
             : filtered
         let rowIDs = rows.map { $0.rally.id }
         let playable = Set(rows.compactMap { model.isFoldableRally($0.rally) && model.includesRally($0.rally) ? $0.rally.id : nil })
-        let actions = betweenRallyActions(rows)
+        let actions = listGameIDs == nil ? betweenRallyActions(rows) : [:]
         let picked = selectedRallyIDs.intersection(rowIDs)
         let canInclude = rows.contains { picked.contains($0.rally.id) && model.canExportRally($0.rally) }
         let risky = Set((review?.duplicates ?? []).map(\.id) + (review?.crossingBoundary ?? []).map(\.id))
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    if let review {
+                    if let ids = listGameIDs {
+                        Text("已选 \(ids.count) \(model.scoreboard.unit)").font(.callout.bold())
+                        Button("全选") { setListGames(Set(model.selectedGames.map(\.id))) }
+                        Button("清空") { setListGames([]) }.disabled(ids.isEmpty)
+                    } else if let review {
                         if inlineGames {
                             HStack(spacing: 4) { gameButtons() }
                         }
@@ -3010,8 +3033,17 @@ private struct StudioView: View {
                         }
                     } else { Text("回合").font(.headline) }
                     Spacer()
-                    let clips = model.visibleRallies
-                    Text("已核对 \(clips.count { !model.needsReview($0) })/\(clips.count)").font(.caption)
+                    if listGameIDs == nil {
+                        let clips = model.visibleRallies
+                        Text("已核对 \(clips.count { !model.needsReview($0) })/\(clips.count)").font(.caption)
+                    }
+                    if review != nil && model.selectedGames.count > 1 {
+                        Button(listGameIDs == nil ? "选多" + model.scoreboard.unit : "返回单" + model.scoreboard.unit) {
+                            setListGames(listGameIDs == nil ? [model.reviewGame.id] : nil)
+                        }
+                        .disabled(betweenDraft != nil || splitDraft != nil || guided != nil || checkingCuts != nil || coverageReview != nil)
+                        .help("选择多" + model.scoreboard.unit + "，一起筛选、连播或导出回合")
+                    }
                     Button { showingDetectionSettings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
                         .buttonStyle(.borderless).accessibilityLabel("回合设置")
                         .popover(isPresented: $showingDetectionSettings) {
@@ -3050,9 +3082,11 @@ private struct StudioView: View {
                         gameButtons(inGrid: true)
                     }
                 }
-                ViewThatFits(in: .horizontal) {
-                    reviewToolbar(hasGame: review != nil, showsLegend: true)
-                    reviewToolbar(hasGame: review != nil, showsLegend: false)
+                if listGameIDs == nil {
+                    ViewThatFits(in: .horizontal) {
+                        reviewToolbar(hasGame: review != nil, showsLegend: true)
+                        reviewToolbar(hasGame: review != nil, showsLegend: false)
+                    }
                 }
             }
             .controlSize(.small).disabled(model.operation != nil).padding(9)
@@ -3088,7 +3122,7 @@ private struct StudioView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 9).padding(.bottom, 6)
             }
-            if let review, !model.rallies.isEmpty {
+            if listGameIDs == nil, let review, !model.rallies.isEmpty {
                 let opening = model.openingCoverageGap(for: model.reviewGame)
                 if let gap = opening ?? review.gaps.first(where: { gap in
                     gap.duration >= 24 && !actions.values.contains { $0.gap == gap }
@@ -3122,7 +3156,7 @@ private struct StudioView: View {
             if let exportPicks {
                 let available = Set(rows.compactMap { model.canExportRally($0.rally) ? $0.rally.id : nil })
                 exportPickerBar(exportPicks, available: available)
-                Text("选相邻两段可合并为一球 · 导出不改成片勾选")
+                Text(listGameIDs == nil ? "选相邻两段可合并为一球 · 导出不改成片勾选" : "按原片顺序连播或导出 · 不改成片勾选")
                     .font(.caption).foregroundStyle(steel).padding(.horizontal, 10).padding(.bottom, 5)
             } else {
                 HStack(spacing: 5) {
@@ -3135,7 +3169,7 @@ private struct StudioView: View {
                         Text(model.clipMode == .highlights ? "精彩片段" : "回合列表")
                             .font(.caption.weight(.semibold)).fixedSize()
                     }
-                    Button("多选") {
+                    Button(listGameIDs == nil ? "多选" : "选回合") {
                         timelineSelection = nil
                         exportPicks = picked.count > 1 ? picked : []
                         selectedRallyIDs = []
@@ -3144,7 +3178,7 @@ private struct StudioView: View {
                     .disabled(rowIDs.isEmpty).fixedSize().help("点选多个回合，连播或合并导出")
                     if picked.count > 1 {
                         playListButton(picked.intersection(playable), title: "连播")
-                        mergePickedButton(picked)
+                        if listGameIDs == nil { mergePickedButton(picked) }
                         pickedExportButton(picked)
                         Button(role: .destructive) { requestDeletion(picked) } label: {
                             Image(systemName: "trash").foregroundStyle(pointRed)
@@ -3152,7 +3186,7 @@ private struct StudioView: View {
                         .help("删除所选 \(picked.count) 个回合（Delete）")
                         .accessibilityLabel("删除所选 \(picked.count) 个回合")
                     }
-                    if model.clipMode == .allRallies, picked.count <= 1 {
+                    if listGameIDs == nil, model.clipMode == .allRallies, picked.count <= 1 {
                         Button(ledger == nil ? "得失分建议" : "建议") { showingPointReasons.toggle() }
                             .disabled(!model.canReviewConfirmedRallies)
                             .fixedSize()
@@ -3190,12 +3224,12 @@ private struct StudioView: View {
                 .padding(.horizontal, 9).padding(.vertical, 5)
                 .disabled(model.operation != nil)
             }
-            activeFilters(count: rows.count, ids: playable)
+            activeFilters(count: rows.count, total: scope.rows.count, ids: playable)
             if rows.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "list.bullet.rectangle")
                         .font(.system(size: 29, weight: .light)).foregroundStyle(.tertiary)
-                    Text(columnFilters.isEmpty && rallyFilter == .highlight(.all) ? "还没有回合" : "没有符合筛选条件的回合")
+                    Text(listGameIDs?.isEmpty == true ? "点上方局号，可选多局" : columnFilters.isEmpty && rallyFilter == .highlight(.all) ? "还没有回合" : "没有符合筛选条件的回合")
                         .font(.callout.weight(.medium))
                     if rallyFilter == .highlight(.suggested), !model.visibleRallies.isEmpty {
                         Text(hasVisualCandidates ? "可切换精彩类型，或在「全部回合」里手动挑选。" :
@@ -3206,7 +3240,7 @@ private struct StudioView: View {
                         Text("在记分牌点一次「谁先发」，本局自动换发。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
-                    if columnFilters.isEmpty, rallyFilter == .highlight(.all), model.source != nil {
+                    if listGameIDs == nil, columnFilters.isEmpty, rallyFilter == .highlight(.all), model.source != nil {
                         Text(model.clipMode == .highlights ? "点「快速找精彩」筛选当前录像。" :
                              "点「自动剪辑」找出回合，\n也可以从播放位置添加片段。")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -3228,7 +3262,7 @@ private struct StudioView: View {
                         }
                     }
                     if let ledger {
-                        if let expected = model.reviewGame.expected, let review, expected != review.confirmed {
+                        if listGameIDs == nil, let expected = model.reviewGame.expected, let review, expected != review.confirmed {
                             scoreDifference(expected: expected, recorded: review.confirmed)
                         }
                         recordHeader(baseRows, scores: ledger, turns: turns)
@@ -3243,7 +3277,9 @@ private struct StudioView: View {
                 }
                 GeometryReader { geometry in
                     let list = rallyRows(rows, ids: rowIDs, risky: risky, turns: turns, ranks: ranks, actions: actions, ledger: ledger)
-                    if simpleReview, exportPicks == nil, selectedRallyIDs.count <= 1 {
+                    if listGameIDs != nil {
+                        list
+                    } else if simpleReview, exportPicks == nil, selectedRallyIDs.count <= 1 {
                         VStack(spacing: 0) {
                             list.frame(maxHeight: .infinity)
                             Divider()
@@ -3278,8 +3314,11 @@ private struct StudioView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: {
             ledgerWidth = $0
         }
-        .onChange(of: model.clipMode) { selectedRallyFilter = nil; exportPicks = nil; columnFilters.removeAll() }
-        .onChange(of: model.reviewGame.id) { columnFilters.removeAll() }
+        .onChange(of: model.clipMode) { selectedRallyFilter = nil; exportPicks = nil; listGameIDs = nil; columnFilters.removeAll() }
+        .onChange(of: model.reviewGame.id) { if listGameIDs == nil { columnFilters.removeAll() } }
+        .onChange(of: model.selectedGames.map(\.id)) { _, games in
+            if let ids = listGameIDs { setListGames(games.count > 1 ? ids.intersection(games) : nil) }
+        }
         .onChange(of: showStrokeInList) { if !showStrokeInList { columnFilters[.stage] = nil } }
         .onChange(of: playable, initial: true) {
             listedPreviewIDs = playable
@@ -4286,6 +4325,20 @@ private struct StudioView: View {
         let watchingAfter = model.currentGap.flatMap { gap in
             rows.first { actions[$0.rally.id]?.gap == gap }?.number
         }
+        // Show the game at the first *matching* rally even when ball 1 is hidden.
+        var sectionTitles: [UUID: String] = [:]
+        if listGameIDs != nil {
+            let board = model.scoreboard
+            var previous: Double?
+            for item in rows {
+                let id = board.gameID(at: item.rally.pointTime)
+                if id != previous {
+                    sectionTitles[item.rally.id] = "第 \(model.selectedGameNumber(at: id)) \(board.unit)"
+                    previous = id
+                }
+            }
+        }
+        let labels = sectionTitles
         let fixedTools = ledger != nil && splitDraft == nil && betweenDraft == nil
         let anchor = RallyListRow.toolAnchor(in: rows, available: Set(actions.keys), selected: model.selectedID,
                                              activeAfter: watchingAfter ?? betweenDraft?.after,
@@ -4301,6 +4354,11 @@ private struct StudioView: View {
                         let rally = item.rally
                         // One lazy child per rally, even when the gap tools appear or disappear.
                         VStack(spacing: ledger == nil ? 2 : 0) {
+                            if let label = labels[rally.id] {
+                                Text(label).font(.caption.bold()).foregroundStyle(steel)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.leading, 6).padding(.vertical, 4)
+                            }
                             if exportPicks != nil {
                                 exportPickerRow(rally, number: item.number, enabled: model.canExportRally(rally))
                             } else if model.clipMode == .highlights {
@@ -4321,7 +4379,7 @@ private struct StudioView: View {
                                 rallyBoundary(item, actions: options, groups: groups, expanded: anchor == rally.id)
                             }
                         }
-                        .modifier(FloatingRallyTools(enabled: ledger != nil, item: item.id,
+                        .modifier(FloatingRallyTools(enabled: ledger != nil && listGameIDs == nil, item: item.id,
                                                      hovered: $hoveredLedgerRow, shortcuts: $reasonShortcuts) {
                             ledgerTools(item, ids: ids, actions: actions[rally.id], groups: groups,
                                         expanded: fixedTools ? (hoveredBoundary == item.id && anchor != rally.id) : anchor == rally.id)
@@ -4403,7 +4461,13 @@ private struct StudioView: View {
     }
 
     // Reorder only the list. Project sides and the strip's end switches stay independent.
+    private func listName(_ side: MatchSide) -> String {
+        let board = model.scoreboard
+        return listGameIDs == nil ? board.lineupName(side, in: model.reviewGame) : board.name(side)
+    }
+
     private var ledgerFirst: MatchSide {
+        if listGameIDs != nil { return listName(.right).contains("小八") ? .right : .left }
         let board = model.scoreboard
         for side in [MatchSide.left, .right] where board.lineupName(side, in: model.reviewGame).contains("小八") {
             return side
@@ -4481,7 +4545,7 @@ private struct StudioView: View {
         case .server:
             if clip.excludedAsDuplicate || board.isNoServeSegment(clip) { return "无发球" }
             guard let side = turns[clip.id]?.player else { return "发球待定" }
-            return board.lineupName(side, in: model.reviewGame) + "发球"
+            return listName(side) + "发球"
         case .highlight:
             if clip.highlightStars == 2 { return "非常精彩" }
             if clip.highlightStars == 1 { return "精彩" }
@@ -4498,7 +4562,7 @@ private struct StudioView: View {
             return board.award(for: clip) == nil ? "待判" : "待确认"
         }
         if case .player(let side) = field {
-            return board.lineupName(side, in: model.reviewGame) + (point.winner == side ? "得分" : "失分")
+            return listName(side) + (point.winner == side ? "得分" : "失分")
         }
         let player = model.pointReasonPlayer(for: point)
         let review = point.strokeReviews?[player.rawValue]
@@ -4534,7 +4598,7 @@ private struct StudioView: View {
     private func recordHeader(_ rows: [RallyListRow], scores: RallyListScores,
                               turns: [UUID: Scoreboard.ServiceTurn]) -> some View {
         let board = model.scoreboard
-        let label = board.markedPlayer.map { board.lineupName($0, in: model.reviewGame) + "得失分原因" } ?? "失分原因"
+        let label = board.markedPlayer.map { listName($0) + "得失分原因" } ?? "失分原因"
         func header(_ field: LedgerField, _ title: String) -> LedgerFilterButton {
             LedgerFilterButton(title: title, selected: columnFilters[field], options: {
                 rows.filter { ledgerMatches($0, scores: scores, turns: turns, except: field) }
@@ -4549,7 +4613,7 @@ private struct StudioView: View {
         } serve: {
             header(.server, "发球")
         } team: { side in
-            header(.player(side), board.lineupName(side, in: model.reviewGame))
+            header(.player(side), listName(side))
                 .overlay(alignment: .bottom) {
                     Capsule().fill(side == ledgerFirst ? gold : Color.blue)
                         .frame(width: 14, height: 2).offset(y: 2)
@@ -4914,7 +4978,7 @@ private struct StudioView: View {
     private func row(_ rally: Rally, number: Int, needsReview: Bool, turn: Scoreboard.ServiceTurn?, rowIDs: [UUID],
                      ledger: RallyListScores?) -> some View {
         let board = model.scoreboard
-        func name(_ side: MatchSide) -> String { board.lineupName(side, in: model.reviewGame) }
+        func name(_ side: MatchSide) -> String { listName(side) }
         let award = board.award(for: rally)
         let noServe = board.isNoServeSegment(rally)
         let server = noServe ? "无发球" : turn.map { name($0.player) } ?? "待识别"
@@ -4962,6 +5026,7 @@ private struct StudioView: View {
             if ledger != nil {
                 recordDetails(rally, number: number, turn: turn, points: points, note: note,
                               warning: needsReview || unclear, selected: selected, rowIDs: rowIDs)
+                    .allowsHitTesting(listGameIDs == nil || board.gameID(at: rally.pointTime) == model.reviewGame.id)
             } else {
                 rallyColumns(String(number), note: note, symbol: symbol,
                              marks: rally,
