@@ -2954,11 +2954,29 @@ private struct StudioView: View {
         .help("只按原片顺序播放这 \(ids.count) 个回合")
     }
 
-    @ViewBuilder private func activeFilters(count: Int, total: Int, ids: Set<UUID>) -> some View {
+    private func filteredPoolButton(_ available: Set<UUID>, count: Int) -> some View {
+        let additions = available.subtracting(model.techniqueMontage.map(\.id))
+        let skipped = count - available.count
+        let compact = ledgerWidth < 400
+        let title = additions.isEmpty
+            ? (skipped > 0 ? "\(skipped) 球待核对" : "已全部入池")
+            : (compact ? "入池 \(additions.count)" : "加入剪辑池 \(additions.count)")
+        let detail = skipped > 0 ? "，另有 \(skipped) 球需核对或已排除" : ""
+        return Button { model.addToMontage(additions) } label: {
+            Label(title, systemImage: additions.isEmpty ? (skipped > 0 ? "exclamationmark.circle" : "checkmark") : "plus")
+                .monospacedDigit()
+        }
+        .controlSize(.small).fixedSize()
+        .disabled(additions.isEmpty || model.currentProjectHistoryID == nil || model.operation != nil)
+        .help("按原片顺序追加筛选结果中的 \(additions.count) 球，保留池内顺序和剪点" + detail)
+    }
+
+    @ViewBuilder private func activeFilters(count: Int, total: Int, playable: Set<UUID>, available: Set<UUID>) -> some View {
         if filteringRallies, exportPicks == nil {
             HStack(spacing: 6) {
-                playListButton(ids, title: "连播筛选结果").controlSize(.small)
-                Text("\(count)/\(total) 球").bold().monospacedDigit()
+                playListButton(playable, title: ledgerWidth < 400 ? "连播" : "连播筛选结果").controlSize(.small)
+                if count > 0 { filteredPoolButton(available, count: count) }
+                Text(ledgerWidth < 400 ? "\(count) 球" : "\(count)/\(total) 球").bold().monospacedDigit().fixedSize()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
                         ForEach([LedgerField.number, .server, .player(ledgerFirst), .player(ledgerFirst.opposite),
@@ -3014,6 +3032,8 @@ private struct StudioView: View {
             : filtered
         let rowIDs = rows.map { $0.rally.id }
         let playable = Set(rows.compactMap { model.isFoldableRally($0.rally) && model.includesRally($0.rally) ? $0.rally.id : nil })
+        let available = filteringRallies || exportPicks != nil
+            ? Set(rows.compactMap { model.canExportRally($0.rally) ? $0.rally.id : nil }) : []
         let actions = listGameIDs == nil ? betweenRallyActions(rows) : [:]
         let picked = selectedRallyIDs.intersection(rowIDs)
         let canInclude = rows.contains { picked.contains($0.rally.id) && model.canExportRally($0.rally) }
@@ -3167,7 +3187,6 @@ private struct StudioView: View {
             }
             Divider().overlay(line)
             if let exportPicks {
-                let available = Set(rows.compactMap { model.canExportRally($0.rally) ? $0.rally.id : nil })
                 exportPickerBar(exportPicks, available: available)
                 Text(listGameIDs == nil ? "选相邻两段可合并为一球 · 导出不改成片勾选" : "按原片顺序连播或导出 · 不改成片勾选")
                     .font(.caption).foregroundStyle(steel).padding(.horizontal, 10).padding(.bottom, 5)
@@ -3239,7 +3258,7 @@ private struct StudioView: View {
                 .padding(.horizontal, 9).padding(.vertical, 5)
                 .disabled(model.operation != nil)
             }
-            activeFilters(count: rows.count, total: scope.rows.count, ids: playable)
+            activeFilters(count: rows.count, total: scope.rows.count, playable: playable, available: available)
             if rows.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "list.bullet.rectangle")
