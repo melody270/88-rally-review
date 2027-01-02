@@ -2420,7 +2420,9 @@ private struct StudioView: View {
                                   play: { model.previewReportRallies($0) },
                                   compare: { openServeStudy(selected: $0) },
                                   saveGroup: { model.saveServeReviewGroup($0, ids: $1) },
-                                  exportGame: { model.requestGameExport($0, analysis: $1) })
+                                  exportGame: { model.requestGameExport($0, analysis: $1) },
+                                  setApproval: { ids, confirmed in model.setResultApproval(ids, confirmed: confirmed) },
+                                  approvalEnabled: model.operation == nil)
             }
         }
     }

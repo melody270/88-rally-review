@@ -4,6 +4,7 @@ import Foundation
 struct SegmentFlowSmoke {
     @MainActor static func main() throws {
         try checkFriendlyGames()
+        try checkResultApproval()
         var board = Scoreboard(format: .raceTo60)
         board.games = [GameMark(start: 0), GameMark(start: 10, resumePoints: GamePoints(left: 42, right: 34))]
         let segment = board.games[1].id
@@ -27,6 +28,43 @@ struct SegmentFlowSmoke {
         precondition(regular.gameFlows[segment]?.phases[.opening]?.total == 6)
         precondition(regular.gameFlows[segment]?.phases[.late]?.total == 4)
         print("Segment and whole-match checks passed")
+    }
+
+    @MainActor static func checkResultApproval() throws {
+        var board = Scoreboard(format: .bestOfThree, onlyConfirmedPoints: true)
+        board.games = [GameMark(start: 0)]
+        let point = Rally(start: 1, end: 3, score: 1, impulseCount: 3, boundariesConfirmed: true)
+        let extra = Rally(start: 5, end: 7, score: 1, impulseCount: 3)
+        let clips = [point, extra]
+        board.setWinner(.right, for: point, automatic: false)
+        let before = board.awards
+        func report(_ rallies: [Rally]) -> MatchAnalysis {
+            MatchAnalysis(board: board, rallies: rallies, games: board.games)
+        }
+        let offered = report(clips).result.games[0]
+        precondition(offered.needsReview && offered.approval?.candidates == [extra.id])
+        board.games[0].approvedResult = offered.approval
+        let saved = try JSONEncoder().encode(board)
+        board = try JSONDecoder().decode(Scoreboard.self, from: saved)
+        let accepted = report(clips)
+        precondition(accepted.result.games[0].approved && accepted.result.games[0].winner == .right)
+        precondition(accepted.result.wins.right == 1 && accepted.pending == 0 && accepted.points == 1)
+        precondition(board.awards == before && !board.isNonPoint(extra))
+        var real = extra
+        real.boundariesConfirmed = true
+        let unresolved = report([point, real]).result.games[0]
+        precondition(unresolved.needsReview && unresolved.approval == nil)
+        board.setWinner(.left, for: extra, automatic: true)
+        precondition(report(clips).result.games[0].approval == nil)
+        board = try JSONDecoder().decode(Scoreboard.self, from: saved)
+        board.setWinner(.left, for: point, automatic: false)
+        precondition(!report(clips).result.games[0].approved)
+        board.games[0].expected = GamePoints(left: 11, right: 8)
+        precondition(report(clips).result.games[0].approval == nil)
+        board.games[0].expected = nil
+        board.format = .raceTo60
+        precondition(report(clips).result.games[0].approval == nil)
+        print("Game result approval, save/load, pending score and stale decision checks passed")
     }
 
     @MainActor static func checkFriendlyGames() throws {

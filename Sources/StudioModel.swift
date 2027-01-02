@@ -3407,6 +3407,21 @@ final class StudioModel: ObservableObject {
         recordEdit { scoreboard.games[index].expected = points }
     }
 
+    func setResultApproval(_ gameIDs: Set<Double>, confirmed: Bool) {
+        guard operation == nil, !gameIDs.isEmpty, scoreboard.format.pointTarget == nil else { return }
+        let games = selectedGames
+        let summary = MatchAnalysis.ResultSummary(board: scoreboard, games: games, rallies: rallies)
+        var updated = scoreboard
+        for (mark, result) in zip(games, summary.games) where gameIDs.contains(mark.id) {
+            guard let snapshot = result.approval, result.approved != confirmed,
+                  let index = updated.games.firstIndex(where: { $0.id == mark.id }) else { continue }
+            updated.games[index].approvedResult = confirmed ? snapshot : nil
+        }
+        guard updated != scoreboard else { return }
+        recordEdit { scoreboard = updated }
+        status = confirmed ? "已按现有比分确认，保留全部剪点和逐球记录。" : "已撤销赛果确认，逐球记录未变。"
+    }
+
     func reviewStep(for rally: Rally) -> RallyReviewStep {
         if scoreboard.isNonPoint(rally) { return .nonPoint }
         if !rally.isBoundaryConfirmed { return .boundaries }

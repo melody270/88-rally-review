@@ -17,6 +17,8 @@ struct MatchAnalysis {
             let winner: MatchSide?
             let status: String
             let matchup: String?
+            var approval: GameResultApproval?
+            var approved = false
             var reviewDetail: String?
             var needsReview: Bool { reviewDetail != nil }
         }
@@ -64,7 +66,7 @@ struct MatchAnalysis {
             games.compactMap { game -> String? in
                 let round = "第\(game.id)\(board.unit)"
                 if let matchup = game.matchup { return scoped ? nil : round + " " + matchup }
-                if scoped || ["已结束", "累计比分"].contains(game.status) { return nil }
+                if scoped || game.approved || ["已结束", "累计比分"].contains(game.status) { return nil }
                 return round + game.status
             }.joined(separator: " · ")
         }
@@ -81,6 +83,7 @@ struct MatchAnalysis {
             if board.kind == .team && !cumulative && wins.left + wins.right > 0 {
                 return "已完成 \(wins.left + wins.right) 场"
             }
+            if games.contains(where: \.approved), games.allSatisfy({ !$0.needsReview }) { return "各局比分已确认" }
             return games.contains { $0.score != nil } ? "赛果待确认" : "待记录比分"
         }
 
@@ -105,7 +108,12 @@ struct MatchAnalysis {
                 let high = max(score.left, score.right)
                 let margin = abs(score.left - score.right)
                 let group = groups[mark.id] ?? []
-                let pending = group.contains { !board.isConfirmed($0) }
+                let unscored = group.filter { !board.isConfirmed($0) }
+                let pending = !unscored.isEmpty
+                let candidates = unscored.filter { !$0.isBoundaryConfirmed && board.award(for: $0) == nil }
+                let undecided = unscored.count - candidates.count
+                var approval: GameResultApproval?
+                var approved = false
                 let locallyScored = manualGames.contains(mark.id) || group.contains { board.award(for: $0)?.automatic == false }
                 let hasResult = mark.expected != nil || locallyScored
                 let finished: Bool
@@ -128,7 +136,16 @@ struct MatchAnalysis {
                     previous = mark
                 } else {
                     let complete = (high == 11 && margin >= 2) || (high > 11 && margin == 2)
-                    finished = complete && (mark.expected != nil || !pending)
+                    let resolved = complete && (mark.expected != nil || !pending)
+                    // Never infer a winner for a confirmed rally awaiting a decision.
+                    if !resolved, high > 0, margin > 0, undecided == 0, score == confirmed,
+                       locallyScored || scores[mark.id]?.contains(where: { $0.time > mark.start }) == true {
+                        let snapshot = GameResultApproval(score: confirmed, candidates: Set(candidates.map(\.id)),
+                                                          scored: Set(group.filter { board.isConfirmed($0) }.map(\.id)))
+                        approval = snapshot
+                        approved = mark.approvedResult == snapshot
+                    }
+                    finished = resolved || approved
                 }
                 let winner: MatchSide? = finished ? (score.left > score.right ? .left : .right) : nil
                 let visibleScore = target != nil ? (hasResult ? score : nil) : (mark.expected != nil || high > 0 ? score : nil)
@@ -136,23 +153,21 @@ struct MatchAnalysis {
                 if mark.expected != nil || winner != nil || (target != nil && reliable && visibleScore != nil) {
                     detail = nil
                 } else if pending {
-                    let unscored = group.filter { !board.isConfirmed($0) }
-                    let candidates = unscored.count { !$0.isBoundaryConfirmed && board.award(for: $0) == nil }
-                    let undecided = unscored.count - candidates
-                    detail = [candidates > 0 ? "\(candidates) 个候选片段未核对" : nil,
+                    detail = [!candidates.isEmpty ? "\(candidates.count) 个候选片段未核对" : nil,
                               undecided > 0 ? "\(undecided) 球待判分" : nil].compactMap { $0 }.joined(separator: " · ")
                 } else if visibleScore == nil {
                     detail = "待记录比分"
                 } else {
                     detail = target == nil ? "已记比分未达到终局条件" : "累计比分待核对"
                 }
-                let status = if mark.expected != nil { "现场比分" }
+                let status = if approved { "按实际比分确认" }
+                    else if mark.expected != nil { "现场比分" }
                     else if winner != nil { "已结束" }
                     else if visibleScore != nil && target != nil && reliable { "累计比分" }
                     else if visibleScore != nil { "已确认部分" }
                     else { "待确认" }
                 return Game(id: index + 1, score: visibleScore, winner: winner, status: status,
-                            matchup: board.matchup(in: mark), reviewDetail: detail)
+                            matchup: board.matchup(in: mark), approval: approval, approved: approved, reviewDetail: detail)
             }
             if let selectedIndex {
                 let game = results[selectedIndex]
@@ -825,7 +840,10 @@ struct MatchAnalysis {
         self.game = game
         unit = board.unit
         result = ResultSummary(board: board, games: games, rallies: scoreContext ?? rallies, selectedGame: game)
-        let groups = Dictionary(grouping: rallies.filter { !$0.excludedAsDuplicate }) { board.gameID(at: $0.pointTime) }
+        let dismissed = result.games.reduce(into: Set<UUID>()) { ids, game in
+            if game.approved, let approval = game.approval { ids.formUnion(approval.candidates) }
+        }
+        let groups = Dictionary(grouping: rallies.filter { !$0.excludedAsDuplicate && !dismissed.contains($0.id) }) { board.gameID(at: $0.pointTime) }
         if let game, result.scoped, result.cumulative {
             let count = (groups[game] ?? []).count { !board.isNonPoint($0) && board.award(for: $0)?.automatic == false }
             segmentPhases = SegmentPhases(count: count)
@@ -833,7 +851,7 @@ struct MatchAnalysis {
             segmentPhases = nil
         }
         let context = scoreContext.map {
-            Dictionary(grouping: $0.filter { !$0.excludedAsDuplicate }) { board.gameID(at: $0.pointTime) }
+            Dictionary(grouping: $0.filter { !$0.excludedAsDuplicate && !dismissed.contains($0.id) }) { board.gameID(at: $0.pointTime) }
         } ?? groups
         let corrections = Dictionary(grouping: board.cues) { board.gameID(at: $0.time) }
         let confirmed = board.format.pointTarget == nil ? [] :
@@ -1594,9 +1612,41 @@ struct MatchAnalysisPane: View {
     let compare: (Set<UUID>) -> Void
     let saveGroup: (String, [UUID]) -> Void
     let exportGame: (Double, Bool) -> Void
+    var setApproval: ((Set<Double>, Bool) -> Void)? = nil
+    var approvalEnabled = true
     @AppStorage("shareStudioLogo") private var studioLogo = true
     @State private var game: Double?
     @State private var footage: AnalysisFootage?
+
+    @ViewBuilder private func resultActions(_ result: MatchAnalysis.ResultSummary) -> some View {
+        let eligible = result.games.filter { $0.approval != nil && !$0.approved }
+        let count = eligible.reduce(0) { $0 + ($1.approval?.candidates.count ?? 0) }
+        let approved = result.games.filter(\.approved)
+        let targets = eligible.isEmpty ? approved : eligible
+        if let setApproval, !targets.isEmpty {
+            let ids = Set<Double>(targets.compactMap { games.indices.contains($0.id - 1) ? games[$0.id - 1].id : nil })
+            if eligible.isEmpty {
+                HStack {
+                    Label(result.scoped ? "已按实际比分确认" : "已按实际比分确认 \(approved.count) 局",
+                          systemImage: "checkmark.circle.fill").foregroundStyle(.secondary)
+                    Spacer()
+                    Button(result.scoped ? "撤销本局确认" : "撤销这 \(approved.count) 局确认") { setApproval(ids, false) }
+                        .buttonStyle(.link)
+                }.font(.caption)
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    Button { setApproval(ids, true) } label: {
+                        Label(result.scoped ? "按现有比分确认本局" : "按现有比分确认 \(eligible.count) 局",
+                              systemImage: "checkmark.circle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent).tint(Color(red: 0.09, green: 0.22, blue: 0.36))
+                    Text(count > 0 ? "保留实际比分，\(count) 个未确认候选片段不计分。" : "未到 11 分也能确认，逐球记分保持不变。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
 
     var body: some View {
         let report = MatchAnalysis(board: board, rallies: rallies, games: games, game: game)
@@ -1626,6 +1676,7 @@ struct MatchAnalysisPane: View {
                         .controlSize(.small).fixedSize().disabled(!report.hasScores && game == nil)
                         .help("导出当前范围的图表报告")
                 }
+                resultActions(report.result).disabled(!approvalEnabled)
                 MatchAnalysisContent(report: report, board: board, openFootage: { footage = $0 },
                                      playClips: canPlay ? play : nil, chooseGame: { number in
                     if games.indices.contains(number - 1) { game = games[number - 1].id }

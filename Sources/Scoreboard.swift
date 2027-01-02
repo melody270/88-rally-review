@@ -470,9 +470,18 @@ struct GameLineup: Equatable, Codable, Sendable {
     }
 }
 
+// A result decision is scoped to the score and clips the reviewer actually saw.
+// It is independent of the venue score, service order and the point timeline.
+struct GameResultApproval: Codable, Equatable, Sendable {
+    let score: GamePoints
+    let candidates: Set<UUID>
+    let scored: Set<UUID>
+}
+
 struct GameMark: Identifiable, Equatable, Codable, Sendable {
     var start: Double
     var expected: GamePoints?
+    var approvedResult: GameResultApproval?
     var openingServeTime: Double?
     var openingServer: MatchSide?
     var serviceRule: RaceService?
