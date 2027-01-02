@@ -7890,10 +7890,14 @@ final class StudioModel: ObservableObject {
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
         panel.prompt = "导出到此文件夹"
-        panel.message = "应用会在所选位置新建文件夹，把勾选的回合按录像顺序分别保存。"
+        panel.message = "将在所选位置新建文件夹，按录像顺序保存 \(selection.count) 个 MP4 文件，每个回合一个。"
+        let projectID = currentProjectHistoryID
         panel.begin { [weak self] response in
             guard response == .OK, let destination = panel.url else { return }
-            Task { @MainActor in self?.export(selection, to: destination, separate: true) }
+            Task { @MainActor in
+                guard self?.currentProjectHistoryID == projectID else { return }
+                self?.export(selection, to: destination, separate: true)
+            }
         }
     }
 

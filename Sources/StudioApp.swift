@@ -2860,14 +2860,14 @@ private struct StudioView: View {
         model.select(rally)
     }
 
-    private func exportPicked(_ ids: Set<UUID>) {
+    private func exportPicked(_ ids: Set<UUID>, mode: ExportMode = .combined) {
         guard !ids.isEmpty, model.operation == nil else { return }
         guard model.exportClips(ids: ids).count == ids.count else {
             model.errorMessage = "所选回合中有无法导出的片段。请先核对剪点，或取消选择这些片段。"
             return
         }
         model.pausePlayback()
-        model.requestExport(.combined, ids: ids)
+        model.requestExport(mode, ids: ids)
     }
 
     private func poolButton(_ ids: Set<UUID> = []) -> some View {
@@ -2882,14 +2882,30 @@ private struct StudioView: View {
         .help(adding ? "追加所选回合，已在池中的保留原顺序和剪点" : "拖动排序、调整成片剪点、按顺序导出")
     }
 
-    private func pickedExportButton(_ ids: Set<UUID>, title: String? = nil) -> some View {
+    private func pickedExportButton(_ ids: Set<UUID>) -> some View {
         Button { exportPicked(ids) } label: {
-            Label(title ?? (ids.isEmpty ? "导出" : "导出 \(ids.count) 段"), systemImage: "square.and.arrow.up")
+            Label(ids.isEmpty ? "导出" : "导出 \(ids.count) 段", systemImage: "square.and.arrow.up")
                 .monospacedDigit()
         }
         .buttonStyle(.borderedProminent).tint(accent).fixedSize()
         .disabled(ids.isEmpty || !model.playbackReady || model.operation != nil)
         .help("将 \(ids.count) 段按录像顺序合并为一个 MP4，保留成片勾选")
+    }
+
+    private func filteredExportMenu(_ ids: Set<UUID>) -> some View {
+        Menu {
+            Button("合成一个视频（\(ids.count) 球）…", systemImage: "film") {
+                exportPicked(ids, mode: .combined)
+            }
+            Button("每个回合单独导出（\(ids.count) 个文件）…", systemImage: "folder") {
+                exportPicked(ids, mode: .separate)
+            }
+        } label: {
+            Label("导出筛选结果", systemImage: "square.and.arrow.up")
+        }
+        .menuStyle(.borderedButton).fixedSize()
+        .disabled(ids.isEmpty || !model.playbackReady || model.operation != nil)
+        .help("按录像顺序合成一个 MP4 或每球单独保存，保留成片勾选")
     }
 
     private func exportPickerBar(_ picks: Set<UUID>, available: Set<UUID>) -> some View {
@@ -2987,8 +3003,7 @@ private struct StudioView: View {
                     playListButton(playable, title: ledgerWidth < 450 ? "连播" : "连播筛选结果")
                     if count > 0 {
                         filteredPoolButton(available, count: count)
-                        pickedExportButton(available, title: "导出筛选结果")
-                            .foregroundStyle(.white)
+                        filteredExportMenu(available)
                     }
                     if !separateSummary {
                         Text(ledgerWidth < 380 ? "\(count) 球" : summary).bold().monospacedDigit()
