@@ -1624,34 +1624,63 @@ private struct ServiceRateChart: View {
     private func summary(_ serve: Bool) -> some View {
         let rate = report.serviceTotal(side: side, serving: serve)
         return HStack(spacing: 5) {
-            RoundedRectangle(cornerRadius: 2).fill(tint(serve)).frame(width: 9, height: 9)
+            Circle().fill(serve ? tint(serve) : Color.clear)
+                .overlay(Circle().stroke(tint(serve), lineWidth: 1.6)).frame(width: 7, height: 7)
             Text(serve ? "发球" : "接发")
             Text(rate.percentage.map { "\($0)%" } ?? "—").font(.headline.monospacedDigit())
         }
         .help("整场" + (serve ? "发球" : "接发") + "得分 " + rate.label)
     }
 
-    private func bar(_ row: MatchAnalysis.ServiceRow, serve: Bool) -> some View {
-        let result = value(row, serve: serve)
+    private func point(_ index: Int, serve: Bool, step: CGFloat) -> CGPoint? {
+        let row = rows[index]
+        guard let percent = value(row, serve: serve).rate.percentage else { return nil }
+        let other = value(row, serve: !serve).rate.percentage
+        // Separate near-coincident targets without changing either percentage.
+        let shift: CGFloat = other.map { abs($0 - percent) < 15 } == true ? (serve ? -7 : 7) : 0
+        return CGPoint(x: step * (CGFloat(index) + 0.5) + shift, y: 110 - CGFloat(percent))
+    }
+
+    private func path(serve: Bool, step: CGFloat) -> Path {
+        Path { line in
+            var last: Int?
+            for i in rows.indices {
+                guard let dot = point(i, serve: serve, step: step) else { continue }
+                if last == rows[i].id - 1 { line.addLine(to: dot) }
+                else { line.move(to: dot) }
+                last = rows[i].id
+            }
+        }
+    }
+
+    private func series(serve: Bool, step: CGFloat) -> some View {
+        let color = tint(serve)
         let name = serve ? "发球" : "接发"
-        return Button {
-            guard report.games.indices.contains(row.id - 1) else { return }
-            play?(report.serviceClips(game: report.games[row.id - 1].id, side: side, serving: serve))
-        } label: {
-            ZStack(alignment: .bottom) {
-                if let percent = result.rate.percentage {
-                    RoundedRectangle(cornerRadius: 2).fill(tint(serve))
-                        .frame(maxWidth: 14).frame(height: max(2, CGFloat(percent)))
-                } else {
-                    Text("–").foregroundStyle(.secondary)
+        return ZStack(alignment: .topLeading) {
+            path(serve: serve, step: step)
+                .stroke(color, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round,
+                                                   dash: serve ? [] : [4, 4]))
+                .allowsHitTesting(false)
+            ForEach(rows.indices, id: \.self) { i in
+                if let dot = point(i, serve: serve, step: step) {
+                    let row = rows[i]
+                    let result = value(row, serve: serve)
+                    Button {
+                        guard report.games.indices.contains(row.id - 1) else { return }
+                        play?(report.serviceClips(game: report.games[row.id - 1].id, side: side, serving: serve))
+                    } label: {
+                        Circle()
+                            .fill(serve ? color : Color(nsColor: .controlBackgroundColor))
+                            .overlay(Circle().stroke(color, lineWidth: 1.7))
+                            .frame(width: hovered == row.id ? 8 : 5, height: hovered == row.id ? 8 : 5)
+                            .frame(width: 14, height: 15).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).disabled(play == nil)
+                    .accessibilityLabel("第\(row.id)\(report.unit)\(name)得分 \(result.rate.label)")
+                    .position(dot)
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 100, alignment: .bottom)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(play == nil || result.rate.total == 0)
-        .accessibilityLabel("第\(row.id)\(report.unit)\(name)得分 \(result.rate.label)")
     }
 
     private func detail(_ row: MatchAnalysis.ServiceRow, serve: Bool) -> some View {
@@ -1664,45 +1693,44 @@ private struct ServiceRateChart: View {
     }
 
     private var plot: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             VStack(alignment: .trailing) {
                 Text("100%")
                 Spacer()
                 Text("50%")
                 Spacer()
                 Text("0%")
-            }.font(.caption2).foregroundStyle(.secondary).frame(height: 108).padding(.bottom, 19)
+            }.font(.caption2).foregroundStyle(.secondary).frame(height: 112).padding(.bottom, 20)
             GeometryReader { geometry in
+                let step = max(33, geometry.size.width / CGFloat(max(1, rows.count)))
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 0) {
-                        ForEach(rows) { row in
+                    ZStack(alignment: .topLeading) {
+                        Rectangle().fill(Color.secondary.opacity(0.2)).frame(height: 1).offset(y: 60)
+                        ForEach(rows.indices, id: \.self) { i in
+                            let active = hovered == rows[i].id
                             VStack(spacing: 3) {
-                                HStack(spacing: 2) {
-                                    bar(row, serve: true)
-                                    bar(row, serve: false)
-                                }.padding(.horizontal, 3)
-                                Text("\(row.id)").font(.caption2.monospacedDigit()).frame(height: 16)
-                            }
-                            .frame(width: max(32, geometry.size.width / CGFloat(max(1, rows.count))))
-                            .background(Color.primary.opacity(hovered == row.id ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 4))
-                            .contentShape(Rectangle())
-                            .onHover { inside in
-                                if inside { hovered = row.id } else if hovered == row.id { hovered = nil }
-                            }
+                                Rectangle().fill(Color.secondary.opacity(active ? 0.45 : 0))
+                                    .frame(width: 1, height: 116)
+                                Text(String(rows[i].id)).font(.caption2.monospacedDigit())
+                                    .foregroundStyle(active ? Color.primary : Color.secondary)
+                            }.frame(width: step).offset(x: CGFloat(i) * step)
                         }
+                        series(serve: true, step: step)
+                        series(serve: false, step: step)
                     }
-                    .background(alignment: .top) {
-                        VStack(spacing: 0) {
-                            Divider()
-                            Spacer()
-                            Divider()
-                            Spacer()
-                            Divider()
-                        }.frame(height: 100)
+                    .frame(width: CGFloat(rows.count) * step, height: 140)
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            let i = Int(location.x / step)
+                            hovered = rows.indices.contains(i) ? rows[i].id : nil
+                        case .ended: hovered = nil
+                        }
                     }
                 }
             }
-        }.frame(height: 124)
+        }.frame(height: 140)
     }
 
     var body: some View {
@@ -1729,7 +1757,7 @@ private struct ServiceRateChart: View {
                     detail(row, serve: true)
                     detail(row, serve: false)
                 } else {
-                    Text(play == nil ? "悬停查看每\(report.unit)得分和变化" : "悬停看明细 · 点柱子回看对应回合")
+                    Text(play == nil ? "悬停查看每\(report.unit)得分和变化" : "悬停看明细 · 点击圆点回看对应回合")
                         .foregroundStyle(.secondary)
                 }
             }.monospacedDigit().lineLimit(1).minimumScaleFactor(0.72).frame(height: 18)
