@@ -2882,14 +2882,14 @@ private struct StudioView: View {
         .help(adding ? "追加所选回合，已在池中的保留原顺序和剪点" : "拖动排序、调整成片剪点、按顺序导出")
     }
 
-    private func pickedExportButton(_ ids: Set<UUID>) -> some View {
+    private func pickedExportButton(_ ids: Set<UUID>, title: String? = nil) -> some View {
         Button { exportPicked(ids) } label: {
-            Label(ids.isEmpty ? "导出" : "导出 \(ids.count) 段", systemImage: "square.and.arrow.up")
+            Label(title ?? (ids.isEmpty ? "导出" : "导出 \(ids.count) 段"), systemImage: "square.and.arrow.up")
                 .monospacedDigit()
         }
         .buttonStyle(.borderedProminent).tint(accent).fixedSize()
         .disabled(ids.isEmpty || !model.playbackReady || model.operation != nil)
-        .help("仅把本次所选回合按录像顺序合并为一个 MP4，保留成片勾选")
+        .help("将 \(ids.count) 段按录像顺序合并为一个 MP4，保留成片勾选")
     }
 
     private func exportPickerBar(_ picks: Set<UUID>, available: Set<UUID>) -> some View {
@@ -2962,7 +2962,7 @@ private struct StudioView: View {
     private func filteredPoolButton(_ available: Set<UUID>, count: Int) -> some View {
         let additions = available.subtracting(model.techniqueMontage.map(\.originalID))
         let skipped = count - available.count
-        let compact = ledgerWidth < 400
+        let compact = ledgerWidth < 345
         let title = additions.isEmpty
             ? (skipped > 0 ? "\(skipped) 球待核对" : "已全部入池")
             : (compact ? "入池 \(additions.count)" : "加入剪辑池 \(additions.count)")
@@ -2978,38 +2978,58 @@ private struct StudioView: View {
 
     @ViewBuilder private func activeFilters(count: Int, total: Int, playable: Set<UUID>, available: Set<UUID>) -> some View {
         if filteringRallies, exportPicks == nil {
-            HStack(spacing: 6) {
-                playListButton(playable, title: ledgerWidth < 400 ? "连播" : "连播筛选结果").controlSize(.small)
-                if count > 0 { filteredPoolButton(available, count: count) }
-                Text(ledgerWidth < 400 ? "\(count) 球" : "\(count)/\(total) 球").bold().monospacedDigit().fixedSize()
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach([LedgerField.number, .server, .player(ledgerFirst), .player(ledgerFirst.opposite),
-                                 .score, .stage, .hand, .reason, .highlight, .inclusion], id: \.self) { field in
-                            if let value = columnFilters[field] {
-                                Button { columnFilters[field] = nil } label: {
-                                    HStack(spacing: 3) {
-                                        Text(value)
-                                        Image(systemName: "xmark").font(.system(size: 8))
-                                    }
-                                    .padding(.horizontal, 6).frame(height: 20)
-                                    .background(studioBlue.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
-                                }
-                                .buttonStyle(.plain).help("移除筛选 · " + value)
-                            }
-                        }
+            let hasFilters = !columnFilters.isEmpty || rallyFilter != .highlight(.all)
+            let partial = available.count < count
+            let summary = partial ? "可导出 \(available.count)/\(count) 球" : "\(count)/\(total) 球"
+            let separateSummary = hasFilters || ledgerWidth < 345 || (partial && ledgerWidth < 450)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    playListButton(playable, title: ledgerWidth < 450 ? "连播" : "连播筛选结果")
+                    if count > 0 {
+                        filteredPoolButton(available, count: count)
+                        pickedExportButton(available, title: "导出筛选结果")
+                            .foregroundStyle(.white)
+                    }
+                    if !separateSummary {
+                        Text(ledgerWidth < 380 ? "\(count) 球" : summary).bold().monospacedDigit()
                     }
                 }
-                if !columnFilters.isEmpty || rallyFilter != .highlight(.all) {
-                    Button("清空筛选") {
-                        columnFilters.removeAll()
-                        selectedRallyFilter = .highlight(.all)
-                    }.buttonStyle(.plain).foregroundStyle(studioBlue)
+                .controlSize(.small)
+                if separateSummary {
+                    HStack(spacing: 6) {
+                        Text(summary).bold().monospacedDigit().fixedSize()
+                            .help(partial ? "另有 \(count - available.count) 球需核对剪点或已排除" : "当前筛选球数 / 总球数")
+                        if hasFilters { filterChips }
+                    }
                 }
             }
             .font(.caption).foregroundStyle(accent).padding(.horizontal, 9).padding(.bottom, 4)
-            .frame(height: 25)
         }
+    }
+
+    @ViewBuilder private var filterChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach([LedgerField.number, .server, .player(ledgerFirst), .player(ledgerFirst.opposite),
+                         .score, .stage, .hand, .reason, .highlight, .inclusion], id: \.self) { field in
+                    if let value = columnFilters[field] {
+                        Button { columnFilters[field] = nil } label: {
+                            HStack(spacing: 3) {
+                                Text(value)
+                                Image(systemName: "xmark").font(.system(size: 8))
+                            }
+                            .padding(.horizontal, 6).frame(height: 20)
+                            .background(studioBlue.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
+                        }
+                        .buttonStyle(.plain).help("移除筛选 · " + value)
+                    }
+                }
+            }
+        }
+        Button("清空筛选") {
+            columnFilters.removeAll()
+            selectedRallyFilter = .highlight(.all)
+        }.buttonStyle(.plain).foregroundStyle(studioBlue).fixedSize()
     }
 
     // Keep keyboard navigation and the picture controls in the same order as the list,
