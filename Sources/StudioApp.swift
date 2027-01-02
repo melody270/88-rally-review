@@ -2826,9 +2826,9 @@ private struct StudioView: View {
         }
     }
 
-    @State private var columnFilters: [LedgerField: String] = [:]
-    @State private var selectedRallyFilter: RallyListFilter?
-    private var rallyFilter: RallyListFilter {
+    @State private var columnFilters: [LedgerField: Set<String>] = [:]
+    @State private var selectedRallyFilter: RallyFilters?
+    private var rallyFilter: RallyFilters {
         selectedRallyFilter ?? .highlight(model.clipMode == .highlights ? .suggested : .all)
     }
 
@@ -3022,26 +3022,52 @@ private struct StudioView: View {
         }
     }
 
+    private func prepareFilterChange() {
+        if betweenDraft?.review != nil { cancelBetweenPreview() }
+        if !model.listPreviewIDs.isEmpty { model.pausePlayback() }
+    }
+
+    private func setColumn(_ field: LedgerField, to values: Set<String>) {
+        prepareFilterChange()
+        columnFilters[field] = values.isEmpty ? nil : values
+    }
+
+    private func filterChip(_ title: String, remove: @escaping () -> Void) -> some View {
+        Button(action: remove) {
+            HStack(spacing: 3) {
+                Text(title)
+                Image(systemName: "xmark").font(.system(size: 8))
+            }
+            .padding(.horizontal, 6).frame(height: 20)
+            .background(studioBlue.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain).help("移除筛选 · " + title)
+        .accessibilityLabel("移除筛选 · " + title)
+    }
+
     @ViewBuilder private var filterChips: some View {
+        let filters = rallyFilter
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
+                ForEach(filters.options.indices, id: \.self) { index in
+                    let option = filters.options[index]
+                    filterChip(option.title(board: model.scoreboard)) {
+                        prepareFilterChange()
+                        selectedRallyFilter = filters.toggling(option)
+                    }
+                }
                 ForEach([LedgerField.number, .server, .player(ledgerFirst), .player(ledgerFirst.opposite),
                          .score, .stage, .hand, .reason, .highlight, .inclusion], id: \.self) { field in
-                    if let value = columnFilters[field] {
-                        Button { columnFilters[field] = nil } label: {
-                            HStack(spacing: 3) {
-                                Text(value)
-                                Image(systemName: "xmark").font(.system(size: 8))
-                            }
-                            .padding(.horizontal, 6).frame(height: 20)
-                            .background(studioBlue.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
+                    if let values = columnFilters[field] {
+                        ForEach(values.sorted(by: ledgerValueOrder), id: \.self) { value in
+                            filterChip(value) { setColumn(field, to: values.subtracting([value])) }
                         }
-                        .buttonStyle(.plain).help("移除筛选 · " + value)
                     }
                 }
             }
         }
         Button("清空筛选") {
+            prepareFilterChange()
             columnFilters.removeAll()
             selectedRallyFilter = .highlight(.all)
         }.buttonStyle(.plain).foregroundStyle(studioBlue).fixedSize()
@@ -3309,11 +3335,9 @@ private struct StudioView: View {
                     }
                     Menu {
                         RallyFilterOptions(selection: Binding(get: { rallyFilter }, set: { filter in
-                            if betweenDraft?.review != nil && filter != rallyFilter { cancelBetweenPreview() }
-                            if filter == .highlight(.all) { columnFilters.removeAll() }
+                            prepareFilterChange()
                             selectedRallyFilter = filter
-                        }),
-                                           board: model.scoreboard)
+                        }), board: model.scoreboard, resetColumns: { columnFilters.removeAll() })
                         Divider()
                         Button("全选当前列表") {
                             timelineSelection = nil
@@ -3338,6 +3362,9 @@ private struct StudioView: View {
             }
             activeFilters(count: rows.count, total: scope.rows.count, playable: playable, available: available)
             if rows.isEmpty {
+                if let ledger, !columnFilters.isEmpty, model.clipMode == .allRallies {
+                    recordHeader(baseRows, scores: ledger, turns: turns)
+                }
                 VStack(spacing: 10) {
                     Image(systemName: "list.bullet.rectangle")
                         .font(.system(size: 29, weight: .light)).foregroundStyle(.tertiary)
@@ -4692,8 +4719,8 @@ private struct StudioView: View {
 
     private func ledgerMatches(_ row: RallyListRow, scores: RallyListScores,
                                turns: [UUID: Scoreboard.ServiceTurn], except: LedgerField? = nil) -> Bool {
-        columnFilters.allSatisfy { field, value in
-            field == except || ledgerValue(field, row: row, scores: scores, turns: turns) == value
+        columnFilters.allSatisfy { field, values in
+            field == except || values.contains(ledgerValue(field, row: row, scores: scores, turns: turns))
         }
     }
 
@@ -4712,13 +4739,10 @@ private struct StudioView: View {
         let board = model.scoreboard
         let label = board.markedPlayer.map { listName($0) + "得失分原因" } ?? "失分原因"
         func header(_ field: LedgerField, _ title: String) -> LedgerFilterButton {
-            LedgerFilterButton(title: title, selected: columnFilters[field], options: {
+            LedgerFilterButton(title: title, selected: columnFilters[field] ?? [], options: {
                 rows.filter { ledgerMatches($0, scores: scores, turns: turns, except: field) }
                     .map { ledgerValue(field, row: $0, scores: scores, turns: turns) }
-            }, select: { value in
-                if betweenDraft?.review != nil { cancelBetweenPreview() }
-                columnFilters[field] = value
-            })
+            }, select: { setColumn(field, to: $0) })
         }
         return recordColumns(stage: "", hand: "", header: header) {
             header(.number, "球号")
@@ -7096,74 +7120,87 @@ private enum LedgerField: Hashable {
     case number, server, player(MatchSide), score, stage, hand, reason, highlight, inclusion
 }
 
+private func ledgerValueOrder(_ a: String, _ b: String) -> Bool {
+    a.localizedStandardCompare(b) == .orderedAscending
+}
+
 private struct LedgerFilterButton: View {
     let title: String
-    let selected: String?
+    let selected: Set<String>
     let options: () -> [String]
-    let select: (String?) -> Void
+    let select: (Set<String>) -> Void
     @State private var open = false
     @State private var hovered = false
 
     private var fill: Color {
-        if selected != nil { return accent }
+        if !selected.isEmpty { return accent }
         return hovered || open ? accent.opacity(0.10) : Color.clear
     }
 
-    private var heading: some View {
-        Text(title).lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
-            .foregroundStyle(selected == nil ? steel : Color.white)
-            .frame(maxWidth: .infinity, minHeight: 19)
-            .background(fill, in: RoundedRectangle(cornerRadius: 4))
-            .contentShape(Rectangle())
-    }
-
     var body: some View {
-        let hint = "筛选" + title + (selected.map { " · " + $0 } ?? "")
-        return Button { open.toggle() } label: { heading }
-            .buttonStyle(.plain).onHover { hovered = $0 }
-            .help(hint)
-            .accessibilityLabel("筛选" + title).accessibilityValue(selected ?? "全部")
-            .popover(isPresented: $open, arrowEdge: .bottom) { choices }
+        let summary = selected.isEmpty ? "全部" : selected.sorted(by: ledgerValueOrder).joined(separator: "、")
+        Button { open.toggle() } label: {
+            Text(title).lineLimit(1).minimumScaleFactor(0.75).truncationMode(.middle)
+                .foregroundStyle(selected.isEmpty ? steel : Color.white)
+                .frame(maxWidth: .infinity, minHeight: 19)
+                .background(fill, in: RoundedRectangle(cornerRadius: 4))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).onHover { hovered = $0 }
+        .help("筛选" + title + "（可多选） · " + summary)
+        .accessibilityLabel("筛选" + title).accessibilityValue(summary)
+        .popover(isPresented: $open, arrowEdge: .bottom) { choices }
     }
 
     private var choices: some View {
         let values = options()
-        let counts: [String: Int] = Dictionary(grouping: values, by: { $0 }).mapValues { $0.count }
-        let keys: [String] = counts.keys.sorted { a, b in
-            if let x = counts[a], let y = counts[b], x != y && title.contains("原因") { return x > y }
-            return a.localizedStandardCompare(b) == .orderedAscending
+        let counts = Dictionary(grouping: values, by: { $0 }).mapValues { $0.count }
+        // Keep a zero-count selection removable when another column narrows the list.
+        let keys = selected.union(counts.keys).sorted { a, b in
+            let x = counts[a, default: 0], y = counts[b, default: 0]
+            if x != y && title.contains("原因") { return x > y }
+            return ledgerValueOrder(a, b)
         }
-        return VStack(spacing: 3) {
-            choice("全部", count: values.count, value: nil)
+        return VStack(spacing: 4) {
+            HStack {
+                Text(selected.isEmpty ? "可多选" : "已选 \(selected.count) 项").foregroundStyle(steel)
+                Spacer()
+                Button("全部") { select([]) }.disabled(selected.isEmpty)
+                Button("完成") { open = false }
+                    .buttonStyle(.borderedProminent).tint(accent)
+            }
+            .font(.caption).controlSize(.small).padding(.horizontal, 5)
             Divider()
             ScrollView {
-                VStack(spacing: 1) {
+                LazyVStack(spacing: 1) {
                     ForEach(keys, id: \.self) { key in
-                        choice(key, count: counts[key, default: 0], value: key)
+                        choice(key, count: counts[key, default: 0])
                     }
                 }
             }
             .frame(height: CGFloat(min(keys.count, 11)) * 27)
         }
-        .font(.callout).padding(7).frame(width: 226)
+        .font(.callout).padding(7).frame(width: 238)
     }
 
-    private func choice(_ name: String, count: Int, value: String?) -> some View {
-        Button {
-            open = false
-            select(value)
+    private func choice(_ name: String, count: Int) -> some View {
+        let checked = selected.contains(name)
+        return Button {
+            select(checked ? selected.subtracting([name]) : selected.union([name]))
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "checkmark").opacity(selected == value ? 1 : 0)
+            HStack(spacing: 6) {
+                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(checked ? studioBlue : steel.opacity(0.6))
                 Text(name).lineLimit(1).minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
                 Text("\(count)").monospacedDigit().foregroundStyle(.secondary)
             }
             .padding(.horizontal, 6).frame(height: 26)
-            .background(selected == value ? Color.accentColor.opacity(0.12) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 5))
+            .background(checked ? studioBlue.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
             .contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(checked ? .isSelected : [])
     }
 }
 
@@ -7227,9 +7264,66 @@ private enum RallyListFilter: Equatable {
     }
 }
 
+private struct RallyFilters: Equatable {
+    private(set) var options: [RallyListFilter] = []
+
+    static func highlight(_ type: HighlightFilter) -> Self {
+        Self(options: type == .all ? [] : [.highlight(type)])
+    }
+
+    var filtersByServer: Bool { options.contains(where: \.filtersByServer) }
+    var requiresConfirmedScore: Bool { options.contains(where: \.requiresConfirmedScore) }
+
+    func title(board: Scoreboard) -> String {
+        if options.count > 1 { return "筛选 · \(options.count) 项" }
+        return options.first?.title(board: board) ?? HighlightFilter.all.rawValue
+    }
+
+    func toggling(_ option: RallyListFilter) -> Self {
+        if option == .highlight(.all) { return Self() }
+        var next = self
+        if let index = options.firstIndex(of: option) {
+            next.options.remove(at: index)
+        } else {
+            // A whole category and its individual reasons should not mask each other.
+            next.options.removeAll { existing in
+                switch (existing, option) {
+                case let (.technique(a), .technique(b)):
+                    return a.won == b.won && (a.stroke == nil || b.stroke == nil ||
+                        (a.stroke == b.stroke && (a.scenario == nil || b.scenario == nil)))
+                case (.highlight(.suggested), _), (_, .highlight(.suggested)):
+                    return true
+                default: return false
+                }
+            }
+            next.options.append(option)
+        }
+        return next
+    }
+
+    // Match any selected value within a group, but require every active group.
+    func includes(_ rally: Rally, board: Scoreboard, server: MatchSide?) -> Bool {
+        var serverMatch: Bool?
+        var techniqueMatch: Bool?
+        var highlightMatch: Bool?
+        for option in options {
+            switch option {
+            case .opponentServing, .servedBy:
+                serverMatch = serverMatch == true || option.includes(rally, board: board, server: server)
+            case .technique:
+                techniqueMatch = techniqueMatch == true || option.includes(rally, board: board, server: server)
+            case .highlight, .playerHighlight:
+                highlightMatch = highlightMatch == true || option.includes(rally, board: board, server: server)
+            }
+        }
+        return serverMatch != false && techniqueMatch != false && highlightMatch != false
+    }
+}
+
 private struct RallyFilterOptions: View {
-    @Binding var selection: RallyListFilter
+    @Binding var selection: RallyFilters
     let board: Scoreboard
+    var resetColumns: () -> Void = {}
 
     var body: some View {
         option(.highlight(.all), title: HighlightFilter.all.rawValue)
@@ -7291,9 +7385,13 @@ private struct RallyFilterOptions: View {
     }
 
     private func option(_ filter: RallyListFilter, title: String) -> some View {
-        Button { selection = filter } label: {
-            if selection == filter { Label(title, systemImage: "checkmark") }
-            else { Text(title) }
+        let all = filter == .highlight(.all)
+        let checked = all ? selection.options.isEmpty : selection.options.contains(filter)
+        return Button {
+            if all { resetColumns() }
+            selection = selection.toggling(filter)
+        } label: {
+            Label(title, systemImage: checked ? "checkmark.square.fill" : "square")
         }
     }
 }
@@ -7669,11 +7767,11 @@ private struct ShareExportPane: View {
 
 private struct ExportClipsPicker: View {
     @ObservedObject var model: StudioModel
-    let initialFilter: RallyListFilter
+    let initialFilter: RallyFilters
     let export: (ExportMode, Set<UUID>) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var selection: Set<UUID> = []
-    @State private var filter: RallyListFilter = .highlight(.all)
+    @State private var filter: RallyFilters = .highlight(.all)
 
     @State private var anchor: UUID?
 
@@ -7699,7 +7797,6 @@ private struct ExportClipsPicker: View {
 
     var body: some View {
         let sections = gameSections
-        let listedIDs = Set(sections.flatMap { $0.clips.map(\.id) })
         let visibleExportIDs = sections.flatMap { $0.rows.map(\.element).filter(model.canExportRally).map(\.id) }
         return VStack(alignment: .leading, spacing: 12) {
             Text("挑选要导出的片段").font(.title3.weight(.semibold))
@@ -7709,8 +7806,7 @@ private struct ExportClipsPicker: View {
                 Button("全选当前列表") { selection.formUnion(visibleExportIDs) }
                     .keyboardShortcut("a", modifiers: .command).disabled(visibleExportIDs.isEmpty)
                 Button("沿用成片勾选") {
-                    let available = filter.filtersByServer ? Set(visibleExportIDs) : listedIDs
-                    selection = Set(model.exportClips(ids: nil).map(\.id)).intersection(available)
+                    selection = Set(model.exportClips(ids: nil).map(\.id)).intersection(visibleExportIDs)
                 }
                 Button("清空") { selection = []; anchor = nil }.disabled(selection.isEmpty)
             }
@@ -7740,7 +7836,7 @@ private struct ExportClipsPicker: View {
                                     }
                                     Text(formatTime(model.navigationOffset(at:clip.start)) + " – " + formatTime(model.navigationOffset(at:clip.end)))
                                         .monospacedDigit().foregroundStyle(.secondary)
-                                    if case .technique(let technique) = filter,
+                                    if case .technique(let technique) = filter.options.first,
                                        let entry = model.scoreboard.recordedTechnique(for: clip, won: technique.won) {
                                         Text(entry.reasonLabel ?? entry.stroke.rawValue)
                                             .font(.caption).foregroundStyle(accent).lineLimit(1)
