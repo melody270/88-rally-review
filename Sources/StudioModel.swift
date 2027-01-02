@@ -45,6 +45,14 @@ struct RallyListRow: Identifiable {
         return available.contains(previous) ? previous : nil
     }
 
+    static func neighbor(in clips: [Rally], selected: UUID?, previous: Bool) -> Rally? {
+        guard let index = clips.firstIndex(where: { $0.id == selected }) else {
+            return previous ? clips.last : clips.first
+        }
+        let target = index + (previous ? -1 : 1)
+        return clips.indices.contains(target) ? clips[target] : nil
+    }
+
     // Number the full game before filtering or sorting highlights.
     static func numbered(_ rallies: [Rally]) -> [Self] {
         rallies.enumerated().map { Self(rally: $0.element, number: $0.offset + 1) }
@@ -5143,6 +5151,17 @@ final class StudioModel: ObservableObject {
         guard !clips.isEmpty else { return }
         playRallySequence(clips)
         listPreviewIDs = Set(clips.map(\.id))
+    }
+
+    func previewListItem(_ clip: Rally) {
+        let queue = listPreviewIDs
+        guard queue.contains(clip.id) else { preview(clip); return }
+        let clips = rallies.filter { queue.contains($0.id) }
+        guard let index = clips.firstIndex(where: { $0.id == clip.id }) else { return }
+        let paused = isRallyPreviewPaused
+        playRallySequence(Array(clips[index...]))
+        listPreviewIDs = queue
+        isRallyPreviewPaused = paused
     }
 
     func toggleRallyPreview(ids: Set<UUID>? = nil) {

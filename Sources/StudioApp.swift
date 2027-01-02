@@ -924,6 +924,11 @@ private struct StudioView: View {
             if key == 7 { decideCut(.discard, clip); return true }
         }
         switch key {
+        case 125, 126:
+            guard rallyTools, modifiers.isEmpty, model.playbackReady, guided == nil,
+                  checkingCuts == nil, pictureDraft == nil, pictureTrimID == nil, videoPad == nil,
+                  editingRallyScore == nil, timelineSelection == nil, selectedRallyIDs.count <= 1 else { return false }
+            navigateRallies(previous: key == 126)
         case 18, 19:
             guard rallyTools, let clip = model.selection, quickQueue.first == clip.id,
                   model.clipMode == .allRallies, selectedRallyIDs.count <= 1 else { return false }
@@ -3007,13 +3012,12 @@ private struct StudioView: View {
         }
     }
 
-    private var sidebar: some View {
-        let review = model.clipMode == .allRallies ? model.audit(for: model.reviewGame) : nil
-        let ledger = (simpleReview || listGameIDs != nil) && exportPicks == nil
-            ? RallyListScores(board: model.scoreboard, rallies: model.rallies, game: model.reviewGame) : nil
-        let inlineGames = listGameIDs == nil && model.selectedGames.count <= (ledger == nil ? 2 : 1)
+    // Keep keyboard navigation and the picture controls in the same order as the list,
+    // including when the sidebar is collapsed.
+    private func rallyListContent(ledger: RallyListScores? = nil) -> (
+        scope: RallyListScope, base: [RallyListRow], rows: [RallyListRow], ranks: [UUID: Int], hasCandidates: Bool
+    ) {
         let ranked = model.clipMode == .highlights ? model.rankedHighlights : []
-        let shortlist = Array(ranked.prefix(10))
         let ranks = Dictionary(uniqueKeysWithValues: ranked.enumerated().map { ($0.element.id, $0.offset + 1) })
         let hasVisualCandidates = model.clipMode == .highlights && model.rallies.contains { $0.reviewSuggestion?.exchange != nil }
         let gameIDs: Set<Double>? = model.clipMode == .allRallies ? (listGameIDs ?? [model.reviewGame.id]) : nil
@@ -3030,6 +3034,45 @@ private struct StudioView: View {
         let rows = hasVisualCandidates && rallyFilter == .highlight(.suggested)
             ? filtered.filter { ranks[$0.rally.id] != nil }.sorted { ranks[$0.rally.id, default: 0] < ranks[$1.rally.id, default: 0] }
             : filtered
+        return (scope, baseRows, rows, ranks, hasVisualCandidates)
+    }
+
+    private func navigationClips(_ rows: [RallyListRow]) -> [Rally] {
+        let queue = model.listPreviewIDs
+        if !queue.isEmpty { return model.rallies.filter { queue.contains($0.id) } }
+        return rows.map(\.rally)
+    }
+
+    private var navigatingStars: Bool {
+        !filteringRallies && model.listPreviewIDs.isEmpty && model.autoplay?.starsOnly == true
+    }
+
+    private func navigateRallies(previous: Bool) {
+        let target: Rally?
+        if navigatingStars, let clip = model.selection {
+            target = model.highlightNeighbor(of: clip, previous: previous)
+        } else {
+            let clips = navigationClips(rallyListContent().rows)
+            target = RallyListRow.neighbor(in: clips, selected: model.selectedID, previous: previous)
+        }
+        guard let target else { return }
+        selectedRallyIDs = [target.id]
+        rallySelectionAnchor = target.id
+        if model.isPlaying || !model.listPreviewIDs.isEmpty {
+            model.previewListItem(target)
+        } else {
+            model.select(target)
+        }
+    }
+
+    private var sidebar: some View {
+        let review = model.clipMode == .allRallies ? model.audit(for: model.reviewGame) : nil
+        let ledger = (simpleReview || listGameIDs != nil) && exportPicks == nil
+            ? RallyListScores(board: model.scoreboard, rallies: model.rallies, game: model.reviewGame) : nil
+        let inlineGames = listGameIDs == nil && model.selectedGames.count <= (ledger == nil ? 2 : 1)
+        let (scope, baseRows, rows, ranks, hasVisualCandidates) = rallyListContent(ledger: ledger)
+        let turns = scope.turns
+        let shortlistCount = min(10, ranks.count)
         let rowIDs = rows.map { $0.rally.id }
         let playable = Set(rows.compactMap { model.isFoldableRally($0.rally) && model.includesRally($0.rally) ? $0.rally.id : nil })
         let available = filteringRallies || exportPicks != nil
@@ -3141,11 +3184,11 @@ private struct StudioView: View {
                         if model.isPreviewingRallies { model.togglePlayback() }
                         else { model.previewTopHighlights() }
                     } label: {
-                        Label(model.isRallyPreviewPaused ? "继续连播" : model.isPreviewingRallies ? "暂停连播" : shortlist.isEmpty ? "暂无候选" : "连播前 \(shortlist.count) 段",
+                        Label(model.isRallyPreviewPaused ? "继续连播" : model.isPreviewingRallies ? "暂停连播" : shortlistCount == 0 ? "暂无候选" : "连播前 \(shortlistCount) 段",
                               systemImage: model.isPreviewingRallies && !model.isRallyPreviewPaused ? "pause.fill" : "play.fill")
                     }
                     .help("按画面证据排序预览，跳过其余片段")
-                    .disabled(!model.playbackReady || model.operation != nil || (shortlist.isEmpty && !model.isPreviewingRallies))
+                    .disabled(!model.playbackReady || model.operation != nil || (shortlistCount == 0 && !model.isPreviewingRallies))
                 }
                 .controlSize(.small).padding(.horizontal, 9).padding(.bottom, 7)
             }
@@ -5460,7 +5503,7 @@ private struct StudioView: View {
 
     // Keep full-range scrubbing in the same place when crossing a gap.
     private var pictureGapControls: some View {
-        let clips = model.visibleRallies
+        let clips = navigationClips(rallyListContent().rows)
         let previous = clips.last { !$0.excludedAsDuplicate && $0.end <= model.position }
         let next = clips.first { !$0.excludedAsDuplicate && $0.start > model.position }
         return HStack(spacing: 8) {
@@ -5738,20 +5781,20 @@ private struct StudioView: View {
     }
 
     private func pictureTransport(_ clip: Rally, rows: [Rally], index: Int, rail: PictureRailLayout? = nil) -> some View {
-        let stars = model.autoplay?.starsOnly == true
+        let stars = navigatingStars
         let previous = stars ? model.highlightNeighbor(of: clip, previous: true) : (index > 0 ? rows[index - 1] : nil)
         let next = stars ? model.highlightNeighbor(of: clip, previous: false) : (index + 1 < rows.count ? rows[index + 1] : nil)
         return HStack(spacing: rail?.spacing ?? 4) {
-            Button { if let previous { model.preview(previous) } } label: {
+            Button { if let previous { model.previewListItem(previous) } } label: {
                 Image(systemName: "backward.end.fill").frame(width: rail?.navWidth ?? 26, height: 36).contentShape(Rectangle())
             }
-            .disabled(previous == nil || pictureDraft != nil).accessibilityLabel(stars ? "上一个精彩球" : "上一球").help(stars ? "上一个精彩球" : "播放上一球")
+            .disabled(previous == nil || pictureDraft != nil).accessibilityLabel(stars ? "上一个精彩球" : "上一球").help(stars ? "上一个精彩球 ↑" : "上一球 ↑")
             rallyPlayButton(clip, rail: rail)
             replayButton(clip, rail: rail)
-            Button { if let next { model.preview(next) } } label: {
+            Button { if let next { model.previewListItem(next) } } label: {
                 Image(systemName: "forward.end.fill").frame(width: rail?.navWidth ?? 26, height: 36).contentShape(Rectangle())
             }
-            .disabled(next == nil || pictureDraft != nil).accessibilityLabel(stars ? "下一个精彩球" : "下一球").help(stars ? "下一个精彩球" : "播放下一球")
+            .disabled(next == nil || pictureDraft != nil).accessibilityLabel(stars ? "下一个精彩球" : "下一球").help(stars ? "下一个精彩球 ↓" : "下一球 ↓")
         }
         .buttonStyle(.plain).foregroundStyle(rail == nil ? accent : Color.white).fixedSize()
     }
@@ -5878,13 +5921,9 @@ private struct StudioView: View {
 
     @ViewBuilder private func pictureControls(_ clip: Rally) -> some View {
         let board = model.scoreboard
-        let clips = model.visibleRallies
-        let turns = board.serviceTurns(in: clips)
-        let scores = columnFilters.isEmpty ? nil : RallyListScores(board: board, rallies: model.rallies, game: model.reviewGame)
-        let rows = RallyListRow.numbered(clips).filter { row in
-            rallyFilter.includes(row.rally, board: board, server: turns[row.rally.id]?.player) &&
-                (scores.map { ledgerMatches(row, scores: $0, turns: turns) } ?? true)
-        }.map(\.rally)
+        let content = rallyListContent()
+        let turns = content.scope.turns
+        let rows = navigationClips(content.rows)
         if let index = rows.firstIndex(where: { $0.id == clip.id }) {
             // A live extension can preview footage outside the saved cut.
             let current = pictureTrimID == clip.id ? clip : model.pictureRally
@@ -6287,8 +6326,9 @@ private struct StudioView: View {
     }
 
     private func editor(_ rally: Rally, step: RallyReviewStep) -> some View {
-        let previous = model.adjacentRally(offset: -1)
-        let next = model.adjacentRally(offset: 1)
+        let clips = navigationClips(rallyListContent().rows)
+        let previous = RallyListRow.neighbor(in: clips, selected: rally.id, previous: true)
+        let next = RallyListRow.neighbor(in: clips, selected: rally.id, previous: false)
         return VStack(alignment: .leading, spacing: 7) {
             VStack(spacing: 4) {
                 HStack(spacing: 6) {
@@ -6923,7 +6963,10 @@ private struct StudioKeyboard: NSViewRepresentable {
                       !(window.firstResponder is NSText), !(window.firstResponder is NSTextField) else { return event }
                 let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
                 let arrow = event.keyCode == 123 || event.keyCode == 124
-                if let shortcut = TrimShortcut(event.keyCode, modifiers: modifiers) {
+                if event.keyCode == 125 || event.keyCode == 126 {
+                    guard modifiers.isEmpty, !(window.firstResponder is NSSlider),
+                          !(window.firstResponder is NSStepper), !(window.firstResponder is NSPopUpButton) else { return event }
+                } else if let shortcut = TrimShortcut(event.keyCode, modifiers: modifiers) {
                     if event.isARepeat && !shortcut.repeats { return event }
                 } else if arrow {
                     guard modifiers.isEmpty || modifiers == .shift else { return event }

@@ -47,6 +47,12 @@ struct SegmentFlowSmoke {
         precondition(scoped.rows.map(\.number) == [1, 2, 1, 2])
         precondition(scoped.rows.map { $0.rally.id } == [0, 1, 3, 4].map { clips[$0].id })
         precondition(scoped.turns[clips[2].id] == nil)
+        let shown = scoped.rows.map(\.rally)
+        precondition(RallyListRow.neighbor(in: shown, selected: clips[1].id, previous: false) == clips[3])
+        precondition(RallyListRow.neighbor(in: shown, selected: clips[3].id, previous: true) == clips[1])
+        precondition(RallyListRow.neighbor(in: shown, selected: clips[0].id, previous: true) == nil)
+        precondition(RallyListRow.neighbor(in: shown, selected: clips[4].id, previous: false) == nil)
+        precondition(RallyListRow.neighbor(in: [], selected: nil, previous: false) == nil)
         let filtered = scoped.rows.filter { scoped.turns[$0.rally.id]?.player == .left }
         precondition(filtered.map { $0.rally.id } == [clips[3].id, clips[4].id])
         let scores = RallyListScores(board: board, rallies: clips, game: board.games[0])
