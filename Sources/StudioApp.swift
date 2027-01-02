@@ -667,7 +667,7 @@ private struct StudioView: View {
             queuedMontage = nil
             model.requestMontageExport(queued.items, projectID: queued.id)
         }) { request in
-            TechniqueMontagePane(candidates: request.candidates, items: request.items, save: {
+            TechniqueMontagePane(candidates: request.candidates, items: request.items, board: model.scoreboard, rallies: model.rallies, save: {
                 model.setTechniqueMontage($0, projectID: request.id)
             }, export: { items in
                 queuedMontage = (request.id, items)
@@ -8796,6 +8796,222 @@ private struct ServeStudyPane: View {
     }
 }
 
+@MainActor
+private final class MontagePlayback: ObservableObject {
+    let player = AVPlayer()
+    @Published private(set) var time = 0.0
+    @Published private(set) var playing = false
+    @Published private(set) var loading = false
+    @Published private(set) var failure: String?
+    private var current: ClipCropDraft?
+    private var offset = 0.0
+    private var previewEdge: (id: UUID, changedStart: Bool)?
+    private var trimPreview = false
+    private var seekID = 0
+    private var seeking = false
+    private var rate: Float { Float(current?.clipSpeed.rawValue ?? 1) }
+
+    func stop() {
+        playing = false
+        player.pause()
+    }
+
+    func close() {
+        stop()
+        seekID += 1
+        player.replaceCurrentItem(with: nil)
+        current = nil
+        previewEdge = nil
+    }
+
+    func startNext() { playing = true }
+
+    func toggle() {
+        guard let clip = current, !loading, failure == nil else { return }
+        trimPreview = false
+        if playing { stop(); return }
+        previewEdge = nil
+        if time < clip.range.start || time >= clip.range.end - 0.03 {
+            seek(clip.range.start, play: true)
+        } else {
+            playing = true
+            player.currentItem?.forwardPlaybackEndTime = stamp(clip.range.end)
+            player.rate = rate
+        }
+    }
+
+    func scrub(_ target: Double) {
+        guard !loading else { return }
+        seek(target, play: false)
+    }
+
+    func reviewTrim(_ clip: ClipCropDraft, changedStart: Bool) {
+        previewEdge = (clip.id, changedStart)
+    }
+
+    private func stamp(_ source: Double) -> CMTime {
+        CMTime(seconds: source - offset, preferredTimescale: 60_000)
+    }
+
+    private func seek(_ source: Double, play: Bool) {
+        guard let clip = current else { return }
+        player.pause()
+        playing = play
+        time = source
+        seeking = true
+        seekID += 1
+        let token = seekID
+        player.currentItem?.forwardPlaybackEndTime = play ? stamp(clip.range.end) : .invalid
+        player.seek(to: stamp(source), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] ready in
+            Task { @MainActor in
+                guard let self, token == self.seekID else { return }
+                self.seeking = false
+                if ready && self.playing { self.player.rate = self.rate }
+            }
+        }
+    }
+
+    // The sheet owns this player. No seek or trim is sent to the review workspace.
+    func show(_ clip: ClipCropDraft, finished: @escaping () -> Void) async {
+        let edge = previewEdge?.id == clip.id ? previewEdge?.changedStart : nil
+        previewEdge = nil
+        trimPreview = edge != nil
+        let resume = playing || trimPreview
+        let start = edge == false ? max(clip.range.start, clip.range.end - 2) : clip.range.start
+        seekID += 1
+        seeking = false
+        player.pause()
+        current = clip
+        playing = resume
+        loading = true
+        failure = nil
+        time = start
+        var proxy: URL?
+        defer { if let proxy { try? FileManager.default.removeItem(at: proxy) } }
+        do {
+            let info = try await VideoInfo.load(clip.source)
+            try Task.checkCancellation()
+            for retry in [false, true] {
+                let item: AVPlayerItem
+                if retry {
+                    loading = true
+                    let bounds = clip.exportLimits ?? clip.range
+                    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+                    proxy = url
+                    var board = Scoreboard()
+                    board.enabled = false
+                    board.rotationQuarterTurns = clip.turns
+                    board.levelingDegrees = clip.leveling.degrees
+                    let part = Rally(start: bounds.start, end: bounds.end, score: 0, impulseCount: 0)
+                    try await ClipExporter.export([part], source: clip.source, to: url, scoreboard: board,
+                                                  crop: clip.crop, retryingDecode: true) { _ in }
+                    try Task.checkCancellation()
+                    offset = bounds.start
+                    item = AVPlayerItem(url: url)
+                } else {
+                    offset = 0
+                    item = AVPlayerItem(url: clip.source)
+                    item.videoComposition = info.geometry.rotated(clip.turns).leveled(clip.leveling).geometry
+                        .composition(trackID: info.trackID, crop: clip.crop, duration: info.duration)
+                }
+                player.replaceCurrentItem(with: item)
+                item.forwardPlaybackEndTime = stamp(clip.range.end)
+                let ready = await player.seek(to: stamp(start), toleranceBefore: .zero, toleranceAfter: .zero)
+                try Task.checkCancellation()
+                guard ready, item.status != .failed else { continue }
+                loading = false
+                if playing { player.rate = rate }
+                while item.status != .failed {
+                    try await Task.sleep(for: .milliseconds(50))
+                    guard !seeking, playing else { continue }
+                    let now = player.currentTime().seconds + offset
+                    guard now.isFinite else { continue }
+                    time = now
+                    if now >= clip.range.end - 0.002 || (player.rate == 0 && now >= clip.range.end - 0.08) {
+                        time = clip.range.end
+                        player.pause()
+                        playing = false
+                        if !trimPreview { finished() }
+                        trimPreview = false
+                        continue
+                    }
+                    if player.timeControlStatus == .paused && item.status == .readyToPlay { break }
+                }
+            }
+            throw MediaError.cannotTrackVideo
+        } catch {
+            guard !Task.isCancelled else { return }
+            stop()
+            loading = false
+            failure = "此段无法预览，请核对原片或切换回合"
+        }
+    }
+}
+
+private struct MontageViewer: View {
+    @ObservedObject var playback: MontagePlayback
+    let clip: ClipCropDraft
+    let board: Scoreboard
+    let rallies: [Rally]
+    let title: String
+    let canGoBack: Bool
+    let canGoForward: Bool
+    let move: (Int) -> Void
+    let commit: (AnalysisRange) -> Void
+    let finished: () -> Void
+
+    var body: some View {
+        let bounds = clip.exportLimits ?? clip.range
+        VStack(spacing: 10) {
+            ZStack {
+                Color.black
+                PlayerSurface(player: playback.player, scoreboard: board.enabled ? board : nil,
+                              score: board.displayScore(at: playback.time), sourceTime: playback.time,
+                              rallies: rallies, showControls: false)
+                    .allowsHitTesting(false)
+                if playback.loading { ProgressView().controlSize(.small).colorScheme(.dark) }
+                if let error = playback.failure {
+                    Text(error).foregroundStyle(.white).padding(8).background(.black.opacity(0.8))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle()).onTapGesture { playback.toggle() }
+            HStack {
+                Text(title).bold()
+                Spacer()
+                let elapsed = min(clip.range.duration, max(0, playback.time - clip.range.start))
+                Text(String(format: "%.1f / %.1f 秒", elapsed, clip.range.duration))
+                Text(clip.clipSpeed.label).foregroundStyle(steel)
+            }
+            .font(.callout.monospacedDigit())
+            TrimTimeline(range: clip.range, visible: bounds, position: playback.time, nearby: [],
+                         canEdit: !playback.loading, minimumLength: AnalysisRange.minimumLength, trackHeight: 30,
+                         seek: { playback.scrub(min(bounds.end - 0.001, max(bounds.start, $0))) }) { range in
+                guard range != clip.range else { return }
+                playback.reviewTrim(clip, changedStart: range.start != clip.range.start)
+                commit(range)
+            }
+            .id(clip.id)
+            HStack(spacing: 12) {
+                Button { move(-1) } label: { Image(systemName: "backward.end.fill") }
+                    .disabled(!canGoBack).help("上一球 ↑")
+                Button { playback.toggle() } label: {
+                    Label(playback.playing ? "暂停" : "连播预览", systemImage: playback.playing ? "pause.fill" : "play.fill")
+                        .frame(minWidth: 82)
+                }
+                .buttonStyle(.borderedProminent).tint(accent)
+                .disabled(playback.loading || playback.failure != nil).help("从当前片段按成片顺序连播 · 空格暂停或继续")
+                Button { move(1) } label: { Image(systemName: "forward.end.fill") }
+                    .disabled(!canGoForward).help("下一球 ↓")
+                Spacer()
+                Text("拖两端调整剪点").font(.caption).foregroundStyle(steel)
+            }
+        }
+        .foregroundStyle(accent)
+        .task(id: clip) { await playback.show(clip, finished: finished) }
+    }
+}
+
 private struct TechniqueMontagePane: View {
     let candidates: [TechniqueMontageCandidate]
     let save: ([TechniqueMontageItem]) -> Void
@@ -8806,10 +9022,17 @@ private struct TechniqueMontagePane: View {
     @State private var stroke: ReviewStroke?
     @State private var reason: String?
     @State private var selected: UUID?
-    @State private var editing: TechniqueMontageCandidate?
+    let board: Scoreboard
+    let rallies: [Rally]
+    @State private var playback = MontagePlayback()
+    @State private var adding: Bool
 
     init(candidates: [TechniqueMontageCandidate], items: [TechniqueMontageItem],
-         save: @escaping ([TechniqueMontageItem]) -> Void, export: @escaping ([TechniqueMontageItem]) -> Void) {
+         board: Scoreboard, rallies: [Rally], save: @escaping ([TechniqueMontageItem]) -> Void, export: @escaping ([TechniqueMontageItem]) -> Void) {
+        self.board = board
+        self.rallies = rallies
+        _selected = State(initialValue: items.first?.id)
+        _adding = State(initialValue: items.isEmpty)
         self.candidates = candidates
         self.save = save
         self.export = export
@@ -8825,38 +9048,85 @@ private struct TechniqueMontagePane: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("剪辑池").font(.title2.bold()).foregroundStyle(accent)
-                Text("拖动排序 · 剪点只影响成片").font(.callout).foregroundStyle(steel)
+                Text("↑ ↓ 切球 · 空格连播 · 剪点只影响成片").font(.callout).foregroundStyle(steel)
                 Spacer()
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             HStack(alignment: .top, spacing: 14) {
-                candidateList
-                    .frame(width: 335)
+                VStack(spacing: 10) {
+                    Picker("剪辑池视图", selection: $adding) {
+                        Text("预览").tag(false)
+                        Text("添加回合").tag(true)
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 222)
+                    if adding {
+                        candidateList
+                    } else if let index = items.firstIndex(where: { $0.id == selected }),
+                              let candidate = byID[items[index].id] {
+                        let item = items[index]
+                        MontageViewer(playback: playback, clip: candidate.draft(for: item), board: board, rallies: rallies,
+                                      title: "第 \(index + 1) / \(items.count) 段 · 第 \(candidate.game) 局第 \(candidate.number) 球",
+                                      canGoBack: index > 0, canGoForward: index + 1 < items.count, move: step,
+                                      commit: { range in
+                            guard let i = items.firstIndex(where: { $0.id == item.id }) else { return }
+                            items[i].range = range == candidate.draft.range ? nil : range
+                        }, finished: {
+                            guard let i = items.firstIndex(where: { $0.id == item.id }), selected == item.id,
+                                  i + 1 < items.count else { return }
+                            playback.startNext()
+                            step(1)
+                        })
+                    } else {
+                        ContentUnavailableView("请选择成片中的回合", systemImage: "play.rectangle")
+                    }
+                }
+                .frame(width: 510)
                 Divider()
                 montageList(byID)
             }
             HStack {
                 let total = items.reduce(0.0) { $0 + (byID[$1.id]?.draft(for: $1).outputDuration ?? 0) }
-                Text("\(items.count) 段 · \(formatTime(total))").font(.caption.monospacedDigit()).foregroundStyle(steel)
+                Text("\(items.count) 段 · \(formatTime((total * 10).rounded() / 10))").font(.caption.monospacedDigit()).foregroundStyle(steel)
                 Spacer()
-                Button("按顺序导出 MP4…") { export(items) }
+                Button("按顺序导出 MP4…") { playback.close(); export(items) }
                     .buttonStyle(.borderedProminent)
                     .disabled(items.isEmpty || items.contains { byID[$0.id] == nil })
             }
         }
         .padding(16)
-        .frame(width: 820, height: 530)
-        .onChange(of: items) { _, updated in save(updated) }
-        .sheet(item: $editing) { candidate in
-            if let index = items.firstIndex(where: { $0.id == candidate.id }) {
-                ClipRangeCropSheet(clip: candidate.draft(for: items[index]), limits: candidate.limits,
-                                    purpose: .montage) { draft in
-                    if let index = items.firstIndex(where: { $0.id == candidate.id }) {
-                        items[index].range = draft.range == candidate.draft.range ? nil : draft.range
-                    }
-                }
+        .frame(width: 990, height: 550)
+        .background(StudioKeyboard { key, modifiers in
+            guard modifiers.isEmpty, !items.isEmpty else { return false }
+            switch key {
+            case 125: step(1)
+            case 126: step(-1)
+            case 49:
+                if adding { adding = false; playback.startNext() }
+                else { playback.toggle() }
+            default: return false
+            }
+            return true
+        })
+        .onChange(of: items) { old, updated in
+            save(updated)
+            if updated.isEmpty {
+                selected = nil
+                adding = true
+            } else if !updated.contains(where: { $0.id == selected }) {
+                let index = old.firstIndex { $0.id == selected } ?? 0
+                selected = updated[min(index, updated.count - 1)].id
             }
         }
+        .onChange(of: adding) { if adding { playback.close() } }
+        .onDisappear { playback.close() }
+    }
+
+    private func step(_ direction: Int) {
+        guard !items.isEmpty else { return }
+        let index = items.firstIndex { $0.id == selected } ?? (direction > 0 ? -1 : items.count)
+        guard items.indices.contains(index + direction) else { return }
+        selected = items[index + direction].id
+        adding = false
     }
 
     private var candidateList: some View {
@@ -8930,7 +9200,10 @@ private struct TechniqueMontagePane: View {
             if items.isEmpty {
                 ContentUnavailableView("加入回合后排列顺序", systemImage: "list.number")
             } else {
-                List(selection: $selected) {
+                ScrollViewReader { reader in
+                List(selection: Binding(get: { selected }, set: { id in
+                    if let id { selected = id; adding = false }
+                })) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         if let candidate = byID[item.id] {
                             HStack(spacing: 7) {
@@ -8938,14 +9211,15 @@ private struct TechniqueMontagePane: View {
                                     .frame(minWidth: 20)
                                 candidateLabel(candidate)
                                 Spacer(minLength: 2)
-                                Text(formatTime(candidate.draft(for: item).outputDuration))
+                                Text(formatTime((candidate.draft(for: item).outputDuration * 10).rounded() / 10))
                                     .font(.caption.monospacedDigit()).foregroundStyle(steel)
                                 if item.range != nil {
                                     Button { items[index].range = nil } label: { Image(systemName: "arrow.uturn.backward") }
                                         .buttonStyle(.borderless).help("还原这一球的原始剪点")
                                 }
                                 Button {
-                                    editing = candidate
+                                    selected = candidate.id
+                                    adding = false
                                 } label: {
                                     Label("剪点", systemImage: "scissors")
                                 }
@@ -8955,6 +9229,7 @@ private struct TechniqueMontagePane: View {
                                     .buttonStyle(.borderless).accessibilityLabel("移出成片")
                             }
                             .tag(item.id)
+                            .id(item.id)
                         } else {
                             HStack {
                                 Text("第 \(index + 1) 段暂不可用，请核对原回合或移出").foregroundStyle(steel)
@@ -8966,6 +9241,8 @@ private struct TechniqueMontagePane: View {
                     .onMove { items.move(fromOffsets: $0, toOffset: $1) }
                 }
                 .listStyle(.inset)
+                .onChange(of: selected) { if let selected { reader.scrollTo(selected) } }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -8994,7 +9271,9 @@ private struct TechniqueMontagePane: View {
 
     private func add(_ ids: [UUID]) {
         var included = Set(items.map(\.id))
-        items.append(contentsOf: ids.filter { included.insert($0).inserted }.map { TechniqueMontageItem(id: $0) })
+        let additions = ids.filter { included.insert($0).inserted }
+        items.append(contentsOf: additions.map { TechniqueMontageItem(id: $0) })
+        if let first = additions.first { selected = first }
     }
 }
 

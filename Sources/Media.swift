@@ -6,6 +6,7 @@ import ImageIO
 import QuartzCore
 import Synchronization
 import UniformTypeIdentifiers
+import VideoToolbox
 
 struct Rally: Identifiable, Equatable, Codable, Sendable {
     var id = UUID()
@@ -1308,6 +1309,114 @@ struct ExportSlice {
     }
 }
 
+// AVAssetExportSession can abort a whole match on a single hardware decoder
+// failure. Only after that failure, probe the actual cuts and replace just the
+// affected video tracks. Audio and overlays always use the source clock.
+enum VideoDecodeRecovery {
+    static func needsRepair(_ asset: AVURLAsset, video: AVAssetTrack, range: CMTimeRange) throws -> Bool {
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = range
+        let output = AVAssetReaderTrackOutput(track: video, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        ])
+        output.alwaysCopiesSampleData = false
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? MediaError.cannotTrackVideo }
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        while output.copyNextSampleBuffer() != nil { try Task.checkCancellation() }
+        if reader.status == .completed { return false }
+        if (reader.error as? AVError)?.code == .decodeFailed { return true }
+        throw reader.error ?? MediaError.cannotTrackVideo
+    }
+
+    struct Failure: LocalizedError {
+        let range: CMTimeRange
+        let cause: Error
+        var errorDescription: String? {
+            let stamp = String(format: "%02d:%05.2f", Int(range.start.seconds) / 60,
+                               range.start.seconds.truncatingRemainder(dividingBy: 60))
+            return "原片 \(stamp) 附近的画面恢复失败，未跳过回合。请核对原片或剪点。\n\(cause.localizedDescription)"
+        }
+    }
+
+    // Output callbacks run synchronously without asynchronous or temporal
+    // processing flags. Keep only a short, presentation-ordered reorder buffer.
+    private final class Decoded: @unchecked Sendable {
+        var pixel: CVPixelBuffer?
+        var status: OSStatus = noErr
+    }
+
+    static func transcode(_ asset: AVURLAsset, video: AVAssetTrack, range: CMTimeRange, to url: URL) async throws {
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = range
+        let output = AVAssetReaderTrackOutput(track: video, outputSettings: nil)
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? MediaError.cannotTrackVideo }
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        guard let format = try await video.load(.formatDescriptions).first else { throw MediaError.noVideo }
+        var decoder: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(allocator: nil, formatDescription: format,
+            decoderSpecification: [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: false] as CFDictionary,
+            imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange] as CFDictionary,
+            outputCallback: nil, decompressionSessionOut: &decoder)
+        guard status == noErr, let decoder else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        defer { VTDecompressionSessionInvalidate(decoder) }
+        let size = CMVideoFormatDescriptionGetDimensions(format)
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 24_000_000, AVVideoAllowFrameReorderingKey: false]
+        ])
+        input.mediaTimeScale = 60_000
+        let pixels = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
+        guard writer.canAdd(input) else { throw MediaError.cannotExport }
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error ?? MediaError.cannotExport }
+        defer { if writer.status == .writing { writer.cancelWriting() } }
+        writer.startSession(atSourceTime: .zero)
+        var frames: [(CMTime, CVPixelBuffer)] = []
+        var last: CMTime?
+        func flush() async throws {
+            let (pts, buffer) = frames.removeFirst()
+            if let last, pts <= last { return }
+            while !input.isReadyForMoreMediaData {
+                guard writer.status == .writing else { throw writer.error ?? MediaError.cannotExport }
+                try await Task.sleep(for: .milliseconds(3))
+            }
+            let time = last == nil ? CMTime.zero : pts
+            guard pixels.append(buffer, withPresentationTime: time) else { throw writer.error ?? MediaError.cannotExport }
+            last = time
+        }
+        while let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            let pts = sample.presentationTimeStamp
+            guard pts.isNumeric, sample.totalSampleSize > 0 else { continue }
+            let result = Decoded()
+            let code = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], infoFlagsOut: nil) {
+                status, _, pixel, _, _ in
+                result.status = status
+                result.pixel = pixel
+            }
+            guard code == noErr, result.status == noErr else {
+                throw NSError(domain: NSOSStatusErrorDomain, code: Int(code == noErr ? result.status : code))
+            }
+            guard pts < range.end, let pixel = result.pixel else { continue }
+            if pts < range.start && pts + sample.duration <= range.start { continue }
+            let relative = max(CMTime.zero, pts - range.start)
+            let index = frames.firstIndex { $0.0 > relative } ?? frames.count
+            frames.insert((relative, pixel), at: index)
+            if frames.count > 12 { try await flush() }
+        }
+        guard reader.status == .completed else { throw reader.error ?? MediaError.cannotTrackVideo }
+        while !frames.isEmpty { try await flush() }
+        guard last != nil else { throw MediaError.unreadableSelection }
+        writer.endSession(atSourceTime: range.duration)
+        input.markAsFinished()
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw writer.error ?? MediaError.cannotExport }
+    }
+}
+
 enum ClipExporter {
     static func exportHighlightLibrary(
         _ clips: [ClipCropDraft], to destination: URL,
@@ -1631,6 +1740,7 @@ enum ClipExporter {
         caption: ClipCaption? = nil,
         shareScoreboard: Bool? = nil,
         studioLogo: Bool = false,
+        retryingDecode: Bool = false,
         progress: @escaping @Sendable (Double) async -> Void
     ) async throws {
         let asset = AVURLAsset(url: source)
@@ -1661,11 +1771,40 @@ enum ClipExporter {
             composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
         }
         let audioRange = try await audio?.load(.timeRange)
+        let repairFolder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        var replacements: [Int: AVAssetTrack] = [:]
+        var assets: [AVURLAsset] = []
+        defer {
+            withExtendedLifetime(assets) {}
+            if retryingDecode { try? FileManager.default.removeItem(at: repairFolder) }
+        }
+        if retryingDecode {
+            try FileManager.default.createDirectory(at: repairFolder, withIntermediateDirectories: false)
+            for (index, slice) in slices.enumerated() {
+                try Task.checkCancellation()
+                await progress(0.3 * Double(index) / Double(slices.count))
+                guard try VideoDecodeRecovery.needsRepair(asset, video: video, range: slice.source) else { continue }
+                let proxy = repairFolder.appendingPathComponent("\(index).mov")
+                do {
+                    try await VideoDecodeRecovery.transcode(asset, video: video, range: slice.source, to: proxy)
+                    let replacement = AVURLAsset(url: proxy)
+                    guard let track = try await replacement.loadTracks(withMediaType: .video).first else { throw MediaError.noVideo }
+                    assets.append(replacement)
+                    replacements[index] = track
+                } catch is CancellationError { throw CancellationError() }
+                catch { throw VideoDecodeRecovery.Failure(range: slice.source, cause: error) }
+            }
+        }
         var cursor = CMTime.zero
         for (index, slice) in slices.enumerated() {
             try Task.checkCancellation()
             let range = slice.source
-            try slice.insert(video, into: videoTrack, at: cursor)
+            if let track = replacements[index] {
+                let local = CMTimeRange(start: .zero, duration: range.duration)
+                try ExportSlice(source: local, speed: slice.speed).insert(track, into: videoTrack, at: cursor)
+            } else {
+                try slice.insert(video, into: videoTrack, at: cursor)
+            }
             if let audio, let audioTrack, let audioRange {
                 try insertAudio(audio, available: audioRange, into: audioTrack, for: slice, at: cursor)
             }
@@ -1684,8 +1823,10 @@ enum ClipExporter {
         let gameplayEnd = cursor
         if !analysisCards.isEmpty, let last = slices.last?.source {
             let tail = CMTimeMinimum(last.duration, CMTime(seconds: 1, preferredTimescale: 600))
-            let range = CMTimeRange(start: last.end - tail, duration: tail)
-            try videoTrack.insertTimeRange(range, of: video, at: cursor)
+            let repaired = replacements[slices.count - 1]
+            let end = repaired == nil ? last.end : last.duration
+            let range = CMTimeRange(start: end - tail, duration: tail)
+            try videoTrack.insertTimeRange(range, of: repaired ?? video, at: cursor)
             let readingTime = CMTime(seconds: Double(analysisCards.count) * ShareVideo.cardSeconds, preferredTimescale: 600)
             videoTrack.scaleTimeRange(CMTimeRange(start: cursor, duration: tail), toDuration: readingTime)
             if let last = exportFraming.last {
@@ -1743,7 +1884,17 @@ enum ClipExporter {
             session.videoComposition = rendered
         }
 
-        try await save(session, type: fileType, to: destination, progress: progress)
+        do {
+            try await save(session, type: fileType, to: destination) { fraction in
+                await progress(retryingDecode ? 0.3 + 0.7 * fraction : fraction)
+            }
+        } catch let failure as AVError where failure.code == .decodeFailed && !retryingDecode && !original {
+            try Task.checkCancellation()
+            try await export(rallies, source: source, to: destination, scoreboard: scoreboard, crop: crop, service: service,
+                             original: original, highQualityBoard: highQualityBoard, analysisCards: analysisCards,
+                             preserveOrder: preserveOrder, preserveSourceScore: preserveSourceScore, caption: caption,
+                             shareScoreboard: shareScoreboard, studioLogo: studioLogo, retryingDecode: true, progress: progress)
+        }
     }
 
     private static func insertAudio(_ audio: AVAssetTrack, available: CMTimeRange,
