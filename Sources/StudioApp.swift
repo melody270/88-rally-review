@@ -3473,11 +3473,9 @@ private struct StudioView: View {
     }
 
     private func rallyBoundary(_ item: RallyListRow, actions: BetweenRallyActions,
-                               groups: [StudioModel.JunctionReview.Group], expanded: Bool) -> some View {
+                               groups: [StudioModel.JunctionReview.Group], expanded: Bool, floating: Bool = false) -> some View {
         let status = betweenDraft?.review?.groups.first { $0.draft.clip.id == item.rally.id }
         let pending = status?.draft.hasChanges == true
-        // The tracking area stays mounted while the controls change. Its 20 pt hit
-        // target reaches into the row padding, without changing the list's layout.
         return Color.clear
             .frame(height: 20)
             .overlay {
@@ -3487,10 +3485,17 @@ private struct StudioView: View {
                         Spacer(minLength: 0)
                         if expanded && actions.hasTools {
                             betweenButtons(actions, after: item.number, groups: groups)
+                                .background(panel, in: RoundedRectangle(cornerRadius: 6))
+                                .shadow(color: accent.opacity(0.14), radius: 2, y: 1)
                         }
                         Spacer(minLength: 0)
                         if let gap = actions.gap {
-                            gapButton(gap, after: item.number, compact: true).padding(.trailing, 5)
+                            gapButton(gap, after: item.number, compact: true)
+                                .padding(.horizontal, 6)
+                                .background(panel, in: Capsule())
+                                .overlay { Capsule().strokeBorder(line).allowsHitTesting(false) }
+                                .shadow(color: accent.opacity(0.14), radius: 2, y: 1)
+                                .padding(.trailing, 2)
                         }
                     }
                 } else if pending || status?.checked == true {
@@ -3508,7 +3513,7 @@ private struct StudioView: View {
             .onDisappear {
                 if hoveredBoundary == item.id { hoveredBoundary = nil }
             }
-            .frame(height: 12)
+            .frame(height: floating ? RallyLedgerLayout.toolHeight : 12)
     }
 
     private func showJunction(_ review: StudioModel.JunctionReview) {
@@ -4123,24 +4128,23 @@ private struct StudioView: View {
         .disabled(model.operation != nil || !model.playbackReady)
     }
 
-    @ViewBuilder private func ledgerGap(_ item: RallyListRow, ids: [UUID], actions: BetweenRallyActions?,
-                                        groups: [StudioModel.JunctionReview.Group], expanded: Bool) -> some View {
+    @ViewBuilder private func ledgerTools(_ item: RallyListRow, ids: [UUID], actions: BetweenRallyActions?,
+                                          groups: [StudioModel.JunctionReview.Group], expanded: Bool) -> some View {
         let rally = item.rally
         let board = model.scoreboard
-        // Reserve the same gap even at the end of the list and across filtered rows.
-        Color.clear.frame(height: RallyLedgerLayout.gap)
-            .overlay {
-                if reasonShortcuts == item.id, selectedRallyIDs.count <= 1,
-                   rally.isBoundaryConfirmed, !rally.excludedAsDuplicate, !board.isNonPoint(rally),
-                   let point = board.award(for: rally), !point.automatic {
-                    RallyReasonShortcuts(model: model, point: point, player: model.pointReasonPlayer(for: point),
-                                         number: item.number, legacyStage: rally.lossStage,
-                                         selectRow: { selectRallyRow(rally, in: ids) },
-                                         dismiss: { reasonShortcuts = nil })
-                } else if let actions {
-                    rallyBoundary(item, actions: actions, groups: groups, expanded: expanded)
-                }
-            }
+        if reasonShortcuts == item.id, selectedRallyIDs.count <= 1,
+           rally.isBoundaryConfirmed, !rally.excludedAsDuplicate, !board.isNonPoint(rally),
+           let point = board.award(for: rally), !point.automatic {
+            RallyReasonShortcuts(model: model, point: point, player: model.pointReasonPlayer(for: point),
+                                 number: item.number, legacyStage: rally.lossStage,
+                                 selectRow: { selectRallyRow(rally, in: ids) },
+                                 dismiss: { reasonShortcuts = nil })
+                .background(panel, in: RoundedRectangle(cornerRadius: 5))
+                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(line).allowsHitTesting(false) }
+                .shadow(color: accent.opacity(0.16), radius: 3, y: 1)
+        } else if let actions {
+            rallyBoundary(item, actions: actions, groups: groups, expanded: expanded, floating: true)
+        }
     }
 
     private func rallyRows(_ rows: [RallyListRow], ids: [UUID], risky: Set<UUID>,
@@ -4184,25 +4188,16 @@ private struct StudioView: View {
                                         }
                                     }
                             }
-                            if ledger != nil {
-                                ledgerGap(item, ids: ids, actions: actions[rally.id], groups: groups,
-                                          expanded: fixedTools ? (hoveredBoundary == item.id && anchor != rally.id) : anchor == rally.id)
-                            } else if let options = actions[rally.id] {
+                            if ledger == nil, let options = actions[rally.id] {
                                 rallyBoundary(item, actions: options, groups: groups, expanded: anchor == rally.id)
                             }
                         }
-                        // The row and its gap share one exit boundary. Moving down to a
-                        // shortcut must not dismiss it in favour of the gap editing tools.
-                        .contentShape(Rectangle())
-                        .onHover { inside in
-                            if inside && fixedTools { hoveredLedgerRow = item.id }
-                            if !inside && hoveredLedgerRow == item.id { hoveredLedgerRow = nil }
-                            if !inside && reasonShortcuts == item.id { reasonShortcuts = nil }
-                        }
-                        .onDisappear {
-                            if hoveredLedgerRow == item.id { hoveredLedgerRow = nil }
-                            if reasonShortcuts == item.id { reasonShortcuts = nil }
-                        }
+                        .modifier(FloatingRallyTools(enabled: ledger != nil, item: item.id,
+                                                     hovered: $hoveredLedgerRow, shortcuts: $reasonShortcuts) {
+                            ledgerTools(item, ids: ids, actions: actions[rally.id], groups: groups,
+                                        expanded: fixedTools ? (hoveredBoundary == item.id && anchor != rally.id) : anchor == rally.id)
+                        })
+                        .zIndex(hoveredLedgerRow == item.id ? 1 : 0)
                     }
                 }
                 .padding(.horizontal, 6)
@@ -8984,7 +8979,49 @@ private struct CorrectionHint: View {
 }
 
 private enum RallyLedgerLayout {
-    static let gap: CGFloat = 20
+    static let toolHeight: CGFloat = 20
+}
+
+// Only a thin separator participates in layout. Extend hit testing into the
+// floating controls without moving the next row, including at the scroll edge.
+private struct FloatingRallyTools<Tools: View>: ViewModifier {
+    let enabled: Bool
+    let item: RallyListRow.ID
+    @Binding var hovered: RallyListRow.ID?
+    @Binding var shortcuts: RallyListRow.ID?
+    @ViewBuilder var tools: () -> Tools
+    @State private var above = false
+
+    private func leave() {
+        if hovered == item { hovered = nil }
+        if shortcuts == item { shortcuts = nil }
+    }
+
+    func body(content: Content) -> some View {
+        if enabled {
+            let active = hovered == item
+            let edge: Edge.Set = above ? .top : .bottom
+            let spill = active ? RallyLedgerLayout.toolHeight / 2 : 0
+            content
+                .padding(.bottom, 3)
+                .onGeometryChange(for: Bool.self) { proxy in
+                    guard let viewport = proxy.bounds(of: .scrollView) else { return false }
+                    return viewport.maxY < proxy.size.height + RallyLedgerLayout.toolHeight / 2
+                } action: { above = $0 }
+                .padding(edge, spill)
+                .overlay(alignment: above ? .top : .bottom) {
+                    if active { tools() }
+                }
+                .contentShape(Rectangle())
+                .onHover { inside in
+                    if inside { hovered = item } else { leave() }
+                }
+                .onDisappear { leave() }
+                .padding(edge, -spill)
+        } else {
+            content
+        }
+    }
 }
 
 private struct RallyReasonCell: View {
@@ -9144,7 +9181,7 @@ private struct RallyReasonShortcuts: View {
             Text("清原因")
                 .font(.system(size: 9, weight: .medium)).fixedSize()
                 .foregroundStyle(steel)
-                .frame(width: 31, height: RallyLedgerLayout.gap)
+                .frame(width: 31, height: RallyLedgerLayout.toolHeight)
                 .background(steel.opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
                 .contentShape(Rectangle())
         }
@@ -9170,7 +9207,7 @@ private struct RallyReasonShortcuts: View {
         let hint = hand == target ? "补记" + target.rawValue : "切换为" + target.rawValue
         return Button { saveReview(entry.atPosition(target)) } label: {
             handBadge(hand)
-                .frame(minWidth: 22, minHeight: RallyLedgerLayout.gap)
+                .frame(minWidth: 22, minHeight: RallyLedgerLayout.toolHeight)
                 .contentShape(Rectangle())
         }
         .buttonStyle(ReasonClickStyle())
@@ -9186,7 +9223,7 @@ private struct RallyReasonShortcuts: View {
                     Image(systemName: "xmark.circle")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(steel)
-                        .frame(width: 18, height: RallyLedgerLayout.gap)
+                        .frame(width: 18, height: RallyLedgerLayout.toolHeight)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(ReasonClickStyle())
@@ -9212,7 +9249,7 @@ private struct RallyReasonShortcuts: View {
             Image(systemName: forward ? "chevron.right" : "chevron.left")
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(accent.opacity(first == target ? 0.3 : 1))
-                .frame(width: 18, height: RallyLedgerLayout.gap)
+                .frame(width: 18, height: RallyLedgerLayout.toolHeight)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -9265,7 +9302,7 @@ private struct RallyReasonShortcuts: View {
                         Text(title)
                             .font(.system(size: 10, weight: .medium))
                             .lineLimit(1).minimumScaleFactor(0.68)
-                            .frame(maxWidth: .infinity).frame(height: RallyLedgerLayout.gap)
+                            .frame(maxWidth: .infinity).frame(height: RallyLedgerLayout.toolHeight)
                             .foregroundStyle(accent)
                             .background(Color(red: 0.87, green: 0.93, blue: 0.99), in: RoundedRectangle(cornerRadius: 4))
                             .contentShape(Rectangle())
@@ -9282,7 +9319,7 @@ private struct RallyReasonShortcuts: View {
         .scrollIndicators(.never, axes: .horizontal)
         .scrollTargetBehavior(.viewAligned(limitBehavior: .alwaysByFew))
         .scrollPosition(id: $leadingIndex, anchor: .leading)
-        .frame(height: RallyLedgerLayout.gap)
+        .frame(height: RallyLedgerLayout.toolHeight)
     }
 }
 
