@@ -1246,7 +1246,7 @@ private struct StudioView: View {
                             .disabled(!model.canCropSelectedClip)
                         Button("挑选要导出的片段…") { showingExportPicker = true }
                             .disabled(model.rallies.isEmpty)
-                        Button("得失分剪辑…") { openMontage() }.disabled(model.rallies.isEmpty)
+                        Button("剪辑池…") { openMontage() }.disabled(model.rallies.isEmpty)
                         Divider()
                         Button("已勾选片段合成 MP4（兼容优先）…") { model.requestExport(.combined) }
                             .disabled(model.includedCount == 0)
@@ -2865,6 +2865,18 @@ private struct StudioView: View {
         model.requestExport(.combined, ids: ids)
     }
 
+    private func poolButton(_ ids: Set<UUID> = []) -> some View {
+        let count = model.techniqueMontage.count
+        let adding = !ids.isEmpty && !ids.isSubset(of: Set(model.techniqueMontage.map(\.id)))
+        return Button {
+            if adding { model.addToMontage(ids) } else { openMontage() }
+        } label: {
+            Text(adding ? "加入剪辑池" : count == 0 ? "剪辑池" : "剪辑池 \(count)").monospacedDigit()
+        }
+        .fixedSize().disabled(model.currentProjectHistoryID == nil || model.operation != nil)
+        .help(adding ? "追加所选回合，已在池中的保留原顺序和剪点" : "拖动排序、调整成片剪点、按顺序导出")
+    }
+
     private func pickedExportButton(_ ids: Set<UUID>) -> some View {
         Button { exportPicked(ids) } label: {
             Label(ids.isEmpty ? "导出" : "导出 \(ids.count) 段", systemImage: "square.and.arrow.up")
@@ -2890,6 +2902,7 @@ private struct StudioView: View {
                 } label: { Label("试看", systemImage: "play.fill") }
                 .help("连同中间的画面一起预览，不修改剪点")
             }
+            poolButton(picks)
             playListButton(picks.intersection(listedPreviewIDs), title: "连播")
             pickedExportButton(picks).disabled(!canExport)
         }
@@ -3176,7 +3189,9 @@ private struct StudioView: View {
                         rallySelectionAnchor = nil
                     }
                     .disabled(rowIDs.isEmpty).fixedSize().help("点选多个回合，连播或合并导出")
+                    if picked.count <= 1 { poolButton() }
                     if picked.count > 1 {
+                        poolButton(picked)
                         playListButton(picked.intersection(playable), title: "连播")
                         if listGameIDs == nil { mergePickedButton(picked) }
                         pickedExportButton(picked)
@@ -5067,6 +5082,7 @@ private struct StudioView: View {
                 Button("从这球调" + model.scoreboard.unit + "起点…") { proposeGameStart(at: rally.start) }
                     .disabled(!canAdjustGameStart)
             }
+            poolButton([rally.id])
             rallyMarkActions(rally)
             highlightReviewActions(rally)
             Divider()
@@ -8720,7 +8736,7 @@ private struct TechniqueMontagePane: View {
     let export: ([TechniqueMontageItem]) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var items: [TechniqueMontageItem]
-    @State private var won = true
+    @State private var won: Bool?
     @State private var stroke: ReviewStroke?
     @State private var reason: String?
     @State private var selected: UUID?
@@ -8731,19 +8747,19 @@ private struct TechniqueMontagePane: View {
         self.candidates = candidates
         self.save = save
         self.export = export
-        let ids = Set(candidates.map(\.id))
-        _items = State(initialValue: items.filter { ids.contains($0.id) })
+        _items = State(initialValue: items)
     }
 
     private var matches: [TechniqueMontageCandidate] {
-        candidates.filter { $0.won == won && (stroke == nil || $0.technique.stroke == stroke) }
+        candidates.filter { (won == nil || $0.won == won) && (stroke == nil || $0.technique?.stroke == stroke) }
     }
 
     var body: some View {
         let byID = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, $0) })
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("得失分剪辑").font(.title2.bold()).foregroundStyle(accent)
+                Text("剪辑池").font(.title2.bold()).foregroundStyle(accent)
+                Text("拖动排序 · 剪点只影响成片").font(.callout).foregroundStyle(steel)
                 Spacer()
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -8759,15 +8775,15 @@ private struct TechniqueMontagePane: View {
                 Spacer()
                 Button("按顺序导出 MP4…") { export(items) }
                     .buttonStyle(.borderedProminent)
-                    .disabled(items.isEmpty)
+                    .disabled(items.isEmpty || items.contains { byID[$0.id] == nil })
             }
         }
         .padding(16)
         .frame(width: 820, height: 530)
-        .onChange(of: items, initial: true) { _, updated in save(updated) }
+        .onChange(of: items) { _, updated in save(updated) }
         .sheet(item: $editing) { candidate in
             if let index = items.firstIndex(where: { $0.id == candidate.id }) {
-                ClipRangeCropSheet(clip: candidate.draft(for: items[index]), limits: candidate.draft.range,
+                ClipRangeCropSheet(clip: candidate.draft(for: items[index]), limits: candidate.limits,
                                     purpose: .montage) { draft in
                     if let index = items.firstIndex(where: { $0.id == candidate.id }) {
                         items[index].range = draft.range == candidate.draft.range ? nil : draft.range
@@ -8778,21 +8794,22 @@ private struct TechniqueMontagePane: View {
     }
 
     private var candidateList: some View {
-        let reasons = Set(matches.compactMap { $0.technique.mainScenario }).sorted()
-        let visible = matches.filter { reason == nil || $0.technique.mainScenario == reason }
+        let reasons = Set(matches.compactMap { $0.technique?.mainScenario }).sorted()
+        let visible = matches.filter { reason == nil || $0.technique?.mainScenario == reason }
         let included = Set(items.map(\.id))
         let available = visible.filter { !included.contains($0.id) }
         return VStack(alignment: .leading, spacing: 8) {
             Picker("得失分", selection: $won) {
-                Text("得分").tag(true)
-                Text("失分").tag(false)
+                Text("全部").tag(nil as Bool?)
+                Text("得分").tag(Optional(true))
+                Text("失分").tag(Optional(false))
             }
             .labelsHidden().pickerStyle(.segmented)
             .onChange(of: won) { stroke = nil; reason = nil }
             HStack(spacing: 5) {
                 Picker("拍次", selection: $stroke) {
                     Text("全部").tag(nil as ReviewStroke?)
-                    ForEach(ReviewStroke.stages(won: won), id: \.self) { stage in
+                    ForEach(ReviewStroke.stages(won: won ?? true), id: \.self) { stage in
                         Text(stage.pickerTitle).tag(Optional(stage))
                     }
                 }
@@ -8813,8 +8830,8 @@ private struct TechniqueMontagePane: View {
             }
             .controlSize(.small)
             if visible.isEmpty {
-                ContentUnavailableView(candidates.isEmpty ? "还没有已标注的得失分" : "没有符合条件的回合",
-                                       systemImage: "film", description: candidates.isEmpty ? Text("在回合页确认拍次和原因后可加入成片。") : nil)
+                ContentUnavailableView(candidates.isEmpty ? "还没有可用回合" : "没有符合条件的回合",
+                                       systemImage: "film", description: candidates.isEmpty ? Text("请先确认回合剪点。") : nil)
             } else {
                 List(visible) { candidate in
                     HStack {
@@ -8855,6 +8872,12 @@ private struct TechniqueMontagePane: View {
                                     .frame(minWidth: 20)
                                 candidateLabel(candidate)
                                 Spacer(minLength: 2)
+                                Text(formatTime(candidate.draft(for: item).outputDuration))
+                                    .font(.caption.monospacedDigit()).foregroundStyle(steel)
+                                if item.range != nil {
+                                    Button { items[index].range = nil } label: { Image(systemName: "arrow.uturn.backward") }
+                                        .buttonStyle(.borderless).help("还原这一球的原始剪点")
+                                }
                                 Button {
                                     editing = candidate
                                 } label: {
@@ -8866,6 +8889,12 @@ private struct TechniqueMontagePane: View {
                                     .buttonStyle(.borderless).accessibilityLabel("移出成片")
                             }
                             .tag(item.id)
+                        } else {
+                            HStack {
+                                Text("第 \(index + 1) 段暂不可用，请核对原回合或移出").foregroundStyle(steel)
+                                Spacer()
+                                Button("移出") { items.removeAll { $0.id == item.id } }.buttonStyle(.borderless)
+                            }
                         }
                     }
                     .onMove { items.move(fromOffsets: $0, toOffset: $1) }
@@ -8878,7 +8907,9 @@ private struct TechniqueMontagePane: View {
 
     private func candidateLabel(_ candidate: TechniqueMontageCandidate) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("\(candidate.won ? "得分" : "失分") · \(candidate.technique.reasonLabel ?? candidate.technique.stroke.pickerTitle)")
+            let result = candidate.won.map { $0 ? "得分" : "失分" } ?? "未记分"
+            let reason = candidate.technique.flatMap { $0.reasonLabel ?? $0.stroke.pickerTitle }
+            Text([result, reason].compactMap { $0 }.joined(separator: " · "))
                 .font(.caption.weight(.semibold)).lineLimit(1)
             Text("第\(candidate.game)局 · 第\(candidate.number)球")
                 .font(.caption2).foregroundStyle(steel).lineLimit(1)

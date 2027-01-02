@@ -352,14 +352,15 @@ struct TechniqueMontageCandidate: Identifiable {
     let draft: ClipCropDraft
     let game: Int
     let number: Int
-    let won: Bool
-    let technique: StrokeReview
+    let won: Bool?
+    let technique: StrokeReview?
     var id: UUID { draft.id }
+    var limits: AnalysisRange { draft.exportLimits ?? draft.range }
 
     func draft(for item: TechniqueMontageItem) -> ClipCropDraft {
         var result = draft
         if let saved = item.range {
-            let start = max(draft.range.start, saved.start), end = min(draft.range.end, saved.end)
+            let start = max(limits.start, saved.start), end = min(limits.end, saved.end)
             if end - start >= min(AnalysisRange.minimumLength, draft.range.duration) {
                 result.range = AnalysisRange(start: start, end: end)
             }
@@ -1815,18 +1816,41 @@ final class StudioModel: ObservableObject {
         let perspective = board.markedPlayer ?? .left
         board.featuredPlayer = perspective
         return selectedGames.enumerated().flatMap { game, mark in
-            rallies(in: mark).enumerated().compactMap { number, rally in
-                guard rally.start < rally.end, let award = board.award(for: rally), !award.automatic else { return nil }
-                let won = award.winner == perspective
-                guard let technique = board.recordedTechnique(for: rally, won: won) else { return nil }
+            let clips = rallies(in: mark)
+            let spans = selectedSpans(for: mark)
+            return clips.enumerated().compactMap { number, rally -> TechniqueMontageCandidate? in
+                guard canExportRally(rally) else { return nil }
+                let won = board.award(for: rally).flatMap { point -> Bool? in
+                    guard !point.automatic, !board.isNonPoint(rally) else { return nil }
+                    return point.winner == perspective
+                }
+                let technique = won.flatMap { board.recordedTechnique(for: rally, won: $0) }
+                // Allow handles outside the cut, never across an adjacent rally or a range boundary.
+                let original = AnalysisRange(start: rally.start, end: rally.end)
+                let span = spans.first { $0.start <= rally.start && rally.end <= $0.end } ?? original
+                let before = number > 0 ? clips[number - 1].end : span.start
+                let after = number + 1 < clips.count ? clips[number + 1].start : span.end
+                let limits = AnalysisRange(start: min(rally.start, max(rally.start - 5, before, span.start)),
+                                           end: max(rally.end, min(rally.end + 5, after, span.end)))
                 let draft = ClipCropDraft(id: rally.id, source: source, turns: board.turns,
-                                          range: AnalysisRange(start: rally.start, end: rally.end),
+                                          range: original,
                                           crop: crop.framed(rally.framing ?? scoreboard.gameFraming(for: rally), preserving: sourceScore),
-                                          leveling: board.leveling, clipSpeed: rally.speed)
+                                          leveling: board.leveling, exportLimits: limits, clipSpeed: rally.speed)
                 return TechniqueMontageCandidate(draft: draft, game: game + 1, number: number + 1,
                                                  won: won, technique: technique)
             }
         }
+    }
+
+    func addToMontage(_ ids: Set<UUID>) {
+        guard let project = currentProjectHistoryID, !ids.isEmpty else { return }
+        let existing = Set(techniqueMontage.map(\.id))
+        let additions = rallies.filter { ids.contains($0.id) && !existing.contains($0.id) && canExportRally($0) }
+        guard additions.count == ids.subtracting(existing).count else {
+            errorMessage = "有回合需要先确认剪点，本次未加入。"
+            return
+        }
+        setTechniqueMontage(techniqueMontage + additions.map { TechniqueMontageItem(id: $0.id) }, projectID: project)
     }
 
     func setTechniqueMontage(_ items: [TechniqueMontageItem], projectID: URL) {
@@ -1851,7 +1875,10 @@ final class StudioModel: ObservableObject {
     func requestMontageExport(_ items: [TechniqueMontageItem], projectID: URL) {
         guard currentProjectHistoryID == projectID else { return }
         let clips = montageExportClips(items)
-        guard !clips.isEmpty else { return }
+        guard !clips.isEmpty, clips.count == items.count else {
+            errorMessage = "剪辑池有回合不可用，请核对后重新导出。"
+            return
+        }
         chooseExportDestination(.combined, selection: clips, preserveOrder: true)
     }
 
