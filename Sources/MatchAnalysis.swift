@@ -17,6 +17,7 @@ struct MatchAnalysis {
             let winner: MatchSide?
             let status: String
             let matchup: String?
+            var needsReview = false
         }
 
         let games: [Game]
@@ -130,13 +131,14 @@ struct MatchAnalysis {
                 }
                 let winner: MatchSide? = finished ? (score.left > score.right ? .left : .right) : nil
                 let visibleScore = target != nil ? (hasResult ? score : nil) : (mark.expected != nil || high > 0 ? score : nil)
+                let needsReview = mark.expected == nil && winner == nil && (visibleScore == nil || target == nil || !reliable)
                 let status = if mark.expected != nil { "现场比分" }
                     else if winner != nil { "已结束" }
                     else if visibleScore != nil && target != nil && reliable { "累计比分" }
                     else if visibleScore != nil { "已确认部分" }
                     else { "待确认" }
                 return Game(id: index + 1, score: visibleScore, winner: winner, status: status,
-                            matchup: board.matchup(in: mark))
+                            matchup: board.matchup(in: mark), needsReview: needsReview)
             }
             if let selectedIndex {
                 let game = results[selectedIndex]
@@ -1099,6 +1101,169 @@ private struct AnalysisPlayers {
     }
 }
 
+// Whole-match sidebar. Totals include recorded points in unfinished games,
+// while win counts only include games that meet the existing result rules.
+private struct MatchResultOverview: View {
+    let players: AnalysisPlayers
+    let chooseGame: (Int) -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovered: Int?
+    private var result: MatchAnalysis.ResultSummary { players.result }
+    private var board: Scoreboard { players.board }
+    private var first: MatchSide { board.markedPlayer ?? .left }
+    private var dark: Bool { scheme == .dark }
+
+    private func ink(_ side: MatchSide) -> Color {
+        let color = players.color(side)
+        return dark ? color.plotOnDark : color.ink
+    }
+
+    private func bar(_ side: MatchSide) -> Color {
+        if dark { return ink(side).opacity(0.85) }
+        return side == first ? Color(red: 0.21, green: 0.39, blue: 0.56)
+                             : Color(red: 0.78, green: 0.57, blue: 0.26)
+    }
+
+    private func points(_ score: GamePoints?, _ side: MatchSide) -> Int? {
+        score.map { side == .left ? $0.left : $0.right }
+    }
+
+    private func margin(_ score: GamePoints) -> Int {
+        first == .left ? score.left - score.right : score.right - score.left
+    }
+
+    private func total(_ side: MatchSide, score: GamePoints?) -> some View {
+        let value = points(score, side).map(String.init) ?? "—"
+        let name = HStack(spacing: 5) {
+            if side == first { Circle().fill(bar(side)).frame(width: 7, height: 7) }
+            Text(players.name(side)).lineLimit(2).minimumScaleFactor(0.8)
+            if side != first { Image(systemName: "diamond.fill").font(.system(size: 8)).foregroundStyle(bar(side)) }
+        }.font(.body.weight(.semibold))
+        let number = Text(value).font(.system(size: 25, weight: .semibold)).monospacedDigit().fixedSize()
+        return HStack(spacing: 5) {
+            if side == first { name; Spacer(minLength: 0); number }
+            else { number; Spacer(minLength: 0); name }
+        }
+        .foregroundStyle(ink(side))
+        .frame(maxWidth: .infinity)
+    }
+
+    private func summary(pending: Int) -> some View {
+        let score = result.totalPoints
+        return HStack(spacing: 8) {
+            total(first, score: score)
+            VStack(spacing: 2) {
+                Text(result.cumulative ? "累计总分" : pending > 0 ? "已记得分" : "总得分")
+                if let score {
+                    let gap = abs(margin(score))
+                    Text(gap == 0 ? "双方持平" : "相差 \(gap) 分").fontWeight(.medium)
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary).fixedSize()
+            total(first.opposite, score: score)
+        }
+        .padding(.horizontal, 12).frame(minHeight: 56)
+        .background(LinearGradient(colors: [bar(first).opacity(dark ? 0.19 : 0.09),
+                                            bar(first.opposite).opacity(dark ? 0.15 : 0.08)],
+                                   startPoint: .leading, endPoint: .trailing), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func half(_ side: MatchSide, score: GamePoints?, scale: Int) -> some View {
+        let value = points(score, side)
+        let number = Text(value.map(String.init) ?? "—").foregroundStyle(ink(side)).fixedSize()
+        return GeometryReader { proxy in
+            let labelSpace: CGFloat = scale >= 100 ? 29 : 22
+            let width = max(0, proxy.size.width - labelSpace) * CGFloat(value ?? 0) / CGFloat(scale)
+            let strip = RoundedRectangle(cornerRadius: 2.5).fill(bar(side)).frame(width: width, height: 7)
+            HStack(spacing: 5) {
+                if side == first { number; strip } else { strip; number }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: side == first ? .trailing : .leading)
+        }
+        .frame(height: 25)
+    }
+
+    private func row(_ game: MatchAnalysis.ResultSummary.Game, scale: Int) -> some View {
+        let title = "第\(game.id)\(board.unit)"
+        let difference = game.score.map(margin)
+        let delta = difference.map { $0 > 0 ? "+\($0)" : $0 == 0 ? "0" : "−\(abs($0))" } ?? "—"
+        let tint = difference == nil || difference == 0 ? Color.secondary : ink((difference ?? 0) > 0 ? first : first.opposite)
+        return Button { chooseGame(game.id) } label: {
+            VStack(spacing: 0) {
+                HStack(spacing: 5) {
+                    HStack(spacing: 4) {
+                        Image(systemName: game.needsReview ? "clock" : "checkmark.circle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(game.needsReview ? Color.secondary : Color.teal)
+                        Text(title)
+                    }
+                    .font(.caption).frame(width: 57, alignment: .leading)
+                    half(first, score: game.score, scale: scale)
+                    Text(":").foregroundStyle(.secondary).frame(width: 8)
+                    half(first.opposite, score: game.score, scale: scale)
+                    Text(delta).foregroundStyle(tint).frame(width: 36, alignment: .trailing)
+                }
+                .font(.callout.weight(.medium).monospacedDigit())
+                if let matchup = game.matchup {
+                    Text(matchup).font(.caption).foregroundStyle(.secondary).padding(.bottom, 4)
+                }
+            }
+            .padding(.horizontal, 5)
+            .background(bar(first).opacity(hovered == game.id ? 0.14 : game.id.isMultiple(of: 2) ? 0.05 : 0),
+                        in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if inside { hovered = game.id } else if hovered == game.id { hovered = nil }
+        }
+        .help("\(title) · \(game.status) · 查看本\(board.unit)分析")
+        .accessibilityLabel("\(title)，\(game.status)，\(players.name(first)) \(points(game.score, first).map(String.init) ?? "—")，\(players.name(first.opposite)) \(points(game.score, first.opposite).map(String.init) ?? "—")")
+    }
+
+    var body: some View {
+        let pending = result.games.count(where: \.needsReview)
+        let scale = max(1, result.games.compactMap(\.score).map { max($0.left, $0.right) }.max() ?? 0)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(result.title(board: board)).font(.headline)
+                Spacer()
+                Text("\(board.format == .friendly ? "友谊赛" : "整场") · \(result.games.count) \(board.unit)")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            summary(pending: pending)
+            HStack {
+                Text(result.cumulative ? "累计分差" : "逐局分差").font(.callout.bold())
+                Spacer()
+                Text("右侧为\(players.name(first))的得分差").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            VStack(spacing: 0) {
+                ForEach(result.games) { game in row(game, scale: scale) }
+            }
+            Divider()
+            HStack(spacing: 5) {
+                if result.showsWins(board: board) {
+                    Text(board.kind == .team ? "已确认胜场" : "已确认胜局")
+                    Text("\(points(result.wins, first) ?? 0)").foregroundStyle(ink(first)).bold()
+                    Text(":")
+                    Text("\(points(result.wins, first.opposite) ?? 0)").foregroundStyle(ink(first.opposite)).bold()
+                } else if board.format == .friendly {
+                    Text("各局独立计分")
+                }
+                Spacer(minLength: 0)
+                if pending > 0 {
+                    Label("\(pending) \(board.unit)待核对", systemImage: "clock")
+                } else if result.winner != nil {
+                    Text(result.status(board: board))
+                } else {
+                    Label("全部已核对", systemImage: "checkmark.circle")
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
 private struct ResultTable: View {
     let result: MatchAnalysis.ResultSummary
     let games: [MatchAnalysis.ResultSummary.Game]
@@ -1444,10 +1609,13 @@ struct MatchAnalysisPane: View {
                         Button("长图 PDF…") { saveReport(report, format: .pdf) }.disabled(!report.hasScores)
                         Button("HTML 网页…") { saveReport(report, format: .html) }.disabled(!report.hasScores)
                     } label: { Label("导出", systemImage: "square.and.arrow.up") }
-                        .controlSize(.small).disabled(!report.hasScores && game == nil)
+                        .controlSize(.small).fixedSize().disabled(!report.hasScores && game == nil)
                         .help("导出当前范围的图表报告")
                 }
-                MatchAnalysisContent(report: report, board: board, openFootage: { footage = $0 }, playClips: canPlay ? play : nil)
+                MatchAnalysisContent(report: report, board: board, openFootage: { footage = $0 },
+                                     playClips: canPlay ? play : nil, chooseGame: { number in
+                    if games.indices.contains(number - 1) { game = games[number - 1].id }
+                })
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1724,6 +1892,7 @@ private struct MatchAnalysisContent: View {
     var forExport = false
     var openFootage: ((AnalysisFootage) -> Void)? = nil
     var playClips: (([UUID]) -> Void)? = nil
+    var chooseGame: ((Int) -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     private let navy = Color(red: 0.08, green: 0.18, blue: 0.28)
     private let ochre = Color(red: 0.82, green: 0.58, blue: 0.12)
@@ -1731,14 +1900,20 @@ private struct MatchAnalysisContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 9) {
-                Text(report.result.title(board: board)).font(.headline)
-                Text(report.result.status(board: board)).fontWeight(.bold)
-                ResultTable(result: report.result, games: report.result.games, players: players).font(.caption)
+            Group {
+                if let chooseGame, !report.result.scoped && report.result.games.count > 1 {
+                    MatchResultOverview(players: players, chooseGame: chooseGame)
+                } else {
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text(report.result.title(board: board)).font(.headline)
+                        Text(report.result.status(board: board)).fontWeight(.bold)
+                        ResultTable(result: report.result, games: report.result.games, players: players).font(.caption)
+                    }
+                }
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(navy.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+            .background(navy.opacity(chooseGame != nil && !report.result.scoped && report.result.games.count > 1 ? 0 : 0.045), in: RoundedRectangle(cornerRadius: 8))
             if report.points > 0 {
                 Text("追分走势").font(.headline)
                 MatchChases(report: report, players: players).font(.caption)
