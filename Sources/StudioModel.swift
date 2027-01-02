@@ -258,7 +258,7 @@ enum ExportMode: Equatable {
 }
 
 struct ClipCropDraft: Identifiable, Equatable, Sendable {
-    let id: UUID
+    var id: UUID
     let source: URL
     let turns: Int
     var range: AnalysisRange
@@ -354,6 +354,11 @@ struct ServeStudyClip: Identifiable {
 struct TechniqueMontageItem: Identifiable, Codable, Equatable {
     let id: UUID
     var range: AnalysisRange? = nil
+    // Legacy entries use the rally ID directly. Copies always point to the
+    // original rally, even when the user duplicates or removes another copy.
+    var sourceID: UUID?
+    var speed: ClipSpeed?
+    var originalID: UUID { sourceID ?? id }
 }
 
 struct TechniqueMontageCandidate: Identifiable {
@@ -365,8 +370,27 @@ struct TechniqueMontageCandidate: Identifiable {
     var id: UUID { draft.id }
     var limits: AnalysisRange { draft.exportLimits ?? draft.range }
 
+    func duplicate(_ item: TechniqueMontageItem, replay: Bool = false) -> TechniqueMontageItem {
+        let clip = draft(for: item)
+        let range = replay ? AnalysisRange(start: max(clip.range.start, clip.range.end - 3), end: clip.range.end) : clip.range
+        return TechniqueMontageItem(id: UUID(), range: range, sourceID: id, speed: replay ? .half : clip.clipSpeed)
+    }
+
+    func split(_ item: TechniqueMontageItem, at time: Double) -> (TechniqueMontageItem, TechniqueMontageItem)? {
+        let range = draft(for: item).range
+        guard time - range.start >= AnalysisRange.minimumLength,
+              range.end - time >= AnalysisRange.minimumLength else { return nil }
+        var first = item
+        var second = duplicate(item)
+        first.range = AnalysisRange(start: range.start, end: time)
+        second.range = AnalysisRange(start: time, end: range.end)
+        return (first, second)
+    }
+
     func draft(for item: TechniqueMontageItem) -> ClipCropDraft {
         var result = draft
+        result.id = item.id
+        result.clipSpeed = item.speed ?? draft.clipSpeed
         if let saved = item.range {
             let start = max(limits.start, saved.start), end = min(limits.end, saved.end)
             if end - start >= min(AnalysisRange.minimumLength, draft.range.duration) {
@@ -1852,7 +1876,7 @@ final class StudioModel: ObservableObject {
 
     func addToMontage(_ ids: Set<UUID>) {
         guard let project = currentProjectHistoryID, !ids.isEmpty else { return }
-        let existing = Set(techniqueMontage.map(\.id))
+        let existing = Set(techniqueMontage.map(\.originalID))
         let additions = rallies.filter { ids.contains($0.id) && !existing.contains($0.id) && canExportRally($0) }
         guard additions.count == ids.subtracting(existing).count else {
             errorMessage = "有回合需要先确认剪点，本次未加入。"
@@ -1871,10 +1895,12 @@ final class StudioModel: ObservableObject {
         let candidates = Dictionary(uniqueKeysWithValues: montageCandidates().map { ($0.id, $0) })
         let originals = Dictionary(uniqueKeysWithValues: rallies.map { ($0.id, $0) })
         return items.compactMap { item in
-            guard let candidate = candidates[item.id], var rally = originals[item.id] else { return nil }
-            let range = candidate.draft(for: item).range
-            rally.start = range.start
-            rally.end = range.end
+            guard let candidate = candidates[item.originalID], var rally = originals[item.originalID] else { return nil }
+            let clip = candidate.draft(for: item)
+            rally.id = item.id
+            rally.start = clip.range.start
+            rally.end = clip.range.end
+            rally.clipSpeed = clip.clipSpeed
             rally.included = true
             return rally
         }

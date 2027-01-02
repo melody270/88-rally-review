@@ -2872,7 +2872,7 @@ private struct StudioView: View {
 
     private func poolButton(_ ids: Set<UUID> = []) -> some View {
         let count = model.techniqueMontage.count
-        let adding = !ids.isEmpty && !ids.isSubset(of: Set(model.techniqueMontage.map(\.id)))
+        let adding = !ids.isEmpty && !ids.isSubset(of: Set(model.techniqueMontage.map(\.originalID)))
         return Button {
             if adding { model.addToMontage(ids) } else { openMontage() }
         } label: {
@@ -2960,7 +2960,7 @@ private struct StudioView: View {
     }
 
     private func filteredPoolButton(_ available: Set<UUID>, count: Int) -> some View {
-        let additions = available.subtracting(model.techniqueMontage.map(\.id))
+        let additions = available.subtracting(model.techniqueMontage.map(\.originalID))
         let skipped = count - available.count
         let compact = ledgerWidth < 400
         let title = additions.isEmpty
@@ -8826,6 +8826,12 @@ private final class MontagePlayback: ObservableObject {
 
     func startNext() { playing = true }
 
+    func restart() {
+        guard let current, !loading, failure == nil else { return }
+        trimPreview = false
+        seek(current.range.start, play: true)
+    }
+
     func toggle() {
         guard let clip = current, !loading, failure == nil else { return }
         trimPreview = false
@@ -8948,21 +8954,93 @@ private final class MontagePlayback: ObservableObject {
     }
 }
 
+// Keep thumbnail decoding bounded even when scrolling through a long project.
+// The sheet represents a single source with a fixed orientation.
+@MainActor
+private final class MontageFrames {
+    private let cache = NSCache<NSNumber, CGImage>()
+    private var reading = 0
+
+    init() { cache.countLimit = 240 }
+
+    func frame(_ clip: ClipCropDraft, at time: Double) async -> CGImage? {
+        let key = NSNumber(value: Int((time * 600).rounded()))
+        if let hit = cache.object(forKey: key) { return hit }
+        while reading >= 2 && !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(45))
+        }
+        guard !Task.isCancelled else { return nil }
+        if let hit = cache.object(forKey: key) { return hit }
+        reading += 1
+        defer { reading -= 1 }
+        let image = try? await SourceScoreReader.preview(clip.source, turns: clip.turns, at: time,
+                                                        maximumSize: CGSize(width: 256, height: 180), leveling: clip.leveling)
+        if let image { cache.setObject(image, forKey: key) }
+        return image
+    }
+}
+
+private struct MontageStill: View {
+    let clip: ClipCropDraft
+    let frames: MontageFrames
+    let time: Double
+    @State private var image: CGImage?
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack {
+                accent.opacity(0.88)
+                if let image {
+                    Image(decorative: image, scale: 1).resizable().scaledToFill()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                } else {
+                    Image(systemName: "film").foregroundStyle(.white.opacity(0.6))
+                }
+            }.clipped()
+        }
+        .accessibilityHidden(true)
+        .task(id: time) {
+            image = nil
+            let frame = await frames.frame(clip, at: time)
+            guard !Task.isCancelled, let frame else { return }
+            let rect = clip.crop.rect
+            let box = CGRect(x: rect.minX * CGFloat(frame.width), y: rect.minY * CGFloat(frame.height),
+                             width: rect.width * CGFloat(frame.width), height: rect.height * CGFloat(frame.height))
+            image = frame.cropping(to: box.integral) ?? frame
+        }
+    }
+}
+
+private struct MontageStrip: View {
+    let clip: ClipCropDraft
+    let frames: MontageFrames
+    let range: AnalysisRange
+    let count: Int
+
+    var body: some View {
+        HStack(spacing: 1) {
+            ForEach(0..<count, id: \.self) { index in
+                let fraction = (Double(index) + 0.5) / Double(count)
+                MontageStill(clip: clip, frames: frames, time: range.start + fraction * range.duration)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 private struct MontageViewer: View {
     @ObservedObject var playback: MontagePlayback
     let clip: ClipCropDraft
     let board: Scoreboard
     let rallies: [Rally]
-    let title: String
-    let canGoBack: Bool
-    let canGoForward: Bool
+    let position: Int
+    let count: Int
+    let precise: Bool
     let move: (Int) -> Void
-    let commit: (AnalysisRange) -> Void
     let finished: () -> Void
 
     var body: some View {
-        let bounds = clip.exportLimits ?? clip.range
-        VStack(spacing: 10) {
+        VStack(spacing: 0) {
             ZStack {
                 Color.black
                 PlayerSurface(player: playback.player, scoreboard: board.enabled ? board : nil,
@@ -8974,165 +9052,395 @@ private struct MontageViewer: View {
                     Text(error).foregroundStyle(.white).padding(8).background(.black.opacity(0.8))
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle()).onTapGesture { playback.toggle() }
-            HStack {
-                Text(title).bold()
-                Spacer()
-                let elapsed = min(clip.range.duration, max(0, playback.time - clip.range.start))
-                Text(String(format: "%.1f / %.1f 秒", elapsed, clip.range.duration))
-                Text(clip.clipSpeed.label).foregroundStyle(steel)
-            }
-            .font(.callout.monospacedDigit())
-            TrimTimeline(range: clip.range, visible: bounds, position: playback.time, nearby: [],
-                         canEdit: !playback.loading, minimumLength: AnalysisRange.minimumLength, trackHeight: 30,
-                         seek: { playback.scrub(min(bounds.end - 0.001, max(bounds.start, $0))) }) { range in
-                guard range != clip.range else { return }
-                playback.reviewTrim(clip, changedStart: range.start != clip.range.start)
-                commit(range)
-            }
-            .id(clip.id)
-            HStack(spacing: 12) {
+            let elapsed = max(0, min(clip.range.duration, playback.time - clip.range.start))
+            HStack(spacing: 18) {
                 Button { move(-1) } label: { Image(systemName: "backward.end.fill") }
-                    .disabled(!canGoBack).help("上一球 ↑")
+                    .disabled(position == 0).help("上一段 ↑")
                 Button { playback.toggle() } label: {
-                    Label(playback.playing ? "暂停" : "连播预览", systemImage: playback.playing ? "pause.fill" : "play.fill")
-                        .frame(minWidth: 82)
+                    Image(systemName: playback.playing ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 34))
                 }
-                .buttonStyle(.borderedProminent).tint(accent)
-                .disabled(playback.loading || playback.failure != nil).help("从当前片段按成片顺序连播 · 空格暂停或继续")
+                .disabled(playback.loading || playback.failure != nil)
+                .help(precise ? "播放或暂停本段 · 空格" : "从当前位置连播或暂停 · 空格")
                 Button { move(1) } label: { Image(systemName: "forward.end.fill") }
-                    .disabled(!canGoForward).help("下一球 ↓")
-                Spacer()
-                Text("拖两端调整剪点").font(.caption).foregroundStyle(steel)
+                    .disabled(position + 1 == count).help("下一段 ↓")
             }
+            .font(.title3).buttonStyle(.plain)
+            .frame(maxWidth: .infinity).frame(height: 49)
+            .overlay(alignment: .leading) {
+                Text("第 \(position + 1) / \(count) 段").fontWeight(.semibold)
+            }
+            .overlay(alignment: .trailing) {
+                Text(String(format: "%.1f / %.1f 秒   %@", elapsed / clip.clipSpeed.rawValue,
+                            clip.outputDuration, clip.clipSpeed.label))
+            }
+            .monospacedDigit()
         }
-        .foregroundStyle(accent)
+        .foregroundStyle(precise ? Color.white : accent)
         .task(id: clip) { await playback.show(clip, finished: finished) }
     }
 }
 
+private struct MontageFilmCell: View {
+    let clip: ClipCropDraft
+    let title: String
+    let frames: MontageFrames
+    let selected: Bool
+    let zoom: Double
+    let playback: MontagePlayback
+    let select: () -> Void
+    let edit: () -> Void
+
+    var body: some View {
+        let width = min(650, max(134, clip.outputDuration * zoom))
+        VStack(spacing: 0) {
+            MontageStrip(clip: clip, frames: frames, range: clip.range, count: max(2, Int(width / 78)))
+                .frame(height: 50)
+            HStack(spacing: 3) {
+                Text(title).lineLimit(1)
+                Spacer(minLength: 0)
+                Text(String(format: "%.1f 秒", clip.outputDuration))
+            }.font(.caption.weight(.semibold)).padding(.horizontal, 8).frame(height: 24)
+        }
+        .frame(width: width)
+        .background(selected ? gold : Color(red: 0.85, green: 0.89, blue: 0.94))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .overlay {
+            if selected {
+                RoundedRectangle(cornerRadius: 7).strokeBorder(gold, lineWidth: 3)
+                MontageNeedle(playback: playback, clip: clip)
+            }
+        }
+        .contentShape(Rectangle())
+        .gesture(SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture()).onEnded { value in
+            switch value {
+            case .first: edit()
+            case .second(let tap):
+                if selected {
+                    playback.scrub(clip.range.start + min(1, max(0, tap.location.x / width)) * clip.range.duration)
+                } else { select() }
+            }
+        })
+        .help("点选片段 · 再点画面定位 · 双击精剪")
+        .accessibilityElement(children: .combine)
+        .accessibilityAction { select() }
+    }
+}
+
+private struct MontageNeedle: View {
+    @ObservedObject var playback: MontagePlayback
+    let clip: ClipCropDraft
+    var body: some View {
+        GeometryReader { geo in
+            let ratio = min(1, max(0, (playback.time - clip.range.start) / clip.range.duration))
+            Rectangle().fill(studioBlue).frame(width: 3, height: 53)
+                .overlay(alignment: .top) { Circle().fill(studioBlue).frame(width: 10, height: 10) }
+                .position(x: geo.size.width * ratio, y: 24)
+        }.allowsHitTesting(false)
+    }
+}
+
+private struct MontageTrim: View {
+    @ObservedObject var playback: MontagePlayback
+    let clip: ClipCropDraft
+    let frames: MontageFrames
+    let precise: Bool
+    let commit: (AnalysisRange) -> Void
+
+    var body: some View {
+        let bounds = clip.exportLimits ?? clip.range
+        TrimTimeline(range: clip.range, visible: bounds, position: playback.time, nearby: [],
+                     canEdit: !playback.loading, minimumLength: AnalysisRange.minimumLength,
+                     trackHeight: precise ? 69 : 44, film: clip, frames: frames,
+                     seek: { playback.scrub(min(bounds.end - 0.001, max(bounds.start, $0))) }) { range in
+            guard range != clip.range else { return }
+            playback.reviewTrim(clip, changedStart: range.start != clip.range.start)
+            commit(range)
+        }
+        .id(clip.id)
+    }
+}
+
+private struct MontageSplitButton: View {
+    @ObservedObject var playback: MontagePlayback
+    let clip: ClipCropDraft
+    let split: (Double) -> Void
+    var body: some View {
+        Button { split(playback.time) } label: { Label("拆分", systemImage: "scissors") }
+            .disabled(playback.loading || playback.time - clip.range.start < AnalysisRange.minimumLength ||
+                      clip.range.end - playback.time < AnalysisRange.minimumLength)
+            .help("在播放线处拆成两段，只改剪辑池")
+    }
+}
+
 private struct TechniqueMontagePane: View {
+    private enum Mode { case order, add, trim, speed }
+    private struct Snapshot {
+        let items: [TechniqueMontageItem]
+        let selection: UUID?
+    }
     let candidates: [TechniqueMontageCandidate]
+    let board: Scoreboard
+    let rallies: [Rally]
     let save: ([TechniqueMontageItem]) -> Void
     let export: ([TechniqueMontageItem]) -> Void
+    private let byID: [UUID: TechniqueMontageCandidate]
+    private let size: CGSize
     @Environment(\.dismiss) private var dismiss
     @State private var items: [TechniqueMontageItem]
     @State private var won: Bool?
     @State private var stroke: ReviewStroke?
     @State private var reason: String?
     @State private var selected: UUID?
-    let board: Scoreboard
-    let rallies: [Rally]
     @State private var playback = MontagePlayback()
-    @State private var adding: Bool
+    @State private var frames = MontageFrames()
+    @State private var mode: Mode
+    @State private var zoom = 36.0
+    @State private var stopAfter: UUID?
+    @State private var undoStack: [Snapshot] = []
+    @State private var redoStack: [Snapshot] = []
 
     init(candidates: [TechniqueMontageCandidate], items: [TechniqueMontageItem],
          board: Scoreboard, rallies: [Rally], save: @escaping ([TechniqueMontageItem]) -> Void, export: @escaping ([TechniqueMontageItem]) -> Void) {
         self.board = board
         self.rallies = rallies
-        _selected = State(initialValue: items.first?.id)
-        _adding = State(initialValue: items.isEmpty)
         self.candidates = candidates
+        self.byID = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, $0) })
         self.save = save
         self.export = export
         _items = State(initialValue: items)
+        _selected = State(initialValue: items.first?.id)
+        _mode = State(initialValue: items.isEmpty ? .add : .order)
+        let available = (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame.size ?? CGSize(width: 1280, height: 820)
+        size = CGSize(width: max(920, min(1360, available.width - 72)), height: max(560, min(840, available.height - 98)))
     }
 
+    private var index: Int? { items.firstIndex { $0.id == selected } }
+    private var precise: Bool { mode == .trim }
     private var matches: [TechniqueMontageCandidate] {
         candidates.filter { (won == nil || $0.won == won) && (stroke == nil || $0.technique?.stroke == stroke) }
     }
+    private func draft(_ item: TechniqueMontageItem) -> ClipCropDraft? {
+        byID[item.originalID]?.draft(for: item)
+    }
+    private var total: Double { items.reduce(0.0) { $0 + (draft($1)?.outputDuration ?? 0) } }
 
     var body: some View {
-        let byID = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, $0) })
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("剪辑池").font(.title2.bold()).foregroundStyle(accent)
-                Text("↑ ↓ 切球 · 空格连播 · 剪点只影响成片").font(.callout).foregroundStyle(steel)
-                Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-            HStack(alignment: .top, spacing: 14) {
-                VStack(spacing: 10) {
-                    Picker("剪辑池视图", selection: $adding) {
-                        Text("预览").tag(false)
-                        Text("添加回合").tag(true)
-                    }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 222)
-                    if adding {
-                        candidateList
-                    } else if let index = items.firstIndex(where: { $0.id == selected }),
-                              let candidate = byID[items[index].id] {
-                        let item = items[index]
-                        MontageViewer(playback: playback, clip: candidate.draft(for: item), board: board, rallies: rallies,
-                                      title: "第 \(index + 1) / \(items.count) 段 · 第 \(candidate.game) 局第 \(candidate.number) 球",
-                                      canGoBack: index > 0, canGoForward: index + 1 < items.count, move: step,
-                                      commit: { range in
-                            guard let i = items.firstIndex(where: { $0.id == item.id }) else { return }
-                            items[i].range = range == candidate.draft.range ? nil : range
-                        }, finished: {
-                            guard let i = items.firstIndex(where: { $0.id == item.id }), selected == item.id,
-                                  i + 1 < items.count else { return }
-                            playback.startNext()
-                            step(1)
-                        })
-                    } else {
-                        ContentUnavailableView("请选择成片中的回合", systemImage: "play.rectangle")
-                    }
+        VStack(spacing: 0) {
+            header
+            Divider()
+            HStack(spacing: 0) {
+                if let i = index, let clip = draft(items[i]) {
+                    MontageViewer(playback: playback, clip: clip, board: board, rallies: rallies,
+                                  position: i, count: items.count, precise: precise, move: step,
+                                  finished: { advance(after: clip.id) })
+                        .padding(.horizontal, 16).padding(.top, 12)
+                } else {
+                    ContentUnavailableView(items.isEmpty ? "从右侧添加回合" : "请选择可用片段", systemImage: "film")
+                        .onAppear { playback.close() }
                 }
-                .frame(width: 510)
-                Divider()
-                montageList(byID)
+                if !precise {
+                    Divider()
+                    inspector
+                        .padding(.horizontal, 12)
+                        .frame(width: min(405, max(335, size.width * 0.32)), alignment: .topLeading)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                }
             }
-            HStack {
-                let total = items.reduce(0.0) { $0 + (byID[$1.id]?.draft(for: $1).outputDuration ?? 0) }
-                Text("\(items.count) 段 · \(formatTime((total * 10).rounded() / 10))").font(.caption.monospacedDigit()).foregroundStyle(steel)
-                Spacer()
-                Button("按顺序导出 MP4…") { playback.close(); export(items) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(items.isEmpty || items.contains { byID[$0.id] == nil })
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            if let i = index, let clip = draft(items[i]), let candidate = byID[items[i].originalID] {
+                dock(i, clip, candidate)
+            } else if !items.isEmpty {
+                Button("移出不可用片段") { if let i = index { remove(i) } }.padding()
             }
         }
-        .padding(16)
-        .frame(width: 990, height: 550)
+        .frame(width: size.width, height: size.height)
+        .foregroundStyle(precise ? Color.white : accent)
+        .background(precise ? Color(red: 0.048, green: 0.083, blue: 0.14) : Color.white)
+        .environment(\.colorScheme, precise ? .dark : .light)
         .background(StudioKeyboard { key, modifiers in
             guard modifiers.isEmpty, !items.isEmpty else { return false }
             switch key {
             case 125: step(1)
             case 126: step(-1)
-            case 49:
-                if adding { adding = false; playback.startNext() }
-                else { playback.toggle() }
+            case 49: playback.toggle()
             default: return false
             }
             return true
         })
-        .onChange(of: items) { old, updated in
-            save(updated)
-            if updated.isEmpty {
-                selected = nil
-                adding = true
-            } else if !updated.contains(where: { $0.id == selected }) {
-                let index = old.firstIndex { $0.id == selected } ?? 0
-                selected = updated[min(index, updated.count - 1)].id
-            }
-        }
-        .onChange(of: adding) { if adding { playback.close() } }
+        .onChange(of: items) { save(items) }
         .onDisappear { playback.close() }
     }
 
-    private func step(_ direction: Int) {
-        guard !items.isEmpty else { return }
-        let index = items.firstIndex { $0.id == selected } ?? (direction > 0 ? -1 : items.count)
-        guard items.indices.contains(index + direction) else { return }
-        selected = items[index + direction].id
-        adding = false
+    private var header: some View {
+        HStack(spacing: 14) {
+            Label("剪辑池", systemImage: "film.stack.fill").font(.title2.bold())
+            Text("\(items.count) 段  ·  \(formatTime((total * 10).rounded() / 10))")
+                .monospacedDigit().foregroundStyle(.secondary)
+            Divider().frame(height: 18)
+            Button { restore(undo: true) } label: { Image(systemName: "arrow.uturn.backward") }
+                .disabled(undoStack.isEmpty).help("撤销剪辑池修改")
+            Button { restore(undo: false) } label: { Image(systemName: "arrow.uturn.forward") }
+                .disabled(redoStack.isEmpty).help("重做")
+            Spacer()
+            if size.width > 1090 { Text("↑ ↓ 切段 · 空格播放 · 只改成片").font(.callout).foregroundStyle(.secondary) }
+            Button { mode = mode == .add && !items.isEmpty ? .order : .add } label: {
+                Label(mode == .add && !items.isEmpty ? "成片顺序" : "添加回合",
+                      systemImage: mode == .add && !items.isEmpty ? "list.bullet" : "plus")
+            }
+            Button {
+                playback.close()
+                export(items)
+            } label: {
+                Label("导出成片", systemImage: "square.and.arrow.up")
+                    .foregroundStyle(precise ? accent : Color.white)
+                    .padding(.horizontal, 14).frame(height: 33)
+                    .background(precise ? gold : accent, in: RoundedRectangle(cornerRadius: 8))
+            }.disabled(items.isEmpty || items.contains { byID[$0.originalID] == nil })
+            Button { dismiss() } label: { Image(systemName: "xmark").padding(5) }
+                .keyboardShortcut(.cancelAction).help("关闭剪辑池")
+        }
+        .buttonStyle(.plain).fontWeight(.semibold)
+        .frame(height: 56).padding(.horizontal, 18)
+    }
+
+    @ViewBuilder private var inspector: some View {
+        if mode == .add {
+            candidateList.padding(.vertical, 12)
+        } else if mode == .speed, let i = index, let clip = draft(items[i]) {
+            speedPanel(i, clip)
+        } else {
+            montageList
+        }
+    }
+
+    private func speedPanel(_ i: Int, _ clip: ClipCropDraft) -> some View {
+        let item = items[i]
+        let paired = i > 0 && items[i-1].originalID == item.originalID
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("片段速度").font(.headline)
+                Spacer()
+                Button { mode = .order } label: { Label("返回列表", systemImage: "list.bullet") }
+            }
+            Divider()
+            HStack {
+                Text(title(item)).fontWeight(.semibold)
+                Spacer()
+                Text(item.sourceID == nil ? "仅此片段" : "仅此副本").foregroundStyle(steel)
+            }
+            HStack(spacing: 3) {
+                ForEach(ClipSpeed.allCases, id: \.self) { speed in
+                    Button {
+                        guard clip.clipSpeed != speed else { return }
+                        var changed = item
+                        changed.speed = speed
+                        replace(changed)
+                    } label: {
+                        Text(speed.label).font(.callout.weight(.semibold)).minimumScaleFactor(0.85).lineLimit(1)
+                            .frame(maxWidth: .infinity).frame(height: 37)
+                            .foregroundStyle(clip.clipSpeed == speed ? Color.white : accent)
+                            .background(clip.clipSpeed == speed ? accent : canvas, in: RoundedRectangle(cornerRadius: 7))
+                    }
+                }
+            }
+            HStack {
+                duration("选段时长", clip.range.duration)
+                Spacer()
+                Image(systemName: "arrow.right").foregroundStyle(steel)
+                Spacer()
+                duration("成片时长", clip.outputDuration)
+            }.padding(14).background(canvas, in: RoundedRectangle(cornerRadius: 10))
+            Button { preview(from: paired ? i - 1 : i, through: i) } label: {
+                Label(paired ? "前段 + 副本连看" : "预览本段", systemImage: "play.fill")
+                    .frame(maxWidth: .infinity).frame(height: 38)
+                    .foregroundStyle(.white).background(accent, in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .buttonStyle(.plain).padding(.top, 16)
+    }
+
+    private func duration(_ label: String, _ seconds: Double) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label).foregroundStyle(steel)
+            Text(String(format: "%.1f 秒", seconds)).font(.title2.bold().monospacedDigit())
+        }
+    }
+
+    private func dock(_ i: Int, _ clip: ClipCropDraft, _ candidate: TechniqueMontageCandidate) -> some View {
+        let item = items[i]
+        return VStack(spacing: 7) {
+            HStack(spacing: 17) {
+                if precise {
+                    Text(title(item)).bold()
+                    Text(String(format: "保留 %.2f 秒", clip.range.duration)).monospacedDigit().foregroundStyle(gold)
+                    Spacer()
+                    Button("还原剪点") { reset(item) }.disabled(item.range == nil)
+                    Button { preview(from: i, through: i) } label: { Label("预览本段", systemImage: "play.fill") }
+                    Button("完成精剪") { mode = .order }
+                        .padding(.horizontal, 12).frame(height: 32).background(gold, in: RoundedRectangle(cornerRadius: 7))
+                        .foregroundStyle(accent)
+                } else {
+                    Button { duplicate(i, replay: false) } label: { Label("复制片段", systemImage: "plus.square.on.square") }
+                    Button { duplicate(i, replay: true) } label: {
+                        Label("一键慢放回看", systemImage: "gobackward")
+                            .padding(.horizontal, 12).frame(height: 32).background(gold, in: RoundedRectangle(cornerRadius: 8))
+                    }.help("在本段后插入末尾 3 秒的半速副本，短片取整段")
+                    Button { mode = .trim } label: { Label("精剪", systemImage: "slider.horizontal.3") }
+                    MontageSplitButton(playback: playback, clip: clip) { split(i, at: $0) }
+                    Button { mode = mode == .speed ? .order : .speed } label: {
+                        Label(clip.clipSpeed == .normal ? "变速" : clip.clipSpeed.label, systemImage: "speedometer")
+                            .foregroundStyle(mode == .speed ? studioBlue : accent)
+                    }
+                    Button { remove(i) } label: { Image(systemName: "trash") }.help("从剪辑池移出")
+                    Spacer()
+                    if size.width > 1080 { Text("双击胶片精剪").font(.caption).foregroundStyle(steel) }
+                    Image(systemName: "minus.magnifyingglass")
+                    Slider(value: $zoom, in: 18...78).frame(width: 94).controlSize(.small)
+                    Image(systemName: "plus.magnifyingglass")
+                }
+            }
+            .buttonStyle(.plain).fontWeight(.semibold).frame(height: 38)
+            if !precise { filmstrip }
+            MontageTrim(playback: playback, clip: clip, frames: frames, precise: precise) { range in
+                var changed = item
+                changed.range = range == candidate.draft.range ? nil : range
+                replace(changed)
+            }
+        }
+        .padding(.horizontal, 17).padding(.vertical, 9)
+        .background(precise ? accent : canvas)
+    }
+
+    private var filmstrip: some View {
+        ScrollViewReader { reader in
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 6) {
+                    ForEach(items) { item in
+                        if let clip = draft(item) {
+                            MontageFilmCell(clip: clip, title: item.sourceID != nil ? "副本 · " + clip.clipSpeed.label : title(item),
+                                            frames: frames, selected: selected == item.id, zoom: zoom, playback: playback,
+                                            select: { select(item.id) }, edit: { select(item.id); mode = .trim })
+                                .id(item.id)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }.frame(height: 84)
+            .onAppear { if let selected { reader.scrollTo(selected, anchor: .center) } }
+            .onChange(of: selected) { if let selected { reader.scrollTo(selected, anchor: .center) } }
+            .onChange(of: zoom) { if let selected { reader.scrollTo(selected, anchor: .center) } }
+            .onChange(of: items) { if let selected { reader.scrollTo(selected) } }
+        }
     }
 
     private var candidateList: some View {
         let reasons = Set(matches.compactMap { $0.technique?.mainScenario }).sorted()
         let visible = matches.filter { reason == nil || $0.technique?.mainScenario == reason }
-        let included = Set(items.map(\.id))
+        let included = Set(items.map(\.originalID))
         let available = visible.filter { !included.contains($0.id) }
         return VStack(alignment: .leading, spacing: 8) {
             Picker("得失分", selection: $won) {
@@ -9186,68 +9494,6 @@ private struct TechniqueMontagePane: View {
         }
     }
 
-    private func montageList(_ byID: [UUID: TechniqueMontageCandidate]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("成片顺序").font(.headline).foregroundStyle(accent)
-                Spacer()
-                Button { moveSelected(-1) } label: { Image(systemName: "arrow.up") }
-                    .accessibilityLabel("上移选中片段").disabled(!canMove(-1))
-                Button { moveSelected(1) } label: { Image(systemName: "arrow.down") }
-                    .accessibilityLabel("下移选中片段").disabled(!canMove(1))
-            }
-            .controlSize(.small)
-            if items.isEmpty {
-                ContentUnavailableView("加入回合后排列顺序", systemImage: "list.number")
-            } else {
-                ScrollViewReader { reader in
-                List(selection: Binding(get: { selected }, set: { id in
-                    if let id { selected = id; adding = false }
-                })) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        if let candidate = byID[item.id] {
-                            HStack(spacing: 7) {
-                                Text("\(index + 1)").font(.caption.monospacedDigit()).foregroundStyle(accent)
-                                    .frame(minWidth: 20)
-                                candidateLabel(candidate)
-                                Spacer(minLength: 2)
-                                Text(formatTime((candidate.draft(for: item).outputDuration * 10).rounded() / 10))
-                                    .font(.caption.monospacedDigit()).foregroundStyle(steel)
-                                if item.range != nil {
-                                    Button { items[index].range = nil } label: { Image(systemName: "arrow.uturn.backward") }
-                                        .buttonStyle(.borderless).help("还原这一球的原始剪点")
-                                }
-                                Button {
-                                    selected = candidate.id
-                                    adding = false
-                                } label: {
-                                    Label("剪点", systemImage: "scissors")
-                                }
-                                .buttonStyle(.borderless)
-                                .help("调整此片段 · \(formatTime(candidate.draft(for: item).range.duration))")
-                                Button { items.removeAll { $0.id == item.id } } label: { Image(systemName: "minus.circle") }
-                                    .buttonStyle(.borderless).accessibilityLabel("移出成片")
-                            }
-                            .tag(item.id)
-                            .id(item.id)
-                        } else {
-                            HStack {
-                                Text("第 \(index + 1) 段暂不可用，请核对原回合或移出").foregroundStyle(steel)
-                                Spacer()
-                                Button("移出") { items.removeAll { $0.id == item.id } }.buttonStyle(.borderless)
-                            }
-                        }
-                    }
-                    .onMove { items.move(fromOffsets: $0, toOffset: $1) }
-                }
-                .listStyle(.inset)
-                .onChange(of: selected) { if let selected { reader.scrollTo(selected) } }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
     private func candidateLabel(_ candidate: TechniqueMontageCandidate) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             let result = candidate.won.map { $0 ? "得分" : "失分" } ?? "未记分"
@@ -9259,21 +9505,193 @@ private struct TechniqueMontagePane: View {
         }
     }
 
-    private func canMove(_ direction: Int) -> Bool {
-        guard let index = items.firstIndex(where: { $0.id == selected }) else { return false }
-        return items.indices.contains(index + direction)
+    private var montageList: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 12) {
+                Label("成片顺序", systemImage: "list.bullet").font(.headline)
+                Spacer()
+                Text("拖动排序").foregroundStyle(steel).font(.caption)
+                Button { moveSelected(-1) } label: { Image(systemName: "arrow.up") }
+                    .disabled(index == nil || index == 0).help("上移选中片段")
+                Button { moveSelected(1) } label: { Image(systemName: "arrow.down") }
+                    .disabled(index == nil || index == items.count - 1).help("下移选中片段")
+            }.buttonStyle(.plain).frame(height: 42)
+            ScrollViewReader { reader in
+                List(selection: Binding<UUID?>(get: { selected }, set: { id in
+                    if let id, id != selected { select(id) }
+                })) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
+                        if let clip = draft(item) {
+                            row(item, clip, i).tag(item.id).id(item.id)
+                        } else {
+                            HStack {
+                                Text("第 \(i + 1) 段不可用")
+                                Spacer()
+                                Button("移出") { remove(i) }.buttonStyle(.borderless)
+                            }.tag(item.id)
+                        }
+                    }
+                    .onMove { offsets, destination in
+                        var updated = items
+                        updated.move(fromOffsets: offsets, toOffset: destination)
+                        apply(updated, selection: selected)
+                    }
+                }
+                .listStyle(.plain)
+                .onAppear { if let selected { reader.scrollTo(selected) } }
+                .onChange(of: selected) { if let selected { reader.scrollTo(selected) } }
+                .onChange(of: items) { if let selected { reader.scrollTo(selected) } }
+            }
+        }
+    }
+
+    private func title(_ item: TechniqueMontageItem) -> String {
+        guard let source = byID[item.originalID] else { return "不可用" }
+        return "第 \(source.game) 局 · \(source.number) 球"
+    }
+
+    private func row(_ item: TechniqueMontageItem, _ clip: ClipCropDraft, _ i: Int) -> some View {
+        HStack(spacing: 8) {
+            Text("\(i + 1)").frame(minWidth: 20).monospacedDigit()
+            MontageStill(clip: clip, frames: frames, time: clip.range.start + clip.range.duration * 0.45)
+                .frame(width: 68, height: 40).clipShape(RoundedRectangle(cornerRadius: 5))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Text(title(item)).fontWeight(.semibold)
+                    if item.sourceID != nil {
+                        Text("副本").font(.caption2.bold()).foregroundStyle(accent)
+                            .padding(.horizontal, 4).padding(.vertical, 2).background(gold, in: RoundedRectangle(cornerRadius: 4))
+                    }
+                }
+                Text("\(formatTime(clip.range.start)) – \(formatTime(clip.range.end))")
+                    .font(.caption.monospacedDigit()).opacity(0.78)
+            }
+            Spacer(minLength: 0)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(String(format: "%.1f 秒", clip.outputDuration))
+                if clip.clipSpeed != .normal { Text(clip.clipSpeed.label).bold() }
+            }.font(.caption.monospacedDigit())
+            Image(systemName: "line.3.horizontal").font(.caption).opacity(0.6)
+        }
+        .padding(.vertical, 4).lineLimit(1).minimumScaleFactor(0.8)
+        .contextMenu {
+            Button("复制片段") { duplicate(i, replay: false) }
+            Button("一键慢放回看") { duplicate(i, replay: true) }
+            Button("精剪") { select(item.id); mode = .trim }
+            Button("还原剪点") { reset(item) }.disabled(item.range == nil)
+            Button("移出剪辑池") { remove(i) }
+        }
+    }
+
+    private var snapshot: Snapshot { Snapshot(items: items, selection: selected) }
+
+    private func apply(_ updated: [TechniqueMontageItem], selection: UUID?) {
+        guard updated != items else { return }
+        undoStack.append(snapshot)
+        if undoStack.count > 60 { undoStack.removeFirst() }
+        redoStack.removeAll()
+        stopAfter = nil
+        items = updated
+        selected = selection
+        if updated.isEmpty { mode = .add }
+    }
+
+    private func restore(undo: Bool) {
+        guard let old = undo ? undoStack.popLast() : redoStack.popLast() else { return }
+        if undo { redoStack.append(snapshot) } else { undoStack.append(snapshot) }
+        playback.stop()
+        stopAfter = nil
+        items = old.items
+        selected = old.selection
+        if items.isEmpty { mode = .add }
+        else if mode == .add { mode = .order }
+    }
+
+    private func replace(_ item: TechniqueMontageItem) {
+        guard let i = items.firstIndex(where: { $0.id == item.id }) else { return }
+        var result = items
+        result[i] = item
+        apply(result, selection: item.id)
+    }
+
+    private func reset(_ item: TechniqueMontageItem) {
+        var changed = item
+        changed.range = nil
+        replace(changed)
+    }
+
+    private func duplicate(_ i: Int, replay: Bool) {
+        guard items.indices.contains(i), let source = byID[items[i].originalID] else { return }
+        let copy = source.duplicate(items[i], replay: replay)
+        var updated = items
+        updated.insert(copy, at: i + 1)
+        playback.stop()
+        apply(updated, selection: copy.id)
+        mode = replay ? .speed : .order
+        if replay {
+            stopAfter = copy.id
+            playback.startNext()
+        }
+    }
+
+    private func split(_ i: Int, at time: Double) {
+        guard let source = byID[items[i].originalID], let pair = source.split(items[i], at: time) else { return }
+        playback.stop()
+        var result = items
+        result.replaceSubrange(i...i, with: [pair.0, pair.1])
+        apply(result, selection: pair.1.id)
+    }
+
+    private func remove(_ i: Int) {
+        guard items.indices.contains(i) else { return }
+        var result = items
+        let removed = result.remove(at: i)
+        let next = result.isEmpty ? nil : result[min(i, result.count - 1)].id
+        apply(result, selection: removed.id == selected ? next : selected)
     }
 
     private func moveSelected(_ direction: Int) {
-        guard let index = items.firstIndex(where: { $0.id == selected }), items.indices.contains(index + direction) else { return }
-        items.swapAt(index, index + direction)
+        guard let i = index, items.indices.contains(i + direction) else { return }
+        var result = items
+        result.swapAt(i, i + direction)
+        apply(result, selection: selected)
     }
 
     private func add(_ ids: [UUID]) {
-        var included = Set(items.map(\.id))
+        var included = Set(items.map(\.originalID))
         let additions = ids.filter { included.insert($0).inserted }
-        items.append(contentsOf: additions.map { TechniqueMontageItem(id: $0) })
-        if let first = additions.first { selected = first }
+        guard let first = additions.first else { return }
+        apply(items + additions.map { TechniqueMontageItem(id: $0) }, selection: first)
+    }
+
+    private func select(_ id: UUID) {
+        selected = id
+        stopAfter = nil
+        if mode == .add { mode = .order }
+    }
+
+    private func step(_ direction: Int) {
+        guard let i = index, items.indices.contains(i + direction) else { return }
+        select(items[i + direction].id)
+    }
+
+    private func preview(from first: Int, through last: Int) {
+        stopAfter = items[last].id
+        if selected == items[first].id { playback.restart() }
+        else {
+            playback.startNext()
+            selected = items[first].id
+        }
+    }
+
+    private func advance(after id: UUID) {
+        guard selected == id, let i = index else { return }
+        guard stopAfter != id, !precise, i + 1 < items.count else {
+            stopAfter = nil
+            return
+        }
+        playback.startNext()
+        selected = items[i + 1].id
     }
 }
 
@@ -15313,6 +15731,8 @@ private struct TrimTimeline: View {
     let canEdit: Bool
     let minimumLength: Double
     let trackHeight: CGFloat
+    var film: ClipCropDraft?
+    var frames: MontageFrames?
     var showsRuler = false
     var pan: ((Double) -> Bool)?
     let seek: (Double) -> Void
@@ -15336,7 +15756,19 @@ private struct TrimTimeline: View {
                 let startX = x(bounds.start)
                 let endX = x(bounds.end)
                 ZStack(alignment: .topLeading) {
-                    RoundedRectangle(cornerRadius: 5).fill(canvas)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5).fill(canvas)
+                        if let film, let frames {
+                            MontageStrip(clip: film, frames: frames, range: visible,
+                                         count: min(16, max(4, Int(available / 95))))
+                            HStack(spacing: 0) {
+                                Color.black.opacity(0.65).frame(width: max(0, startX - handleWidth))
+                                Color.clear.frame(width: max(0, endX - startX))
+                                Color.black.opacity(0.65)
+                            }
+                        }
+                    }
+                        .contentShape(Rectangle())
                         .frame(width: available, height: trackHeight)
                         .position(x: handleWidth + available / 2, y: trackHeight / 2)
                         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("trimRail"))
@@ -15348,16 +15780,16 @@ private struct TrimTimeline: View {
                     if let start = pendingStart {
                         band(x(start), x(max(start, position)), fill: accent.opacity(0.36))
                     } else {
-                        band(startX, endX, fill: accent.opacity(0.20))
+                        band(startX, endX, fill: film == nil ? accent.opacity(0.20) : .clear)
                         ForEach([1.0, trackHeight - 1], id: \.self) { y in
-                            Rectangle().fill(accent)
+                            Rectangle().fill(film == nil ? accent : gold)
                                 .frame(width: max(1, endX - startX), height: 2)
                                 .position(x: (startX + endX) / 2, y: y)
                                 .allowsHitTesting(false)
                                 .accessibilityHidden(true)
                         }
                     }
-                    Rectangle().fill(Color.primary)
+                    Rectangle().fill(film == nil ? Color.primary : .white)
                         .frame(width: 2, height: trackHeight - 6)
                         .position(x: x(position), y: trackHeight / 2)
                         .opacity((visible.start...visible.end).contains(position) ? 1 : 0)
@@ -15375,9 +15807,12 @@ private struct TrimTimeline: View {
             }
             .frame(height: trackHeight)
             HStack {
-                Text("\(startLabel) \(formatTime(pendingStart ?? bounds.start, precise: showsRuler))")
+                Text("\(startLabel) \(formatTime(pendingStart ?? bounds.start, precise: showsRuler || film != nil))")
                 Spacer()
-                if showsRuler {
+                if film != nil {
+                    Text(String(format: "保留 %.2f 秒", bounds.duration))
+                    Spacer()
+                } else if showsRuler {
                     if let start = pendingStart {
                         Text(position - start < minimumLength ? "向后移动播放线" : "按 O 设为终点")
                             .foregroundStyle(stepInk)
@@ -15386,7 +15821,7 @@ private struct TrimTimeline: View {
                     }
                     Spacer()
                 }
-                Text(pendingStart == nil ? "\(endLabel) \(formatTime(bounds.end, precise: showsRuler))" : "终点待定")
+                Text(pendingStart == nil ? "\(endLabel) \(formatTime(bounds.end, precise: showsRuler || film != nil))" : "终点待定")
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
@@ -15441,11 +15876,11 @@ private struct TrimTimeline: View {
     private func handle(_ edge: Edge, center: CGFloat, available: CGFloat, bounds: AnalysisRange) -> some View {
         let title = (edge == .start ? startLabel : endLabel) + "把手"
         return RoundedRectangle(cornerRadius: 4)
-            .fill(accent)
+            .fill(film == nil ? accent : gold)
             .overlay {
                 HStack(spacing: 2) {
                     ForEach(0..<2, id: \.self) { _ in
-                        Capsule().fill(.white).frame(width: 1.5, height: 12)
+                        Capsule().fill(film == nil ? Color.white : accent).frame(width: 1.5, height: 12)
                     }
                 }
                 .allowsHitTesting(false)
@@ -15475,7 +15910,7 @@ private struct TrimTimeline: View {
             .help("拖动调整" + title)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(title)
-            .accessibilityValue(formatTime(edge == .start ? bounds.start : bounds.end, precise: showsRuler))
+            .accessibilityValue(formatTime(edge == .start ? bounds.start : bounds.end, precise: showsRuler || film != nil))
             .accessibilityAdjustableAction { direction in
                 guard canEdit else { return }
                 let delta = direction == .increment ? 0.2 : -0.2
